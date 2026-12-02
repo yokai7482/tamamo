@@ -1,0 +1,281 @@
+# Developing tamamo
+
+This page helps you work on tamamo itself. It covers the repository layout, building the native library, running the tests, updating the upstream modules and the profile fingerprints, and making a release.
+
+## About the repository layout
+
+tamamo is a Python package on top of a Go library. Python calls the native library through `ctypes`: a request is a JSON string, and the response is JSON with the body in base64. The library exports `tamamo_call`, `tamamo_cancel`, `tamamo_stream_read`, `tamamo_stream_close`, `tamamo_close`, `tamamo_free`, and `tamamo_debug_stats`.
+
+```text
+tamamo/                Python package
+  __init__.py          Session classes, Response, exceptions, request building
+  _headers.py          Headers, a case-insensitive ordered dict
+  cookies.py           CookieJar (RFC 6265, public suffix list), JarCookie
+  profiles.py          profiles, default headers, HTTP3_FINGERPRINTS, NO_HTTP3
+  diagnostics.py       export_profile / from_profile, fingerprint_diff, trace
+  multipart.py         encode_multipart
+native/                Go c-shared library (tamamo.dll, .so, or .dylib)
+  main.go              client creation, profiles, custom JA3, sessions
+  customja3.go         Chrome defaults for custom JA3 sessions
+  call.go              tamamo_call: request, body, streaming, JSON response
+  control.go           cancellation, stage timeouts, redirects, error kinds
+  cookiejar.go         per-request RFC 6265 jar (Python snapshot + changes)
+  plain.go             http://: HTTP/1.1 and h2c through the session transport
+  okhttp.go            okhttp4 HTTP layer (header_style="okhttp")
+  wire.go              ClientHello recording for r.fingerprint, JA3/JA4/Akamai
+  h3profiles.go/.json  HTTP/3 fingerprints captured from browsers
+  third_party/         patched copies of upstream modules
+scripts/               build, wheel checks, fingerprint capture tools
+tests/                 pytest tests (local servers, no network needed)
+docs/                  documentation
+examples/              runnable example scripts
+```
+
+## Set up a development environment
+
+You need these tools:
+
+* Python 3.11 or later.
+* Go 1.24.1 or later. CI builds with Go 1.24.x.
+* A C compiler for cgo: MinGW-w64 on Windows (`gcc` in `PATH`), gcc on Linux, or the Xcode Command Line Tools on macOS.
+
+To set up the repository:
+
+1. Build the native library. For more information, see [Build the native library](#build-the-native-library).
+1. Install the package in editable mode with the test dependencies (pytest, pytest-asyncio, and aioquic):
+
+   ```shell
+   pip install -e ".[test]"
+   ```
+
+## Build the native library
+
+The build script writes the library into the `tamamo/` package directory.
+
+On Windows, run the PowerShell script. It uses the compiler in the `CC` environment variable, or `gcc` if `CC` is not set.
+
+```powershell
+./scripts/build-native.ps1            # writes tamamo/tamamo.dll
+```
+
+On Linux or macOS, run the shell script:
+
+```shell
+sh ./scripts/build-native.sh          # writes tamamo/tamamo.so or .dylib
+```
+
+On macOS, the script builds a universal2 library by default (`TAMAMO_MAC_ARCHS="arm64 amd64"`) with `MACOSX_DEPLOYMENT_TARGET=11.0`. For development, a single architecture builds faster:
+
+```shell
+TAMAMO_MAC_ARCHS=arm64 sh ./scripts/build-native.sh
+```
+
+After the build, use the package straight from the repository, or point tamamo at another library with the `TAMAMO_LIBRARY` environment variable:
+
+```shell
+TAMAMO_LIBRARY=/path/to/tamamo.so python -m pytest -q
+```
+
+## Run the tests
+
+The Python tests start their own servers on `127.0.0.1` and need no network access.
+
+```shell
+python -m pytest -q                  # the full suite, local servers only
+python -m pytest -q --run-online     # also the tests against httpbin.org
+(cd native && go test ./...)         # Go tests: QPACK, HTTP/3 fingerprints, ECH
+```
+
+The test servers cover every protocol and proxy type:
+
+* HTTP/1.1 servers and a TLS ClientHello sniffer.
+* HTTP/2 on raw frames: `tests/test_protocol.py::H2Server`.
+* HTTP/3 on aioquic: `tests/h3raw.py` and `tests/test_http3.py::H3Server`. The HTTP/3 tests are skipped if aioquic is not installed.
+* Proxies: HTTP CONNECT, and SOCKS5 with UDP ASSOCIATE in `tests/socks5udp.py`.
+* A local httpbin for the examples: `tests/httpbin_local.py`.
+
+## Check that a test catches a bug
+
+A test for a bug fix must fail on the previous release and pass with the fix. To check this:
+
+1. Create a worktree of the previous release:
+
+   ```shell
+   git worktree add ../old vVERSION
+   ```
+
+   Replace `VERSION` with the previous release number, such as `0.1.0`.
+1. Build the native library in `../old`.
+1. Run the new test against the old library. On Linux or macOS, run this command, with `tamamo.dylib` instead of `tamamo.so` on macOS:
+
+   ```shell
+   TAMAMO_LIBRARY=../old/tamamo/tamamo.so python -m pytest -q tests/TEST-FILE.py
+   ```
+
+   On Windows, run these commands in PowerShell:
+
+   ```powershell
+   $env:TAMAMO_LIBRARY = "..\old\tamamo\tamamo.dll"
+   python -m pytest -q tests/TEST-FILE.py
+   Remove-Item Env:TAMAMO_LIBRARY
+   ```
+
+   Replace `TEST-FILE` with the file that holds the test.
+
+## Check the documentation
+
+The documentation is English only. Two test files check it:
+
+```shell
+python -m pytest -q tests/test_docs.py tests/test_examples.py
+```
+
+* `tests/test_docs.py` checks that every relative link and every `#anchor` in a link exists, and that no tracked text file contains Cyrillic.
+* `tests/test_examples.py` runs the scripts from `examples/` against a local httpbin, compiles every `python` block in the Markdown files, and checks relative links.
+
+`README.md` is also the project description on PyPI, so its links are absolute (`https://github.com/yokai7482/tamamo/blob/main/...`). Other pages use relative links.
+
+## Update the upstream modules
+
+`native/go.mod` replaces `fhttp`, `tls-client`, `utls`, `quic-go-utls`, and `qpack` with local copies (`replace ... => ./third_party/<name>`). Each copy is the upstream module at the version given in `go.mod`, without tests and examples, plus the patch in `native/third_party/patches/<name>.patch`. A patch is a unified diff, and it also serves as the record for review.
+
+```shell
+python scripts/third_party.py check   # upstream + patch, no extra files (CI)
+python scripts/third_party.py diff    # rebuild the patches from the copies
+python scripts/third_party.py sync    # fresh upstream copies + the patches
+```
+
+To change upstream code:
+
+1. Edit the file in `native/third_party/<name>/`.
+1. Mark the change with a `// tamamo: ...` comment that gives the reason.
+1. Run `python scripts/third_party.py diff` to rebuild the patch.
+1. Commit both the copy and the patch.
+
+To move a module to a new upstream version:
+
+1. Change the version in `native/go.mod`.
+1. Run `python scripts/third_party.py sync` to fetch fresh copies and apply the patches.
+1. Run `python scripts/third_party.py check` and the tests.
+
+## Update profile fingerprints
+
+The tests compare every build with reference fingerprints. When a profile changes on purpose, update the reference.
+
+### Update the TLS, HTTP/2, and header references
+
+To compare the TLS, HTTP/2, and header fingerprints with the reference, or to update the reference, run `scripts/profile_fixtures.py`. For more information, see [Diagnostics and fingerprint checks](diagnostics.md).
+
+### Capture HTTP/3 and QUIC fingerprints
+
+HTTP/3 fingerprints are captured from real browsers on Windows x64. To capture new recordings:
+
+1. Install aioquic:
+
+   ```shell
+   pip install aioquic
+   ```
+
+1. Download the browser builds and capture the handshake. Run each browser twice to separate out the random fields:
+
+   ```shell
+   python scripts/h3_browsers.py chrome 133 144 --repeat 2 --out captures
+   python scripts/h3_browsers.py firefox 147.0 --repeat 2 --out captures
+   python scripts/h3_browsers.py opera 91.0.4516.77 --repeat 2 --out captures
+   python scripts/h3_browsers.py chrome 116 --tag pq \
+       --chrome-flag=--enable-features=PostQuantumKyber --out captures
+   ```
+
+1. Map the new captures to profiles in `PROFILE_SOURCES` in `scripts/h3_profiles.py`. The next step writes only the profiles listed there.
+1. Build `native/h3profiles.json` and the `profiles.HTTP3_FINGERPRINTS` list:
+
+   ```shell
+   python scripts/h3_profiles.py captures --out native/h3profiles.json
+   ```
+
+1. Rebuild the native library, because `native/h3profiles.json` is embedded in it at build time. For more information, see [Build the native library](#build-the-native-library).
+1. Run `tests/test_h3_fingerprints.py`. It checks each profile that has a capture against `native/h3profiles.json`.
+
+`scripts/h3_browsers.py` downloads Chrome 113 and later from Chrome for Testing and older versions as Chromium snapshots at the release branch position. Firefox comes from archive.mozilla.org and Opera from get.geo.opera.com. The download cache is the `--cache` option or the `TAMAMO_BROWSER_CACHE` environment variable.
+
+`scripts/h3_capture.py` is a recording server on aioquic. It decrypts the client's Initial packets and records the ClientHello, transport parameters, packet layout, HTTP/3 frames, and QPACK streams. To record another client, such as Safari or an app, run the server on its own, point the client at it, and press Ctrl+C to get the capture:
+
+```shell
+python scripts/h3_capture.py serve --port 4433
+```
+
+The server listens on `127.0.0.1` only, so the client must run on the same machine or reach the port through port forwarding.
+
+## Build wheels
+
+A wheel contains the current native library and is tagged `py3-none-<platform>`, because the library is loaded through `ctypes` and does not link against libpython.
+
+```shell
+python setup.py bdist_wheel                 # wheel with the current library
+python scripts/check_wheel.py dist/*.whl    # check the tag and the library
+sh scripts/build-linux-wheel.sh x86_64      # manylinux2014 in Docker
+```
+
+`scripts/build-linux-wheel.sh` takes `x86_64` or `aarch64`, and the architecture must match the host. To smoke-test an installed wheel from outside the source tree, run `python scripts/smoke_wheel.py`.
+
+## Release a version
+
+The release workflow builds and publishes the wheels when you publish a GitHub Release.
+
+1. Set the version in `pyproject.toml` and in `__version__` in `tamamo/__init__.py`. A test checks that they match.
+1. In `CHANGELOG.md`, rename `[Unreleased]` to `[VERSION] — DATE`, and add the new version to the link definitions at the end of the file. Replace `VERSION` with the release number and `DATE` with the PyPI upload date in UTC.
+1. Make sure `test.yml` passes, and run `release.yml` on the branch without publishing:
+
+   ```shell
+   gh workflow run release.yml --ref BRANCH -f publish=false
+   ```
+
+   Replace `BRANCH` with the release branch.
+1. Merge into `main` and tag `vVERSION`.
+1. Create a GitHub Release with the `CHANGELOG.md` section as its text. Publishing the release starts the upload to PyPI.
+1. In a clean environment, run `pip install tamamo==VERSION` and `python scripts/smoke_wheel.py`.
+
+## Scripts reference
+
+The `scripts/` directory holds these tools.
+
+| Script | Description |
+| --- | --- |
+| `build-native.ps1` | Builds `tamamo/tamamo.dll` on Windows. |
+| `build-native.sh` | Builds `tamamo/tamamo.so` on Linux or `tamamo/tamamo.dylib` on macOS. Refuses to run on Windows. |
+| `build-linux-wheel.sh` | Builds a manylinux2014 wheel in Docker for `x86_64` or `aarch64`. Defaults to the host architecture. |
+| `check_wheel.py` | Checks that a wheel has the `py3-none-<platform>` tag and one native library of the right format. |
+| `smoke_wheel.py` | Imports the installed wheel, loads the library, and sends sync and async requests to a local server. |
+| `third_party.py` | `check`, `diff`, and `sync` for the patched upstream modules. |
+| `profile_fixtures.py` | Compares the profile fingerprints with `tests/fixtures/profiles.json`. `--update` overwrites the reference. |
+| `h3_browsers.py` | Downloads browser builds and records their HTTP/3 handshake. Windows x64 only. |
+| `h3_capture.py` | Recording server for the QUIC and HTTP/3 handshake. Needs aioquic. |
+| `h3_profiles.py` | Builds `native/h3profiles.json` and `HTTP3_FINGERPRINTS` from captures. |
+
+## Environment variables
+
+These environment variables affect the build and the tests.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `TAMAMO_LIBRARY` | None (the library in the package) | Path to the native library to load. |
+| `TAMAMO_MAC_ARCHS` | `arm64 amd64` | Architectures that `build-native.sh` builds on macOS. |
+| `MACOSX_DEPLOYMENT_TARGET` | `11.0` | Minimum macOS version of the library. |
+| `CC` | `gcc` | C compiler that `build-native.ps1` uses. |
+| `GO_VERSION` | `1.24.13` | Go version that `build-linux-wheel.sh` installs in the Docker image. |
+| `TAMAMO_BROWSER_CACHE` | `browsers` | Download cache of `h3_browsers.py`. `h3_capture.py` reads it to find the browsers downloaded there. |
+
+## CI workflows
+
+Two GitHub Actions workflows run the checks and the release.
+
+| Workflow | Trigger | Jobs |
+| --- | --- | --- |
+| `.github/workflows/test.yml` | Every push and pull request | `third_party.py check`, the native build, Go tests, and pytest on Windows, Linux, and macOS. |
+| `.github/workflows/release.yml` | A published GitHub Release, or a manual run with the `publish` input | Builds 4 wheels (Windows x64, manylinux2014 x86_64 and aarch64, macOS universal2) and runs `check_wheel.py`. Smoke-tests each wheel on 5 runners with Python 3.11 to 3.14 and on images with glibc 2.17. Publishes to PyPI through Trusted Publishing. |
+
+## Further reading
+
+* [Contributing to tamamo](../CONTRIBUTING.md)
+* [Installing tamamo](installation.md)
+* [Known limitations](limitations.md)

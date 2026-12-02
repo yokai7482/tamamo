@@ -1,0 +1,269 @@
+# Sessions
+
+Use a session to send a series of requests with one browser identity, shared connections, and a shared cookie jar. This page explains how to create, configure, and close `Session` and `AsyncSession` objects.
+
+## About sessions
+
+A session combines a client profile (TLS, HTTP/2, HTTP/3, and default headers), a connection pool, a cookie jar, and a set of default parameters. Requests in one session reuse connections and cookies, like tabs of one browser.
+
+tamamo has two session classes. They are facades over the same engine, so parameters, headers, cookies, and transport behavior are the same.
+
+| Task | `Session` | `AsyncSession` |
+|---|---|---|
+| Send a request | `r = s.get(url)` | `r = await s.get(url)` |
+| Use as a context manager | `with Session() as s:` | `async with AsyncSession() as s:` |
+| Run requests concurrently | Threads (`concurrent.futures`) | `asyncio.gather`, `TaskGroup` |
+| Where the request runs | In the calling thread | In a shared thread pool, see `AsyncSession.configure_executor()` |
+| Close | `s.close(grace=5.0)` | `await s.close(grace=5.0)` |
+| Open new connections | `s.reset_connection()` | `await s.reset_connection()` |
+
+In asyncio code, use only `AsyncSession`. A `Session` blocks the event loop for the whole request.
+
+`Session` is thread-safe. You can use one session from several threads, and the requests run in parallel over a shared connection pool.
+
+## Reuse a session
+
+Create one session for a series of requests to the same site. The session keeps the connections, cookies, and headers between requests.
+
+```python
+from tamamo import Session
+
+with Session(client_identifier="chrome_152", timeout=20) as s:
+    s.get("https://example.com/login")
+    r = s.post(
+        "https://example.com/login",
+        data={"user": "USERNAME", "password": "PASSWORD"},
+    )
+    # The login cookie is already in the session
+    r = s.get("https://example.com/account")
+```
+
+Replace `USERNAME` and `PASSWORD` with your credentials for the site.
+
+Both session classes have the methods `request(method, url, **kwargs)`, `get`, `head`, `post`, `put`, `patch`, `delete`, and `options`. For the parameters of a single request, see [Making requests](requests.md).
+
+## Send requests concurrently with asyncio
+
+Use `AsyncSession` with the same parameters and methods, and `await` every request.
+
+```python
+import asyncio
+from tamamo import AsyncSession
+
+async def main():
+    async with AsyncSession(timeout=20) as s:
+        pages = await asyncio.gather(*(
+            s.get(f"https://httpbin.org/get?page={i}")
+            for i in range(10)
+        ))
+        print([r.status_code for r in pages])
+
+asyncio.run(main())
+```
+
+## Send a single request without a session
+
+For a single request, call a module-level function. It accepts both session parameters and request parameters.
+
+```python
+import tamamo
+
+r = tamamo.get(
+    "https://httpbin.org/get",
+    client_identifier="firefox_148",
+    timeout=10,
+)
+r = tamamo.post("https://httpbin.org/post", json={"a": 1})
+
+async def main():
+    r = await tamamo.aget("https://httpbin.org/get")
+```
+
+The sync functions are `request`, `get`, `head`, `post`, `put`, `patch`, `delete`, and `options`. The async functions are `arequest`, `aget`, `ahead`, `apost`, `aput`, `apatch`, `adelete`, and `aoptions`.
+
+Each call creates a session and closes it after the response. With `stream=True`, the session is closed together with the response.
+
+For a series of requests to one site, one-shot functions are slower and easier to detect. Every call opens a new connection with a full TLS handshake, and cookies are not kept.
+
+## Change headers and cookies on a live session
+
+The transport of a session is fixed when you create it: the profile, protocol, proxy, TLS parameters, default timeout, and every other constructor parameter except `headers` and `cookies`. Assigning such an attribute raises `AttributeError` instead of being silently ignored.
+
+```python
+from tamamo import Session
+
+s = Session()
+s.proxy = "socks5://127.0.0.1:1080"
+# AttributeError: 'proxy' is fixed for the lifetime of a session
+```
+
+You can change the session headers and the contents of the cookie jar at any time:
+
+* `s.headers`: Change it with `s.headers.update(...)`, `s.headers["X"] = ...`, or `del s.headers["X"]`, or replace the whole set with `s.headers = {...}`.
+* `s.cookies`: Change the contents of the `CookieJar`. For more information, see [Cookies](cookies.md).
+
+```python
+from tamamo import Session
+
+with Session() as s:
+    s.headers["Referer"] = "https://example.com/"
+    s.cookies.set("consent", "yes", domain="example.com")
+```
+
+For a different configuration, create a new session. To move the identity (profile, headers, and TLS parameters) into a session with a different proxy, use `Session.from_profile(s.export_profile(), proxy=...)`. For more information, see [Diagnostics and fingerprint checks](diagnostics.md).
+
+A single request accepts `proxy=`, `timeout=`, `headers=`, `cookies=`, `header_order=`, `allow_redirects=`, `stream=`, `max_content_size=`, `host_override=`, and `retries=`. A request with `proxy=` goes through a separate native client with its own connection pool. The profile, headers, and cookies still come from the session.
+
+## Close a session
+
+A `with` or `async with` block closes the session automatically. To close a session explicitly, call `close()`.
+
+```python
+from tamamo import AsyncSession, Session
+
+s = Session()
+s.close()
+
+async def main():
+    a = AsyncSession()
+    await a.close()
+```
+
+`close(grace=5.0)` gives requests that are still running in other threads or tasks `grace` seconds to finish, and then cancels them with `RequestCancelled`. With `grace=None`, `close()` waits until they finish.
+
+Closing a session also closes its open streaming responses and releases its connections. After that, every request raises `SessionConfigurationError("session is closed")`. Calling `close()` again does nothing.
+
+A session that you do not close releases its connections when the garbage collector collects it. You cannot predict when that happens, so close sessions explicitly.
+
+## Open new connections
+
+To make the next request open a new connection with a new handshake, call `reset_connection()`. The cookies and headers stay in the session.
+
+```python
+from tamamo import Session
+
+with Session() as s:
+    s.get("https://httpbin.org/get")
+    s.reset_connection()
+    s.get("https://httpbin.org/get")   # new connection
+```
+
+In an `AsyncSession`, use `await a.reset_connection()`. This is useful after a network change, or when a connection stops responding without a reset (RST). For more information, see [Known limitations](limitations.md).
+
+## Change the size of the AsyncSession thread pool
+
+`AsyncSession` runs native calls in a shared pool of 64 threads. Up to 64 requests from all `AsyncSession` objects in the process can be in flight at once, and the rest wait in a queue. To change the size, call `configure_executor()` before the first request.
+
+```python
+from tamamo import AsyncSession
+
+AsyncSession.configure_executor(256)
+```
+
+After requests have started, `configure_executor()` raises `SessionConfigurationError`. Optionally, call `await tamamo.close_runtime()` when the program exits to stop the pool.
+
+## Cancel a request
+
+Cancelling an asyncio task, or pressing Ctrl+C in the main thread during a sync request, stops the native request at any stage. For more information about cancellation, timeouts, and retries, see [Timeouts, retries, and errors](timeouts-and-errors.md).
+
+## Handle configuration errors
+
+The constructor validates every parameter before any network activity. These problems raise `SessionConfigurationError`, a subclass of `ValueError`, with an explanation:
+
+* An unknown profile or OS
+* Conflicting protocol settings, such as `force_http1=True` with `http_version="2"`, or `http_version="3"` with an HTTP proxy
+* Custom TLS fingerprint parameters without `ja3_string`, or a malformed `ja3_string`
+* Invalid values
+
+```python
+from tamamo import Session, SessionConfigurationError
+
+try:
+    Session(client_identifier="chrome_999")
+except SessionConfigurationError as e:
+    print(e)
+# unknown client_identifier 'chrome_999'; did you mean:
+# chrome_109, chrome_152, chrome_150
+```
+
+## Constructor parameters
+
+`Session` and `AsyncSession` take the same parameters. All parameters are keyword-only. The defaults make the session look like a current Chrome on Windows.
+
+### Profile and header parameters
+
+These parameters choose the client to impersonate and the headers it sends.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `client_identifier` | `str` | `"chrome_152"` | Client profile: TLS ClientHello, HTTP/2, HTTP/3, and default headers. For the list, see [Browser and app profiles](profiles.md). |
+| `client_os` | `str` | From the profile | `"windows"`, `"macos"`, `"android"`, or `"ios"`. Changes only the default headers (`User-Agent` and client hints), not TLS. |
+| `header_style` | `str` | From the profile | `"okhttp"`: The okhttp 4.x HTTP layer, the default for `okhttp4_*` and Conscrypt profiles. `"raw"`: Headers exactly as you pass them. |
+| `headers` | `dict` | `None` | Session headers, merged into the profile's default headers with `update()`. To replace the whole set, assign `s.headers = {...}` after you create the session. |
+| `header_order` | `list[str]` | `None` | Header order on the wire. By default, the insertion order of `s.headers`. |
+| `cookies` | `dict`, `list[dict]`, or `CookieJar` | `None` | Initial cookies: a `dict`, a list of dicts (a browser export), or anything else `CookieJar` accepts. A `CookieJar` is used as is, so the session shares it. |
+| `random_tls_extension_order` | `bool` | `True` | Shuffle the ClientHello extensions for each connection, like Chromium. Has no effect on non-Chromium profiles. Applies to `ja3_string` sessions too. |
+
+### Protocol parameters
+
+These parameters control which HTTP versions the session uses. For more information, see [HTTP/1.1, HTTP/2, and HTTP/3](protocols.md).
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `http_version` | `str`, `int`, or `None` | `"auto"` | `"auto"`, `"1.1"`, `"2"`, or `"3"`. Also accepts `1`, `2`, `3`, `"1"`, `"h1"`, `"h2"`, `"h3"`, and `"quic"`. `None` means `"auto"`. |
+| `force_http1` | `bool` | `False` | Same as `http_version="1.1"`. |
+| `keep_alpn` | `bool` | `False` | With `http_version="1.1"`, keep the profile's Application-Layer Protocol Negotiation (ALPN) list (`h2,http/1.1`) in the ClientHello. |
+| `disable_http3` | `bool` | `False` | Remove `h3` from the ALPN and ALPS lists of the TCP ClientHello when the profile has it. Cannot be combined with `http_version="3"`. |
+| `disable_session_tickets` | `bool` | `False` | Do not resume TLS sessions, so every connection does a full handshake. |
+
+### Network parameters
+
+These parameters control proxies, timeouts, certificates, and limits.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `proxy` | `str` | `None` | Proxy URL: `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, or `socks4a://`, optionally with `user:pass@`. See [Using proxies](proxies.md). |
+| `udp_proxy` | `str` | `None` | A separate proxy for QUIC: `socks5://` or `socks5h://`. |
+| `timeout` | `float`, `tuple`, `TimeoutConfig`, or `None` | `30` | A number limits the whole exchange. A `(connect, read)` tuple or a `TimeoutConfig` sets limits per stage. `None` sets no limits. |
+| `verify` | `bool` | `True` | Verify the server certificate. |
+| `server_name_overwrite` | `str` | `None` | Name to send in the Server Name Indication (SNI) instead of the host from the URL. The certificate is verified for this name. |
+| `local_address` | `str` | `None` | Local address for outgoing connections, `"IP:port"`. Port `0` means any port. |
+| `max_content_size` | `int` | `None` | Maximum size of the decompressed response body in bytes. A larger body raises `ResponseTooLarge`. |
+| `retries` | `int` or `Retry` | `0` | Automatic retries of failed requests. |
+
+### Custom TLS fingerprint parameters
+
+These parameters work only together with `ja3_string`, and `ja3_string` cannot be combined with `client_identifier`: `ja3_string`, `supported_signature_algorithms`, `supported_versions`, `key_share_curves`, `key_share_data`, `alpn_protocols`, `alps_protocols`, `cert_compression_algos`, `trust_anchors_payload`, `tls_extension_order`, `ech_config_list`, `grease`, `psk_mode`, `h2_settings`, `h2_settings_order`, `connection_flow`, `pseudo_header_order`, `priority_frames`, and `header_priority`.
+
+Without `ja3_string`, these parameters raise `SessionConfigurationError`. `fill_custom_with_chrome_defaults` (default `True`) applies only to `ja3_string` sessions. For details, see [Custom TLS fingerprints](custom-tls.md).
+
+## Session attributes
+
+`Session` and `AsyncSession` have the same read-only attributes, except `headers`, which you can assign.
+
+| Attribute | Type | Description |
+|---|---|---|
+| `client_identifier` | `str` | The profile. `""` for a `ja3_string` session. |
+| `client_os` | `str` | The OS of the default headers. |
+| `header_style` | `str` | `"okhttp"` or `"raw"`. |
+| `headers` | `Headers` | Session headers, a case-insensitive `dict`. |
+| `cookies` | `CookieJar` | The session cookie jar. |
+
+## Session methods
+
+In `AsyncSession`, every method in this table except `export_profile()` and the class methods is a coroutine, so call it with `await`.
+
+| Method | Description |
+|---|---|
+| `request(method, url, **kwargs)` | Send a request with any method. |
+| `get`, `head`, `post`, `put`, `patch`, `delete`, `options` | Send a request with this method: `get(url, **kwargs)`. |
+| `close(grace=5.0)` | Close the session. Running requests get `grace` seconds, then they are cancelled. `None` waits for them. |
+| `reset_connection()` | Close the session's connections. The next request opens a new one. |
+| `export_profile(*, include_fingerprint=True, include_secrets=False)` | A JSON-safe snapshot of the session's TLS and HTTP identity. |
+| `from_profile(profile, **overrides)` | Class method. A new session from the output of `export_profile()`. `overrides` go to the constructor. |
+| `configure_executor(workers=64)` | `AsyncSession` class method. Set the size of the shared thread pool. |
+
+## Further reading
+
+* [Working with responses](responses.md)
+* [Examples](../examples/README.md)

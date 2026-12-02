@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://github.com/yokai7482/tamamo/blob/main/docs/index.md
+    about: Guides, reference, and examples for tamamo.
+  - name: Security vulnerability
+    url: https://github.com/yokai7482/tamamo/blob/main/SECURITY.md
+    about: Report vulnerabilities privately as described in the security policy, not in a public issue.

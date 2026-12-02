@@ -1,0 +1,56 @@
+name: Fingerprint mismatch
+description: Report a profile that does not look like the real browser or app it is named after.
+labels: ["fingerprint"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form when the TLS, HTTP/2, HTTP/3, or header fingerprint of a profile differs from the real client. Captures from real devices help the most, especially from Safari on macOS, iOS, and iPadOS, and from mobile apps. For more information, see [Known limitations](https://github.com/yokai7482/tamamo/blob/main/docs/limitations.md).
+  - type: input
+    id: profile
+    attributes:
+      label: Profile
+      description: The `client_identifier` you used.
+      placeholder: chrome_152
+    validations:
+      required: true
+  - type: input
+    id: real-client
+    attributes:
+      label: Real client
+      description: |
+        The browser or app version, its operating system, and the proxy or VPN you used, if any. Some fingerprint fields depend on them.
+      placeholder: Chrome 152, Windows 11 x64, no proxy
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: tamamo version
+      description: |
+        To find the version, run `python -c "import tamamo; print(tamamo.__version__)"`.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: textarea
+    id: difference
+    attributes:
+      label: What differs
+      description: |
+        The fields that differ, such as JA3, JA4, the Akamai HTTP/2 fingerprint, ALPN, HTTP/2 SETTINGS, QUIC parameters, or header order.
+    validations:
+      required: true
+  - type: textarea
+    id: real-capture
+    attributes:
+      label: Capture from the real client
+      description: |
+        For example, open https://tls.peet.ws/api/all in the browser and paste the JSON it shows.
+      render: json
+  - type: textarea
+    id: tamamo-capture
+    attributes:
+      label: Capture from tamamo
+      description: |
+        The output of `json.dumps(r.fingerprint, indent=2)` for a request to the same URL.
+      render: json

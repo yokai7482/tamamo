@@ -1,0 +1,62 @@
+name: Bug report
+description: Report something in tamamo that does not work as documented.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to report a bug in tamamo. Before you open an issue, check the [tamamo documentation](https://github.com/yokai7482/tamamo/blob/main/docs/index.md) and [Known limitations](https://github.com/yokai7482/tamamo/blob/main/docs/limitations.md).
+
+        To report a security vulnerability, do not open an issue. Follow the [Security policy](https://github.com/yokai7482/tamamo/blob/main/SECURITY.md) instead.
+  - type: input
+    id: version
+    attributes:
+      label: tamamo version
+      description: |
+        To find the version, run `python -c "import tamamo; print(tamamo.__version__)"`.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Python version and operating system
+      placeholder: Python 3.12, Windows 11 x64
+    validations:
+      required: true
+  - type: input
+    id: profile
+    attributes:
+      label: Profile and session options
+      description: |
+        The `client_identifier` and the other options you pass to `Session`. Remove credentials from proxy URLs.
+      placeholder: client_identifier="chrome_152", http_version="3", proxy="socks5://PROXY-HOST:1080"
+  - type: textarea
+    id: code
+    attributes:
+      label: Code to reproduce the problem
+      description: The smallest code that shows the problem.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+      description: What you expected to happen, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Exception
+      description: |
+        If the code raises an exception, paste the full traceback and the `kind`, `stage`, and `retryable` attributes of the exception.
+      render: text
+  - type: textarea
+    id: trace
+    attributes:
+      label: Request trace
+      description: |
+        If a request or response looks wrong, paste the output of `json.dumps(r.trace(), indent=2)`. The trace hides secrets such as cookies and credentials, but read it before you post it. For more information, see [Diagnostics and fingerprint checks](https://github.com/yokai7482/tamamo/blob/main/docs/diagnostics.md).
+      render: json

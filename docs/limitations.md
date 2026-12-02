@@ -1,0 +1,132 @@
+# Known limitations
+
+These are the things that tamamo does not do, or does differently from a browser. If a limitation blocks your scenario, open an issue that describes it.
+
+## What tamamo emulates
+
+tamamo reproduces what a client sends over the network at the TLS, HTTP/1.1, HTTP/2, QUIC, and HTTP/3 levels: the ClientHello, frame parameters and their order, headers and their order, compression, and cookies. Everything outside these layers is out of scope.
+
+## Fingerprinting
+
+These limitations concern what tamamo does not imitate.
+
+### The TCP/IP fingerprint comes from your OS
+
+Tools such as p0f can still tell your client from the browser by its TTL, TCP window size, and TCP options. These values are set by the operating system that runs your process, not by the profile, and tamamo cannot change them. To match a browser at this level, run tamamo on the same OS as the client you imitate.
+
+### Browser behavior is not emulated
+
+tamamo sends exactly the requests you make. It does not run JavaScript, load subresources, imitate request timing and order, run Service Workers, or keep an HTTP cache. If a site checks for this behavior, you need to reproduce it in your own code or use a real browser.
+
+### Client certificates are not supported
+
+You cannot authenticate with a client certificate (mutual TLS). There is no workaround in tamamo.
+
+## HTTP/3 and QUIC
+
+These limitations apply with `http_version="3"`. For more information about HTTP/3, see [HTTP/1.1, HTTP/2, and HTTP/3](protocols.md).
+
+### Safari and app profiles have hybrid HTTP/3 fingerprints
+
+With `http_version="3"`, Safari (macOS, iOS, and iPadOS) and mobile app profiles (`mesh_*`, `mms_*`, `nike_*`, `zalando_*`, and `confirmed_*`) emit a warning. Only the 53 profiles in `profiles.HTTP3_FINGERPRINTS` have QUIC and HTTP/3 layers captured from real browsers: Chromium 99-152, Opera 89-91, and Firefox 102-148. Edge and Brave profiles reuse the Chromium capture of the same major version. Capturing the other clients would need the devices, so their QUIC and HTTP/3 layers use the library's defaults, and the result is a hybrid fingerprint. To avoid it, use HTTP/2 with these profiles.
+
+### Some clients reject HTTP/3
+
+With `http_version="3"`, clients in `profiles.NO_HTTP3` (OkHttp, Conscrypt, cloudscraper, and Tor Browser) raise `SessionConfigurationError`, because the real client never sends QUIC. Use the default `http_version="auto"` with these clients.
+
+### QUIC session resumption and 0-RTT are not emulated
+
+Every QUIC connection does a full handshake. A browser that has a ticket from the server sends `pre_shared_key` and early data instead. There is no workaround for QUIC. For TLS over TCP, resumption works with the `_PSK` profiles.
+
+### QUIC through SOCKS5 resolves DNS locally
+
+When QUIC goes through a SOCKS5 proxy, the host name is resolved on your machine, so your local resolver sees it. The SOCKS5 UDP relay takes a destination address, not a name. TCP connections of the same session still send the name to the proxy. If the local resolver must not see the name, turn off HTTP/3 for that session.
+
+## Headers
+
+This limitation concerns the default headers of some profiles.
+
+### Safari and app default headers are not captured
+
+The default headers of Safari (`safari_*` and `mms_*`) and of the mobile apps were not captured from devices. They are a short, plausible set in lowercase, without `Sec-Fetch-*` and `Priority`. The TLS and HTTP/2 fingerprints of these profiles do not depend on the headers. To send different headers, set them yourself. For more information, see [Browser and app profiles](profiles.md).
+
+## Connections
+
+These limitations concern connections, DNS, and protocol features.
+
+### Requests time out on a silently dropped connection
+
+If a connection disappears without a reset, for example after a NAT timeout or a network change, requests on that HTTP/1.1 or HTTP/2 connection end with a timeout until the OS kernel notices. A timeout does not reset the connection. A periodic PING on idle connections, like `ReadIdleTimeout` in Go, is not enabled, because the server sees it and a browser does not send it. To recover, call `session.reset_connection()`.
+
+### h2c works only with prior knowledge
+
+HTTP/2 over plain HTTP works only with prior knowledge (`http_version="2"` on an `http://` URL). Upgrading through an `Upgrade: h2c` header is not supported. Without `http_version="2"`, `http://` requests always use HTTP/1.1, as in browsers.
+
+### WebSocket, server push, and pipelining are not supported
+
+tamamo does not support WebSocket, HTTP/2 server push, or HTTP/1.1 pipelining. Use a separate library for WebSocket connections.
+
+### DNS cannot be configured
+
+DNS uses the system resolver, through Go. You cannot configure DNS-over-HTTPS or a custom resolver. To resolve names elsewhere, use a proxy that resolves them, such as `socks5://`.
+
+## Proxies
+
+These limitations concern proxy support. For more information, see [Using proxies](proxies.md).
+
+### Only Basic proxy authentication
+
+HTTP proxy authentication supports only Basic. A proxy that requires Digest, NTLM, or Negotiate rejects the request. Use a proxy that accepts Basic authentication, or a SOCKS5 proxy with a username and password.
+
+### SOCKS4 resolves names locally
+
+With `socks4://`, the host name is resolved by your local DNS, and the user ID field is always `nobody@0.0.0.0`: a username in the proxy URL is ignored. SOCKS4 passes only an IPv4 address to the proxy. Use `socks4a://` or `socks5://` instead.
+
+### HTTPS proxy certificates are not verified
+
+The certificate of an HTTPS proxy is not verified, with either `verify=True` or `verify=False`. The target server's certificate is still verified according to `verify`.
+
+### Proxy environment variables are ignored
+
+`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` are not read, and there is no exception list. Pass the proxy explicitly with `proxy=`, and pass `proxy=""` in requests that must bypass it.
+
+## Request and response bodies
+
+These limitations concern memory use.
+
+### Request bodies are held in memory
+
+`data=`, `json=`, and `files=` are assembled into bytes before sending, multipart bodies too, and there is no streaming upload. The body is passed to the native library as base64 inside JSON, so peak memory use is about two to three times the body size. Keep large uploads within the memory you can spare.
+
+### Responses without streaming are read in full
+
+Without `stream=True`, the whole response body is read into memory. For large responses, use `stream=True` and `iter_bytes()`. To protect against responses that are too large, set `max_content_size`. For more information, see [Working with responses](responses.md).
+
+## Custom JA3
+
+These limitations apply to sessions with a `ja3_string`. For more information, see [Custom TLS fingerprints](custom-tls.md).
+
+### X25519MLKEM768 without a key share fails after HelloRetryRequest
+
+If the JA3 declares group `4588` (`X25519MLKEM768`) but no key share is sent for it, for example because the JA3 has no X25519, and the server picks that group through a HelloRetryRequest, the handshake fails. utls, like Go, does not support ML-KEM in a HelloRetryRequest. Chrome always declares X25519 and sends a key share for ML-KEM. Set up your JA3 the same way.
+
+### Unknown extensions fail on the first request
+
+A JA3 string with an extension that the JA3 mapper does not know raises `InvalidRequestError` on the first request. Remove the extension, or replace it with a supported one.
+
+## AsyncSession concurrency
+
+`AsyncSession` runs native calls in a thread pool with 64 threads per process by default. Each request holds a thread until the response headers arrive, or, without `stream=True`, until the body is read. No more requests run at once than there are threads, and the rest wait in a queue. To change the pool size, call `AsyncSession.configure_executor(workers=...)` before the first request.
+
+## Platforms without prebuilt wheels
+
+Prebuilt wheels exist for Windows x86-64, Linux x86-64 and aarch64 (glibc 2.17 or later, manylinux2014), and macOS 11 or later (universal2: arm64 and x86-64), for Python 3.11 or later. There are no prebuilt wheels for Alpine and other musl systems, Windows on ARM, or 32-bit systems. On these platforms, build the native library from source with Go 1.24.1 or later and a C compiler. For more information, see [Installing tamamo](installation.md).
+
+## Patched network stack
+
+The native library is built on the `fhttp`, `tls-client`, `utls`, `quic-go-utls`, and `qpack` modules with patches. Their copies live in `native/third_party`, and the changes are in `native/third_party/patches/*.patch`. Upstream fixes reach tamamo only when the copies are updated. CI compares the copies with upstream and checks that there are no unrelated changes with `python scripts/third_party.py check`.
+
+## Further reading
+
+* [Developing tamamo](development.md)
+* [Timeouts, retries, and errors](timeouts-and-errors.md)
