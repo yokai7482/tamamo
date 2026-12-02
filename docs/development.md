@@ -271,8 +271,8 @@ Two GitHub Actions workflows run the checks and the release.
 
 | Workflow | Trigger | Jobs |
 | --- | --- | --- |
-| `.github/workflows/test.yml` | Every push and pull request | `third_party.py check`, the native build, Go tests, and pytest on Windows, Linux, and macOS. |
-| `.github/workflows/release.yml` | A published GitHub Release, or a manual run with the `publish` input | Builds 4 wheels (Windows x64, manylinux2014 x86_64 and aarch64, macOS universal2) and runs `check_wheel.py`. Smoke-tests each wheel on 5 runners with Python 3.11 to 3.14 and on images with glibc 2.17. Publishes to PyPI through Trusted Publishing. |
+| `.github/workflows/test.yml` | Every push and pull request | `third_party.py check`, the native build, Go tests, and pytest on Windows, Linux, and Intel macOS. |
+| `.github/workflows/release.yml` | A published GitHub Release, or a manual run with the `publish` input | Builds 4 wheels (Windows x64, manylinux2014 x86_64 and aarch64, macOS universal2) and runs `check_wheel.py`. Smoke-tests each wheel on 4 runners with Python 3.11 to 3.14 and on images with glibc 2.17, then publishes to PyPI through Trusted Publishing. A separate job smoke-tests the macOS wheel on Apple silicon; publishing does not wait for it. |
 
 ## Further reading
 

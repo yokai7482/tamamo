@@ -7,7 +7,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # Intel macOS: arm64 macOS runners are often unavailable
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -27,7 +28,7 @@ jobs:
         shell: bash
         run: sh ./scripts/build-native.sh
         env:
-          TAMAMO_MAC_ARCHS: arm64
+          TAMAMO_MAC_ARCHS: amd64
       - name: native unit tests
         shell: bash
         working-directory: native

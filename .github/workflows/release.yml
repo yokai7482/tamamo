@@ -24,7 +24,9 @@ jobs:
             linux_arch: aarch64
           - os: windows-latest
             artifact: wheel-windows-amd64
-          - os: macos-latest
+          # Intel host: arm64 macOS runners are often unavailable; the
+          # universal2 build cross-compiles the arm64 slice
+          - os: macos-15-intel
             artifact: wheel-macos-universal2
     runs-on: ${{ matrix.os }}
     steps:
@@ -68,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, ubuntu-24.04-arm, windows-latest, macos-latest, macos-15-intel]
+        os: [ubuntu-22.04, ubuntu-24.04-arm, windows-latest, macos-15-intel]
         python: ["3.11", "3.12", "3.13", "3.14"]
     runs-on: ${{ matrix.os }}
     steps:
@@ -84,6 +86,30 @@ jobs:
       - shell: bash
         run: "python -m pip install --only-binary=:all: --no-index --find-links wheelhouse tamamo"
       # scripts/ is sys.path[0], so the installed wheel is imported, not the checkout
+      - shell: bash
+        run: python scripts/smoke_wheel.py
+
+  # the arm64 slice of the macOS wheel on Apple silicon; publish does not wait
+  # for it, because arm64 macOS runners are often unavailable
+  smoke-macos-arm64:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
+      - uses: actions/download-artifact@v8
+        with:
+          path: wheelhouse
+          merge-multiple: true
+      - shell: bash
+        run: "python -m pip install --only-binary=:all: --no-index --find-links wheelhouse tamamo"
       - shell: bash
         run: python scripts/smoke_wheel.py
 
