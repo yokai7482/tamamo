@@ -5001,6 +5001,282 @@
     "version": "148.0"
    }
   },
+  "firefox_159.0": {
+   "h3": {
+    "grease_frame": true,
+    "grease_frame_max_len": 7,
+    "priority": "u=0, i",
+    "priority_header": true,
+    "priority_updates": false,
+    "pseudo_header_order": [
+     ":method",
+     ":scheme",
+     ":authority",
+     ":path"
+    ],
+    "qpack": {
+     "decoder_first": false,
+     "eager": true,
+     "open": true,
+     "zero_capacity": false
+    },
+    "settings": [
+     [
+      1,
+      65536
+     ],
+     [
+      7,
+      20
+     ],
+     [
+      727725890,
+      0
+     ],
+     [
+      16765559,
+      1
+     ],
+     [
+      51,
+      1
+     ],
+     [
+      8,
+      1
+     ]
+    ]
+   },
+   "quic": {
+    "chaos": "sni_slice",
+    "client_hello": "0100075f0303ef4da6d93791bc5cb4265fc022d9ab6be2521ac4f675e6a635c0a9c6293767f500000613011303130201000730002d00020101000d0018001604030503060302030804080508060401050106010201002b00030203040005000501000000000022000a00080403050306030203001b000706000100030002ff01000100000a000c000a11ec001d0017001800190033052f052d11ec04c0931c9d461301e7dc9104053a226114753591023c7585b933da8a5b934c9285dc77fec9cff60b9802f25fed4526604a4d3660c44908824ef914e4b068986159784b591d57848d299e5393c1d7e03b14b922669121bb57be8779bacd644fe115ac16e57f0ff18e7cd260d03739b6dac08a6581072c04dcdb9de35c487cf93aacd253409a19b5324def816e0560aad0771faee67adcc050d4621a2b5412edf11f967a8e041a5cc20473298a3a0270c33ba833d2b21cf711209a21299dc46eec6602207679fe2996994b839a2cccb48aa4e3078e3ef86284349631ec4ea1256e63eb5789153ce106170e0188ebc13683022edd475ca204ae01a5664cc815f464a4edbcb4eb3872992bab92fa2655c3cd32385fbad2949cfa794e16618010a646e8c11b7132c8d591ed1126bc25be35d4b3c4013e6b7324255c1e3ec9afcb309c20621945e388ba155361a5cd04a1c349d28c5c2169d657c1c1c8a7440a2742d9a64cca8990767e6a4096b8b670985bce81e84a5896ca556b1c4399cebc184a2636084796a6ba904dd4b1b215d8865f2b4b80eaab12603e104752af736b8f77233a7aad105acd7feb26decca8dc420c348724d64774d017b53554c0521c9173810c74c9827cb000388282f07c42757920a0983609d7a6bfa4b67a3b503703a23ed43a6137c75dc04df321119f714e6758be9d67561cc568e7ea7eaed3513188a4a8cb812b9652ce478c5e41211402915f8a9361690c7633626e476ebf56bc92127ba1a3810127574c93339820075c850a7ad0ae1f4b1194ea3727cc52d63c0194a6cded1cb93a12c53e96b19ea59c3e991b4e7c83612b8691b84c97d6acac659907161d9da434325a7614f318ddf88f426aa7892c3a8af86b5109704ff70e4c6bc5c27301e93189e4d11a74890a897389bd16733b686bb4991075dbb1cc2768deb358613754c80560bd0a93959b374c006726a13d2c271403f41948e5756adaaf34805e5838a5df86738e6bcea065be6ae91e6ffb76ab5c797fba007ad00af8168a78a26fc28666f68995ca3a47c1f31f11d1c306aa9f18fca08c57538f8ca6af7854ed50ce69188850ec84c1a3499b777dbee21de9e6b6acf62ad1d50c2e0426781a151fda8262e83dde095b6033405dc00ce2b64f10d313dd3acbcb4b67409b01b46b9ca2c5a3c34018c0bc52b2336235086efbe004a2410c16984e8b28c7c70253cf110211268709a63f999413596954fef0ac15d05167ba748c49773c51854dd6b359091bdac116ff076469d7ce0c17c9801366ac8c66a0b633792c69bd3425ebb3a77e067f9cd78925275049f09c358912c44c9a1c82355c11ad829947eb22b15b567617469c8aa208f4e882b927b9287119650653cbdb8f817a0792379e4c20367ae3b834dc06efab7e0b208af3873d7d51982d51c8308a380a58b3894c37c757b7f0c58f970a906d74005c6bbd6ef77f31c458b065aeeb5b7dbbb3bafd49836ff29051841439d56015039e610834137c1b5765cd47c6066aa32cdd4191c6243d04bc0c3a38153a264f01754947b81355b9c4143336ef634117915c10674128469203764e24db1828e92d235c3510f10b8da7197907c6efa916c2f36fa449814b5ae38a00f19b4d868dc4468402fcf27ade5656bae904f75dcbb71155a7f9c0153c1e95d447ced9192a416f85b01b28480f5a8d34227dfe26d0a120e50d851b001d0020153c1e95d447ced9192a416f85b01b28480f5a8d34227dfe26d0a120e50d851b00170041043190c6b35f36061be67497a71ffa384e1141eacfee1cb9c858aa58fec3bec937dcc083475e7aa2b84fc7faf012468b3fa5048dd31b8a850b924af2b2ad017469001700000010000500030268330000000e000c0000096c6f63616c686f7374001c0002400100390056010480007530040481800000050480c0000006048010000007048010000008024064090240640b01140e01080f03696472111000000001fa3a9aea6b3343cf000000011d00c0000000ff02de1a0243e820048000fffffe0d011a0000010001f7002001965cb803044ee3389d50c60e798c3dab309a9e6a7a0648d60c153e4169de9800f0c3b7e5b3b0d2ee315f1cc2a0473b68c3b7d7457fc6b10c226ca4a849517105e8f4de9537fb34ea44d36dbeee4448f085d4b1e7587b3a164194d3e9ea699a00fc75752ac90e3af47746a7676aec97eb8ddbc6493e8c06d3c2a0c9514fe956bcc4f2170332f5de8e20eb022dca02575a4d6b5bd96fe110aa4394344ab7115dc373f7044d42a6b7bbdf93ca398fe5bc2666240d7322a33ccd19ec731112016d6581b93c3a1c965c53cf81cf5f2d69cfc1ba338fd4cd4de8db4c20cf0f436c6d4bb67c32be5d5a1aa006619cb7c011b801db382e51c2fc319212762a9d1d309216636d1944bf7f5ad5c57f9cd25f0cd1077d",
+    "dcid_len": 0,
+    "ech_grease_payload_lens": [
+     224
+    ],
+    "first_packet_number": -1,
+    "initial_packet_size": 1252,
+    "ja4": "q13d0315h3_55b375c5d22e_dc5437974b47",
+    "pad_with_zeros": true,
+    "scid_len": 3,
+    "shuffle_extensions": true,
+    "shuffle_transport_parameters": false,
+    "transport_parameters": [
+     {
+      "id": 1,
+      "kind": "varint",
+      "value": 30000
+     },
+     {
+      "id": 4,
+      "kind": "varint",
+      "value": 25165824
+     },
+     {
+      "id": 5,
+      "kind": "varint",
+      "value": 12582912
+     },
+     {
+      "id": 6,
+      "kind": "varint",
+      "value": 1048576
+     },
+     {
+      "id": 7,
+      "kind": "varint",
+      "value": 1048576
+     },
+     {
+      "id": 8,
+      "kind": "varint",
+      "value": 100
+     },
+     {
+      "id": 9,
+      "kind": "varint",
+      "value": 100
+     },
+     {
+      "id": 11,
+      "kind": "varint",
+      "value": 20
+     },
+     {
+      "id": 14,
+      "kind": "varint",
+      "value": 8
+     },
+     {
+      "id": 15,
+      "kind": "scid"
+     },
+     {
+      "hex": "00000001000000010a0a0a0a6b3343cf",
+      "id": 17,
+      "kind": "version_information"
+     },
+     {
+      "hex": "",
+      "id": 29,
+      "kind": "bytes"
+     },
+     {
+      "kind": "grease",
+      "max_len": 15
+     },
+     {
+      "id": 32,
+      "kind": "varint",
+      "value": 65535
+     }
+    ]
+   },
+   "source": {
+    "client_version": "159.0",
+    "source": "mozilla-archive",
+    "url": "https://archive.mozilla.org/pub/firefox/releases/159.0/win64/en-US/Firefox%20Setup%20159.0.exe",
+    "version": "159.0"
+   }
+  },
+  "firefox_161.0.1": {
+   "h3": {
+    "grease_frame": true,
+    "grease_frame_max_len": 7,
+    "priority": "u=0, i",
+    "priority_header": true,
+    "priority_updates": false,
+    "pseudo_header_order": [
+     ":method",
+     ":scheme",
+     ":authority",
+     ":path"
+    ],
+    "qpack": {
+     "decoder_first": false,
+     "eager": true,
+     "open": true,
+     "zero_capacity": false
+    },
+    "settings": [
+     [
+      1,
+      65536
+     ],
+     [
+      7,
+      20
+     ],
+     [
+      727725890,
+      0
+     ],
+     [
+      16765559,
+      1
+     ],
+     [
+      51,
+      1
+     ],
+     [
+      8,
+      1
+     ]
+    ]
+   },
+   "quic": {
+    "chaos": "sni_slice",
+    "client_hello": "0100075f0303467539bd46c77b6b9651fc0cc9b996bda2b7cf8f773d72eb58ea24436c0d778600000613011303130201000730001000050003026833001c00024001000500050100000000000d0018001604030503060302030804080508060401050106010201000a000c000a11ec001d001700180019001700000033052f052d11ec04c0c9f37cb643ce78c795f91670cf654664f71253934c21d64e9ae8150d3aaaf7c489de39cf5e0a0ea9a4608400a8a4190fa7a54ee474b99c63688782bd29731e396b67ddc6041fb6634fd29c57e3aa73c82be1e695ff104fd3bcc971e2cdafe424c925aad2f2c23e73875de030216c7bb99050bce597b3c240b68907064c6f35b18e5f284b8a0c89db7243155419002323159b50f1e101ffda2800518a8ba01826f69bdf24a2dc8b61df82a648a72f462cb215e1ab4282ae3862529960a0f57118bfd0356a67523fb9a9d13927d07a53d55216d2744a0c9b74d4bc54ff627d44353dbb350312e828299cbfb9c1cf0c44662cb07b74db8ff1f75c1249c7aba445526922c31a9543cc221af08f0db1cfeb02788fb0c77fec10aea78400e7134f7c573f127a18c9c95c00b9409379be614aa5e66d1a40918ea701f10a8090566233dbc1567a6b14b842f91a8181c7604647546ffc6556737dd7891b89d6432afcb1ca6726d091498d83180dc3b30f245d36f3c4a3e31a43fa8804925126d0a76fe78f3087b228431d46168204656787f53da4bba266b84db0199a016918a62c1087b22ba2e063820458eeb31bf3ac8d993143665456b864852a21968c53875ca9bb4b99bedc6ac3c4543bd0f59f0c740ade572f3c8622d61b8aa36c93a401427d0b50e7a411650889d736557a127e13e537d38a652ea56adb9c5a116bb3ca557472c601f6c168f8ca2ff3136a7e0b8477355e65f1c3cd225584658f100aa3acd7a66413a0bb79005ed2c97c8626e372ae11d088e372b17dc8813cba424d17208c85c83a0b8e745bbaa68139980b3d2f65010f45ae1edc7d5bc4ac19925df5441e0862b39126972e1779501102e6983477f0ca87916d4c74a500f64a48f8bc3c59cd24e03d6961cd24a54b38e66707a3b20ea5a206b0360164c3babb16654b813cd21f9a6643a7facc6c74a4ef9b1717f2118b39a62d3255940508796534c0ac4af0e92eb3613ff991649e841343809315c0ca11a6cadd75ca327116a3d46c1070a6934c93076305070b2d075488e9055f47aa933503132461b95e1729ffa9540b007a8c8b4ad81b373d6a457bb67c44c840ff3a9ae667927f7113748c3d6068a93d4b8e2f9379a7805140a932e22937430800ca63676792758ecc21ffd481cf14bfb23484a4595271697135681058871955d635ea189bbd752bc2315c1edc47f6595a2b3285f7270e71a562c3c1a333053bb343177b0796e3636a61399e29b7492d97872e1684a2dc9396985f8d726bd965951238b53ae21ff041b185757949619d739c4be705829f13a9113a3b00376066b8ac3a1a0d4f59cd7d2c3f7b256a1e9073186a1abd2154e51674316059e0112fd9e69a6054aabda4a166083497c761ac997427536aebbcb2c7ec77ef48956cfbb76138a5ab132cbb860640c0bbaca34df6b15b4c445072fac87bb8010189beb5bcb107b1976f776e4da1613131c2be06b8946317cdc179747baa32a66d7a6c6b0ac88df605c5ed957ff731a3e21b456b70475a1947ee169c0548888da378aaa13a537321a02045a5700574a443bc38948ba9997d828a407a2df07538e841c568c89fa04a11c8075c22fb5af5a26f27971d83c5568438eac60c034fd28c45e6b61c2355d000fb4b07059c40c7438a464d7866a84e4a05681cfe04d8b85c91d45ae316e47a95dacd52d34f887552632a4c01001d002066a84e4a05681cfe04d8b85c91d45ae316e47a95dacd52d34f887552632a4c010017004104c1b5998d7b25ccc8a4b86df6ab9e47a167c1adf18ccf030d9d62ea9e1fb9042b976cccff038281c65868691c075aca3ec1f07bfb5d42a5e1407dbe057b33ac6c0000000e000c0000096c6f63616c686f73740022000a00080403050306030203002d00020101001b000706000100030002ff01000100002b000302030400390056010480007530040481800000050480c0000006048010000007048010000008024064090240640b01140e01080f0387ee8c1110000000012afaaaea6b3343cf000000011d00c0000000ff02de1a0243e820048000fffffe0d011a00000100037000201be8ae7e3ffe48b969b6bbd4ec75bf6567b7f85bd2ba1e9e188e098de6273bc800f0e3e056f5646d44b6be39ce342ada47eb2b1a45180723e7dba454c4b87fe53e31d4cb823733d27359c1a601baf51c64f6d06dc32968696502d847b4f6508f1f99d49e9130120c54f593f6768a9b561a5905cbdaae08b967c5ca5e58bdd13bf713e372653678c32fe07fd6c5bd52ed1ed866b4ae5613c307201f2c850a0e1d3d2e32de9438a47d6b084138265d417ea1efd74091b9f1c1c38a0e2a8a601b0489e0b40d37f9ee8f6217407cf0e6d0d06c005f36b4c3fb8f82c3e642a2ef4d2087cbb4a8aaeca75c98cea60a4ad014fcfb20bd8c9c6bff823e88268fe010979f6f8887035d2f74c686aacedc0e60ea470890",
+    "dcid_len": 0,
+    "ech_grease_payload_lens": [
+     224
+    ],
+    "first_packet_number": -1,
+    "initial_packet_size": 1252,
+    "ja4": "q13d0315h3_55b375c5d22e_dc5437974b47",
+    "pad_with_zeros": true,
+    "scid_len": 3,
+    "shuffle_extensions": true,
+    "shuffle_transport_parameters": false,
+    "transport_parameters": [
+     {
+      "id": 1,
+      "kind": "varint",
+      "value": 30000
+     },
+     {
+      "id": 4,
+      "kind": "varint",
+      "value": 25165824
+     },
+     {
+      "id": 5,
+      "kind": "varint",
+      "value": 12582912
+     },
+     {
+      "id": 6,
+      "kind": "varint",
+      "value": 1048576
+     },
+     {
+      "id": 7,
+      "kind": "varint",
+      "value": 1048576
+     },
+     {
+      "id": 8,
+      "kind": "varint",
+      "value": 100
+     },
+     {
+      "id": 9,
+      "kind": "varint",
+      "value": 100
+     },
+     {
+      "id": 11,
+      "kind": "varint",
+      "value": 20
+     },
+     {
+      "id": 14,
+      "kind": "varint",
+      "value": 8
+     },
+     {
+      "id": 15,
+      "kind": "scid"
+     },
+     {
+      "hex": "00000001000000010a0a0a0a6b3343cf",
+      "id": 17,
+      "kind": "version_information"
+     },
+     {
+      "hex": "",
+      "id": 29,
+      "kind": "bytes"
+     },
+     {
+      "kind": "grease",
+      "max_len": 15
+     },
+     {
+      "id": 32,
+      "kind": "varint",
+      "value": 65535
+     }
+    ]
+   },
+   "source": {
+    "client_version": "161.0.1",
+    "source": "mozilla-archive",
+    "url": "https://archive.mozilla.org/pub/firefox/releases/161.0.1/win64/en-US/Firefox%20Setup%20161.0.1.exe",
+    "version": "161.0.1"
+   }
+  },
   "opera_89.0.4447.83": {
    "h3": {
     "grease_frame": true,
@@ -5573,6 +5849,14 @@
   },
   "firefox_148": {
    "capture": "firefox_148.0",
+   "relation": "captured"
+  },
+  "firefox_159": {
+   "capture": "firefox_159.0",
+   "relation": "captured"
+  },
+  "firefox_161": {
+   "capture": "firefox_161.0.1",
    "relation": "captured"
   },
   "opera_89": {

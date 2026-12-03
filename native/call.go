@@ -77,6 +77,15 @@ func runCall(rawInput []byte) map[string]any {
 		return failure("invalid_request", "invalid input: "+err.Error(), nil)
 	}
 	opts := decodeRequestOptions(rawInput)
+	if opts.Describe {
+		port, stop, err := startDescribeServer()
+		if err != nil {
+			return failure("request", "local server for describe: "+err.Error(), nil)
+		}
+		defer stop()
+		in.RequestUrl = "https://localhost:" + port + "/"
+		in.ProxyUrl, in.InsecureSkipVerify, opts.Stream = nil, true, false
+	}
 	ctl := newReqControl(opts.RequestId, opts, in.FollowRedirects)
 	if !registerRequest(ctl) { // cancelled before the call started
 		ctl.cancel(errCancelled)

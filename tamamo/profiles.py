@@ -10,6 +10,7 @@ ALL_IDENTIFIERS: Final[tuple[str, ...]] = (
     "chrome_103", "chrome_104", "chrome_105", "chrome_106", "chrome_107", "chrome_108", "chrome_109", "chrome_110", "chrome_111", "chrome_112", "chrome_116_PSK", "chrome_116_PSK_PQ", "chrome_117", "chrome_120", "chrome_124", "chrome_130_PSK", "chrome_131", "chrome_131_PSK", "chrome_133", "chrome_133_PSK", "chrome_144", "chrome_144_PSK", "chrome_146", "chrome_146_PSK", "chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK", "brave_146", "brave_146_PSK", "safari_15_6_1", "safari_16_0", "safari_ipad_15_6", "safari_ios_15_5", "safari_ios_15_6", "safari_ios_16_0", "safari_ios_17_0", "safari_ios_18_0", "safari_ios_18_5", "safari_ios_26_0", "firefox_102", "firefox_104", "firefox_105", "firefox_106", "firefox_108", "firefox_110", "firefox_117", "firefox_120", "firefox_123", "firefox_132", "firefox_133", "firefox_135", "firefox_146_PSK", "firefox_147", "firefox_147_PSK", "firefox_148", "opera_89", "opera_90", "opera_91", "zalando_android_mobile", "zalando_ios_mobile", "nike_ios_mobile", "nike_android_mobile", "cloudscraper", "mms_ios", "mms_ios_1", "mms_ios_2", "mms_ios_3", "mesh_ios", "mesh_ios_1", "mesh_ios_2", "mesh_android", "mesh_android_1", "mesh_android_2", "confirmed_ios", "confirmed_android", "okhttp4_android_7", "okhttp4_android_8", "okhttp4_android_9", "okhttp4_android_10", "okhttp4_android_11", "okhttp4_android_12", "okhttp4_android_13",
     # extra profiles implemented in the native adapter (not upstream v1.16.0)
     "edge_99", "edge_101", "edge_131", "edge_latest",
+    "firefox_159", "firefox_161",
     "tor_145",
     "safari_macos_17_0", "safari_macos_18_0", "safari_macos_26_0",
     "conscrypt_android_latest", "okhttp4_conscrypt",
@@ -43,7 +44,8 @@ HTTP3_FINGERPRINTS: Final[frozenset[str]] = frozenset({
     "chrome_152_PSK", "edge_101", "edge_131", "edge_99", "edge_latest", "firefox_102",
     "firefox_104", "firefox_105", "firefox_106", "firefox_108", "firefox_110", "firefox_117",
     "firefox_120", "firefox_123", "firefox_132", "firefox_133", "firefox_135", "firefox_146_PSK",
-    "firefox_147", "firefox_147_PSK", "firefox_148", "opera_89", "opera_90", "opera_91",
+    "firefox_147", "firefox_147_PSK", "firefox_148", "firefox_159", "firefox_161", "opera_89",
+    "opera_90", "opera_91",
 })
 # --- HTTP3_FINGERPRINTS end ---
 
@@ -72,6 +74,9 @@ class Profiles:
     CHROME_152 = "chrome_152"
     CHROME_150 = "chrome_150"
     CHROME_144 = "chrome_144"
+    LATEST_FIREFOX = "firefox_161"
+    FIREFOX_161 = "firefox_161"
+    FIREFOX_159 = "firefox_159"
     FIREFOX_148 = "firefox_148"
     SAFARI_IOS_26_0 = "safari_ios_26_0"
 
@@ -259,7 +264,7 @@ def _firefox_ua(identifier: str, os_name: str) -> str:
 
 
 def _firefox_headers(identifier: str, os_name: str) -> dict[str, str]:
-    # captures of Firefox 102-148 over HTTP/1.1 and HTTP/2 (2026-11-20); "te: trailers"
+    # captures of Firefox 102-161 over HTTP/1.1 and HTTP/2 (2026-11-20, 2026-12-03); "te: trailers"
     # goes out over HTTP/2 only (the session adds it there, see FIREFOX_H2_EXTRA)
     version = int(_major(identifier, "firefox"))
     if version >= 132:
@@ -372,6 +377,17 @@ _BROWSER_PREFIXES = ("chrome_", "brave_", "opera_", "edge_", "firefox_", "tor_",
 # Firefox sends "te: trailers" last, over HTTP/2 only (captures of Firefox 102-148);
 # Tor Browser's baseline goes without it.
 FIREFOX_H2_EXTRA: Final[tuple[tuple[str, str], ...]] = (("te", "trailers"),)
+
+# Where Firefox puts each header of a request: the slots of the headers a page or the
+# network stack adds (Content-Type, Content-Length, Origin, Alt-Used, Referer, Cookie)
+# between the profile's defaults. Measured with stock Firefox 102-161 over HTTP/1.1 and
+# HTTP/2 (a navigation with Referer and cookies, a form POST, an Alt-Svc mapping);
+# HTTP/2 drops host and connection and splits the cookie into one field per pair.
+# Headers not listed follow, in the order they were set.
+FIREFOX_HEADER_ORDER: Final[tuple[str, ...]] = (
+    "host", "user-agent", "accept", "accept-language", "accept-encoding", "content-type", "content-length",
+    "origin", "alt-used", "connection", "referer", "cookie", "upgrade-insecure-requests", "sec-fetch-dest",
+    "sec-fetch-mode", "sec-fetch-site", "sec-fetch-user", "priority", "te")
 
 
 def default_headers(identifier: str, os_name: str | None = None, header_style: str | None = None) -> Headers:

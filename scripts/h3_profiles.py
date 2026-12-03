@@ -1,7 +1,7 @@
 """Build native/h3profiles.json — the HTTP/3 and QUIC fingerprints of real browsers —
 from captures made with scripts/h3_browsers.py (scripts/h3_capture.py).
 
-  python scripts/h3_profiles.py CAPTURE_DIR [--out native/h3profiles.json]
+  python scripts/h3_profiles.py CAPTURE_DIR [--out native/h3profiles.json] [--merge]
 
 Every entry records the build it was captured from. Only the stable parts of a
 capture are kept; what varies per connection (extension and transport parameter
@@ -41,6 +41,8 @@ for v in (102, 104, 105, 106, 108, 110, 117, 120, 123, 132, 133, 135, 146, 147, 
     PROFILE_SOURCES[f"firefox_{v}"] = (f"firefox_{v}.0", "captured")
 PROFILE_SOURCES["firefox_146_PSK"] = ("firefox_146.0", "captured (the PSK variant differs in TCP resumption only)")
 PROFILE_SOURCES["firefox_147_PSK"] = ("firefox_147.0", "captured (the PSK variant differs in TCP resumption only)")
+PROFILE_SOURCES["firefox_159"] = ("firefox_159.0", "captured")
+PROFILE_SOURCES["firefox_161"] = ("firefox_161.0.1", "captured")
 
 
 def _num(name: str) -> int:
@@ -175,9 +177,10 @@ def build(caps: list[dict], name: str) -> dict:
 
 
 def known_profiles() -> set[str]:
-    """tamamo's client identifiers (tls-client's profile map + native extra profiles)."""
+    """tamamo's client identifiers (tls-client's profile map + native extra profiles
+    + Firefox profiles built from captures)."""
     native = Path(__file__).resolve().parents[1] / "native"
-    names: set[str] = set()
+    names: set[str] = set(json.loads((native / "firefox_hellos.json").read_text(encoding="utf-8"))["profiles"])
     for src, var in ((native / "third_party" / "tls-client" / "profiles" / "profiles.go", "var MappedTLSClients"),
                      (native / "main.go", "var extraProfiles")):
         text = src.read_text(encoding="utf-8")
@@ -210,6 +213,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("captures")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "native" / "h3profiles.json"))
+    ap.add_argument("--merge", action="store_true",
+                    help="add the captures to the existing --out file (same name: replaced) instead of starting anew")
     args = ap.parse_args()
     groups: dict[str, list[dict]] = {}
     for f in sorted(glob.glob(str(Path(args.captures) / "*.json"))):
@@ -222,6 +227,8 @@ def main() -> None:
             continue
         groups.setdefault(name, []).append(cap)
     captures = {name: build(caps, name) for name, caps in groups.items()}
+    if args.merge:
+        captures = json.loads(Path(args.out).read_text(encoding="utf-8"))["captures"] | captures
     # a client whose Destination Connection ID length varies in any capture picks it
     # at random: a few captures of one version may just happen to agree
     for family in {n.split("_")[0] for n in captures}:

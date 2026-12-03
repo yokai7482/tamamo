@@ -29,6 +29,11 @@ To use HTTP/1.1, pass `http_version="1.1"` or `force_http1=True`. This rewrites 
 
 To speak HTTP/1.1 and keep the browser's ClientHello, add `keep_alpn=True`. The profile's ALPN list is sent unchanged, and if the server picks `h2`, the request fails with `ProtocolError` before a single HTTP byte is sent.
 
+> [!WARNING]
+> With `keep_alpn=True`, a server that supports HTTP/2 picks `h2`, so every request to it raises `ProtocolError`. `www.google.com` is one such server. Use `keep_alpn=True` only with servers that pick `http/1.1`.
+
+A browser uses HTTP/1.1 when the server picks `http/1.1` from its ALPN list. With the default `http_version="auto"`, tamamo does the same and keeps the browser's ClientHello. To see the JA4 of each option without a network, use [`describe()`](diagnostics.md#read-a-fingerprint-offline).
+
 ```python
 from tamamo import ProtocolError, Session
 
@@ -181,7 +186,7 @@ These events do not mark HTTP/3 as broken, and the next request goes over a new 
 
 ### QUIC and HTTP/3 fingerprint
 
-For 53 profiles, listed in `profiles.HTTP3_FINGERPRINTS`, QUIC and HTTP/3 reproduce captures of real browsers: Chromium 99-152, Opera 89-91, and Firefox 102-148. Edge and Brave reuse the Chromium capture of the same major version. These parts match the browser:
+For 55 profiles, listed in `profiles.HTTP3_FINGERPRINTS`, QUIC and HTTP/3 reproduce captures of real browsers: Chromium 99-152, Opera 89-91, and Firefox 102-161. Edge and Brave reuse the Chromium capture of the same major version. These parts match the browser:
 
 * ClientHello inside QUIC: It differs from the TCP ClientHello: TLS 1.3 only, and no GREASE in Chromium. Extension shuffling and ECH GREASE follow the browser.
 * Transport parameters: The set, values, and order, the GREASE parameter, `version_information`, `google_connection_options`, and `google_initial_rtt` on repeat connections.

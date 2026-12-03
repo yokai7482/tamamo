@@ -41,7 +41,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 from ._headers import Headers
 from .cookies import CookieJar
 from .multipart import choose_boundary, encode_multipart
-from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, FIREFOX_H2_EXTRA, HTTP3_FINGERPRINTS, NO_HTTP3,
+from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, FIREFOX_H2_EXTRA, FIREFOX_HEADER_ORDER, HTTP3_FINGERPRINTS, NO_HTTP3,
                        ClientIdentifier, ClientOs, HeaderStyle, Profiles, default_headers, find,
                        resolve_header_style, validate, validate_os)
 
@@ -51,10 +51,10 @@ __all__ = ["Session", "AsyncSession", "Response", "CookieJar", "Headers", "Profi
            "SessionConfigurationError", "close_runtime", "encode_multipart", "choose_boundary",
            "TimeoutConfig", "Retry", "InvalidRequestError", "RequestCancelled", "ConnectError", "ProxyError", "TLSError",
            "ConnectionClosed", "Timeout", "ConnectTimeout", "ReadTimeout", "WriteTimeout", "ResponseTooLarge",
-           "StreamClosed", "HTTPStatusError", "ProtocolError", "TooManyRedirects", "fingerprint_diff",
+           "StreamClosed", "HTTPStatusError", "ProtocolError", "TooManyRedirects", "fingerprint_diff", "describe",
            "__version__"]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 class TLSClientError(RuntimeError): pass
@@ -1332,12 +1332,23 @@ class _Core:
         if self._closed: raise SessionConfigurationError("session is closed")
 
     # -- one request, blocking --------------------------------------------
+    def _headerOrder(self, requested: Sequence[str] | None, headers: Headers) -> Sequence[str] | None:
+        """Wire order of one request: ``header_order=`` of the request or the session, else
+        for Firefox-family profiles the browser's own slots (FIREFOX_HEADER_ORDER), else
+        the order the headers were set (None)."""
+        if requested is not None or self.header_order is not None: return requested
+        if self.custom is not None or self.header_style == "okhttp": return None
+        if not self.client_identifier.startswith(("firefox_", "tor_")): return None
+        known = set(FIREFOX_HEADER_ORDER)
+        return [*FIREFOX_HEADER_ORDER, *(name for name in headers if name.lower() not in known)]
+
     def _request(self, method: str, url: str, *, params: Any = None, data: Any = None, json: Any = None,
                  files: Any = None, headers: Mapping[str, str] | None = None, cookies: Any = None,
                  timeout: Any = None, proxy: str | None = None, allow_redirects: bool = True,
                  header_order: Sequence[str] | None = None, host_override: str | None = None,
                  stream: bool = False, max_content_size: int | None = None,
-                 _handle: _RequestHandle | None = None, _flags: dict[str, bool] | None = None) -> Response:
+                 _handle: _RequestHandle | None = None, _flags: dict[str, bool] | None = None,
+                 _describe: bool = False) -> Response:
         self._checkOpen()
         problem = _urlProblem(url)
         if problem:
@@ -1381,7 +1392,7 @@ class _Core:
                                 random_tls_extension_order=self.random_tls_extension_order, verify=self.verify,
                                 disable_session_tickets=self.disable_session_tickets,
                                 server_name_overwrite=self.server_name_overwrite, local_address=self.local_address,
-                                custom=self.custom, request_header_order=header_order,
+                                custom=self.custom, request_header_order=self._headerOrder(header_order, merged),
                                 udp_proxy=self.udp_proxy, want_fingerprint=True,
                                 header_style=self.header_style, keep_alpn=self.keep_alpn)
         payload["requestId"] = handle.id
@@ -1396,6 +1407,7 @@ class _Core:
         if omitted: payload["omitHeaders"] = omitted
         payload["jar"] = self.cookies._snapshot()
         if stream: payload["stream"] = True
+        if _describe: payload["describe"] = True  # to a local server (tamamo.describe)
         if limit is not None: payload["maxBodyBytes"] = int(limit)
         with self._state: self._inflight[handle.id] = handle
         try:
@@ -1767,4 +1779,4 @@ __all__ += ["request", "get", "head", "post", "put", "patch", "delete", "options
             "arequest", "aget", "ahead", "apost", "aput", "apatch", "adelete", "aoptions"]
 
 
-from .diagnostics import _requestBody, fingerprint_diff  # noqa: E402  (needs the classes above)
+from .diagnostics import _requestBody, describe, fingerprint_diff  # noqa: E402  (needs the classes above)

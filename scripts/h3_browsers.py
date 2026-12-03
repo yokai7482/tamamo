@@ -20,7 +20,6 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import h3_capture  # noqa: E402
 
 CFT = "https://googlechromelabs.github.io/chrome-for-testing/known-good-versions-with-downloads.json"
 DASH = "https://chromiumdash.appspot.com/fetch_releases?channel=Stable&platform=Windows&num=1&milestone={}"
@@ -118,6 +117,7 @@ def main() -> None:
                     help="extra Chromium switch, e.g. --enable-features=PostQuantumKyber")
     ap.add_argument("--tag", default="", help="suffix of the capture file names, e.g. pq")
     args = ap.parse_args()
+    import h3_capture  # needs aioquic; the download helpers above do not
     cache, out = Path(args.cache), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     for v in args.versions:

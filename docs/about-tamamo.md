@@ -33,7 +33,7 @@ Each profile has a set of default headers, such as `User-Agent`, `Accept`, `Acce
 
 ### HTTP/3 and QUIC
 
-HTTP/3 runs over QUIC, which has its own fingerprint: the QUIC ClientHello, the transport parameters, the layout of the first packets, the HTTP/3 SETTINGS, priorities, and the QPACK streams. For 53 profiles, tamamo uses values captured from real browsers: Chromium 99-152, Opera 89-91, and Firefox 102-148. Edge and Brave profiles reuse the Chromium capture of the same major version.
+HTTP/3 runs over QUIC, which has its own fingerprint: the QUIC ClientHello, the transport parameters, the layout of the first packets, the HTTP/3 SETTINGS, priorities, and the QPACK streams. For 55 profiles, tamamo uses values captured from real browsers: Chromium 99-152, Opera 89-91, and Firefox 102-161. Edge and Brave profiles reuse the Chromium capture of the same major version.
 
 ### What tamamo doesn't reproduce
 

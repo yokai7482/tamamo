@@ -66,6 +66,8 @@ type requestOptions struct {
 	// OmitHeaders: header names the request removed (headers={"X": None}); sent on no
 	// hop, including the ones a transport adds when absent (HTTP/3 "priority")
 	OmitHeaders []string `json:"omitHeaders"`
+	// Describe: send the request to a local server instead (describe.go)
+	Describe bool `json:"describe"`
 }
 
 func decodeRequestOptions(raw []byte) requestOptions {

@@ -3,6 +3,7 @@
 * :func:`export_profile` / :func:`profile_options`: a versioned, JSON-safe snapshot of a
   session's TLS/HTTP identity (``Session.export_profile()`` / ``Session.from_profile()``).
 * :func:`fingerprint_diff`: field-by-field comparison of two fingerprints.
+* :func:`describe`: the fingerprint of a profile, read from a local connection.
 * :func:`request_trace`: a redacted, shareable description of one request
   (``Response.trace()``): header order, ALPN, protocol, TLS fingerprint, body hashes.
 """
@@ -159,6 +160,61 @@ def profile_options(profile: Mapping[str, Any]) -> tuple[dict[str, Any], list[tu
         except (TypeError, ValueError) as exc:
             raise SessionConfigurationError("profile 'headers' must be a list of [name, value] pairs") from exc
     return kwargs, headers
+
+
+# ---------------------------------------------------------------------------
+# offline fingerprint
+# ---------------------------------------------------------------------------
+
+_DESCRIBE_KEYS = ("ja3", "ja3_hash_md5", "ja4", "ja4_r", "akamai_fingerprint", "akamai_hash_sha256_96",
+                  "alpn_offered", "tls_extensions", "tls_version")
+_NO_NETWORK = ("proxy", "udp_proxy", "local_address")
+
+
+def describe(profile: Any = None, /, **options: Any) -> dict[str, Any]:
+    """Fingerprint of a profile without any outside service.
+
+    ``profile``: a profile name (``"firefox_159"``), a session, an :func:`export_profile`
+    document or ``None`` (the default profile); ``options`` are session options
+    (``http_version="1.1"``, ``client_os=``, ``headers=``, ...). One GET goes to a TLS
+    server tamamo starts on 127.0.0.1 for the call, so the result is read from the bytes
+    the session really writes: JA3, JA4, the Akamai HTTP/2 string (``None`` over
+    HTTP/1.1), the User-Agent, the negotiated HTTP version and the request headers in
+    wire order. The SNI and the Host header name ``localhost``; HTTP/3 is not covered.
+    """
+    from . import AsyncSession, Session, SessionConfigurationError, _version
+    for name in _NO_NETWORK:
+        if options.get(name) is not None:
+            raise SessionConfigurationError(f"describe() connects to a local server only; remove {name}=")
+    options["verify"] = False  # the local server's certificate is self-signed
+    if isinstance(profile, (Session, AsyncSession)):
+        profile = export_profile(profile, include_fingerprint=False, include_secrets=True)
+    if isinstance(profile, Mapping):
+        session = Session.from_profile(profile, **options)
+    else:
+        if profile is not None:
+            if options.get("client_identifier") not in (None, profile):
+                raise SessionConfigurationError("pass the profile once: positionally or as client_identifier=")
+            options["client_identifier"] = profile
+        session = Session(**options)
+    with session:
+        core = session._core
+        if _version(core.http_version) == "3":
+            raise SessionConfigurationError("describe() covers TCP connections; HTTP/3 fingerprints of the "
+                                            "captured profiles are listed in tamamo.profiles.HTTP3_FINGERPRINTS")
+        response = core._request("GET", "https://localhost/", _describe=True)
+    fp = response.fingerprint or {}
+    headers = [[name, "localhost" if name.lower() in ("host", ":authority") else value]
+               for name, value in fp.get("request_headers") or []]
+    out: dict[str, Any] = {"client_identifier": core.client_identifier or None,
+                           "user_agent": next((v for k, v in headers if k.lower() == "user-agent"), None),
+                           "http_version": response.http_version}
+    out.update({key: fp.get(key) for key in _DESCRIBE_KEYS})
+    if response.http_version != "2":
+        out["akamai_fingerprint"] = out["akamai_hash_sha256_96"] = None
+    out["request_headers"] = headers
+    out["header_order"] = _stableOrder(name for name, _ in headers if not name.startswith(":"))
+    return out
 
 
 # ---------------------------------------------------------------------------

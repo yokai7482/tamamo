@@ -306,7 +306,7 @@ Over HTTP/2 and HTTP/3, you cannot send `Connection` (except `keep-alive` and `c
 
 ### Header order
 
-* Without `header_order`, headers go out in dict order: session headers first, then new headers from the request.
+* Without `header_order`, headers go out in dict order: session headers first, then new headers from the request. Firefox and Tor Browser profiles are the exception: `Content-Type`, `Content-Length`, `Origin`, `Alt-Used`, `Referer`, and `Cookie` go where Firefox sends them. For more information, see [Browser profiles](profiles.md#browser-profiles).
 * `header_order=[...]` on the session or the request sets the order explicitly. Headers not in the list come after the listed ones, in alphabetical order. To control the full order, list every header.
 * Over HTTP/1.1, `Host` goes first, as in all browsers, unless you put it elsewhere in `header_order`.
 * The transport adds its own fields where the browser puts them: `Content-Length`, `Cookie`, `priority` for Chromium (last over HTTP/2 and HTTP/3), and `te: trailers` for Firefox over HTTP/2.

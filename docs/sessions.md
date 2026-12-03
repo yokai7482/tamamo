@@ -210,9 +210,9 @@ These parameters control which HTTP versions the session uses. For more informat
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `http_version` | `str`, `int`, or `None` | `"auto"` | `"auto"`, `"1.1"`, `"2"`, or `"3"`. Also accepts `1`, `2`, `3`, `"1"`, `"h1"`, `"h2"`, `"h3"`, and `"quic"`. `None` means `"auto"`. |
+| `http_version` | `str`, `int`, or `None` | `"auto"` | `"auto"`, `"1.1"`, `"2"`, or `"3"`. Also accepts `1`, `2`, `3`, `"1"`, `"h1"`, `"h2"`, `"h3"`, and `"quic"`. `None` means `"auto"`. `"1.1"` offers only `http/1.1` in the ClientHello, which changes the JA4, unless `keep_alpn=True`. |
 | `force_http1` | `bool` | `False` | Same as `http_version="1.1"`. |
-| `keep_alpn` | `bool` | `False` | With `http_version="1.1"`, keep the profile's Application-Layer Protocol Negotiation (ALPN) list (`h2,http/1.1`) in the ClientHello. |
+| `keep_alpn` | `bool` | `False` | With `http_version="1.1"`, keep the profile's Application-Layer Protocol Negotiation (ALPN) list (`h2,http/1.1`) in the ClientHello. If the server picks `h2`, the request raises `ProtocolError` before any HTTP data is sent. Many servers do, for example `www.google.com`. |
 | `disable_http3` | `bool` | `False` | Remove `h3` from the ALPN and ALPS lists of the TCP ClientHello when the profile has it. Cannot be combined with `http_version="3"`. |
 | `disable_session_tickets` | `bool` | `False` | Do not resume TLS sessions, so every connection does a full handshake. |
 

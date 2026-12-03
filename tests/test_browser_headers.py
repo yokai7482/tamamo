@@ -23,7 +23,8 @@ CHROME = {f"chrome_{v}": f"chrome_{v}" for v in (103, 104, 105, 106, 107, 108, 1
 CHROME.update({"chrome_116_PSK": "chrome_116", "chrome_130_PSK": "chrome_130"})
 CHROME = {k: v for k, v in CHROME.items() if k in tamamo.ALL_IDENTIFIERS}
 FIREFOX = {f"firefox_{v}": f"firefox_{v}.0" for v in (102, 104, 105, 106, 110, 117, 120, 123, 132, 133, 135, 147, 148)}
-FIREFOX.update({"firefox_146_PSK": "firefox_146.0", "firefox_147_PSK": "firefox_147.0"})
+FIREFOX.update({"firefox_146_PSK": "firefox_146.0", "firefox_147_PSK": "firefox_147.0",
+                "firefox_159": "firefox_159.0", "firefox_161": "firefox_161.0.1"})
 OPERA = {"opera_89": "opera_89.0.4447.83", "opera_90": "opera_90.0.4480.84", "opera_91": "opera_91.0.4516.77"}
 
 
@@ -85,6 +86,7 @@ def test_tor_http2_headers_are_firefox_128s(native):
                                                 ("chrome_133", "chrome_133"), ("chrome_152", "chrome_152"),
                                                 ("firefox_102", "firefox_102.0"), ("firefox_123", "firefox_123.0"),
                                                 ("firefox_133", "firefox_133.0"), ("firefox_147", "firefox_147.0"),
+                                                ("firefox_159", "firefox_159.0"), ("firefox_161", "firefox_161.0.1"),
                                                 ("tor_145", "firefox_128.0")])
 def test_http1_headers(native, identifier, capture):
     # Host first, Connection: keep-alive, names spelled as the browser does

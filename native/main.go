@@ -249,6 +249,9 @@ func lookupExtraProfile(name string) (profiles.ClientProfile, bool) {
 func resolveProfile(name string) profiles.ClientProfile {
  if v, ok := fixedProfiles.Load(name); ok { return v.(profiles.ClientProfile) }
  p, ok := profiles.MappedTLSClients[name]
+ // Firefox: the TLS layer of a stock build's capture (native/firefox.go); an error
+ // means a broken firefox_hellos.json, which TestFirefoxProfilesResolve catches
+ if fp, isFirefox, _ := firefoxProfileFor(name); isFirefox { p, ok = fp, true }
  if !ok {
   if ep, isExtra := lookupExtraProfile(name); isExtra { p = ep } else { p = profiles.DefaultClientProfile }
  }

@@ -1,11 +1,12 @@
 # Diagnostics and fingerprint checks
 
-tamamo can show the fingerprint a request actually sent, save a session's configuration, compare fingerprints, and describe a request for a bug report. This page shows how to use these tools and lists their options.
+tamamo can show the fingerprint a request actually sent, read the fingerprint of a profile without a network, save a session's configuration, compare fingerprints, and describe a request for a bug report. This page shows how to use these tools and lists their options.
 
 ## About the diagnostic tools
 
-Every response carries the fingerprint of what went out on the wire. Three more tools build on it:
+Every response carries the fingerprint of what went out on the wire. Four more tools build on it:
 
+* `describe()`: Read the fingerprint of a profile or a session offline, from a request to a local server.
 * `export_profile()` and `from_profile()`: Save a session's configuration to JSON and restore it on another machine.
 * `fingerprint_diff()`: Check that a request went out with the expected fingerprint.
 * `Response.trace()`: Describe a request and its response without secrets, to attach to a bug report.
@@ -25,6 +26,40 @@ with Session(client_identifier="chrome_152") as s:
     print(r.fingerprint["ja3"])
     print(r.fingerprint["akamai_fingerprint"])   # HTTP/2
 ```
+
+## Read a fingerprint offline
+
+Call `tamamo.describe()` with a profile name to get its JA3, JA4, Akamai fingerprint, User-Agent, and request headers. tamamo starts a TLS server on 127.0.0.1 for the call and reads the fingerprint from the bytes that the session sends to it, so no outside service is needed.
+
+```python
+import tamamo
+
+d = tamamo.describe("firefox_159")
+print(d["ja4"])                  # t13d1517h2_8daaf6152771_3cbfd9057e0d
+print(d["akamai_fingerprint"])   # 1:65536;2:0;4:131072;5:16384|12517377|0|m,p,a,s
+print(d["user_agent"])
+print(d["header_order"])
+```
+
+Keyword arguments are session options, so you can check how an option changes the fingerprint. For example, `http_version="1.1"` offers only `http/1.1` in ALPN, and the JA4 changes to `t13d1517h1_...`:
+
+```python
+d = tamamo.describe("firefox_159", http_version="1.1")
+print(d["ja4"], d["http_version"])   # t13d1517h1_8daaf6152771_3cbfd9057e0d 1.1
+```
+
+To check a session you already configured, pass the session itself. The session sends nothing: `describe()` uses a new session with the same configuration.
+
+```python
+from tamamo import Session, describe, fingerprint_diff
+
+with Session(client_identifier="firefox_159", client_os="macos") as s:
+    print(describe(s)["user_agent"])
+
+print(fingerprint_diff(describe("firefox_148"), describe("firefox_159")))
+```
+
+The server name and the `Host` header are `localhost`, which matters for JA4: its fourth character is `d` for a domain name. For the other fields, see [`describe()` reference](#describe-reference).
 
 ## Save and restore a session configuration
 
@@ -139,7 +174,7 @@ The document has this structure:
 {
     "format": "tamamo.profile",
     "version": 1,
-    "tamamo": "0.1.0",
+    "tamamo": "0.2.0",
     "transport": {                  # the parameters that define the fingerprint
         "client_identifier": "chrome_152",
         "client_os": "windows",
@@ -225,6 +260,41 @@ These fields are compared, in this order:
 
 GREASE values are ignored.
 
+## `describe()` reference
+
+`describe()` returns the fingerprint of a profile, read from a request to a local server.
+
+```python
+fingerprint = describe(profile=None, **options)
+```
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `profile` | `str`, `Session`, `AsyncSession`, `dict`, or `None` | `None` | A profile name, a session whose configuration to use, or an `export_profile()` document. `None` uses the default profile. |
+| `options` | Keyword arguments | None | Session options, such as `http_version=`, `client_os=`, `headers=`, or `ja3_string=`. They take precedence over the configuration from `profile`. |
+
+One `GET` request goes to a TLS server that tamamo starts on 127.0.0.1 for the call and stops after it. Certificate verification is off for this request, and a proxy from a session is ignored.
+
+These options raise `SessionConfigurationError`, because they would send the request elsewhere or over UDP:
+
+* `proxy=`, `udp_proxy=`, and `local_address=`.
+* `http_version="3"`. For the HTTP/3 fingerprints of the profiles that have them, see `profiles.HTTP3_FINGERPRINTS`.
+
+The result is a dictionary with these keys.
+
+| Key | Description |
+| --- | --- |
+| `client_identifier` | The profile name. |
+| `user_agent` | The `User-Agent` header that was sent, or `None`. |
+| `http_version` | The negotiated version: `"2"` or `"1.1"`. |
+| `ja3`, `ja3_hash_md5`, `ja4`, `ja4_r` | The TLS fingerprints, as in `r.fingerprint`. |
+| `akamai_fingerprint`, `akamai_hash_sha256_96` | The HTTP/2 fingerprint. `None` over HTTP/1.1. |
+| `alpn_offered`, `tls_extensions`, `tls_version` | The ALPN protocols and extension types of the ClientHello, and the negotiated TLS version. |
+| `request_headers` | The request headers as `[name, value]` pairs, in the order they were sent. Over HTTP/2, the pseudo-headers come first. |
+| `header_order` | The header names in the order they were sent, without pseudo-headers. |
+
+You can pass the result to `fingerprint_diff()` as either argument.
+
 ## `Response.trace()` reference
 
 `Response.trace()` returns a JSON-compatible description of the request and the response.
@@ -243,7 +313,7 @@ The trace has this structure:
 
 ```python
 {
-    "format": "tamamo.trace", "version": 1, "tamamo": "0.1.0",
+    "format": "tamamo.trace", "version": 1, "tamamo": "0.2.0",
     "request_id": "16a39d51...", "elapsed": 0.058,
     "request": {
         "method": "GET",

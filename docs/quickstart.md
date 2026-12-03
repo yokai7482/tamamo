@@ -77,7 +77,7 @@ The `client_identifier` argument picks the browser or app that tamamo impersonat
 | --- | --- |
 | Desktop Chrome | `chrome_152` (default), `chrome_146` |
 | Edge, Brave, and Opera | `edge_131`, `brave_146`, `opera_91` |
-| Firefox | `firefox_148`, `firefox_147` |
+| Firefox | `firefox_161`, `firefox_159` |
 | Safari | `safari_macos_26_0`, `safari_ios_18_5`, `safari_ipad_15_6` |
 | Android apps on okhttp | `okhttp4_android_13`, `okhttp4_conscrypt` |
 | Tor Browser | `tor_145` |
@@ -89,7 +89,7 @@ import tamamo
 from tamamo import Profiles, Session
 
 print(len(tamamo.ALL_IDENTIFIERS))
-# 93
+# 95
 print(tamamo.find("firefox_14"))
 # ['firefox_146_PSK', 'firefox_147', 'firefox_147_PSK', 'firefox_148']
 
@@ -114,7 +114,7 @@ with Session(client_identifier="firefox_148") as s:
     )
 ```
 
-A header set to `None` is removed from that request. Headers go on the wire in insertion order, and `header_order=[...]` puts the names you list first. If you don't set `Accept-Encoding`, the transport asks for compressed responses and tamamo decompresses them for you. To see the defaults of a profile, call `tamamo.default_headers("firefox_148")`. For more information, see [Making requests](requests.md).
+A header set to `None` is removed from that request. Headers go on the wire in insertion order (Firefox profiles use the order of Firefox), and `header_order=[...]` puts the names you list first. If you don't set `Accept-Encoding`, the transport asks for compressed responses and tamamo decompresses them for you. To see the defaults of a profile, call `tamamo.default_headers("firefox_148")`. For more information, see [Making requests](requests.md).
 
 ## Send data
 

@@ -12,17 +12,20 @@ tamamo/                Python package
   _headers.py          Headers, a case-insensitive ordered dict
   cookies.py           CookieJar (RFC 6265, public suffix list), JarCookie
   profiles.py          profiles, default headers, HTTP3_FINGERPRINTS, NO_HTTP3
-  diagnostics.py       export_profile / from_profile, fingerprint_diff, trace
+  diagnostics.py       export_profile / from_profile, fingerprint_diff, describe, trace
   multipart.py         encode_multipart
 native/                Go c-shared library (tamamo.dll, .so, or .dylib)
   main.go              client creation, profiles, custom JA3, sessions
   customja3.go         Chrome defaults for custom JA3 sessions
   call.go              tamamo_call: request, body, streaming, JSON response
+  describe.go          local TLS server for tamamo.describe()
   control.go           cancellation, stage timeouts, redirects, error kinds
   cookiejar.go         per-request RFC 6265 jar (Python snapshot + changes)
   plain.go             http://: HTTP/1.1 and h2c through the session transport
   okhttp.go            okhttp4 HTTP layer (header_style="okhttp")
   wire.go              ClientHello recording for r.fingerprint, JA3/JA4/Akamai
+  firefox.go           firefox_* ClientHellos from firefox_hellos.json
+  firefox_hellos.json  ClientHellos captured from stock Firefox builds
   h3profiles.go/.json  HTTP/3 fingerprints captured from browsers
   third_party/         patched copies of upstream modules
 scripts/               build, wheel checks, fingerprint capture tools
@@ -166,6 +169,29 @@ The tests compare every build with reference fingerprints. When a profile change
 
 To compare the TLS, HTTP/2, and header fingerprints with the reference, or to update the reference, run `scripts/profile_fixtures.py`. For more information, see [Diagnostics and fingerprint checks](diagnostics.md).
 
+### Capture Firefox ClientHellos
+
+The TLS layer of every `firefox_*` profile is a ClientHello recorded from a stock Firefox build on Windows x64. To add a Firefox version or record one again:
+
+1. Install cryptography and hpack.
+1. Download the builds and record the first connection of a fresh profile:
+
+   ```shell
+   python scripts/firefox_hellos.py capture 159.0 161.0.1 --out captures
+   ```
+
+1. Map the profile to its capture in `PROFILES` in `scripts/firefox_hellos.py`. A new profile also needs an entry in `tamamo/profiles.py`.
+1. Build `native/firefox_hellos.json` from the captures:
+
+   ```shell
+   python scripts/firefox_hellos.py build captures
+   ```
+
+1. Rebuild the native library, because `native/firefox_hellos.json` is embedded in it at build time.
+1. Run `tests/test_firefox_hellos.py`. It compares each profile's ClientHello with its capture, field by field.
+
+`build` keeps the first ClientHello of each version. The values that Firefox changes on every connection, such as the random, the key shares, and the GREASE ECH payload, are generated for each handshake.
+
 ### Capture HTTP/3 and QUIC fingerprints
 
 HTTP/3 fingerprints are captured from real browsers on Windows x64. To capture new recordings:
@@ -248,6 +274,7 @@ The `scripts/` directory holds these tools.
 | `smoke_wheel.py` | Imports the installed wheel, loads the library, and sends sync and async requests to a local server. |
 | `third_party.py` | `check`, `diff`, and `sync` for the patched upstream modules. |
 | `profile_fixtures.py` | Compares the profile fingerprints with `tests/fixtures/profiles.json`. `--update` overwrites the reference. |
+| `firefox_hellos.py` | Records the ClientHello of stock Firefox builds and builds `native/firefox_hellos.json`. Windows x64 only. |
 | `h3_browsers.py` | Downloads browser builds and records their HTTP/3 handshake. Windows x64 only. |
 | `h3_capture.py` | Recording server for the QUIC and HTTP/3 handshake. Needs aioquic. |
 | `h3_profiles.py` | Builds `native/h3profiles.json` and `HTTP3_FINGERPRINTS` from captures. |
