@@ -80,6 +80,26 @@ func loadH3Profiles() (*h3Profiles, error) {
 
 // h3Capture returns the captured HTTP/3 fingerprint for a profile name, nil if
 // there is none.
+// negotiableVersions keeps, of a version_information value, the chosen version
+// and the GREASE versions among the available ones. Firefox 159 and later also
+// offer QUIC v2, and a server that supports it switches the connection to v2
+// during the handshake (compatible version negotiation, RFC 9368); quic-go cannot
+// follow, so the handshake would fail. Without v2 the server stays on v1.
+func negotiableVersions(b []byte) []byte {
+	if len(b) < 4 || len(b)%4 != 0 {
+		return b
+	}
+	out := append([]byte(nil), b[:4]...)
+	for i := 4; i < len(b); i += 4 {
+		w := b[i : i+4]
+		grease := w[0]&0x0f == 0x0a && w[1]&0x0f == 0x0a && w[2]&0x0f == 0x0a && w[3]&0x0f == 0x0a
+		if grease || string(w) == string(b[:4]) {
+			out = append(out, w...)
+		}
+	}
+	return out
+}
+
 func h3CaptureFor(name string) *h3Capture {
 	data, err := loadH3Profiles()
 	if err != nil {
@@ -168,7 +188,7 @@ func applyH3Capture(p profiles.ClientProfile, c *h3Capture) (profiles.ClientProf
 			if err != nil {
 				return p, fmt.Errorf("h3 profile: version information: %w", err)
 			}
-			tp.Kind, tp.Bytes, tp.Shuffle = quic.TransportParameterVersionInformation, b, true
+			tp.Kind, tp.Bytes, tp.Shuffle = quic.TransportParameterVersionInformation, negotiableVersions(b), true
 		default:
 			return p, fmt.Errorf("h3 profile: unknown transport parameter kind %q", t.Kind)
 		}

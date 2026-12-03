@@ -110,7 +110,10 @@ def test_profile_sends_the_captured_browser_handshake(server, profile):
             v = values[_tp_name(t["id"])]
             words = [w[2:] for w in v] if isinstance(v, list) else [v[i:i + 8] for i in range(0, len(v), 8)]
             words = [w if int(w, 16) & 0x0F0F0F0F != 0x0A0A0A0A else "0a0a0a0a" for w in words]
-            assert words[0] + "".join(sorted(words[1:])) == t["hex"]
+            # QUIC v2 stays out: the client cannot switch to it mid-handshake (native negotiableVersions)
+            expected = [w for w in (t["hex"][i:i + 8] for i in range(8, len(t["hex"]), 8)) if w != "6b3343cf"]
+            assert words[0] + "".join(sorted(words[1:])) == t["hex"][:8] + "".join(sorted(expected))
+            assert "6b3343cf" not in words
 
     # packets: connection ID lengths, datagram size, first packet number
     quic = conn["quic"]

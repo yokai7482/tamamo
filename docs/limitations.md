@@ -34,6 +34,10 @@ With `http_version="3"`, Safari (macOS, iOS, and iPadOS) and mobile app profiles
 
 With `http_version="3"`, clients in `profiles.NO_HTTP3` (OkHttp, Conscrypt, cloudscraper, and Tor Browser) raise `SessionConfigurationError`, because the real client never sends QUIC. Use the default `http_version="auto"` with these clients.
 
+### Firefox 159 and later do not offer QUIC version 2
+
+Firefox 159 and later list QUIC version 2 among the available versions in the `version_information` transport parameter. A server that supports version 2 then switches the connection to it during the handshake, which tamamo cannot do. So `firefox_159` and `firefox_161` leave version 2 out of the list, and the server stays on version 1. The rest of the transport parameters match the capture. There is no workaround.
+
 ### QUIC session resumption and 0-RTT are not emulated
 
 Every QUIC connection does a full handshake. A browser that has a ticket from the server sends `pre_shared_key` and early data instead. There is no workaround for QUIC. For TLS over TCP, resumption works with the `_PSK` profiles.

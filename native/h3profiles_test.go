@@ -35,3 +35,14 @@ func TestH3ProfilesApply(t *testing.T) {
 		t.Error("chrome_144 has no HTTP/3 fingerprint")
 	}
 }
+
+func TestNegotiableVersions(t *testing.T) {
+	v1, v2, grease := "\x00\x00\x00\x01", "\x6b\x33\x43\xcf", "\xfa\x3a\x9a\xea"
+	got := string(negotiableVersions([]byte(v1 + grease + v2 + v1)))
+	if got != v1+grease+v1 {
+		t.Fatalf("got %x", got)
+	}
+	if got := string(negotiableVersions([]byte(v1 + v1 + "\x0a\x0a\x0a\x0a"))); got != v1+v1+"\x0a\x0a\x0a\x0a" {
+		t.Fatalf("got %x", got)
+	}
+}

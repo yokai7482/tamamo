@@ -5,7 +5,7 @@ All notable changes to this project are documented in this file. The format foll
 ## [0.2.0] — 2026-12-03
 
 ### Added
-- `firefox_159` and `firefox_161` profiles, with HTTP/3, captured from Firefox 159.0 and 161.0.1. `Profiles.LATEST_FIREFOX` is `firefox_161`.
+- `firefox_159` and `firefox_161` profiles, with HTTP/3, captured from Firefox 159.0 and 161.0.1. `Profiles.LATEST_FIREFOX` is `firefox_161`. Over QUIC, they leave version 2 out of the available versions, because tamamo cannot switch to it during the handshake.
 - `describe()` reads the JA3, JA4, and Akamai fingerprints, the User-Agent, and the header order of a profile or a session from a request to a local server, without a network.
 
 ### Changed
