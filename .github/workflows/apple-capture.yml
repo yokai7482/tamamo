@@ -9,14 +9,17 @@ on:
       runtimes:
         description: regex for the iOS runtime versions
         default: "."
+      os:
+        description: JSON list of runner images
+        default: '["macos-15-intel", "macos-15", "macos-26"]'
 jobs:
   capture:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15-intel, macos-15, macos-26]
+        os: ${{ fromJSON(inputs.os || '["macos-15-intel", "macos-15", "macos-26"]') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 180  # ~10 min per runtime; arm64 images carry more runtimes
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
