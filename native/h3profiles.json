@@ -6258,7 +6258,7 @@
   },
   "safari_ios_26_0": {
    "capture": "safari_ios_26.6",
-   "relation": "Safari 26.6 of iOS 26.6-26.7 (its TCP TLS and HTTP/2 match 26.0)"
+   "relation": "Safari 26.6 of iOS 26.6-26.7 (its TCP TLS and HTTP/2 SETTINGS match 26.0)"
   },
   "safari_ios_26_7": {
    "capture": "safari_ios_26.6",

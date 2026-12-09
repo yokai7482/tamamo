@@ -2,6 +2,7 @@ package http3
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -73,6 +74,21 @@ func (w *requestWriter) WriteRequestHeader(wr io.Writer, req *http.Request, gzip
 	trace := httptrace.ContextClientTrace(req.Context())
 	traceWroteHeaders(trace)
 	return nil
+}
+
+// ownHeaderOrderKey: see WithOwnHeaderOrder (tamamo).
+type ownHeaderOrderKey struct{}
+
+// WithOwnHeaderOrder returns a context whose requests' header order comes from the
+// caller: a "priority" the order names keeps its slot instead of the one the
+// fingerprint puts it in (ClientFingerprint.PriorityAfter). tamamo.
+func WithOwnHeaderOrder(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownHeaderOrderKey{}, true)
+}
+
+func ownHeaderOrder(ctx context.Context) bool {
+	own, _ := ctx.Value(ownHeaderOrderKey{}).(bool)
+	return own
 }
 
 func (w *requestWriter) writeHeaders(wr io.Writer, req *http.Request, gzip bool, streamID quic.StreamID, qlogger qlogwriter.Recorder) error {
@@ -233,7 +249,8 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 			for i, name := range headerOrder {
 				order[strings.ToLower(name)] = i
 			}
-			if i, ok := order[w.priorityAfter]; ok && w.priorityAfter != "" {
+			_, placed := order["priority"]
+			if i, ok := order[w.priorityAfter]; ok && w.priorityAfter != "" && !(placed && ownHeaderOrder(req.Context())) {
 				for k, v := range order {
 					order[k] = 2 * v
 				}

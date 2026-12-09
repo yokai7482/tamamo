@@ -1338,7 +1338,7 @@ class _Core:
         (profiles.header_slots), else the order the headers were set (None)."""
         if requested is not None or self.header_order is not None: return requested
         if self.custom is not None or self.header_style == "okhttp": return None
-        slots = header_slots(self.client_identifier, method)
+        slots = header_slots(self.client_identifier, method, self.client_os)
         if slots is None: return None
         known = set(slots)
         return [*slots, *(name for name in headers if name.lower() not in known)]
@@ -1385,6 +1385,7 @@ class _Core:
             elif isinstance(cookies, CookieJar): explicitCookies = cookies.to_dict(url=url)
             else: explicitCookies = {c["name"]: c["value"] for c in cookies}
         flags = _flags if _flags is not None else self._flags(requestProxy)
+        requestOrder = self._headerOrder(header_order, merged, method)
         payload = _buildPayload(self._sessionIdFor(requestProxy), method=method, url=url, params=params, headers=merged,
                                 header_order=self.header_order, body=body, byteRequest=byteRequest,
                                 cookies=explicitCookies, flags=flags,
@@ -1393,11 +1394,17 @@ class _Core:
                                 random_tls_extension_order=self.random_tls_extension_order, verify=self.verify,
                                 disable_session_tickets=self.disable_session_tickets,
                                 server_name_overwrite=self.server_name_overwrite, local_address=self.local_address,
-                                custom=self.custom, request_header_order=self._headerOrder(header_order, merged, method),
+                                custom=self.custom, request_header_order=requestOrder,
                                 udp_proxy=self.udp_proxy, want_fingerprint=True,
                                 header_style=self.header_style, keep_alpn=self.keep_alpn)
         payload["requestId"] = handle.id
         if _version(self.http_version) == "2": payload["requireProtocol"] = "h2"
+        if header_order is not None or self.header_order is not None: payload["ownHeaderOrder"] = True
+        if allow_redirects and method.upper() not in ("GET", "HEAD"):
+            # a 301, 302 or 303 turns the request into a GET: that hop takes the GET order
+            getOrder = self._headerOrder(header_order, merged, "GET")
+            if getOrder is not None and list(getOrder) != list(requestOrder or ()):
+                payload["getHeaderOrder"] = [*(() if any(k.lower() == "host" for k in getOrder) else ("Host",)), *getOrder]
         h2Extra = []
         if self.header_style != "okhttp":
             if self._h3Identity() in _H2_PRIORITY_PROFILES and "priority" not in omitted:

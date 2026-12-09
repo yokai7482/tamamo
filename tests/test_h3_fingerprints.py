@@ -212,6 +212,16 @@ def _check_first_flight(packets: list[dict], chaos: str, length: int) -> None:
         assert any(off == 0 for off, _ in first) and any(off + n == length for off, n in first)
 
 
+def test_an_explicit_header_order_keeps_its_priority_slot(server):
+    # URLSession moves "priority" after "accept" over HTTP/3; an order the caller set
+    # that names it keeps it where it is (here: URLSession's HTTP/2 slot)
+    order = ["accept", "user-agent", "priority", "accept-language", "accept-encoding"]
+    for options, before in (({}, "accept"), ({"header_order": order}, "user-agent")):
+        req = _capture(server, "cfnetwork_ios_27_2", **options)["h3"]["requests"][0]["headers"]
+        names = [k for k, _ in req]
+        assert names[names.index("priority") - 1] == before, (options, names)
+
+
 @pytest.mark.parametrize("profile", ["chrome_144", "firefox_147"])
 def test_quic_through_socks5_keeps_the_fingerprint(server, profile):
     """QUIC through a SOCKS5 relay (proxy= or udp_proxy=) sends the same handshake as a

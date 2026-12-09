@@ -8,6 +8,9 @@ and a "Get Contents of URL" action.
 """
 from __future__ import annotations
 
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 import pytest
 
 from tamamo import Session
@@ -54,3 +57,57 @@ def test_urlsession(identifier):
 def test_an_explicit_order_wins():
     wire = _wire("safari_ios_27_2", "POST", data=b"x", header_order=["user-agent", "accept"])
     assert [name for name, _ in wire][4:6] == ["user-agent", "accept"]
+
+
+def test_chrome_on_ios_takes_webkit_order():
+    # client_os="ios" on a desktop Chrome profile: Chrome's TLS and HTTP/2, WebKit's headers
+    with Session(client_identifier="chrome_152", client_os="ios", verify=False, http_version="2") as s:
+        r = s._core._request("GET", "https://localhost/", _describe=True, headers={"Referer": "https://localhost/2"})
+    names = [name for name, _ in r.fingerprint["request_headers"] if not name.startswith(":")]
+    assert names == [name for name in SAFARI_GET if not name.startswith(":")]
+
+
+class _Recorder(BaseHTTPRequestHandler):
+    seen: list[tuple[str, list[str]]] = []
+
+    def log_message(self, *args) -> None:
+        pass
+
+    def _reply(self, status: int, location: str | None = None) -> None:
+        self.seen.append((self.command, [k.lower() for k in self.headers.keys()]))
+        self.send_response(status)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._reply(200)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self._reply(303, "/final")
+
+
+@pytest.fixture()
+def recorder():
+    _Recorder.seen = []
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_port}"
+    httpd.shutdown()
+
+
+@pytest.mark.parametrize("identifier", ["safari_ios_27_2", "chrome_ios_27_2"])
+def test_a_redirect_to_get_takes_the_get_order(recorder, identifier):
+    # a POST answered with 303: the POST goes in fetch() order, the GET after it in
+    # the navigation order (HTTP/1.1 here: no "priority", see APPLE_H2_PRIORITY)
+    with Session(client_identifier=identifier, timeout=5) as s:
+        r = s.post(recorder + "/form", data=b"x=1", headers={"Origin": "http://127.0.0.1"})
+    assert r.status_code == 200 and [h.status_code for h in r.history] == [303]
+    (post_method, post), (get_method, get) = _Recorder.seen
+    assert (post_method, get_method) == ("POST", "GET")
+    sent = [name for name in post if name != "host"]
+    assert sent == [name for name in SAFARI_FETCH_POST if name in sent]
+    assert get[0] == "host" and "origin" not in get and "content-length" not in get
+    assert get[1:] == [name for name in SAFARI_GET if name in get]

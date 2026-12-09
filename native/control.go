@@ -68,6 +68,12 @@ type requestOptions struct {
 	OmitHeaders []string `json:"omitHeaders"`
 	// Describe: send the request to a local server instead (describe.go)
 	Describe bool `json:"describe"`
+	// GetHeaderOrder: the header order of a hop that a redirect turned into GET or
+	// HEAD (Safari orders a navigation unlike its fetch() POST); lower case
+	GetHeaderOrder []string `json:"getHeaderOrder"`
+	// OwnHeaderOrder: the header order comes from the caller (header_order=), so the
+	// HTTP/3 fingerprint keeps a "priority" it names in place
+	OwnHeaderOrder bool `json:"ownHeaderOrder"`
 }
 
 func decodeRequestOptions(raw []byte) requestOptions {
@@ -81,6 +87,9 @@ func decodeRequestOptions(raw []byte) requestOptions {
 		}
 	}
 	o.H2Headers = valid
+	for i, name := range o.GetHeaderOrder {
+		o.GetHeaderOrder[i] = strings.ToLower(name)
+	}
 	return o
 }
 
@@ -163,9 +172,11 @@ type reqControl struct {
 	requireProto string
 	// follow: the client follows redirects; every redirect response a hop gets
 	// is recorded in history (Response.history), the final one filtered out later
-	follow  bool
-	omit    []string // requestOptions.OmitHeaders
-	history []hopRecord
+	follow bool
+	omit   []string // requestOptions.OmitHeaders
+	// getOrder: requestOptions.GetHeaderOrder, for the hops a redirect made GET or HEAD
+	getOrder []string
+	history  []hopRecord
 
 	mu         sync.Mutex
 	timer      *time.Timer
@@ -186,7 +197,8 @@ type reqControl struct {
 func newReqControl(id string, opts requestOptions, follow bool) *reqControl {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	c := &reqControl{id: id, ctx: ctx, cancel: cancel, requireProto: opts.RequireProtocol, follow: follow, omit: opts.OmitHeaders,
-		connect: msDuration(opts.ConnectMs), write: msDuration(opts.WriteMs),
+		getOrder: opts.GetHeaderOrder,
+		connect:  msDuration(opts.ConnectMs), write: msDuration(opts.WriteMs),
 		read: msDuration(opts.ReadMs), total: msDuration(opts.TotalMs),
 		stage: "connect", start: time.Now()}
 	if c.total > 0 {
@@ -645,6 +657,14 @@ func (h *hopTransport) roundTrip(req *http.Request) (*http.Response, error) {
 				}
 			}
 		}
+	}
+	// the request was a POST (or another method) and a 301, 302 or 303 made this hop
+	// a GET: the order of the client's GET, not of its request with a body
+	if c != nil && c.getOrder != nil && (req.Method == http.MethodGet || req.Method == http.MethodHead) {
+		if !cloned {
+			req, cloned = req.Clone(req.Context()), true
+		}
+		req.Header[http.HeaderOrderKey] = c.getOrder
 	}
 	// a key without values: no field on HTTP/1.1 and HTTP/2, and the HTTP/2 extra
 	// headers (fhttp.patch) and HTTP/3 transport do not add their own either

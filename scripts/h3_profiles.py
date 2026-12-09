@@ -52,7 +52,7 @@ PROFILE_SOURCES["firefox_161"] = ("firefox_161.0.1", "captured")
 # the system's QUIC stack, but differ in transport parameters from iOS 27 on and in
 # the HTTP/3 request headers. iPhone 13 Pro captures, 2026-12-09.
 _WEBKIT = "Safari and Chrome iOS page loads (WebKit) on the iPhone"
-PROFILE_SOURCES["safari_ios_26_0"] = ("safari_ios_26.6", "Safari 26.6 of iOS 26.6-26.7 (its TCP TLS and HTTP/2 match 26.0)")
+PROFILE_SOURCES["safari_ios_26_0"] = ("safari_ios_26.6", "Safari 26.6 of iOS 26.6-26.7 (its TCP TLS and HTTP/2 SETTINGS match 26.0)")
 PROFILE_SOURCES["safari_ios_26_7"] = ("safari_ios_26.6", "captured (" + _WEBKIT + ")")
 PROFILE_SOURCES["chrome_ios_26_7"] = ("safari_ios_26.6", "captured (" + _WEBKIT + ")")
 PROFILE_SOURCES["safari_ios_27_2"] = ("safari_ios_27.2", "captured (" + _WEBKIT + ")")

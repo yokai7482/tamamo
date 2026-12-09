@@ -1396,7 +1396,15 @@ new file mode 100644
 diff --git a/http3/request_writer.go b/http3/request_writer.go
 --- a/http3/request_writer.go
 +++ b/http3/request_writer.go
-@@ -30,6 +30,8 @@
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"errors"
+ 	"fmt"
+ 	"io"
+@@ -30,6 +31,8 @@
  	headerBuf         *bytes.Buffer
  	pseudoHeaderOrder []string
  	priorityParam     uint32
@@ -1405,7 +1413,29 @@ diff --git a/http3/request_writer.go b/http3/request_writer.go
  }
  
  func newRequestWriter() *requestWriter {
-@@ -202,7 +204,9 @@
+@@ -71,6 +74,21 @@
+ 	trace := httptrace.ContextClientTrace(req.Context())
+ 	traceWroteHeaders(trace)
+ 	return nil
++}
++
++// ownHeaderOrderKey: see WithOwnHeaderOrder (tamamo).
++type ownHeaderOrderKey struct{}
++
++// WithOwnHeaderOrder returns a context whose requests' header order comes from the
++// caller: a "priority" the order names keeps its slot instead of the one the
++// fingerprint puts it in (ClientFingerprint.PriorityAfter). tamamo.
++func WithOwnHeaderOrder(ctx context.Context) context.Context {
++	return context.WithValue(ctx, ownHeaderOrderKey{}, true)
++}
++
++func ownHeaderOrder(ctx context.Context) bool {
++	own, _ := ctx.Value(ownHeaderOrderKey{}).(bool)
++	return own
+ }
+ 
+ func (w *requestWriter) writeHeaders(wr io.Writer, req *http.Request, gzip bool, streamID quic.StreamID, qlogger qlogwriter.Recorder) error {
+@@ -202,7 +220,9 @@
  		if _, ok := headers["accept-encoding"]; !ok && addGzipHeader {
  			headers["accept-encoding"] = []string{"gzip"}
  		}
@@ -1416,12 +1446,13 @@ diff --git a/http3/request_writer.go b/http3/request_writer.go
  			// Send standard Chrome priority format if priorityParam is set (RFC 9218).
  			headers["priority"] = []string{"u=0, i"}
  		}
-@@ -228,6 +232,12 @@
+@@ -228,6 +248,13 @@
  			order = make(map[string]int, len(headerOrder))
  			for i, name := range headerOrder {
  				order[strings.ToLower(name)] = i
 +			}
-+			if i, ok := order[w.priorityAfter]; ok && w.priorityAfter != "" {
++			_, placed := order["priority"]
++			if i, ok := order[w.priorityAfter]; ok && w.priorityAfter != "" && !(placed && ownHeaderOrder(req.Context())) {
 +				for k, v := range order {
 +					order[k] = 2 * v
 +				}

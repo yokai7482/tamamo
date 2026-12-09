@@ -11,7 +11,11 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 - Safari 18 and later profiles send `Sec-Fetch-Dest`, `Sec-Fetch-Site`, and `Sec-Fetch-Mode`, and put their headers in Safari's order. Over HTTP/2, they add `priority: u=0, i` before `accept-encoding`. Safari 26 profiles add `zstd` to `Accept-Encoding`. A request with a method other than GET and HEAD follows the order of a Safari `fetch()` with a body.
-- `client_os="ios"` on a `chrome_*` profile sends the headers of Chrome on iOS with `Sec-Fetch-*`, in WebKit's order.
+- `client_os="ios"` on a `chrome_*` profile sends the headers of Chrome on iOS with `Sec-Fetch-*`, in WebKit's order, with `priority` before `accept-encoding`.
+
+### Fixed
+- A Safari or Chrome on iOS request with a body that a 301, 302, or 303 redirect turns into a GET sends the GET in Safari's page load order, not in the order of the request with a body.
+- Over HTTP/3, a `header_order` that names `priority` keeps it in place with the `safari_ios_*` and `cfnetwork_ios_*` profiles recorded from an iPhone.
 
 ## [0.2.1] — 2026-12-09
 

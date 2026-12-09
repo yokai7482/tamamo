@@ -22,6 +22,7 @@ import (
 	http "github.com/bogdanfinn/fhttp"
 	http2 "github.com/bogdanfinn/fhttp/http2"
 	"github.com/bogdanfinn/fhttp/httptrace"
+	"github.com/bogdanfinn/quic-go-utls/http3"
 	tls_client "github.com/bogdanfinn/tls-client"
 	src "github.com/bogdanfinn/tls-client/cffi_src"
 )
@@ -139,6 +140,9 @@ func runCall(rawInput []byte) map[string]any {
 	ctx = httptrace.WithClientTrace(ctx, ctl.trace())
 	if len(opts.H2Headers) > 0 {
 		ctx = http2.WithExtraHeaders(ctx, opts.H2Headers)
+	}
+	if opts.OwnHeaderOrder {
+		ctx = http3.WithOwnHeaderOrder(ctx)
 	}
 	req = req.WithContext(withControl(ctx, ctl))
 	resp, err := wrapClient(client, sessionProxy).Do(req)

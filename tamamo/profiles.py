@@ -499,13 +499,14 @@ SAFARI_BODY_HEADER_ORDER: Final[tuple[str, ...]] = (
     "sec-fetch-dest", "content-length", "accept-language", "priority", "accept-encoding")
 
 
-def header_slots(identifier: str, method: str = "GET") -> tuple[str, ...] | None:
+def header_slots(identifier: str, method: str = "GET", os_name: str | None = None) -> tuple[str, ...] | None:
     """The browser's own header order of a profile (its default headers and the ones
     pages and the network stack add), None where the order the headers were set is kept.
-    Safari orders a request with a method other than GET and HEAD like its fetch() POST."""
+    Safari orders a request with a method other than GET and HEAD like its fetch() POST.
+    A chrome_* profile with os_name="ios" is Chrome on iOS: WebKit, so Safari's order."""
     if identifier.startswith(("firefox_", "tor_")):
         return FIREFOX_HEADER_ORDER
-    if identifier in SAFARI_FETCH_METADATA:
+    if identifier in SAFARI_FETCH_METADATA or (os_name == "ios" and identifier.startswith("chrome_")):
         return SAFARI_HEADER_ORDER if method.upper() in ("GET", "HEAD") else SAFARI_BODY_HEADER_ORDER
     if identifier.startswith("cfnetwork_"):
         return CFNETWORK_HEADER_ORDER
