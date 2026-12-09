@@ -42,13 +42,18 @@ type FingerprintParameter struct {
 }
 
 // MarshalFingerprint marshals the client's transport parameters as listed, in
-// order (or in a random order with shuffle). Values that drive this endpoint's
+// order (or in a random order with shuffle, or starting at a random one of them
+// and wrapping around with rotate). Values that drive this endpoint's
 // behaviour (flow control windows, stream limits, idle timeout) are expected to
 // match p: the caller configures both from the same fingerprint.
-func (p *TransportParameters) MarshalFingerprint(params []FingerprintParameter, shuffle bool) []byte {
+func (p *TransportParameters) MarshalFingerprint(params []FingerprintParameter, shuffle, rotate bool) []byte {
 	if shuffle {
 		params = append([]FingerprintParameter(nil), params...)
 		mrand.Shuffle(len(params), func(i, j int) { params[i], params[j] = params[j], params[i] })
+	} else if rotate && len(params) > 1 {
+		// Apple's Network.framework: a fixed cycle entered at a random point (tamamo)
+		start := mrand.IntN(len(params))
+		params = append(append([]FingerprintParameter(nil), params[start:]...), params[:start]...)
 	}
 	b := make([]byte, 0, 256)
 	for _, tp := range params {

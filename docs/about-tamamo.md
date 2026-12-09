@@ -6,7 +6,7 @@ tamamo reproduces the network traffic of a specific browser or app, so that a se
 
 Servers, CDNs, and bot-detection services don't rely only on the `User-Agent` header to identify a client. They also look at how the client connects: which TLS options it offers, how it configures HTTP/2 or HTTP/3, and which headers it sends in which order. A Python client built on the standard library connects differently from Chrome, even when it copies Chrome's `User-Agent`.
 
-tamamo closes that gap. You choose a profile such as `chrome_152` or `safari_ios_18_5`, and tamamo sends what that client sends. You can use it to test how your own services treat different clients, to research fingerprinting, and to talk to services that only accept traffic from real browsers.
+tamamo closes that gap. You choose a profile such as `chrome_152` or `safari_ios_27_2`, and tamamo sends what that client sends. You can use it to test how your own services treat different clients, to research fingerprinting, and to talk to services that only accept traffic from real browsers.
 
 ## What a fingerprint consists of
 
@@ -33,7 +33,7 @@ Each profile has a set of default headers, such as `User-Agent`, `Accept`, `Acce
 
 ### HTTP/3 and QUIC
 
-HTTP/3 runs over QUIC, which has its own fingerprint: the QUIC ClientHello, the transport parameters, the layout of the first packets, the HTTP/3 SETTINGS, priorities, and the QPACK streams. For 55 profiles, tamamo uses values captured from real browsers: Chromium 99-152, Opera 89-91, and Firefox 102-161. Edge and Brave profiles reuse the Chromium capture of the same major version.
+HTTP/3 runs over QUIC, which has its own fingerprint: the QUIC ClientHello, the transport parameters, the layout of the first packets, the HTTP/3 SETTINGS, priorities, and the QPACK streams. For 62 profiles, tamamo uses values captured from real clients: Chromium 99-152, Opera 89-91, Firefox 102-161, and Safari, Chrome, and URLSession on an iPhone with iOS 26.6-27.2. Edge and Brave profiles reuse the Chromium capture of the same major version.
 
 ### What tamamo doesn't reproduce
 

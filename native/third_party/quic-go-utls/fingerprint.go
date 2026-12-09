@@ -23,6 +23,18 @@ type Fingerprint struct {
 	TransportParameters []TransportParameter
 	// ShuffleTransportParameters sends them in a random order on every connection.
 	ShuffleTransportParameters bool
+	// RotateTransportParameters sends them in the listed cyclic order, starting
+	// at a random one on every connection (Apple's Network.framework).
+	RotateTransportParameters bool
+	// MaxInitialCryptoData caps the ClientHello bytes of one Initial packet, one
+	// CRYPTO frame per packet (Network.framework: 999); 0 fills the packets.
+	MaxInitialCryptoData int
+	// InitialPacketNumberLen1 encodes the packet numbers of Initial packets in
+	// one byte while they fit (Network.framework) instead of quic-go's two.
+	InitialPacketNumberLen1 bool
+	// InitialPaddingLast puts the PADDING of client Initial packets after their
+	// frames (Network.framework) instead of before them.
+	InitialPaddingLast bool
 	// DestConnIDLen is the length of the Initial Destination Connection ID
 	// (0: random between 8 and 20 bytes).
 	DestConnIDLen int

@@ -23,6 +23,10 @@ type ClientFingerprint struct {
 	DefaultPriority string
 	// PriorityHeader adds "priority: DefaultPriority" to requests without one.
 	PriorityHeader bool
+	// PriorityAfter puts the priority header right after this (lowercase) header
+	// when the request's header order names it (CFNetwork: after accept on HTTP/3,
+	// after user-agent on HTTP/2). (tamamo)
+	PriorityAfter string
 }
 
 const framePriorityUpdate = 0xf0700

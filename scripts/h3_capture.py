@@ -268,7 +268,7 @@ class ConnCapture:
 
     def initial_packet(self, packet: bytes, pn_offset: int) -> None:
         try:
-            _, payload, pn = self.pair.decrypt_packet(packet, pn_offset, self.next_pn)
+            header, payload, pn = self.pair.decrypt_packet(packet, pn_offset, self.next_pn)
         except Exception as exc:  # noqa: BLE001 - recorded
             self.packets.append({"error": f"decrypt: {exc}"}); return
         self.next_pn = pn + 1
@@ -293,7 +293,7 @@ class ConnCapture:
             if ftype == 0x1C:
                 frames.append("CONNECTION_CLOSE"); break
             frames.append(f"0x{ftype:x}"); break
-        self.packets.append({"pn": pn, "len": len(packet), "frames": frames})
+        self.packets.append({"pn": pn, "pn_len": len(header) - pn_offset, "len": len(packet), "frames": frames})
         data = self.crypto_data()
         if self.hello is None and len(data) >= 4 and len(data) >= 4 + int.from_bytes(data[1:4], "big"):
             self.hello = parse_client_hello(data)

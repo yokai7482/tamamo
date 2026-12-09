@@ -141,6 +141,16 @@ def test_chrome_fill_header_priority(h2):
     assert headers[1] & 0x20 and headers[3][:5] == b"\x80\x00\x00\x00\xff"  # exclusive, dep 0, weight 256
 
 
+@pytest.mark.parametrize("ident", ["safari_ios_27_2", "chrome_ios_26_7", "cfnetwork_ios_26_7"])
+def test_apple_stack_sends_headers_without_priority(h2, ident):
+    # iPhone captures (iOS 26.6.1-27.2.1): Safari, Chrome (WebKit) and URLSession leave
+    # the HEADERS PRIORITY flag off (they announce SETTINGS_NO_RFC7540_PRIORITIES)
+    with Session(client_identifier=ident, verify=False, timeout=5, http_version="2") as s:
+        s.get(f"https://127.0.0.1:{h2.port}/a")
+    headers = next(f for f in h2.frames if f[0] == 1)
+    assert not headers[1] & 0x20
+
+
 def test_http3_warning_depends_on_the_fill():
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always")

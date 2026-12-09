@@ -162,6 +162,9 @@ func newClientConn(
 		c.decoder = qpack.NewDynamicDecoder(capacity, additionalSettings[settingQPACKBlockedStreams], c.qpack.sendDecoder)
 	}
 	c.requestWriter = newRequestWriterWithPseudoHeaderOrder(c.pseudoHeaderOrder, c.priorityParam)
+	if fingerprint != nil {
+		c.requestWriter.priorityAfter = fingerprint.PriorityAfter
+	}
 	if fingerprint != nil && fingerprint.PriorityHeader {
 		c.requestWriter.priorityValue = fingerprint.DefaultPriority
 	}

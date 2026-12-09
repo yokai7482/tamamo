@@ -108,8 +108,8 @@ def native():
 # ---------------------------------------------------------------------------
 
 def test_profiles_are_upstream_v116_profiles():
-    # 83 upstream v1.16.0 profiles + 12 extras implemented in the native adapter
-    assert len(ALL_IDENTIFIERS) == 95
+    # 83 upstream v1.16.0 profiles + 18 extras implemented in the native adapter
+    assert len(ALL_IDENTIFIERS) == 101
     assert Profiles.CHROME_152 == "chrome_152"
     assert find("firefox_1")[-2:] == ["firefox_159", "firefox_161"]
     assert find("chrome_15") == ["chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK"]
@@ -127,6 +127,23 @@ def test_extra_profiles_headers(native):
     safari = default_headers("safari_macos_18_0")
     assert "Version/18.0" in safari["user-agent"]
     assert default_headers("safari_macos_18_0", None)["user-agent"] == default_headers("safari_macos_18_0")["user-agent"]
+
+
+def test_ios_device_profiles_headers(native):
+    # captured from an iPhone (iOS 26.7.3 and 27.2.1): Safari freezes the OS in its UA,
+    # Chrome (CriOS) does not; apps (CFNetwork) send their own minimal set
+    for ident, version in (("safari_ios_26_7", "Version/26.6.3"), ("safari_ios_27_2", "Version/27.2")):
+        h = default_headers(ident)
+        assert "iPhone OS 18_7 like Mac OS X" in h["user-agent"] and version in h["user-agent"]
+        assert list(h)[:3] == ["sec-fetch-dest", "user-agent", "accept"]
+        assert h["accept-encoding"] == "gzip, deflate, br, zstd"
+    assert "iPhone OS 27_2_1" in default_headers("chrome_ios_27_2")["user-agent"]
+    assert "CriOS/" in default_headers("chrome_ios_26_7")["user-agent"]
+    app = default_headers("cfnetwork_ios_27_2")
+    assert list(app) == ["accept", "user-agent", "accept-language", "accept-encoding"]
+    assert app["accept"] == "*/*" and "CFNetwork/3896.200.61 Darwin/27.2.0" in app["user-agent"]
+    for ident in ("safari_ios_27_2", "chrome_ios_26_7", "cfnetwork_ios_26_7"):
+        assert validate_os(None, ident) == "ios"
 
 
 def test_client_os_validation():

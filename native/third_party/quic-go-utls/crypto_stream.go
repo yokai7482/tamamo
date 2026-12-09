@@ -94,6 +94,19 @@ func (s *baseCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.Crypt
 	return f
 }
 
+// popCryptoFrameCapped is PopCryptoFrame with at most maxData bytes of data. (tamamo)
+func (s *baseCryptoStream) popCryptoFrameCapped(maxLen, maxData protocol.ByteCount) *wire.CryptoFrame {
+	f := &wire.CryptoFrame{Offset: s.writeOffset}
+	n := min(f.MaxDataLen(maxLen), maxData, protocol.ByteCount(len(s.writeBuf)))
+	if n <= 0 {
+		return nil
+	}
+	f.Data = s.writeBuf[:n]
+	s.writeBuf = s.writeBuf[n:]
+	s.writeOffset += n
+	return f
+}
+
 type cryptoStream struct {
 	baseCryptoStream
 }
@@ -108,7 +121,9 @@ type initialCryptoStream struct {
 
 	scramble bool
 	end      protocol.ByteCount
-	cuts     [2]clientHelloCut
+	// maxFrameData caps the data of a CRYPTO frame in order (0: no cap, tamamo)
+	maxFrameData protocol.ByteCount
+	cuts         [2]clientHelloCut
 
 	// chaos protection (see chaos.go)
 	chaos        bool
@@ -190,6 +205,9 @@ func (s *initialCryptoStream) Write(p []byte) (int, error) {
 
 func (s *initialCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.CryptoFrame {
 	if !s.scramble {
+		if s.maxFrameData > 0 {
+			return s.popCryptoFrameCapped(maxLen, s.maxFrameData)
+		}
 		return s.baseCryptoStream.PopCryptoFrame(maxLen)
 	}
 

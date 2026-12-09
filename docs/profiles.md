@@ -8,7 +8,7 @@ You select a profile with the `client_identifier` parameter of `Session` or `Asy
 
 * TLS ClientHello: cipher suites, extensions and their order, groups and key shares, Application-Layer Protocol Negotiation (ALPN), GREASE, and Encrypted Client Hello (ECH).
 * HTTP/2: SETTINGS, WINDOW_UPDATE, priorities, and the pseudo-header order.
-* HTTP/3 and QUIC, for 55 profiles: the ClientHello inside QUIC, transport parameters, the layout of Initial packets, SETTINGS, and QPACK.
+* HTTP/3 and QUIC, for 62 profiles: the ClientHello inside QUIC, transport parameters, the layout of Initial packets, SETTINGS, and QPACK.
 * Default headers and the HTTP layer: browser style or okhttp style.
 
 The default profile is `Profiles.LATEST_CHROME`, which is `"chrome_152"`. An unknown identifier raises `SessionConfigurationError` before any network access, and the message suggests similar names: `unknown client_identifier 'chrome_15'; did you mean: chrome_152, chrome_150, chrome_105`.
@@ -24,7 +24,10 @@ Pick the profile that matches the client your traffic should look like.
 | Desktop Chrome | `chrome_152` (default), `chrome_146`, or an older `chrome_*` |
 | Edge, Brave, or Opera | `edge_131`, `brave_146`, `opera_91` |
 | Firefox | `firefox_161`, `firefox_159`, or an older `firefox_*` |
-| Safari on a Mac, iPhone, or iPad | `safari_macos_26_0`, `safari_ios_18_5`, `safari_ipad_15_6` |
+| Safari on an iPhone | `safari_ios_27_2`, `safari_ios_26_7`, or an older `safari_ios_*` |
+| Safari on a Mac or iPad | `safari_macos_26_0`, `safari_ipad_15_6` |
+| Chrome on an iPhone | `chrome_ios_27_2`, `chrome_ios_26_7` |
+| An iOS app that loads URLs with URLSession | `cfnetwork_ios_27_2`, `cfnetwork_ios_26_7` |
 | An Android app on okhttp | `conscrypt_android_latest`, `okhttp4_conscrypt`, `okhttp4_android_13` |
 | Tor Browser | `tor_145` |
 
@@ -34,7 +37,7 @@ Pass the identifier as a string or as a `Profiles` constant. Every identifier ha
 from tamamo import Profiles, Session
 
 Session(client_identifier="firefox_148")
-Session(client_identifier=Profiles.SAFARI_IOS_18_5)
+Session(client_identifier=Profiles.SAFARI_IOS_27_2)
 Session(client_identifier="okhttp4_android_13")   # an Android app on okhttp
 ```
 
@@ -45,9 +48,9 @@ Session(client_identifier="okhttp4_android_13")   # an Android app on okhttp
 ```python
 from tamamo import ALL_IDENTIFIERS, find
 
-print(len(ALL_IDENTIFIERS))   # 95
+print(len(ALL_IDENTIFIERS))   # 101
 print(find("safari_ios"))
-# ['safari_ios_15_5', 'safari_ios_15_6', ..., 'safari_ios_26_0']
+# ['safari_ios_15_5', 'safari_ios_15_6', ..., 'safari_ios_26_7', 'safari_ios_27_2']
 ```
 
 ## Select the platform
@@ -68,7 +71,9 @@ For Chromium profiles, the platform changes these headers:
 
 * On `windows`, `macos`, and `android`: `User-Agent` and `sec-ch-ua-platform`.
 * On `android`: also `sec-ch-ua-mobile: ?1`, and the request has no `Upgrade-Insecure-Requests` or `Sec-Fetch-User`.
-* On `ios`: the whole set. Chrome on iOS runs on WebKit, so it sends a `CriOS` User-Agent, no client hints, and no `Sec-Fetch-*` headers.
+* On `ios`: the whole set. Chrome on iOS runs on WebKit, so it sends the headers of Safari with a `CriOS` User-Agent and no client hints.
+
+`client_os` changes only the headers. TLS, HTTP/2, and HTTP/3 stay those of desktop Chrome, which Chrome on iOS does not use. To look like Chrome on an iPhone on every layer, use `chrome_ios_27_2` or `chrome_ios_26_7`.
 
 Only the desktop variants (Windows) are checked against browser captures.
 
@@ -155,7 +160,7 @@ For more information about session headers, `header_order`, and per-request head
 
 ## Emulate Safari and app headers exactly
 
-Safari and the app profiles have no header captures. Their default headers are a plausible set, not a copy of a device. To match a real device or app, set the headers yourself.
+`safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_*`, and `cfnetwork_ios_*` send the headers recorded from an iPhone. The other Safari and app profiles have no header captures: their default headers are a plausible set, not a copy of a device. To match a real device or app, set the headers yourself.
 
 1. Capture the headers the device or app sends.
 1. Assign them to `s.headers` in the captured order. The new mapping replaces the whole set.
@@ -180,7 +185,14 @@ with Session(client_identifier="safari_ios_18_5") as s:
     }
 ```
 
-Pass the User-Agent and the headers of a specific app yourself too.
+Pass the User-Agent and the headers of a specific app yourself too. The `cfnetwork_ios_*` profiles send `App/1` as the name and version of the app in the User-Agent, for example `App/1 CFNetwork/3896.200.61 Darwin/27.2.0`. Replace it with the app's own name and build, and keep the `CFNetwork` and `Darwin` versions of the profile:
+
+```python
+from tamamo import Session
+
+with Session(client_identifier="cfnetwork_ios_27_2") as s:
+    s.headers["User-Agent"] = "MyApp/412 CFNetwork/3896.200.61 Darwin/27.2.0"
+```
 
 ## Send requests like an okhttp app
 
@@ -240,7 +252,7 @@ The okhttp style follows these rules:
 
 ## Profile list
 
-tamamo ships 95 profiles. The table lists every identifier, what it impersonates, the platform it uses when you do not pass `client_os`, and where its HTTP/3 fingerprint comes from.
+tamamo ships 101 profiles. The table lists every identifier, what it impersonates, the platform it uses when you do not pass `client_os`, and where its HTTP/3 fingerprint comes from.
 
 | Family | Identifiers | Default `client_os` | HTTP/3 |
 | --- | --- | --- | --- |
@@ -251,7 +263,9 @@ tamamo ships 95 profiles. The table lists every identifier, what it impersonates
 | Firefox | `firefox_102`, `firefox_104`, `firefox_105`, `firefox_106`, `firefox_108`, `firefox_110`, `firefox_117`, `firefox_120`, `firefox_123`, `firefox_132`, `firefox_133`, `firefox_135`, `firefox_146_PSK`, `firefox_147`, `firefox_147_PSK`, `firefox_148`, `firefox_159`, `firefox_161` | `windows` | Captured from the browser |
 | Tor Browser | `tor_145` (Firefox ESR 128 TLS) | `windows` | Not supported: Tor Browser does not use HTTP/3 |
 | Safari on macOS | `safari_15_6_1`, `safari_16_0`, `safari_macos_17_0`, `safari_macos_18_0`, `safari_macos_26_0` | `macos` | Library defaults |
-| Safari on iOS and iPadOS | `safari_ios_15_5`, `safari_ios_15_6`, `safari_ios_16_0`, `safari_ios_17_0`, `safari_ios_18_0`, `safari_ios_18_5`, `safari_ios_26_0`, `safari_ipad_15_6` | `ios` | Library defaults |
+| Safari on iOS and iPadOS | `safari_ios_15_5`, `safari_ios_15_6`, `safari_ios_16_0`, `safari_ios_17_0`, `safari_ios_18_0`, `safari_ios_18_5`, `safari_ios_26_0`, `safari_ios_26_7`, `safari_ios_27_2`, `safari_ipad_15_6` | `ios` | Captured from an iPhone for `safari_ios_26_0` (Safari 26.6), `safari_ios_26_7`, and `safari_ios_27_2`; library defaults for the others |
+| Chrome on iOS | `chrome_ios_26_7`, `chrome_ios_27_2` | `ios` | Captured from an iPhone |
+| iOS apps on URLSession (CFNetwork) | `cfnetwork_ios_26_7`, `cfnetwork_ios_27_2` | `ios` | Captured from an iPhone |
 | Android apps on okhttp, older Android | `okhttp4_android_7`, `okhttp4_android_8`, `okhttp4_android_9` | `android` | Not supported: okhttp 4 has no HTTP/3 |
 | Android apps on okhttp, current Android | `okhttp4_android_10`, `okhttp4_android_11`, `okhttp4_android_12`, `okhttp4_android_13`, `okhttp4_conscrypt`, `conscrypt_android_latest` | `android` | Not supported: okhttp 4 has no HTTP/3 |
 | Mobile apps | `zalando_android_mobile`, `zalando_ios_mobile`, `nike_android_mobile`, `nike_ios_mobile`, `mms_ios`, `mms_ios_1`, `mms_ios_2`, `mms_ios_3`, `mesh_ios`, `mesh_ios_1`, `mesh_ios_2`, `mesh_android`, `mesh_android_1`, `mesh_android_2`, `confirmed_ios`, `confirmed_android` | From the name: `ios` or `android` | Library defaults |
@@ -270,7 +284,7 @@ Two suffixes mark variants of a browser version:
 
 ### Profile sources
 
-The upstream tls-client library v1.16.0 provides 83 profiles. tamamo adds 12: `edge_99`, `edge_101`, `edge_131`, `edge_latest`, `firefox_159`, `firefox_161`, `tor_145`, `safari_macos_17_0`, `safari_macos_18_0`, `safari_macos_26_0`, `conscrypt_android_latest`, and `okhttp4_conscrypt`. tamamo also replaces the ClientHello of every upstream `firefox_*` profile with a capture of stock Firefox, see [Notes by family](#notes-by-family).
+The upstream tls-client library v1.16.0 provides 83 profiles. tamamo adds 18: `edge_99`, `edge_101`, `edge_131`, `edge_latest`, `firefox_159`, `firefox_161`, `tor_145`, `safari_macos_17_0`, `safari_macos_18_0`, `safari_macos_26_0`, `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_26_7`, `chrome_ios_27_2`, `cfnetwork_ios_26_7`, `cfnetwork_ios_27_2`, `conscrypt_android_latest`, and `okhttp4_conscrypt`. tamamo also replaces the ClientHello of every upstream `firefox_*` profile with a capture of stock Firefox, see [Notes by family](#notes-by-family).
 
 The reference ClientHello of each profile (JA3, JA4, ALPN, extension order, and the Akamai HTTP/2 fingerprint) is stored in `tests/fixtures/profiles.json`, and a test checks every build against it. For more information, see [Developing tamamo](development.md).
 
@@ -282,6 +296,10 @@ Each family has details that affect what the server sees:
 * Edge: Edge uses the Chromium TLS stack with Edge headers: `Edg/` in the User-Agent and the Edge brand in `sec-ch-ua`. `edge_99` sends the Chrome 100 ClientHello, `edge_101` the Chrome 110 ClientHello, and `edge_131` and `edge_latest` the Chrome 131 ClientHello. HTTP/2 SETTINGS, the `priority` header, and HTTP/3 are those of Chromium of the same version.
 * Firefox: The ClientHello of every `firefox_*` profile is the first ClientHello that stock Firefox of that version sends from a fresh profile, stored in `native/firefox_hellos.json`. Cipher suites, extensions and their order, groups, key share groups, signature algorithms, padding, and the GREASE ECH extension match it byte for byte. Only the values that Firefox also changes on every connection differ: the random, the session ID, the key shares, the server name, and the GREASE ECH payload. As in Firefox, the GREASE ECH AEAD is AES-128-GCM or ChaCha20-Poly1305 at random. Firefox 104 and 105 send GREASE ECH on some first connections only, and their profiles leave it out. `firefox_159` and `firefox_161` use the HTTP/2 layer of `firefox_148`, which their captures match, and an HTTP/3 layer captured from their own builds, without QUIC version 2. For more information, see [Firefox 159 and later do not offer QUIC version 2](limitations.md#firefox-159-and-later-do-not-offer-quic-version-2). To check a profile without a network, see [Read a fingerprint offline](diagnostics.md#read-a-fingerprint-offline).
 * Safari on macOS 17 and later: Safari sends the same ClientHello as Safari 16, so `safari_macos_*` has the same JA4 as `safari_16_0`. The headers differ.
+* Safari on iOS 26.7 and 27.2: `safari_ios_26_7` and `safari_ios_27_2` are recorded from an iPhone on iOS 26.6.1, 26.7.3, and 27.2.1, over HTTP/2 and HTTP/3. TLS and HTTP/2 come from the system network stack: they are the same in all three versions and the same as in `safari_ios_26_0`. HTTP/2 HEADERS frames carry no priority, because Safari announces `SETTINGS_NO_RFC7540_PRIORITIES`. Over HTTP/3, Safari of iOS 27 adds the `max_idle_timeout` transport parameter, 300 seconds, which Safari of iOS 26 does not send. Safari sends the transport parameters in a new order on every connection, puts PADDING after the CRYPTO frames in Initial packets, and uses 1-byte packet numbers in them. The profiles do the same.
+* Safari versions: Safari on iOS is updated with iOS, but its version is not the version of iOS. iOS 26.7 ships Safari 26.6.3, because Apple released no Safari 26.7, and iOS 27.2.1 ships Safari 27.2. The User-Agent of Safari 26 and later also freezes the OS version at `18_7`. `safari_ios_26_7` sends `Version/26.6.3`, and `safari_ios_27_2` sends `Version/27.2`.
+* Chrome on iOS: Chrome on iOS loads pages with WebKit through the system network stack, so `chrome_ios_*` profiles have the TLS, HTTP/2, and HTTP/3 of Safari of the same iOS version. The User-Agent is `CriOS` with the real iOS version, and the headers are Safari's. Chrome on iOS also loads some resources, such as the favicon, through its own Chromium network stack, with a Chrome ClientHello and Chrome HTTP/2 settings. The profiles reproduce page loads only.
+* iOS apps on URLSession: `cfnetwork_ios_*` profiles reproduce an app that loads URLs with URLSession, recorded from Shortcuts on an iPhone. TLS and QUIC are Safari's, without the iOS 27 `max_idle_timeout`. HTTP/2 has its own preface: the Akamai fingerprint `2:0;4:524288;3:100;9:1|10485760|0|m,s,p,a`, without a priority in HEADERS frames. Requests carry `priority: u=3` over HTTP/2 and HTTP/3.
 * Android apps on okhttp: `okhttp4_android_7` to `okhttp4_android_9` send the TLS 1.2 ClientHello of old Android. `okhttp4_android_10` to `okhttp4_android_13`, `conscrypt_android_latest`, and `okhttp4_conscrypt` send one and the same ClientHello of modern Android: okhttp on top of the system Conscrypt, TLS 1.3, 15 cipher suites without GREASE, 13 extensions with padding to 512 bytes, and X25519 as the only key share. A repeat connection with a session ticket sends a resumption ClientHello with `pre_shared_key`. To turn this off, set `disable_session_tickets=True`. HTTP/2 is like okhttp, with the Akamai fingerprint `4:16777216|16711681|0|m,p,a,s`. For an app on current Android, use `conscrypt_android_latest` or `okhttp4_conscrypt`.
 * cloudscraper: The `cloudscraper` profile sends TLS 1.2 with CBC cipher suites only and `encrypt_then_mac` (RFC 7366). `encrypt_then_mac` is fully implemented and works with OpenSSL servers. The default headers are those of `chrome_131`.
 
@@ -293,7 +311,10 @@ The default headers depend on the profile family. `default_headers(identifier)` 
 | --- | --- | --- |
 | Chrome, Edge, Brave, Opera | The browser's navigation headers, including `sec-ch-ua*` and `Sec-Fetch-*` | Yes, over HTTP/1.1 and HTTP/2 |
 | Firefox, Tor Browser | The browser's navigation headers, including `Sec-Fetch-*` | Yes, over HTTP/1.1 and HTTP/2 |
-| Safari, `mms_*` | `user-agent`, `accept`, `accept-language`, `accept-encoding` | No |
+| Safari on iOS 26.7 and 27.2, Chrome on iOS | Safari's navigation headers, including `Sec-Fetch-*`, in Safari's order | Yes, over HTTP/2 and HTTP/3, on an iPhone |
+| Other Safari 18 and later | The set and order of Safari on iOS 26.7, with `zstd` in `Accept-Encoding` from Safari 26 | No |
+| `cfnetwork_ios_*` | `accept: */*`, `user-agent`, `accept-language`, `accept-encoding` | Yes, over HTTP/2 and HTTP/3, on an iPhone |
+| Safari 17 and earlier, `mms_*` | `user-agent`, `accept`, `accept-language`, `accept-encoding` | No |
 | Other mobile apps on iOS | A WebView User-Agent, `accept: */*`, `accept-encoding`, `accept-language` | No |
 | Other mobile apps on Android | `user-agent: okhttp/4.12.0`, `accept: */*`, `accept-encoding: gzip` | No |
 | okhttp profiles | None with `header_style="okhttp"`; with `"raw"`, the same set as other Android apps | No |
@@ -315,7 +336,17 @@ The headers of Chrome, Edge, Brave, Opera, Firefox, and Tor Browser follow these
 
 ### Safari and app profiles
 
-The Safari and app headers are not checked against devices. They lack the `Sec-Fetch-*` and `Priority` headers that modern Safari sends, and the names are lower case even over HTTP/1.1, while Safari capitalizes them. Over HTTP/2 and HTTP/3, case does not matter. For exact emulation, see [Emulate Safari and app headers exactly](#emulate-safari-and-app-headers-exactly).
+Safari on iOS 26.7 and 27.2, Chrome on iOS, and `cfnetwork_ios_*` follow the headers recorded from an iPhone over HTTP/2 and HTTP/3:
+
+* Safari sends `Sec-Fetch-Dest` first, `Sec-Fetch-Site` and `Sec-Fetch-Mode` after `Accept`, and `zstd` in `Accept-Encoding` from Safari 26. URLSession sends `accept: */*` first and no `Sec-Fetch-*` headers.
+* The network stack adds `priority` before `accept-encoding`: `u=0, i` for a page load and `u=3` for URLSession. Over HTTP/3, the same header follows the same rule.
+* `Referer` goes after `Accept`, as in Safari.
+* A request with a method other than GET and HEAD follows the order of a Safari `fetch()` with a body: `accept`, `content-type`, `sec-fetch-site`, `origin`, `sec-fetch-mode`, `user-agent`, `referer`, `sec-fetch-dest`, `content-length`, `accept-language`, `priority`, `accept-encoding`.
+* Other headers, such as `Cookie`, go after these, in the order you set them. Where Safari puts `Cookie` was not recorded.
+
+A `header_order` on the session or the request replaces this order.
+
+Safari 18 and later profiles without a capture send the same set in the same order. Older Safari and the other app profiles are not checked against devices: they lack the `Sec-Fetch-*` and `Priority` headers. Over HTTP/1.1, the names of all Safari and app profiles are lower case, while Safari capitalizes them. HTTP/1.1 was not recorded. Over HTTP/2 and HTTP/3, case does not matter. For exact emulation, see [Emulate Safari and app headers exactly](#emulate-safari-and-app-headers-exactly).
 
 ## Session parameters for profiles
 
@@ -335,11 +366,11 @@ The `tamamo.profiles` module holds the profile data and helpers. `Profiles`, `AL
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `Profiles` | Class | One constant per identifier, named in upper case, for example `Profiles.FIREFOX_148`. `Profiles.LATEST_CHROME` is `"chrome_152"`, and `Profiles.LATEST_FIREFOX` is `"firefox_161"`. |
-| `ALL_IDENTIFIERS` | `tuple[str, ...]` | All 95 identifiers. |
+| `Profiles` | Class | One constant per identifier, named in upper case, for example `Profiles.FIREFOX_148`. `Profiles.LATEST_CHROME` is `"chrome_152"`, `Profiles.LATEST_FIREFOX` is `"firefox_161"`, `Profiles.LATEST_SAFARI_IOS` is `"safari_ios_27_2"`, `Profiles.LATEST_CHROME_IOS` is `"chrome_ios_27_2"`, and `Profiles.LATEST_CFNETWORK_IOS` is `"cfnetwork_ios_27_2"`. |
+| `ALL_IDENTIFIERS` | `tuple[str, ...]` | All 101 identifiers. |
 | `ALL_CLIENT_OS` | `tuple[str, ...]` | `("windows", "android", "ios", "macos")`. |
 | `ALL_HEADER_STYLES` | `tuple[str, ...]` | `("okhttp", "raw")`. |
-| `HTTP3_FINGERPRINTS` | `frozenset[str]` | The 55 identifiers with a captured HTTP/3 fingerprint. Edge and Brave profiles use the capture of Chromium of the same major version; the others use a capture of their own browser. |
+| `HTTP3_FINGERPRINTS` | `frozenset[str]` | The 62 identifiers with a captured HTTP/3 fingerprint. Edge and Brave profiles use the capture of Chromium of the same major version, and Chrome on iOS shares the capture of Safari of the same iOS version: the iPhone sent the same QUIC and HTTP/3 from both. The others use a capture of their own client. |
 | `NO_HTTP3` | `dict[str, str]` | Identifiers whose client never sends HTTP/3, with the reason. |
 | `OKHTTP_IDENTIFIERS` | `frozenset[str]` | Identifiers whose default `header_style` is `"okhttp"`. |
 | `FIREFOX_H2_EXTRA` | `tuple[tuple[str, str], ...]` | Headers Firefox adds over HTTP/2: `(("te", "trailers"),)`. |

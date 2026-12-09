@@ -486,11 +486,12 @@ var newClientConnection = func(
 	if fp := conf.Fingerprint; fp != nil {
 		applyFingerprintParameters(params, fp)
 		s.connIDManager.limit = int(params.ActiveConnectionIDLimit)
-		tps, shuffle := fp.TransportParameters, fp.ShuffleTransportParameters
+		tps, shuffle, rotate := fp.TransportParameters, fp.ShuffleTransportParameters, fp.RotateTransportParameters
 		hello = &handshake.ClientHelloFingerprint{Spec: fp.ClientHello}
 		if len(tps) > 0 {
-			hello.MarshalParams = func(p *wire.TransportParameters) []byte { return p.MarshalFingerprint(tps, shuffle) }
+			hello.MarshalParams = func(p *wire.TransportParameters) []byte { return p.MarshalFingerprint(tps, shuffle, rotate) }
 		}
+		s.initialStream.maxFrameData = protocol.ByteCount(fp.MaxInitialCryptoData)
 		if fp.Chaos != ChaosOff {
 			s.initialStream.setChaos()
 		} else {
@@ -518,6 +519,8 @@ var newClientConnection = func(
 	if conf.Fingerprint != nil {
 		s.packer.(*packetPacker).chaos = conf.Fingerprint.Chaos
 		s.packer.(*packetPacker).zeroPad = conf.Fingerprint.PadWithZeros
+		s.packer.(*packetPacker).initialPNLen1 = conf.Fingerprint.InitialPacketNumberLen1
+		s.packer.(*packetPacker).initialPadLast = conf.Fingerprint.InitialPaddingLast
 	}
 	if len(tlsConf.ServerName) > 0 {
 		s.tokenStoreKey = tlsConf.ServerName

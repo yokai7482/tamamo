@@ -115,6 +115,12 @@ def test_profile_sends_the_captured_browser_handshake(server, profile):
             assert words[0] + "".join(sorted(words[1:])) == t["hex"][:8] + "".join(sorted(expected))
             assert "6b3343cf" not in words
 
+    if q.get("rotate_transport_parameters"):
+        # the captured order, started at a random parameter (Network.framework)
+        names = [_tp_name(t["id"]) for t in want]
+        got_names = [t["name"] for t in tps]
+        assert any(got_names == names[i:] + names[:i] for i in range(len(names))), got_names
+
     # packets: connection ID lengths, datagram size, first packet number
     quic = conn["quic"]
     assert quic["scid_len"] == q["scid_len"]
@@ -131,6 +137,18 @@ def test_profile_sends_the_captured_browser_handshake(server, profile):
     # zero bytes after the Initial packet, or PADDING frames inside it
     assert (packets[0]["len"] < quic["initial_datagrams"][0]) == q["pad_with_zeros"]
     _check_first_flight(packets, q["chaos"], got["hs_len"] + 4)
+    first = packets[:2] if len(packets) > 1 else packets
+    if q.get("max_initial_crypto_data"):
+        # one CRYPTO frame of at most that size per packet, the first one full
+        n = q["max_initial_crypto_data"]
+        sizes = [int(re.findall(r"\d+", f)[1]) for p in first for f in p["frames"] if f.startswith("CRYPTO")]
+        assert sizes[0] == n and max(sizes) <= n, sizes
+    if q.get("initial_padding_last"):
+        assert all(p["frames"][0].startswith("CRYPTO") and p["frames"][-1].startswith("PADDING") for p in first)
+        acks = [p for p in quic["initial_packets"] if p["frames"] == ["ACK"]]
+        assert all(p["len"] == q["initial_packet_size"] for p in acks), "Initial ACKs go alone, padded"
+    if q.get("initial_packet_number_len"):
+        assert {p["pn_len"] for p in first} == {q["initial_packet_number_len"]}
 
     # HTTP/3: SETTINGS, control stream, priorities, QPACK streams, pseudo-headers
     control = next(u for u in conn["h3"]["uni_streams"] if u["type"] == "control")
@@ -149,6 +167,9 @@ def test_profile_sends_the_captured_browser_handshake(server, profile):
         assert not updates
     req = conn["h3"]["requests"][0]["headers"]
     assert [k for k, _ in req if k.startswith(":")] == h3["pseudo_header_order"]
+    if h3.get("priority_after"):
+        names = [k for k, _ in req]
+        assert names[names.index("priority") - 1] == h3["priority_after"], names
     assert dict(req).get("priority") == (h3["priority"] if h3["priority_header"] else dict(req).get("priority"))
     if h3["qpack"]:
         ids = {u["type"]: u["stream"] for u in conn["h3"]["uni_streams"]}

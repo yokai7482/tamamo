@@ -139,6 +139,10 @@ type packetPacker struct {
 
 	chaos   ChaosMode // layout of the client's first flight
 	zeroPad bool      // pad datagrams with Initial packets with zeros after the packets
+	// one-byte packet numbers in Initial packets while they fit (Network.framework, tamamo)
+	initialPNLen1 bool
+	// PADDING after the frames of Initial packets (Network.framework, tamamo)
+	initialPadLast bool
 }
 
 // zeroFill pads a datagram that ends in a long header packet with zero bytes,
@@ -369,6 +373,11 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 		}
 	}
 
+	// Network.framework sends its Initial packets alone, padded to the datagram (tamamo)
+	if p.initialPadLast && p.perspective == protocol.PerspectiveClient && initialPayload.length > 0 {
+		size = maxSize
+	}
+
 	// Add a Handshake packet.
 	var handshakeSealer sealer
 	if (onlyAck && size == 0) || (!onlyAck && size < maxSize-protocol.MinCoalescedPacketSize) {
@@ -440,6 +449,9 @@ func (p *packetPacker) PackCoalescedPacket(onlyAck bool, maxSize protocol.ByteCo
 	var fill bool
 	if initialPayload.length > 0 {
 		padding := p.initialPaddingLen(initialPayload.frames, size, maxSize)
+		if p.initialPadLast && p.perspective == protocol.PerspectiveClient {
+			padding = maxSize - p.longHeaderPacketLength(initialHdr, initialPayload, v) - protocol.ByteCount(initialSealer.Overhead())
+		}
 		if p.zeroPad && p.perspective == protocol.PerspectiveClient && oneRTTPayload.length == 0 {
 			padding, fill = 0, true
 		}
@@ -600,6 +612,9 @@ func (p *packetPacker) maybeGetCryptoPacket(
 			pl.frames = append(pl.frames, ackhandler.Frame{Frame: cf, Handler: handler})
 			pl.length += cf.Length(v)
 			maxPacketSize -= cf.Length(v)
+			if encLevel == protocol.EncryptionInitial && p.initialStream.maxFrameData > 0 {
+				break // one capped CRYPTO frame per packet (tamamo)
+			}
 		}
 	}
 	return hdr, pl
@@ -874,6 +889,10 @@ func (p *packetPacker) PackPathProbePacket(connID protocol.ConnectionID, frames 
 
 func (p *packetPacker) getLongHeader(encLevel protocol.EncryptionLevel, v protocol.Version) *wire.ExtendedHeader {
 	pn, pnLen := p.pnManager.PeekPacketNumber(encLevel)
+	if p.initialPNLen1 && encLevel == protocol.EncryptionInitial && pn < 64 {
+		// unambiguous: the peer has seen at most a few dozen Initial packets (tamamo)
+		pnLen = protocol.PacketNumberLen1
+	}
 	hdr := &wire.ExtendedHeader{
 		PacketNumber:    pn,
 		PacketNumberLen: pnLen,
@@ -912,7 +931,8 @@ func (p *packetPacker) appendLongHeaderPacket(buffer *packetBuffer, header *wire
 	}
 	payloadOffset := protocol.ByteCount(len(raw))
 
-	raw, err = p.appendPacketPayload(raw, pl, paddingLen, v)
+	padLast := p.initialPadLast && encLevel == protocol.EncryptionInitial && p.perspective == protocol.PerspectiveClient
+	raw, err = p.appendPacketPayloadPad(raw, pl, paddingLen, padLast, v)
 	if err != nil {
 		return nil, err
 	}
@@ -988,6 +1008,12 @@ func (p *packetPacker) appendShortHeaderPacket(
 // appendPacketPayload serializes the payload of a packet into the raw byte slice.
 // It modifies the order of payload.frames.
 func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen protocol.ByteCount, v protocol.Version) ([]byte, error) {
+	return p.appendPacketPayloadPad(raw, pl, paddingLen, false, v)
+}
+
+// appendPacketPayloadPad is appendPacketPayload with the padding optionally after
+// the frames. (tamamo)
+func (p *packetPacker) appendPacketPayloadPad(raw []byte, pl payload, paddingLen protocol.ByteCount, padLast bool, v protocol.Version) ([]byte, error) {
 	payloadOffset := len(raw)
 	if pl.ack != nil {
 		var err error
@@ -996,7 +1022,7 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 			return nil, err
 		}
 	}
-	if paddingLen > 0 {
+	if paddingLen > 0 && !padLast {
 		raw = append(raw, make([]byte, paddingLen)...)
 	}
 	// Randomize the order of the control frames.
@@ -1019,6 +1045,9 @@ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen pr
 		}
 	}
 
+	if paddingLen > 0 && padLast {
+		raw = append(raw, make([]byte, paddingLen)...)
+	}
 	if payloadSize := protocol.ByteCount(len(raw)-payloadOffset) - paddingLen; payloadSize != pl.length {
 		return nil, fmt.Errorf("PacketPacker BUG: payload size inconsistent (expected %d, got %d bytes)", pl.length, payloadSize)
 	}

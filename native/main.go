@@ -225,6 +225,47 @@ var extraProfiles = map[string]profiles.ClientProfile{
  "safari_macos_17_0": profileFromH2(tls.HelloSafari_16_0, "safari"),
  "safari_macos_18_0": profileFromH2(tls.HelloSafari_16_0, "safari"),
  "safari_macos_26_0": profileFromH2(tls.HelloSafari_16_0, "safari"),
+ // Safari on iOS 26.7 and 27.2: TLS and HTTP/2 come from the system network stack and
+ // match safari_ios_26_0 (iPhone captures of 26.6.1, 26.7.3 and 27.2.1); the
+ // HTTP/3 layer is per version (h3profiles.json)
+ "safari_ios_26_7": noHeaderPriority(profiles.Safari_IOS_26_0),
+ "safari_ios_27_2": noHeaderPriority(profiles.Safari_IOS_26_0),
+ // Chrome on iOS loads pages with WebKit over the same stack (iPhone captures)
+ "chrome_ios_26_7": noHeaderPriority(profiles.Safari_IOS_26_0),
+ "chrome_ios_27_2": noHeaderPriority(profiles.Safari_IOS_26_0),
+ // URLSession (CFNetwork) in an iOS app: Safari's TLS, its own HTTP/2 preface
+ "cfnetwork_ios_26_7": cfnetworkProfile(),
+ "cfnetwork_ios_27_2": cfnetworkProfile(),
+}
+
+// noHeaderPriority: Safari 26.6-27.2 and URLSession send their HEADERS frames without
+// a priority (iPhone captures; SETTINGS_NO_RFC7540_PRIORITIES). A zero PriorityParam
+// leaves the PRIORITY flag off, nil would be fhttp's exclusive weight 256.
+func noHeaderPriority(p profiles.ClientProfile) profiles.ClientProfile {
+ q := profiles.NewClientProfile(p.GetClientHelloId(), p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
+  p.GetConnectionFlow(), p.GetPriorities(), &http2.PriorityParam{}, p.GetStreamID(), p.GetAllowHTTP(),
+  p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(), p.GetHttp3PseudoHeaderOrder(), p.GetHttp3SendGreaseFrames())
+ if fp := p.GetHTTP3Fingerprint(); fp != nil {
+  q = q.WithHTTP3Fingerprint(fp)
+ }
+ return q
+}
+
+// cfnetworkProfile: URLSession on iOS 26.6.1-27.2.1 (iPhone captures): the TLS of
+// Safari, SETTINGS 2:0;4:524288;3:100;9:1, WINDOW_UPDATE 10485760, pseudo-headers
+// m,s,p,a and no HEADERS priority.
+func cfnetworkProfile() profiles.ClientProfile {
+ safari := profiles.Safari_IOS_26_0
+ settings := map[http2.SettingID]uint32{
+  http2.SettingEnablePush:           0,
+  http2.SettingInitialWindowSize:    524288,
+  http2.SettingMaxConcurrentStreams: 100,
+  http2.SettingNoRFC7540Priorities:  1,
+ }
+ order := []http2.SettingID{http2.SettingEnablePush, http2.SettingInitialWindowSize,
+  http2.SettingMaxConcurrentStreams, http2.SettingNoRFC7540Priorities}
+ return profiles.NewClientProfile(safari.GetClientHelloId(), settings, order,
+  []string{":method", ":scheme", ":path", ":authority"}, 10485760, nil, &http2.PriorityParam{}, 0, false, nil, nil, 0, nil, false)
 }
 
 // shufflesExtensions: only Chromium (Chrome/Brave/Opera/Edge) randomizes the
@@ -233,6 +274,7 @@ var extraProfiles = map[string]profiles.ClientProfile{
 // order, so the session-level random_tls_extension_order (Python default True)
 // is ignored for them; otherwise the order on the wire is not the client's.
 func shufflesExtensions(identifier string) bool {
+ if strings.HasPrefix(identifier, "chrome_ios_") { return false } // WebKit: Apple's stack
  for _, p := range []string{"chrome_", "brave_", "opera_", "edge_"} {
   if strings.HasPrefix(identifier, p) { return true }
  }

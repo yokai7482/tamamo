@@ -1,5 +1,187 @@
 {
  "captures": {
+  "cfnetwork_ios_26": {
+   "h3": {
+    "grease_frame": false,
+    "grease_frame_max_len": 0,
+    "priority": "u=3",
+    "priority_after": "accept",
+    "priority_header": true,
+    "priority_updates": false,
+    "pseudo_header_order": [
+     ":method",
+     ":scheme",
+     ":authority",
+     ":path"
+    ],
+    "qpack": null,
+    "settings": [
+     [
+      1,
+      16383
+     ],
+     [
+      7,
+      100
+     ],
+     [
+      "GREASE"
+     ]
+    ]
+   },
+   "quic": {
+    "chaos": "off",
+    "client_hello": "010005c70303b293aa6eb223e0e663fad3f42dc884a6a52549504abc71e963b7e73beb59382e000008baba13021303130101000596dada000000000019001700001474616d616d6f2d636170747572652e6c6f63616c000a000e000cbaba11ec001d001700180019001000050003026833000500050100000000000d00160014040308040401050308050805050108060601020100120000003304ef04edbaba00010011ec04c05a46a471e521312a42cc46894796bfc354b20f096d8a9864b0d584ac275d65f98b195b16f0bcc097ea56f42895e6ba75ec7c80c66ab33612bae29766116c5fe9e2c880e741b155b2e62854c1524b0bb62dd8e07c5cb1317c5a4e5679b149d61b7fe0580fa52e0321642e5a6b67691e52aa7f45b74452957ac91a0bb5195dfc53bc48157a1b114dd39065b3939936863f9ed890d53241ab187a5a624b187045c9400a574b6adfd9a09c46a647666cfb63cd39228fbdf6282805b5bb06cbd3086dbcbc40fae70f0002127c26925305787d12bacd426dc66cc073e2739f9129e0fa26b3fa27f57953e839acc244ac7d251472eb0ea5f8b818566dcce7c929189ad6ab46669220bf31220477bad7a016d05b8477ecca020464d33a2cc007b56e3a3ebb2b9dca2aa46d757292cb3cf760033319bd3cd11539c619d301718580a10f4749ac41446d6ca72df8a91ce941fd448429f6874df37326c3cc64cc80548360dbf24432a3ad7de286dd17a779092719ca4c4385ae8815b9980b54c80a42ac47b2c5970b574a8574c5b4263314ac19b09ffbb4594366f584046344a9fac0af000da1735459377a037f75a5970703e97b6f9c476f1dd511d04365938800933876f8f4af87727222c96aef8533d15b79849516fcd3c26d905b73fc3bf88acc2d5572900769da1854a911abfb01689ff874fe97967d0b192ca62f3e04189ce828c68749ec0c3981f14bbb9b8a688937d14c00c0d10591589a8566165ce9339eb077b5ec0f3f01bd6b033a01289358e36187c15211a09d419862fe215917ac79c8fa537d10470c5c2ca4114a81a1905ac21637b1424df5c11f28027cb4027cb54b5b4c750610c97a7aced0a632a4bb1698f3b413e139913821bee594d1b861b16930a62b373a162866514826fa4f6ea6c56ef89bb267598ae1bd9068b297acc1c0b387a57c57e84c5d89e5705ae103a007191366ac888c1688095f8334783299af27358ed9f54ce01b330f4a0077954d5eac168369270831771255786e4560ffe244c0c99a7b203dea07224c169bc507a6ed61445f461067cb07fb20a7c3b881902aabb4629413816d9253a2cf59b0106947ada2ad192325250213261acedab67f2905a8c1fc096833b16ea361e6717f2ed888d7b7bc669c2eca745c8932cc9118abc7662bccd213bb817e9a889223a81e6ba524d1557b2a2280031bca45f8aa258ca63115c583f206129a3c5e5228957980ff7acab30271bdda367ca96e68a15aecc61cd1e44301c429ddd26af6d4449239875d4bc605199dcbf563078369dac0780ef07213f6bcb3392a68f75f1f4bab6b4a3a3c6cc4bc801e84261a1c839840282af5a413b0c39062e172968788a58721cc361087c94bd770993ad8831571af818ccd0123996731a84ddb82a66bc3c1e94e37c772330a32fb58a218677e342b0afd632f607a7ff93bc61655cc4e3837c2562dd3e91b4cb9a172a51ecad737024bc76b715660e515525c774e7c31981139ee76ce7585bd605b3e6134be7b9844d4b73c110ccb7c1c9081950b801398bb9205683b78e86752555b961a188e86454cc265343dc801cf397d8eac5be460788c70a087d38252844b2220bcd3e94276b3b4ec0473ebcb34dbfddfa406ef6851c51eaae2a891a415997a6f89225e05899d396f9e8b63b6c8535d5f11e0a4667aa4dd5fcf40dda8f73e9e8e83dc5e94442871001d0020858ef6b531e1bc3b1d77921dc15e09923139b32909fb04750dd6868244137216002d00020101002b0005042a2a0304003900210404810000000504802000000604802000000704802000000901080e0240400f00001b00030200011a1a000100",
+    "dcid_len": 8,
+    "ech_grease_payload_lens": [],
+    "first_packet_number": 0,
+    "initial_packet_number_len": 1,
+    "initial_packet_size": 1200,
+    "initial_padding_last": true,
+    "ja4": "q13d0311h3_55b375c5d22e_f2a83c8e78ae",
+    "max_initial_crypto_data": 999,
+    "pad_with_zeros": false,
+    "rotate_transport_parameters": true,
+    "scid_len": 0,
+    "shuffle_extensions": false,
+    "shuffle_transport_parameters": false,
+    "transport_parameters": [
+     {
+      "id": 4,
+      "kind": "varint",
+      "value": 16777216
+     },
+     {
+      "id": 5,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 6,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 7,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 9,
+      "kind": "varint",
+      "value": 8
+     },
+     {
+      "id": 14,
+      "kind": "varint",
+      "value": 64
+     },
+     {
+      "id": 15,
+      "kind": "scid"
+     }
+    ]
+   },
+   "source": {
+    "client_version": "3860.700",
+    "clients": "Shortcuts (URLSession)",
+    "device": "iPhone 13 Pro",
+    "os": "iOS 26.6.1, 26.7.3",
+    "source": "device",
+    "version": "3860.700"
+   }
+  },
+  "cfnetwork_ios_27": {
+   "h3": {
+    "grease_frame": false,
+    "grease_frame_max_len": 0,
+    "priority": "u=3",
+    "priority_after": "accept",
+    "priority_header": true,
+    "priority_updates": false,
+    "pseudo_header_order": [
+     ":method",
+     ":scheme",
+     ":authority",
+     ":path"
+    ],
+    "qpack": null,
+    "settings": [
+     [
+      1,
+      16383
+     ],
+     [
+      7,
+      100
+     ],
+     [
+      "GREASE"
+     ]
+    ]
+   },
+   "quic": {
+    "chaos": "off",
+    "client_hello": "010005c70303dbd692f5345ba066560261e94f4cf48e7c498c62025e930a9af8ff004fa8dd680000083a3a130213031301010005967a7a000000000019001700001474616d616d6f2d636170747572652e6c6f63616c000a000e000c4a4a11ec001d001700180019001000050003026833000500050100000000000d00160014040308040401050308050805050108060601020100120000003304ef04ed4a4a00010011ec04c05c07361c36bba1cb2e887b96e7b1a4efac50b9b0532af5864f214f5994a7c3bcc83339910042610de35bed5c5fdde55fb88144efa91db1c116e35081af146abc6c62a43a913ef976070347499a45a8104e28789c614568217bc9ed80b487089b37557a8ddb0320c43f3ea01180847de0c9bcac35825c273d3d20496bfc1472a46c02dca69265302a26c35e7a6be7db7a648b6792a3347ee94af7f8b39ebac332424c78657e6a960ac4406fcc339f5a4c76e5d479eae141f2b6c8874302becabbfa2b444de3390586849a6716ccc035203a3c986797d21b6895ec333fb815e8b07317ea2fc7894daba48a003612b3013ee36376a2ab4f00063fc663c609b80b5cd76b510854cb447916271af99bafb5a14198a276a81ba09b64b376f6bf07921523cb3390392cd9e35722804e17816946d4938e011d160b0a611215382615573c03b8a7009a98ad4f16a0df2306d6748918b8b9b5524588c30bb65c1dc669a5abe7ab7db774324822eee25086bb1b1b48676ba3c4d6745a204b5f75d678344655a7b075dbe167e49663dfa822044c6f9235297aca8fde348a2a2a7423e09d5b479d46c5922fb0b0fc76abe5b24a2b578225fc8f4792ac933a3642ac0dfe3c4912c26db786813791769873afc0656315bb2f0e53127fb6b803f367a379046bc12cbac7365de49e07f74ca69aa1f84a22a05169ba4480934c72c6ea282d379acbd74ae8c66fcf70913f435d44b409aa31c3bf127b14d2468704a0e29ab1ba39ac05a29bef4aa602f3ace1569694c537772267cad5c2acac3f3d79c5369b2a925c2b4c707339c4cbeca319f9dac32ae533571b070d67c1d396ad141019a1ea37705a6e667b4882c51f42c8c4efa778276385a93025bdd61dff074522f9531e8a8b6d134c60e9b7bb7885516598ba6b68a87269b7b7aebb5b8e1c0136a250ac5e1cc7ee187752f010b4849303694c2cbb184eac8419982e36b41a93956af1294ce6c6a7b0674edfa94f2d9c2fc43575f53c8c9d3213bb367ae27330edb03ad094b853d9757f1b8914140d405a5f9d2b33e487064afb748f452b4893013c7aa2c5e6712da50bc76b20d3a002dfe9353dfcb29eba875ee9146b2a6325d99a80317153c1979375a7a6c24115b76ae2326d7af32b1c4561091c4bd5ac9c61213176f01ba6b69bc0da4384d35f2f69a8b4646209a5841fda9e0df8273248b831089c15d19566779c93bc37a50c6889a35a64db7ad863566710162eba39cfa113c0314d23e9a1e7b4a299319fb3ac85d3231460817cdf300259e4601e9c0ad42630d89a8838967e1d1c7f71479c329cab634acf7da02735067b67528562d273db034b31d9be711a7295e3946a610941a4a198456bc65a5be5b3349188666c6772820b99597750a02c6c8816805e553974a6295bf2851ca8c551381ffb454c82f509f5d252f92c49c55340d7061fc0e20cfda284f8269de8e2834c621dd28a6ca68a3fd63c3545bab8157142e6d713b860cc97fc17c57183150a1af2692fc98c82da1bc8284b950f46b1f812c98578b4be3c46def90d4038cd12bc2985068ee483031727bf89702f33e17b6800975eb946ef0994931a10d515b14fe3c9eeda7a71614d94e2c2b8048c253c49df833509738845a6ac6c8a097c63387d2778eee168ef2df7efd71d09ee74c24946393960b6b8fb625373559fd469be4545fcda1baafdf51fca51001d0020997d16f2a066cf87cdf47b5f17430ee931584b578b419a587a41b3ee6d033437002d00020101002b0005047a7a0304003900210704802000000901080e0240400f00040481000000050480200000060480200000001b00030200010a0a000100",
+    "dcid_len": 8,
+    "ech_grease_payload_lens": [],
+    "first_packet_number": 0,
+    "initial_packet_number_len": 1,
+    "initial_packet_size": 1200,
+    "initial_padding_last": true,
+    "ja4": "q13d0311h3_55b375c5d22e_f2a83c8e78ae",
+    "max_initial_crypto_data": 999,
+    "pad_with_zeros": false,
+    "rotate_transport_parameters": true,
+    "scid_len": 0,
+    "shuffle_extensions": false,
+    "shuffle_transport_parameters": false,
+    "transport_parameters": [
+     {
+      "id": 7,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 9,
+      "kind": "varint",
+      "value": 8
+     },
+     {
+      "id": 14,
+      "kind": "varint",
+      "value": 64
+     },
+     {
+      "id": 15,
+      "kind": "scid"
+     },
+     {
+      "id": 4,
+      "kind": "varint",
+      "value": 16777216
+     },
+     {
+      "id": 5,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 6,
+      "kind": "varint",
+      "value": 2097152
+     }
+    ]
+   },
+   "source": {
+    "client_version": "3896.200.61",
+    "clients": "Shortcuts (URLSession)",
+    "device": "iPhone 13 Pro",
+    "os": "iOS 27.2.1",
+    "source": "device",
+    "version": "3896.200.61"
+   }
+  },
   "chrome_101": {
    "h3": {
     "grease_frame": true,
@@ -5647,6 +5829,193 @@
     "url": "https://get.geo.opera.com/pub/opera/desktop/91.0.4516.77/win/Opera_91.0.4516.77_Setup_x64.exe",
     "version": "91.0.4516.77"
    }
+  },
+  "safari_ios_26.6": {
+   "h3": {
+    "grease_frame": false,
+    "grease_frame_max_len": 0,
+    "priority": "u=0, i",
+    "priority_after": "accept-language",
+    "priority_header": true,
+    "priority_updates": false,
+    "pseudo_header_order": [
+     ":method",
+     ":scheme",
+     ":authority",
+     ":path"
+    ],
+    "qpack": null,
+    "settings": [
+     [
+      1,
+      16383
+     ],
+     [
+      7,
+      100
+     ],
+     [
+      "GREASE"
+     ]
+    ]
+   },
+   "quic": {
+    "chaos": "off",
+    "client_hello": "010005c703036cde42dc78de5b535be342a0d76ec8636ebac1c45c7129e6bb7080f8600cd81d0000086a6a130213031301010005964a4a000000000019001700001474616d616d6f2d636170747572652e6c6f63616c000a000e000cdada11ec001d001700180019001000050003026833000500050100000000000d00160014040308040401050308050805050108060601020100120000003304ef04eddada00010011ec04c00fb323b70b04ce299c3783b53220487d04ca94e8a9062017d073361adc09ab28baffe2212bb7727540b96435ae22502fd3f728469a863768cfcca82400f9cf5a8632769944f3d9a66b4ccb9848a84db124bf0c4ed9d648ca23452c4bb922d32f76f93a744ca880c9cb49f07572faad137bb062088ccd501f41366bd5184b40b0c63ce97968b491fbd6cc1b74ce34764c9b5246215b3d8ec93e27b90ecc595028444875784a0fc766ec095538106f70bb9e839b28069c91f8f54ad30887ce9383a1421a921c94584999d723b28105094478c36c2a5816f60fc579bace49a24fcb636608ba7326780cf7ad99b19db14142af122e79201f0576b1c1e3168fa21344e407baeb2b8cc49595203c22e6cadf5836da08903f2c2579913f65793dc14870db1a2438c92173d3a4237a759a6440cd538f9a99ca81038496ab546e779f72230db6166c7069acb530c58f73937ba900ce428530f42bb845ac604c5dcf985480a34d25155c4d6c204726a3161405b50c0ac250aa5c207962e3a1c998b6a44b8e48791bcff52e1e9b6b76f2abafe32fdddc0fab612322b8042f10936457173db9b4ff95737e701e4ab802e6996581a35dfdc561c545804ff7bf5f55bd14901c2fbbab593ac86e9733ee0a96e958be1f17ac527c4bd77757a13277c055043fa3579c355f3d043717968f84130c35e77d199336ff1ac39afa43fdb19c6186819ff79a6fa1bdf1369505735fdd5c57ee389126db8e3348a52f70ca4b9cb6e129ca8fea1b3e645a53ab2bac7cbaca513739a43bcaf8afe71079bee917353552a1a77af3095823cb7f8cf895ccb20382aa19b8b70371b3a13b61a1dc17065948b06964abd49b89b922c854fc272500a46bc27403c47f2a0bc178b35a9917bbc38471c3a2330eca734e4559fc3c92722a30c948bf2926311eb06603a28aed301137f484418ca88d05a466fb9e7eb95399a52022b446f1581017771fb80949d7c2960e05631a3b44f93c2cbd8c60b9bc64a4d9caf6785bf63858c9403f206b79d16119f3fa0a61bac462aa3644d85d6b11b1dcd07213aa8e0dab1719065b9845950e20048f0a2e0d40c43f2022ec896d6cf2bddff45bf807b711704299f2bff529c730b6762ea93f3a652973376cd01366e2a51504ec1cf9d33e7ad05fc43b12ed78595160392f34bcae11cc7e95484c8b0e0deb4c29dc11cb1a59a7c47414eccf327377c1212d62a34464948be42a3a99265bc47635f1e51ce2e560e7a663ea01a0fc5891b713cb9690492fcaa69b3789a267b2d3e225848399178431ebd383a20bc438da0009cac425765f93411f530a8c978b7cbb6c7432e4a737b405cbd113b408949a07a2a8d69ca94c7994b5756038815167bd3009d0dec5aa6e964585285351554888a5b9bd8471585165752a93c9d8151488520c45210df735493c4a4f505ec272ac7f73bea1fb7c80805e8137c0c8112b1361c13c6395fdd04ed68c302c958c9d966d4a3942773aa078138e7fc53bdd144dcfac4834f4859c911af342187d35a3176c8eee4998c6ab2ef210c39fa32798090047547f0ab45793d9be07454907d758f99b794e6565fd72c8011b5f012362f0d66e7707831bbc02cbca5b20158de3ff9ef44c964e9caf38dcc76b5ced81355b350290003f4874849dd233ba6b7faaa07a804e474d28577973e8f234a49db976a40cf2b49f8fc690d0f8790b8857001d00206c5b815603c536109bafbee6f3523ec0b93b684c437aa7d64be884b31f41ec6c002d00020101002b000504baba0304003900210e0240400f00040481000000050480200000060480200000070480200000090108001b00030200019a9a000100",
+    "dcid_len": 8,
+    "ech_grease_payload_lens": [],
+    "first_packet_number": 0,
+    "initial_packet_number_len": 1,
+    "initial_packet_size": 1200,
+    "initial_padding_last": true,
+    "ja4": "q13d0311h3_55b375c5d22e_f2a83c8e78ae",
+    "max_initial_crypto_data": 999,
+    "pad_with_zeros": false,
+    "rotate_transport_parameters": true,
+    "scid_len": 0,
+    "shuffle_extensions": false,
+    "shuffle_transport_parameters": false,
+    "transport_parameters": [
+     {
+      "id": 14,
+      "kind": "varint",
+      "value": 64
+     },
+     {
+      "id": 15,
+      "kind": "scid"
+     },
+     {
+      "id": 4,
+      "kind": "varint",
+      "value": 16777216
+     },
+     {
+      "id": 5,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 6,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 7,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 9,
+      "kind": "varint",
+      "value": 8
+     }
+    ]
+   },
+   "source": {
+    "client_version": "26.6",
+    "clients": "Safari 26.6.1, 26.6.3; Chrome iOS 159",
+    "device": "iPhone 13 Pro",
+    "os": "iOS 26.6.1, 26.7.3",
+    "source": "device",
+    "version": "26.6"
+   }
+  },
+  "safari_ios_27.2": {
+   "h3": {
+    "grease_frame": false,
+    "grease_frame_max_len": 0,
+    "priority": "u=0, i",
+    "priority_after": "accept-language",
+    "priority_header": true,
+    "priority_updates": false,
+    "pseudo_header_order": [
+     ":method",
+     ":scheme",
+     ":authority",
+     ":path"
+    ],
+    "qpack": null,
+    "settings": [
+     [
+      1,
+      16383
+     ],
+     [
+      7,
+      100
+     ],
+     [
+      "GREASE"
+     ]
+    ]
+   },
+   "quic": {
+    "chaos": "off",
+    "client_hello": "010005cd03035e7b0c98be28b43d6b3f1a06cd63f43968b663cbc85a528a7c8ff08200f90595000008aaaa1302130313010100059cfafa000000000019001700001474616d616d6f2d636170747572652e6c6f63616c000a000e000ccaca11ec001d001700180019001000050003026833000500050100000000000d00160014040308040401050308050805050108060601020100120000003304ef04edcaca00010011ec04c081463f88504eee79430bf81c120a03a8d038b8bbaddd024e0309c2e852681b164c059a74e86a74aaf3684f43ba5555a14ec99973847405b6939fb093f9ccb02ad5aa2fe49c27bc79520b3e9fa06c4a8105b10bcb26940a56ac3a35b5c002f70fcc10a64f47641d8b204f118b2f1c444325a492c31c3be013cdd083f2b44c2a420b5d1440bed1b8cb0b26166764b9a675ae0044d48404c642bb643673dba42231d92a60514c757a3f48765ce38a9526f8a6318944aa3693c6e75ae1ab55d7526080193b8a7a528b08983bb964c51763b3796824911ea2b7abac2a3d44807364b628d9d2a8b2b43aa5d2c1162869aa7930a7f05f27b54bcfb4a0a2d194fc91bb645311cddaad4840015348236bb09d8d29658d205ea7fc9f49c8ae7ee78b94e76bee20a145568aa2407b67cc9162c419f91cbc6488ab0b60bad91581a2acaeac2882961788a235b8bc038b918c714ebbb0e6e000d409cff8e62a9fc95c1192329eb24df5927986c1c338ebaa73d2b2f314529e632e226732314ca37300b6ef73993bfbca5e273d96873e8d53582c084c4981251d9738615765735b986d0b04dff7609f10563ecc5ba184c0b263625a6822432ca95c107ef7b46a2426822f55a6dce9825e337c3b5a5c2d1bbd35ca8ab81cc3784787b2b40db2eb5b5fd247dc15c720444b4c276854b0576d600931f7937b48adc4d81556800e87966580a5be4bab2e05574ab624c32c69c84220429397b816f70ea3e63bba56a15a0b4d907968f8b5b3492bbedb2278e8a9225a6cbc29747b73c6784f3479d9785d7ec56aead57e9f340807c36cf3039bdaca4d7e870737c21ac89b9dffd86b25ec46fb17a59e040f49362d76741560eb51adc7b42fb6cb3d9aae2c27c1f1d517a346c451d5a895d573607b909e816fc5937a7154b477c94173994e7d107e48266a6b3103e0ea6c596973ab905273a31c896a01d558b261a890e3096c3e474e7e8451f3a29be0f169c0e304fa45b175230db9c50a5b27a06e7335e6f75eaf7572c1db92aeb1b0d563ba0e25792bd92ad4c7cc949760d62a2762847567e808cd467c7952b58b429befe813f0b336c5f7a20bbb153147130f206a2cf8a862a0425c0a0a78e5129aa33493358de6514147d486e53c5fb9f9caa35946f0a8cc79e07a140081dc158578893130a33e13b123a8045609e9ce23a47a0b912921f01c1a89bb5688c9410679ad6860efb9a5e3d175300b03a023b5408ca3e4524095c741524ab81ada1eddc86f3a235119d591e8f0a4f7c252ddfb147f401f17695157f01913a035be35847af7608ed2b7ec364b9a8296820a0a88c8c5cb7c01913a0a7043270589000ee33622195c59a04f4d4acddea2be598632dc8b87b2f448ea0c09bffb2685e61bbd9cbee92b2748a93474698ec6d87abac8928a606bb1053042064bf61906a5394f8d25b0f7ec012667adecf4b7c3d1c004d4ccda489dada4b1be27bb31051e80139675a518da01020fc88c2f63936252526446559ba4260d5696d56251403c8ea369c8cc8844fe0bbc241209c7d0a514447e02d98f677c0db978b5f742a855d025ed0234b03321f44ab436e01aa0e2249ec2cdc25b8043f4b4e6f4bc4dc887be818a512be0cd5418ef198c34d51ead453cc1209e033c5fe2abaf5ec5ddb0b9b4735fd8c664b6e05e0ba27cfa19871a8ed55265381f87cc0ac694c5c5b52b9084560c001d0020b019761dc4a813a389f2f12af5e44244359de014f59e7ce53018c1cc6f946d05002d00020101002b000504baba0304003900270604802000000704802000000901080e0240400f000104800493e0040481000000050480200000001b0003020001eaea000100",
+    "dcid_len": 8,
+    "ech_grease_payload_lens": [],
+    "first_packet_number": 0,
+    "initial_packet_number_len": 1,
+    "initial_packet_size": 1200,
+    "initial_padding_last": true,
+    "ja4": "q13d0311h3_55b375c5d22e_f2a83c8e78ae",
+    "max_initial_crypto_data": 999,
+    "pad_with_zeros": false,
+    "rotate_transport_parameters": true,
+    "scid_len": 0,
+    "shuffle_extensions": false,
+    "shuffle_transport_parameters": false,
+    "transport_parameters": [
+     {
+      "id": 6,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 7,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 9,
+      "kind": "varint",
+      "value": 8
+     },
+     {
+      "id": 14,
+      "kind": "varint",
+      "value": 64
+     },
+     {
+      "id": 15,
+      "kind": "scid"
+     },
+     {
+      "id": 1,
+      "kind": "varint",
+      "value": 300000
+     },
+     {
+      "id": 4,
+      "kind": "varint",
+      "value": 16777216
+     },
+     {
+      "id": 5,
+      "kind": "varint",
+      "value": 2097152
+     }
+    ]
+   },
+   "source": {
+    "client_version": "27.2",
+    "clients": "Safari 27.2; Chrome iOS 159",
+    "device": "iPhone 13 Pro",
+    "os": "iOS 27.2.1",
+    "source": "device",
+    "version": "27.2"
+   }
   }
  },
  "format": "tamamo.h3profiles",
@@ -5658,6 +6027,14 @@
   "brave_146_PSK": {
    "capture": "chrome_146",
    "relation": "Chromium of the same major version (same network stack)"
+  },
+  "cfnetwork_ios_26_7": {
+   "capture": "cfnetwork_ios_26",
+   "relation": "captured (URLSession, Shortcuts)"
+  },
+  "cfnetwork_ios_27_2": {
+   "capture": "cfnetwork_ios_27",
+   "relation": "captured (URLSession, Shortcuts)"
   },
   "chrome_103": {
    "capture": "chrome_103",
@@ -5771,6 +6148,14 @@
    "capture": "chrome_152",
    "relation": "captured (the PSK variant differs in TCP resumption only)"
   },
+  "chrome_ios_26_7": {
+   "capture": "safari_ios_26.6",
+   "relation": "captured (Safari and Chrome iOS page loads (WebKit) on the iPhone)"
+  },
+  "chrome_ios_27_2": {
+   "capture": "safari_ios_27.2",
+   "relation": "captured (Safari and Chrome iOS page loads (WebKit) on the iPhone)"
+  },
   "edge_101": {
    "capture": "chrome_101",
    "relation": "Chromium of the same major version (same network stack)"
@@ -5870,6 +6255,18 @@
   "opera_91": {
    "capture": "opera_91.0.4516.77",
    "relation": "captured"
+  },
+  "safari_ios_26_0": {
+   "capture": "safari_ios_26.6",
+   "relation": "Safari 26.6 of iOS 26.6-26.7 (its TCP TLS and HTTP/2 match 26.0)"
+  },
+  "safari_ios_26_7": {
+   "capture": "safari_ios_26.6",
+   "relation": "captured (Safari and Chrome iOS page loads (WebKit) on the iPhone)"
+  },
+  "safari_ios_27_2": {
+   "capture": "safari_ios_27.2",
+   "relation": "captured (Safari and Chrome iOS page loads (WebKit) on the iPhone)"
   }
  },
  "version": 1

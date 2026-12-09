@@ -2,6 +2,11 @@
 from captures made with scripts/h3_browsers.py (scripts/h3_capture.py).
 
   python scripts/h3_profiles.py CAPTURE_DIR [--out native/h3profiles.json] [--merge]
+  python scripts/h3_profiles.py --device LOG.jsonl [--device ...] --peer IP --merge
+
+--device reads the logs of scripts/device_capture.py (phones, the iOS Simulator):
+every QUIC connection of the peer becomes one capture of the Apple client its
+requests name (APPLE_CLIENTS).
 
 Every entry records the build it was captured from. Only the stable parts of a
 capture are kept; what varies per connection (extension and transport parameter
@@ -43,6 +48,31 @@ PROFILE_SOURCES["firefox_146_PSK"] = ("firefox_146.0", "captured (the PSK varian
 PROFILE_SOURCES["firefox_147_PSK"] = ("firefox_147.0", "captured (the PSK variant differs in TCP resumption only)")
 PROFILE_SOURCES["firefox_159"] = ("firefox_159.0", "captured")
 PROFILE_SOURCES["firefox_161"] = ("firefox_161.0.1", "captured")
+# Apple: WebKit (Safari, and Chrome on iOS for page loads) and URLSession apps share
+# the system's QUIC stack, but differ in transport parameters from iOS 27 on and in
+# the HTTP/3 request headers. iPhone 13 Pro captures, 2026-12-09.
+_WEBKIT = "Safari and Chrome iOS page loads (WebKit) on the iPhone"
+PROFILE_SOURCES["safari_ios_26_0"] = ("safari_ios_26.6", "Safari 26.6 of iOS 26.6-26.7 (its TCP TLS and HTTP/2 match 26.0)")
+PROFILE_SOURCES["safari_ios_26_7"] = ("safari_ios_26.6", "captured (" + _WEBKIT + ")")
+PROFILE_SOURCES["chrome_ios_26_7"] = ("safari_ios_26.6", "captured (" + _WEBKIT + ")")
+PROFILE_SOURCES["safari_ios_27_2"] = ("safari_ios_27.2", "captured (" + _WEBKIT + ")")
+PROFILE_SOURCES["chrome_ios_27_2"] = ("safari_ios_27.2", "captured (" + _WEBKIT + ")")
+PROFILE_SOURCES["cfnetwork_ios_26_7"] = ("cfnetwork_ios_26", "captured (URLSession, Shortcuts)")
+PROFILE_SOURCES["cfnetwork_ios_27_2"] = ("cfnetwork_ios_27", "captured (URLSession, Shortcuts)")
+
+# device capture name -> the user agents of its requests, and what it was
+APPLE_CLIENTS: dict[str, tuple[str, dict]] = {
+    "safari_ios_26.6": (r"Version/26\.6[ .]|iPhone OS 26_[67]_\d like Mac OS X\).*CriOS/",
+                        {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 26.6.1, 26.7.3",
+                         "version": "26.6", "clients": "Safari 26.6.1, 26.6.3; Chrome iOS 159"}),
+    "safari_ios_27.2": (r"Version/27\.2[ .]|iPhone OS 27_2_\d like Mac OS X\).*CriOS/",
+                        {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 27.2.1",
+                         "version": "27.2", "clients": "Safari 27.2; Chrome iOS 159"}),
+    "cfnetwork_ios_26": (r"CFNetwork/3860\.", {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 26.6.1, 26.7.3",
+                                               "version": "3860.700", "clients": "Shortcuts (URLSession)"}),
+    "cfnetwork_ios_27": (r"CFNetwork/3896\.", {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 27.2.1",
+                                               "version": "3896.200.61", "clients": "Shortcuts (URLSession)"}),
+}
 
 
 def _num(name: str) -> int:
@@ -77,7 +107,44 @@ def _shuffled(values: list) -> bool:
     return len({json.dumps(v) for v in values}) > 1
 
 
-def build(caps: list[dict], name: str) -> dict:
+def _rotated(orders: list[list]) -> bool:
+    """Every order is the same cycle entered at a different point (Network.framework)."""
+    if not _shuffled(orders):
+        return False
+    base = orders[0]
+    return all(len(o) == len(base) and any(o == base[i:] + base[:i] for i in range(len(base))) for o in orders)
+
+
+def _varint_len(v: int) -> int:
+    return 1 if v < 64 else 2 if v < 16384 else 4 if v < 1 << 30 else 8
+
+
+def _pn_len(packet: dict, quic: dict) -> int | None:
+    """The packet number length of an Initial packet: recorded, or what its size
+    leaves once the header, frames and AEAD tag are counted."""
+    if "pn_len" in packet:
+        return packet["pn_len"]
+    size = 0
+    for f in packet.get("frames", []):
+        m = re.fullmatch(r"CRYPTO\((\d+),(\d+)\)", f)
+        if m:
+            off, n = int(m[1]), int(m[2])
+            size += 1 + _varint_len(off) + _varint_len(n) + n
+        elif f.startswith("PADDING("):
+            size += int(f[8:-1])
+        elif f == "PING":
+            size += 1
+        else:
+            return None
+    header = 1 + 4 + 1 + quic["dcid_len"] + 1 + quic["scid_len"] + _varint_len(quic.get("token_len", 0)) + quic.get("token_len", 0)
+    rest = packet["len"] - header - size - 16
+    for length_len in (2, 4, 1):
+        if 1 <= rest - length_len <= 4:
+            return rest - length_len
+    return None
+
+
+def build(caps: list[dict], name: str, device: bool = False) -> dict:
     firsts = [c["connections"][0] for c in caps if c.get("connections")]
     later = [c for cap in caps for c in cap["connections"][1:]]
     first = firsts[0]
@@ -107,7 +174,9 @@ def build(caps: list[dict], name: str) -> dict:
     uni_ids = {u["type"]: u["stream"] for c in [first] + later for u in c["h3"]["uni_streams"]}
     qpack_data = {u["type"]: u.get("data") for c in [first] + later for u in c["h3"]["uni_streams"]}
     qpack = None
-    if "qpack_encoder" in uni_ids or "qpack_decoder" in uni_ids:
+    if device and "qpack_encoder" not in uni_ids:
+        qpack = None  # a decoder stream opened with its first instruction, never an encoder stream
+    elif "qpack_encoder" in uni_ids or "qpack_decoder" in uni_ids:
         dec, enc = uni_ids.get("qpack_decoder", 1 << 30), uni_ids.get("qpack_encoder", 1 << 30)
         qpack = {
             "open": True,
@@ -171,9 +240,60 @@ def build(caps: list[dict], name: str) -> dict:
             "qpack": qpack,
         },
     }
+    if _rotated(tp_orders):
+        entry["quic"]["shuffle_transport_parameters"] = False
+        entry["quic"]["rotate_transport_parameters"] = True
+    if chaos == "off" and len(packets) > 1:
+        # the ClientHello split at a fixed size, the packets padded (Network.framework)
+        c0 = [f for f in packets[0]["frames"] if f.startswith("CRYPTO")]
+        c1 = [f for f in packets[1]["frames"] if f.startswith("CRYPTO")]
+        pad = [f for f in packets[0]["frames"] if f.startswith("PADDING")]
+        if len(c0) == 1 and c0[0].startswith("CRYPTO(0,") and pad and int(pad[0][8:-1]) > 32 and c1:
+            n0 = int(c0[0][9:-1])
+            if c1[0].startswith(f"CRYPTO({n0},"):
+                entry["quic"]["max_initial_crypto_data"] = n0
+    if chaos == "off":
+        # PADDING frames after the CRYPTO frames (Network.framework); quic-go puts them first
+        firsts_frames = [p["frames"] for c in firsts for p in c["quic"]["initial_packets"][:2] if "ACK" not in p.get("frames", [])]
+        if firsts_frames and all(len(f) > 1 and f[-1].startswith("PADDING") and f[0].startswith("CRYPTO") for f in firsts_frames):
+            entry["quic"]["initial_padding_last"] = True
+    lens = {_pn_len(p, c["quic"]) for c in firsts for p in c["quic"]["initial_packets"][:2] if "ACK" not in p.get("frames", [])}
+    if lens == {1}:
+        entry["quic"]["initial_packet_number_len"] = 1
+    if device and priority is not None:
+        names = [k for k, _ in headers if not k.startswith(":")]
+        i = names.index("priority")
+        if i > 0:
+            entry["h3"]["priority_after"] = names[i - 1]
     if len(caps) < 2:
         entry["note"] = f"one capture: order randomisation of {name} not verified"
     return entry
+
+
+def device_caps(files: list[str], peer: str | None) -> dict[str, list[dict]]:
+    """The QUIC connections in device_capture.py logs, one capture each, grouped by
+    the Apple client their requests name; a connection with a navigation first."""
+    groups: dict[str, list[dict]] = {}
+    for f in files:
+        for line in Path(f).read_text(encoding="utf-8").splitlines():
+            r = json.loads(line)
+            if r.get("kind") != "quic" or not r["h3"]["requests"] or not r.get("tls"):
+                continue
+            if peer and not str(r.get("peer", "")).startswith(peer + ":"):
+                continue
+            ua = next((v for q in r["h3"]["requests"] for k, v in q.get("headers", []) if k == "user-agent"), "")
+            name = next((n for n, (pattern, _) in APPLE_CLIENTS.items() if re.search(pattern, ua)), None)
+            if name is None:
+                continue
+            conn = {k: r[k] for k in ("tls", "transport_parameters", "quic", "h3")}
+            path = dict(conn["h3"]["requests"][0].get("headers", [])).get(":path", "")
+            nav = path in ("/", "/urlsession") or path.startswith(("/auto", "/urlsession?"))
+            cap = {"ok": True, "build": APPLE_CLIENTS[name][1], "client": {"version": APPLE_CLIENTS[name][1]["version"]},
+                   "connections": [conn], "_nav": nav}
+            groups.setdefault(name, []).append(cap)
+    for caps in groups.values():
+        caps.sort(key=lambda c: not c.pop("_nav"))
+    return groups
 
 
 def known_profiles() -> set[str]:
@@ -211,13 +331,15 @@ def write_python_list(names: list[str]) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("captures")
+    ap.add_argument("captures", nargs="?")
+    ap.add_argument("--device", action="append", default=[], help="a device_capture.py log (JSONL)")
+    ap.add_argument("--peer", help="with --device: only this client address")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "native" / "h3profiles.json"))
     ap.add_argument("--merge", action="store_true",
                     help="add the captures to the existing --out file (same name: replaced) instead of starting anew")
     args = ap.parse_args()
     groups: dict[str, list[dict]] = {}
-    for f in sorted(glob.glob(str(Path(args.captures) / "*.json"))):
+    for f in sorted(glob.glob(str(Path(args.captures) / "*.json"))) if args.captures else []:
         stem = Path(f).stem
         name = re.sub(r"_\d$", "", stem)
         cap = json.loads(Path(f).read_text(encoding="utf-8"))
@@ -227,6 +349,8 @@ def main() -> None:
             continue
         groups.setdefault(name, []).append(cap)
     captures = {name: build(caps, name) for name, caps in groups.items()}
+    if args.device:
+        captures |= {name: build(caps, name, device=True) for name, caps in device_caps(args.device, args.peer).items()}
     if args.merge:
         captures = json.loads(Path(args.out).read_text(encoding="utf-8"))["captures"] | captures
     # a client whose Destination Connection ID length varies in any capture picks it
@@ -247,7 +371,7 @@ def main() -> None:
         else:
             missing.append(profile)
     out = {"format": "tamamo.h3profiles", "version": 1, "captures": captures, "profiles": profiles}
-    Path(args.out).write_text(json.dumps(out, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    Path(args.out).write_text(json.dumps(out, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     write_python_list(sorted(profiles))
     print(f"{args.out}: {len(captures)} captures, {len(profiles)} profiles; no capture for: {', '.join(missing) or '-'}")
 

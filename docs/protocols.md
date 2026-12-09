@@ -186,15 +186,15 @@ These events do not mark HTTP/3 as broken, and the next request goes over a new 
 
 ### QUIC and HTTP/3 fingerprint
 
-For 55 profiles, listed in `profiles.HTTP3_FINGERPRINTS`, QUIC and HTTP/3 reproduce captures of real browsers: Chromium 99-152, Opera 89-91, and Firefox 102-161. Edge and Brave reuse the Chromium capture of the same major version. These parts match the browser:
+For 62 profiles, listed in `profiles.HTTP3_FINGERPRINTS`, QUIC and HTTP/3 reproduce captures of real clients: Chromium 99-152, Opera 89-91, Firefox 102-161, and Safari, Chrome, and URLSession on an iPhone with iOS 26.6-27.2. Edge and Brave reuse the Chromium capture of the same major version. These parts match the client:
 
 * ClientHello inside QUIC: It differs from the TCP ClientHello: TLS 1.3 only, and no GREASE in Chromium. Extension shuffling and ECH GREASE follow the browser.
-* Transport parameters: The set, values, and order, the GREASE parameter, `version_information`, `google_connection_options`, and `google_initial_rtt` on repeat connections.
-* Initial packets: Connection ID lengths, the first packet number, the datagram size, the padding method (PADDING frames, or zeros after the packet in Firefox), and the layout of the ClientHello across packets (Chromium chaos protection, Firefox 146 and later SNI slicing).
-* HTTP/3: SETTINGS and their order, the GREASE frame, the order and types of QPACK streams, PRIORITY_UPDATE, the `priority` header, and the pseudo-header order.
+* Transport parameters: The set, values, and order, the GREASE parameter, `version_information`, `google_connection_options`, and `google_initial_rtt` on repeat connections. Safari rotates the order on every connection, and its profiles do the same.
+* Initial packets: Connection ID lengths, the first packet number, the datagram size, the padding method (PADDING frames, which Safari places after the CRYPTO frames, or zeros after the packet in Firefox), the packet number length and the size of the CRYPTO frames in Safari, and the layout of the ClientHello across packets (Chromium chaos protection, Firefox 146 and later SNI slicing).
+* HTTP/3: SETTINGS and their order, the GREASE frame, the order and types of QPACK streams, PRIORITY_UPDATE, the `priority` header and its position, and the pseudo-header order.
 * QPACK: A decoder dynamic table, as in browsers. Without it, requests to servers that compress headers through the table fail, google.com for example.
 
-Profiles without a capture, such as Safari and the mobile apps that are not built on okhttp, work with `http_version="3"` but emit a warning: their QUIC and HTTP/3 use the library's defaults, not the device's values. The okhttp profiles raise `SessionConfigurationError` instead, because okhttp 4 has no HTTP/3. A custom JA3 with `fill_custom_with_chrome_defaults=True` takes the QUIC and HTTP/3 of `chrome_152`; without it, a custom JA3 gets the library's defaults and the warning. To capture a browser and add the capture, see [Developing tamamo](development.md).
+Profiles without a capture, such as Safari on macOS and the mobile apps that are not built on okhttp, work with `http_version="3"` but emit a warning: their QUIC and HTTP/3 use the library's defaults, not the device's values. The okhttp profiles raise `SessionConfigurationError` instead, because okhttp 4 has no HTTP/3. A custom JA3 with `fill_custom_with_chrome_defaults=True` takes the QUIC and HTTP/3 of `chrome_152`; without it, a custom JA3 gets the library's defaults and the warning. To capture a browser and add the capture, see [Developing tamamo](development.md).
 
 For responses over HTTP/3, with or without a proxy, `r.fingerprint["source"]` is `"config"`: the QUIC ClientHello is not recorded, and the values are computed from the configuration.
 

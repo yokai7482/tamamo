@@ -41,9 +41,9 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 from ._headers import Headers
 from .cookies import CookieJar
 from .multipart import choose_boundary, encode_multipart
-from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, FIREFOX_H2_EXTRA, FIREFOX_HEADER_ORDER, HTTP3_FINGERPRINTS, NO_HTTP3,
+from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, APPLE_H2_PRIORITY, FIREFOX_H2_EXTRA, HTTP3_FINGERPRINTS, NO_HTTP3,
                        ClientIdentifier, ClientOs, HeaderStyle, Profiles, default_headers, find,
-                       resolve_header_style, validate, validate_os)
+                       header_slots, resolve_header_style, validate, validate_os)
 
 __all__ = ["Session", "AsyncSession", "Response", "CookieJar", "Headers", "Profiles",
            "ALL_IDENTIFIERS", "ALL_CLIENT_OS", "ALL_HEADER_STYLES", "ClientIdentifier", "ClientOs", "HeaderStyle",
@@ -1332,15 +1332,16 @@ class _Core:
         if self._closed: raise SessionConfigurationError("session is closed")
 
     # -- one request, blocking --------------------------------------------
-    def _headerOrder(self, requested: Sequence[str] | None, headers: Headers) -> Sequence[str] | None:
+    def _headerOrder(self, requested: Sequence[str] | None, headers: Headers, method: str = "GET") -> Sequence[str] | None:
         """Wire order of one request: ``header_order=`` of the request or the session, else
-        for Firefox-family profiles the browser's own slots (FIREFOX_HEADER_ORDER), else
-        the order the headers were set (None)."""
+        for Firefox-family, Safari 18+ and URLSession profiles the client's own slots
+        (profiles.header_slots), else the order the headers were set (None)."""
         if requested is not None or self.header_order is not None: return requested
         if self.custom is not None or self.header_style == "okhttp": return None
-        if not self.client_identifier.startswith(("firefox_", "tor_")): return None
-        known = set(FIREFOX_HEADER_ORDER)
-        return [*FIREFOX_HEADER_ORDER, *(name for name in headers if name.lower() not in known)]
+        slots = header_slots(self.client_identifier, method)
+        if slots is None: return None
+        known = set(slots)
+        return [*slots, *(name for name in headers if name.lower() not in known)]
 
     def _request(self, method: str, url: str, *, params: Any = None, data: Any = None, json: Any = None,
                  files: Any = None, headers: Mapping[str, str] | None = None, cookies: Any = None,
@@ -1392,7 +1393,7 @@ class _Core:
                                 random_tls_extension_order=self.random_tls_extension_order, verify=self.verify,
                                 disable_session_tickets=self.disable_session_tickets,
                                 server_name_overwrite=self.server_name_overwrite, local_address=self.local_address,
-                                custom=self.custom, request_header_order=self._headerOrder(header_order, merged),
+                                custom=self.custom, request_header_order=self._headerOrder(header_order, merged, method),
                                 udp_proxy=self.udp_proxy, want_fingerprint=True,
                                 header_style=self.header_style, keep_alpn=self.keep_alpn)
         payload["requestId"] = handle.id
@@ -1401,6 +1402,8 @@ class _Core:
         if self.header_style != "okhttp":
             if self._h3Identity() in _H2_PRIORITY_PROFILES and "priority" not in omitted:
                 h2Extra.append(["priority", "u=0, i"])
+            elif self._h3Identity() in APPLE_H2_PRIORITY and "priority" not in omitted:
+                h2Extra.append(["priority", APPLE_H2_PRIORITY[self._h3Identity()]])
             if self.client_identifier.startswith("firefox_") and self.custom is None:
                 h2Extra += [[k, v] for k, v in FIREFOX_H2_EXTRA if k not in omitted and k not in merged]
         if h2Extra: payload["h2Headers"] = h2Extra

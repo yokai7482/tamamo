@@ -36,6 +36,10 @@ type h3Capture struct {
 		ShuffleExtensions          bool                   `json:"shuffle_extensions"`
 		TransportParameters        []h3TransportParameter `json:"transport_parameters"`
 		ShuffleTransportParameters bool                   `json:"shuffle_transport_parameters"`
+		RotateTransportParameters  bool                   `json:"rotate_transport_parameters"`
+		MaxInitialCryptoData       int                    `json:"max_initial_crypto_data"`
+		InitialPacketNumberLen     int                    `json:"initial_packet_number_len"`
+		InitialPaddingLast         bool                   `json:"initial_padding_last"`
 		InitialPacketSize          uint16                 `json:"initial_packet_size"`
 		DestConnIDLen              int                    `json:"dcid_len"`
 		SrcConnIDLen               int                    `json:"scid_len"`
@@ -50,6 +54,7 @@ type h3Capture struct {
 		PriorityUpdates   bool                `json:"priority_updates"`
 		Priority          string              `json:"priority"`
 		PriorityHeader    bool                `json:"priority_header"`
+		PriorityAfter     string              `json:"priority_after"`
 		PseudoHeaderOrder []string            `json:"pseudo_header_order"`
 		QPACK             *struct {
 			Open         bool `json:"open"`
@@ -201,6 +206,10 @@ func applyH3Capture(p profiles.ClientProfile, c *h3Capture) (profiles.ClientProf
 		ClientHello:                hello,
 		TransportParameters:        tps,
 		ShuffleTransportParameters: c.QUIC.ShuffleTransportParameters,
+		RotateTransportParameters:  c.QUIC.RotateTransportParameters,
+		MaxInitialCryptoData:       c.QUIC.MaxInitialCryptoData,
+		InitialPacketNumberLen1:    c.QUIC.InitialPacketNumberLen == 1,
+		InitialPaddingLast:         c.QUIC.InitialPaddingLast,
 		DestConnIDLen:              c.QUIC.DestConnIDLen,
 		FirstPacketNumber:          c.QUIC.FirstPacketNumber,
 		Chaos:                      chaosModes[c.QUIC.Chaos],
@@ -243,6 +252,7 @@ func applyH3Capture(p profiles.ClientProfile, c *h3Capture) (profiles.ClientProf
 		PriorityUpdates:   c.H3.PriorityUpdates,
 		DefaultPriority:   c.H3.Priority,
 		PriorityHeader:    c.H3.PriorityHeader,
+		PriorityAfter:     c.H3.PriorityAfter,
 	}
 	if q := c.H3.QPACK; q != nil {
 		fp.QPACK = &http3.QPACKStreams{Open: q.Open, DecoderFirst: q.DecoderFirst, Eager: q.Eager, ZeroCapacity: q.ZeroCapacity}

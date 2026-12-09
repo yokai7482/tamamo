@@ -28,7 +28,7 @@ These limitations apply with `http_version="3"`. For more information about HTTP
 
 ### Safari and app profiles have hybrid HTTP/3 fingerprints
 
-With `http_version="3"`, Safari (macOS, iOS, and iPadOS) and mobile app profiles (`mesh_*`, `mms_*`, `nike_*`, `zalando_*`, and `confirmed_*`) emit a warning. Only the 55 profiles in `profiles.HTTP3_FINGERPRINTS` have QUIC and HTTP/3 layers captured from real browsers: Chromium 99-152, Opera 89-91, and Firefox 102-161. Edge and Brave profiles reuse the Chromium capture of the same major version. Capturing the other clients would need the devices, so their QUIC and HTTP/3 layers use the library's defaults, and the result is a hybrid fingerprint. To avoid it, use HTTP/2 with these profiles.
+With `http_version="3"`, Safari profiles other than `safari_ios_26_0`, `safari_ios_26_7`, and `safari_ios_27_2`, and the mobile app profiles (`mesh_*`, `mms_*`, `nike_*`, `zalando_*`, and `confirmed_*`) emit a warning. Only the 62 profiles in `profiles.HTTP3_FINGERPRINTS` have QUIC and HTTP/3 layers captured from real clients: Chromium 99-152, Opera 89-91, Firefox 102-161, and Safari, Chrome, and URLSession on an iPhone with iOS 26.6-27.2. Edge and Brave profiles reuse the Chromium capture of the same major version. Capturing the other clients would need the devices, so their QUIC and HTTP/3 layers use the library's defaults, and the result is a hybrid fingerprint. To avoid it, use HTTP/2 with these profiles.
 
 ### Some clients reject HTTP/3
 
@@ -50,9 +50,17 @@ When QUIC goes through a SOCKS5 proxy, the host name is resolved on your machine
 
 This limitation concerns the default headers of some profiles.
 
-### Safari and app default headers are not captured
+### Most Safari and app default headers are not captured
 
-The default headers of Safari (`safari_*` and `mms_*`) and of the mobile apps were not captured from devices. They are a short, plausible set in lowercase, without `Sec-Fetch-*` and `Priority`. The TLS and HTTP/2 fingerprints of these profiles do not depend on the headers. To send different headers, set them yourself. For more information, see [Browser and app profiles](profiles.md).
+The default headers of `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_*`, and `cfnetwork_ios_*` are recorded from an iPhone over HTTP/2 and HTTP/3. The default headers of the other Safari profiles (`safari_*` and `mms_*`) and of the mobile apps were not captured from devices. Safari 18 and later profiles send the set and order of the recorded Safari. The others are a short, plausible set without `Sec-Fetch-*` and `Priority`. The TLS and HTTP/2 fingerprints of these profiles do not depend on the headers. To send different headers, set them yourself. For more information, see [Browser and app profiles](profiles.md).
+
+### Safari headers over HTTP/1.1 are lower case
+
+Over HTTP/1.1, the header names of all Safari and app profiles are lower case, while Safari capitalizes them, for example `User-Agent`. Over HTTP/2 and HTTP/3, names are lower case in every client. The iPhone recordings cover HTTP/2 and HTTP/3 only. To send capitalized names over HTTP/1.1, set the headers yourself with the spelling you need.
+
+### Chrome on iOS loads some resources through Chromium
+
+Chrome on iOS loads pages through WebKit and the system network stack, which `chrome_ios_*` reproduces. It also loads some resources, such as the favicon, through its own Chromium network stack, with a Chrome ClientHello, Chrome HTTP/2 settings, and other headers. A server that sees both kinds of connections from one iPhone sees no Chromium connections from `chrome_ios_*`. To send a request like that Chromium stack, use a separate session with a `chrome_*` profile and `client_os="ios"`.
 
 ## Connections
 

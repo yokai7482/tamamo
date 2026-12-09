@@ -240,6 +240,39 @@ python scripts/h3_capture.py serve --port 4433
 
 The server listens on `127.0.0.1` only, so the client must run on the same machine or reach the port through port forwarding.
 
+### Capture an iPhone
+
+The Safari, Chrome on iOS, and URLSession profiles are recorded from an iPhone with `scripts/device_capture.py`. The script runs a capture server on the local network. It records the ClientHello over TCP, the HTTP/2 preface and every request's headers in wire order, and the QUIC Initial packets, transport parameters, HTTP/3 SETTINGS, and headers over HTTP/3. To record a phone:
+
+1. Install the dependencies:
+
+   ```shell
+   pip install aioquic h2 hpack cryptography
+   ```
+
+1. Allow inbound TCP ports 8080 and 8443 and UDP port 8443 in the firewall of the computer.
+1. Start the server on the computer's address in the local network:
+
+   ```shell
+   python scripts/device_capture.py serve --ip 192.168.1.239 --out captures
+   ```
+
+1. On the phone, open `http://192.168.1.239:8080/`. Download the certificate, install it, and turn on full trust for it in Settings > General > About > Certificate Trust Settings. The certificate is valid for 14 days and only for the computer's address.
+1. Follow the Start link in Safari and in the other browsers that you want to record. Each page loads a stylesheet, an image, a script, a `fetch()` POST, and an XHR, and links to a second page.
+1. To record URLSession, run a Shortcuts action "Get Contents of URL" with the `/urlsession` address from the landing page.
+1. Press Ctrl+C on the computer. To summarize a capture, run `python scripts/device_capture.py summary captures/capture-<time>.jsonl`.
+1. Delete the certificate profile on the phone: Settings > General > VPN & Device Management.
+
+To build HTTP/3 profiles from a phone capture, add the client's User-Agent pattern to `APPLE_CLIENTS` and map the capture to profiles in `PROFILE_SOURCES` in `scripts/h3_profiles.py`, then add the capture to `native/h3profiles.json`:
+
+```shell
+python scripts/h3_profiles.py --device captures/capture-<time>.jsonl --peer 192.168.1.154 --merge
+```
+
+`--peer` keeps only the requests from the phone's address. `--merge` keeps the existing captures in the file. Then rebuild the native library and run `tests/test_h3_fingerprints.py`.
+
+`scripts/apple_capture.sh` records Safari and a URLSession client in every iOS Simulator runtime and on macOS without a device. It needs macOS with Xcode and sudo. The `apple-capture` workflow runs it on GitHub Actions on `capture/*` branches or by hand, and uploads the captures as artifacts.
+
 ## Build wheels
 
 A wheel contains the current native library and is tagged `py3-none-<platform>`, because the library is loaded through `ctypes` and does not link against libpython.
@@ -286,6 +319,8 @@ The `scripts/` directory holds these tools.
 | `h3_browsers.py` | Downloads browser builds and records their HTTP/3 handshake. Windows x64 only. |
 | `h3_capture.py` | Recording server for the QUIC and HTTP/3 handshake. Needs aioquic. |
 | `h3_profiles.py` | Builds `native/h3profiles.json` and `HTTP3_FINGERPRINTS` from captures. |
+| `device_capture.py` | Capture server for a phone in the local network: TLS, HTTP/2, HTTP/3, and headers. Needs aioquic, h2, hpack, and cryptography. |
+| `apple_capture.sh` | Records Safari and URLSession in the iOS Simulator and on macOS with `device_capture.py`. macOS only. |
 
 ## Environment variables
 

@@ -1734,10 +1734,40 @@ func isNormalConnect(req *http.Request) bool {
 type extraHeadersKey struct{}
 
 // WithExtraHeaders returns a context whose HTTP/2 requests also carry the given
-// lowercase header fields (after the request's own) unless the request sets them.
+// lowercase header fields unless the request sets them, after the request's own
+// ("priority" in its slot when the request's header order names it).
 // HTTP/1.1 and HTTP/3 ignore it. (tamamo)
 func WithExtraHeaders(ctx context.Context, fields [][2]string) context.Context {
 	return context.WithValue(ctx, extraHeadersKey{}, fields)
+}
+
+// addExtraHeadersInOrder adds to hdrs an extra "priority" field that hdrs lacks and
+// that its header order names, so that sorting puts it in its slot (Safari sends it
+// before accept-encoding). The other extra fields keep going last: Firefox sends
+// "te: trailers" after every other field over HTTP/2. (tamamo)
+func addExtraHeadersInOrder(hdrs http.Header, extra [][2]string) {
+	order := hdrs[http.HeaderOrderKey]
+	for _, kv := range extra {
+		if !strings.EqualFold(kv[0], "priority") {
+			continue
+		}
+		named, present := false, false
+		for _, name := range order {
+			if strings.EqualFold(name, kv[0]) {
+				named = true
+				break
+			}
+		}
+		for k := range hdrs {
+			if strings.EqualFold(k, kv[0]) {
+				present = true
+				break
+			}
+		}
+		if named && !present {
+			hdrs[kv[0]] = []string{kv[1]}
+		}
+	}
 }
 
 func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64) ([]byte, error) {
@@ -1854,6 +1884,13 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 		// Does not include accept-encoding header if its defined in req.Header
 		if _, ok := hdrs["accept-encoding"]; !ok && addGzipHeader {
 			hdrs["accept-encoding"] = []string{"gzip, deflate, br"}
+		}
+
+		// tamamo: an extra field (WithExtraHeaders) that the header order names goes
+		// into its slot (Safari sends "priority" before accept-encoding); the others
+		// are appended below
+		if extra, ok := req.Context().Value(extraHeadersKey{}).([][2]string); ok {
+			addExtraHeadersInOrder(hdrs, extra)
 		}
 
 		// Formats and writes headers with f function

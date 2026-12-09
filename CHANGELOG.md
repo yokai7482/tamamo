@@ -2,6 +2,17 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_26_7`, `chrome_ios_27_2`, `cfnetwork_ios_26_7`, and `cfnetwork_ios_27_2` profiles, recorded from an iPhone on iOS 26.6.1, 26.7.3, and 27.2.1: Safari, Chrome on iOS, and an app that loads URLs with URLSession. TLS, HTTP/2, HTTP/3 and QUIC, the default headers, and their order match the iPhone. `Profiles.LATEST_SAFARI_IOS`, `Profiles.LATEST_CHROME_IOS`, and `Profiles.LATEST_CFNETWORK_IOS` point to the iOS 27.2 profiles.
+- `safari_ios_26_0` uses the HTTP/3 and QUIC layers recorded from Safari 26.6 instead of the library's defaults, and no longer warns with `http_version="3"`.
+- `scripts/device_capture.py` records a phone in the local network, and `scripts/apple_capture.sh` records the iOS Simulator and macOS. For more information, see [Developing tamamo](docs/development.md#capture-an-iphone).
+
+### Changed
+- Safari 18 and later profiles send `Sec-Fetch-Dest`, `Sec-Fetch-Site`, and `Sec-Fetch-Mode`, and put their headers in Safari's order. Over HTTP/2, they add `priority: u=0, i` before `accept-encoding`. Safari 26 profiles add `zstd` to `Accept-Encoding`. A request with a method other than GET and HEAD follows the order of a Safari `fetch()` with a body.
+- `client_os="ios"` on a `chrome_*` profile sends the headers of Chrome on iOS with `Sec-Fetch-*`, in WebKit's order.
+
 ## [0.2.1] — 2026-12-09
 
 ### Changed
