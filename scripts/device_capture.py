@@ -322,7 +322,16 @@ def _ua(headers) -> str:
 # TCP: HTTPS (h2 and http/1.1) and plain HTTP
 # ---------------------------------------------------------------------------
 
+# peer address -> time of its last QUIC ClientHello (see TLSServer.after_quic)
+QUIC_HELLOS: dict[str, float] = {}
+
+
 class TLSServer:
+    # hold back the TLS handshake of a client that sent a QUIC ClientHello this many
+    # seconds ago, so that HTTP/3 wins its race with TCP (Safari 18 in the Simulator
+    # opens both and, on a slow machine, keeps TCP)
+    after_quic = 0.0
+
     def __init__(self, ip: str, port: int, chain: str, key: str, log: Log, alt_svc: bool = True,
                  idle: float = 4.0, alpn: tuple[str, ...] = ("h2", "http/1.1")):
         self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -362,6 +371,8 @@ class TLSServer:
             hello.pop("_tp_raw", None)
             hello["ja4"] = "t" + hello["ja4"][1:]
             hello["ja4_r"] = "t" + hello["ja4_r"][1:]
+            if self.after_quic and time.monotonic() - QUIC_HELLOS.get(peer[0], -1e9) < 5:
+                time.sleep(self.after_quic)
             inc, out = ssl.MemoryBIO(), ssl.MemoryBIO()
             tls = self.ctx.wrap_bio(inc, out, server_side=True)
             inc.write(raw)
@@ -656,6 +667,7 @@ class H3Server:
                     cap = recorder.by_addr.get(addr)
                     if cap is not None and cap.hello and cap.odcid not in srv.hellos:
                         srv.hellos.add(cap.odcid)
+                        QUIC_HELLOS[addr[0]] = time.monotonic()
                         log.write("quic_hello", addr, hello=cap.hello, version=f"0x{cap.version:08x}")
                         log.say(f"QUIC {addr[0]} hello {cap.hello['ja4']} psk={cap.hello['psk']}")
                 except Exception as exc:  # noqa: BLE001
@@ -750,6 +762,9 @@ def main() -> None:
     s.add_argument("--idle", type=float, default=4.0, help="close TCP connections idle this long (s)")
     s.add_argument("--quic-idle", type=float, default=60.0,
                    help="the QUIC idle timeout (s): a short one makes each load open a new connection")
+    s.add_argument("--tcp-delay-after-quic", type=float, default=0.0, metavar="S",
+                   help="delay the TCP handshake of a client that just sent a QUIC hello (s), "
+                        "so HTTP/3 wins the race")
     s.add_argument("--name", default="tamamo-capture.local", help="the host name answered over mDNS")
     s.add_argument("--no-mdns", action="store_true")
     s.add_argument("--extra-ports", action="store_true",
@@ -773,6 +788,7 @@ def main() -> None:
     ca_name = ca.subject.rfc4514_string().split("=", 1)[1]
     landing = LANDING.format(ip=a.ip, host=host, tls=TLS_PORT, ca_name=ca_name).encode()
     PlainServer(a.ip, HTTP_PORT, landing, ca.public_bytes(serialization.Encoding.DER), log)
+    TLSServer.after_quic = a.tcp_delay_after_quic
     TLSServer(a.ip, TLS_PORT, chain, key, log, alt_svc=not a.no_alt_svc, idle=a.idle)
     H3Server(a.ip, TLS_PORT, chain, key, log, idle=a.quic_idle)
     main_origin = f"https://{host}:{TLS_PORT}"
