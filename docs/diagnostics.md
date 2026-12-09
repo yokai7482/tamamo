@@ -174,7 +174,7 @@ The document has this structure:
 {
     "format": "tamamo.profile",
     "version": 1,
-    "tamamo": "0.2.0",
+    "tamamo": "0.2.1",
     "transport": {                  # the parameters that define the fingerprint
         "client_identifier": "chrome_152",
         "client_os": "windows",
@@ -313,7 +313,7 @@ The trace has this structure:
 
 ```python
 {
-    "format": "tamamo.trace", "version": 1, "tamamo": "0.2.0",
+    "format": "tamamo.trace", "version": 1, "tamamo": "0.2.1",
     "request_id": "16a39d51...", "elapsed": 0.058,
     "request": {
         "method": "GET",

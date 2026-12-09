@@ -43,7 +43,7 @@ The Safari profiles for macOS, iOS, and iPadOS and the mobile app profiles are n
 To build the native library and run the tests, you need:
 
 * Python 3.11 or later.
-* Go 1.24.1 or later.
+* Go 1.26 or later.
 * A C compiler. On Windows, use MinGW-w64 and make sure `gcc` is in your `PATH`.
 
 1. Build the native library from the repository root.

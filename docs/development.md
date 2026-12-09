@@ -39,7 +39,7 @@ examples/              runnable example scripts
 You need these tools:
 
 * Python 3.11 or later.
-* Go 1.24.1 or later. CI builds with Go 1.24.x.
+* Go 1.26 or later. CI builds with Go 1.26.x.
 * A C compiler for cgo: MinGW-w64 on Windows (`gcc` in `PATH`), gcc on Linux, or the Xcode Command Line Tools on macOS.
 
 To set up the repository:
@@ -67,7 +67,7 @@ On Linux or macOS, run the shell script:
 sh ./scripts/build-native.sh          # writes tamamo/tamamo.so or .dylib
 ```
 
-On macOS, the script builds a universal2 library by default (`TAMAMO_MAC_ARCHS="arm64 amd64"`) with `MACOSX_DEPLOYMENT_TARGET=11.0`. For development, a single architecture builds faster:
+On macOS, the script builds a universal2 library by default (`TAMAMO_MAC_ARCHS="arm64 amd64"`) with `MACOSX_DEPLOYMENT_TARGET=12.0`. For development, a single architecture builds faster:
 
 ```shell
 TAMAMO_MAC_ARCHS=arm64 sh ./scripts/build-native.sh
@@ -160,6 +160,14 @@ To move a module to a new upstream version:
 1. Change the version in `native/go.mod`.
 1. Run `python scripts/third_party.py sync` to fetch fresh copies and apply the patches.
 1. Run `python scripts/third_party.py check` and the tests.
+
+To check the native library for known vulnerabilities, as `govulncheck.yml` does in CI, run this in `native/`:
+
+```shell
+go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+```
+
+The result depends on the Go version that runs the command, because the standard library is checked too.
 
 ## Update profile fingerprints
 
@@ -287,18 +295,19 @@ These environment variables affect the build and the tests.
 | --- | --- | --- |
 | `TAMAMO_LIBRARY` | None (the library in the package) | Path to the native library to load. |
 | `TAMAMO_MAC_ARCHS` | `arm64 amd64` | Architectures that `build-native.sh` builds on macOS. |
-| `MACOSX_DEPLOYMENT_TARGET` | `11.0` | Minimum macOS version of the library. |
+| `MACOSX_DEPLOYMENT_TARGET` | `12.0` | Minimum macOS version of the library. |
 | `CC` | `gcc` | C compiler that `build-native.ps1` uses. |
-| `GO_VERSION` | `1.24.13` | Go version that `build-linux-wheel.sh` installs in the Docker image. |
+| `GO_VERSION` | `1.26.12` | Go version that `build-linux-wheel.sh` installs in the Docker image. |
 | `TAMAMO_BROWSER_CACHE` | `browsers` | Download cache of `h3_browsers.py`. `h3_capture.py` reads it to find the browsers downloaded there. |
 
 ## CI workflows
 
-Two GitHub Actions workflows run the checks and the release.
+Three GitHub Actions workflows run the checks and the release.
 
 | Workflow | Trigger | Jobs |
 | --- | --- | --- |
 | `.github/workflows/test.yml` | Every push and pull request | `third_party.py check`, the native build, Go tests, and pytest on Windows, Linux, and Intel macOS. |
+| `.github/workflows/govulncheck.yml` | Every push and pull request, and every Monday | `govulncheck` on the native library. It fails when the code calls a function with a known vulnerability in a Go module or in the standard library of the Go version that CI uses. It does not check the upstream projects of the copies in `native/third_party`. |
 | `.github/workflows/release.yml` | A published GitHub Release, or a manual run with the `publish` input | Builds 4 wheels (Windows x64, manylinux2014 x86_64 and aarch64, macOS universal2) and runs `check_wheel.py`. Smoke-tests each wheel on 4 runners with Python 3.11 to 3.14 and on images with glibc 2.17, then publishes to PyPI through Trusted Publishing. A separate job smoke-tests the macOS wheel on Apple silicon; publishing does not wait for it. |
 
 ## Further reading

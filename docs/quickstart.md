@@ -8,7 +8,7 @@ This quickstart is for Python developers who know the basics of HTTP. You will i
 
 ## Prerequisites
 
-* Python 3.11 or later on Windows x64, Linux x86-64 or aarch64, or macOS 11 or later
+* Python 3.11 or later on Windows x64, Linux x86-64 or aarch64, or macOS 12 or later
 * Network access to https://httpbin.org, a service that echoes your requests back
 
 ## Install tamamo

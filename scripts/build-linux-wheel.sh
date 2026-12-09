@@ -10,7 +10,7 @@ case "$arch" in
   aarch64|arm64) arch=aarch64; goarch=arm64 ;;
   *) echo "unsupported arch: $arch" >&2; exit 2 ;;
 esac
-go_version="${GO_VERSION:-1.24.13}"
+go_version="${GO_VERSION:-1.26.12}"
 image="quay.io/pypa/manylinux_2_28_${arch}"
 
 docker run --rm -e GO_VERSION="$go_version" -e GOARCH_HOST="$goarch" -v "$root:/src" -w /src "$image" bash -lc '

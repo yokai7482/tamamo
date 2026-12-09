@@ -124,7 +124,7 @@ A JA3 string with an extension that the JA3 mapper does not know raises `Invalid
 
 ## Platforms without prebuilt wheels
 
-Prebuilt wheels exist for Windows x86-64, Linux x86-64 and aarch64 (glibc 2.17 or later, manylinux2014), and macOS 11 or later (universal2: arm64 and x86-64), for Python 3.11 or later. There are no prebuilt wheels for Alpine and other musl systems, Windows on ARM, or 32-bit systems. On these platforms, build the native library from source with Go 1.24.1 or later and a C compiler. For more information, see [Installing tamamo](installation.md).
+Prebuilt wheels exist for Windows x86-64, Linux x86-64 and aarch64 (glibc 2.17 or later, manylinux2014), and macOS 12 or later (universal2: arm64 and x86-64), for Python 3.11 or later. There are no prebuilt wheels for Alpine and other musl systems, Windows on ARM, or 32-bit systems. On these platforms, build the native library from source with Go 1.26 or later and a C compiler. For more information, see [Installing tamamo](installation.md).
 
 ## Patched network stack
 

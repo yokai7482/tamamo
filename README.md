@@ -27,7 +27,7 @@ Install tamamo from PyPI:
 python -m pip install tamamo
 ```
 
-tamamo needs Python 3.11 or later. Prebuilt wheels are available for Windows x64, Linux x86-64 and aarch64 (glibc 2.17 or later), and macOS 11 or later (universal2). For other platforms and for building from source, see [Installing tamamo](https://github.com/yokai7482/tamamo/blob/main/docs/installation.md).
+tamamo needs Python 3.11 or later. Prebuilt wheels are available for Windows x64, Linux x86-64 and aarch64 (glibc 2.17 or later), and macOS 12 or later (universal2). For other platforms and for building from source, see [Installing tamamo](https://github.com/yokai7482/tamamo/blob/main/docs/installation.md).
 
 ## Usage
 

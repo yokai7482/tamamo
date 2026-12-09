@@ -23,7 +23,7 @@ Prebuilt wheels are available for these platforms.
 | Windows x64 | `win_amd64` | Windows 10 or later |
 | Linux x86-64 | `manylinux2014_x86_64` | glibc 2.17 or later |
 | Linux aarch64 | `manylinux2014_aarch64` | glibc 2.17 or later |
-| macOS | `macosx_11_0_universal2` | macOS 11 or later, Apple silicon or Intel |
+| macOS | `macosx_12_0_universal2` | macOS 12 or later, Apple silicon or Intel |
 
 Each wheel is tagged `py3-none-<platform>`. tamamo loads its native library through `ctypes` and never links against `libpython`, so one wheel serves Python 3.11 to 3.14 and later 3.x releases. CI installs every Linux wheel in the oldest supported manylinux2014 image to confirm the glibc requirement.
 
@@ -38,7 +38,7 @@ import tamamo
 
 r = tamamo.get("https://httpbin.org/get")
 print(tamamo.__version__, r.status_code, r.http_version)
-# 0.2.0 200 2
+# 0.2.1 200 2
 ```
 
 tamamo loads the native library on the first request, so an import alone doesn't test it.
@@ -49,7 +49,7 @@ Build from source to work on tamamo, or to run it on a platform without a wheel.
 
 ### Prerequisites for building
 
-* Go 1.24.1 or later, with cgo enabled
+* Go 1.26 or later, with cgo enabled
 * A C compiler for cgo: MinGW-w64 on Windows (for example, from MSYS2) with `gcc` in your `PATH`, gcc on Linux, or the Xcode Command Line Tools on macOS
 * Git and Python 3.11 or later
 
@@ -103,7 +103,7 @@ Build from source to work on tamamo, or to run it on a platform without a wheel.
 On macOS, the script builds the library for arm64 and amd64 and merges both into a universal2 library with `lipo`. Two environment variables control the macOS build:
 
 * `TAMAMO_MAC_ARCHS`: the architectures to build, `arm64 amd64` by default; set it to `arm64` or `amd64` for a faster build for your machine only
-* `MACOSX_DEPLOYMENT_TARGET`: the oldest supported macOS version, `11.0` by default
+* `MACOSX_DEPLOYMENT_TARGET`: the oldest supported macOS version, `12.0` by default
 
 ### Build a manylinux wheel
 
@@ -113,7 +113,7 @@ To build a Linux wheel like the published ones, run `scripts/build-linux-wheel.s
 sh scripts/build-linux-wheel.sh x86_64
 ```
 
-Pass `aarch64` instead of `x86_64` on an ARM machine. Without an argument, the script uses the architecture of the host. It builds the library inside a manylinux container with Go 1.24.13, which you can change with the `GO_VERSION` environment variable, and writes a `manylinux2014` wheel to `dist/`.
+Pass `aarch64` instead of `x86_64` on an ARM machine. Without an argument, the script uses the architecture of the host. It builds the library inside a manylinux container with Go 1.26.12, which you can change with the `GO_VERSION` environment variable, and writes a `manylinux2014` wheel to `dist/`.
 
 To check that each wheel contains exactly one native library of the right format and architecture for its platform tag, run `check_wheel.py`:
 

@@ -3,8 +3,8 @@
 # Windows uses scripts/build-native.ps1 (tamamo.dll); running this script
 # there would drop a PE image named tamamo.so into Windows wheels.
 #
-# macOS: builds arm64 + x86_64 with MACOSX_DEPLOYMENT_TARGET (default 11.0, the
-# Go 1.24 minimum) and merges them with lipo into a real universal2 dylib.
+# macOS: builds arm64 + x86_64 with MACOSX_DEPLOYMENT_TARGET (default 12.0, the
+# Go 1.26 minimum) and merges them with lipo into a real universal2 dylib.
 # Set TAMAMO_MAC_ARCHS="arm64" (or "amd64") for a faster host-only build.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -18,7 +18,7 @@ case "$goos" in
     exit 1
     ;;
   darwin)
-    target="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+    target="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
     export MACOSX_DEPLOYMENT_TARGET="$target"
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
