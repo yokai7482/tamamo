@@ -6049,6 +6049,97 @@
     "version": "16.6"
    }
   },
+  "safari_ios_18.6": {
+   "h3": {
+    "grease_frame": false,
+    "grease_frame_max_len": 0,
+    "priority": "u=0, i",
+    "priority_after": "accept-language",
+    "priority_header": true,
+    "priority_updates": false,
+    "pseudo_header_order": [
+     ":method",
+     ":scheme",
+     ":authority",
+     ":path"
+    ],
+    "qpack": null,
+    "settings": [
+     [
+      1,
+      16383
+     ],
+     [
+      7,
+      100
+     ],
+     [
+      "GREASE"
+     ]
+    ]
+   },
+   "note": "transport parameter rotation from cfnetwork_sim_18 (same iOS)",
+   "quic": {
+    "chaos": "off",
+    "client_hello": "0100010a030325622166cd1523800e63d49bfa5d5caef5df3e50ab39e263416dcca2f231b7d7000008baba130113021303010000d93a3a000000000018001600001374616d616d6f2d636170747572652e74657374000a000c000aeaea001d001700180019001000050003026833000500050100000000000d001600140403080404010503080508050501080606010201001200000033002b0029eaea000100001d00201a6b8b15067d6fc4d2ad1f6c05d208f475dd62ad444433b45c3f7e1c4ef40047002d00020101002b0005041a1a03040039002b0901080e0240400f00040481000000050480200000060480200000070480200000c0000000ff0808080106001b00030200015a5a000100",
+    "dcid_len": 8,
+    "ech_grease_payload_lens": [],
+    "first_packet_number": 0,
+    "initial_packet_number_len": 1,
+    "initial_packet_size": 1200,
+    "initial_padding_last": true,
+    "ja4": "q13d0311h3_55b375c5d22e_f2a83c8e78ae",
+    "pad_with_zeros": false,
+    "rotate_transport_parameters": true,
+    "scid_len": 0,
+    "shuffle_extensions": false,
+    "shuffle_transport_parameters": false,
+    "transport_parameters": [
+     {
+      "id": 9,
+      "kind": "varint",
+      "value": 8
+     },
+     {
+      "id": 14,
+      "kind": "varint",
+      "value": 64
+     },
+     {
+      "id": 15,
+      "kind": "scid"
+     },
+     {
+      "id": 4,
+      "kind": "varint",
+      "value": 16777216
+     },
+     {
+      "id": 5,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 6,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 7,
+      "kind": "varint",
+      "value": 2097152
+     }
+    ]
+   },
+   "source": {
+    "client_version": "18.6",
+    "clients": "Safari 18.5, 18.6",
+    "device": "iPhone XS Max (Simulator)",
+    "os": "iOS 18.5, 18.6 Simulator (Xcode 16.4, macOS 15.7.9)",
+    "source": "simulator",
+    "version": "18.6"
+   }
+  },
   "safari_ios_26.6": {
    "h3": {
     "grease_frame": false,
@@ -6486,6 +6577,10 @@
   "safari_ios_16_7": {
    "capture": "safari_ios_16.6",
    "relation": "captured (Safari 16.6 and 16.6.2 on the iPhone)"
+  },
+  "safari_ios_18_5": {
+   "capture": "safari_ios_18.6",
+   "relation": "Safari 18.6 in the iOS Simulator (its TCP TLS, HTTP/2 and headers match 18.5 there)"
   },
   "safari_ios_26_0": {
    "capture": "safari_ios_26.6",

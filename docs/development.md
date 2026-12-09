@@ -272,7 +272,14 @@ python scripts/h3_profiles.py --device captures/capture-<time>.jsonl --peer 192.
 
 `--peer` keeps only the requests from the phone's address. `--merge` keeps the existing captures in the file. `--device` can be given more than once to combine several captures of one phone. Then rebuild the native library and run `tests/test_h3_fingerprints.py`.
 
-`scripts/apple_capture.sh` records Safari and a URLSession client in every iOS Simulator runtime and on macOS without a device. It needs macOS with Xcode and sudo. The `apple-capture` workflow runs it on GitHub Actions on `capture/*` branches or by hand, and uploads the captures as artifacts.
+`scripts/apple_capture.sh` records Safari and a URLSession client in every iOS Simulator runtime and on macOS without a device. It needs macOS with Xcode and sudo. The `apple-capture` workflow runs it on GitHub Actions on `capture/*` branches or by hand, and uploads the captures as artifacts; the `os` input picks the runner images, for example `gh workflow run apple-capture.yml -f os='["macos-15"]'`.
+
+The Simulator matches an iPhone of the same iOS in TLS over TCP, HTTP/2, the headers, and the HTTP/3 layer, with two differences:
+
+- The Simulator and macOS add the QUIC transport parameter `0xff080808` (one byte), which a phone never sends. `h3_profiles.py` drops it from captures whose `APPLE_CLIENTS` entry has `"source": "simulator"`.
+- Safari 18 opens QUIC and TCP at once and, on a slow runner, keeps TCP. `apple_capture.sh` starts `device_capture.py` with `--tcp-delay-after-quic 2`, which holds the TLS handshake of a client that has just sent a QUIC ClientHello.
+
+A URLSession command-line tool is not an app: it offers TLS 1.0 and 1.1 and other HTTP/2 settings, so its captures only lend their transport parameter rotation (`LENDERS` in `h3_profiles.py`).
 
 ## Build wheels
 

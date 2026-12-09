@@ -65,8 +65,27 @@ PROFILE_SOURCES["safari_ios_16_0"] = ("safari_ios_16.6", "Safari 16.6 of iOS 16.
 PROFILE_SOURCES["cfnetwork_ios_16_7"] = ("cfnetwork_ios_16", "captured (URLSession, Shortcuts)")
 PROFILE_SOURCES["cfnetwork_ios_27_2"] = ("cfnetwork_ios_27", "captured (URLSession, Shortcuts)")
 
-# device capture name -> the user agents of its requests, and what it was
+# Safari 18: the iOS Simulator on GitHub's macos-15-intel (scripts/apple_capture.sh),
+# 2026-12-09; Safari 18.5 and 18.6 there send the same TCP TLS, HTTP/2 and headers as
+# tamamo's safari_ios_18_5. Safari 18.5 kept TCP, 18.6 completed one HTTP/3 connection.
+PROFILE_SOURCES["safari_ios_18_5"] = ("safari_ios_18.6", "Safari 18.6 in the iOS Simulator (its TCP TLS, HTTP/2 and "
+                                                        "headers match 18.5 there)")
+
+# device capture name -> the user agents of its requests, and what it was; the first
+# match wins, a name starting with _ is not a client to build
 APPLE_CLIENTS: dict[str, tuple[str, dict]] = {
+    "safari_ios_18.6": (r"iPhone OS 18_[56] like Mac OS X\).*Version/18\.[56] ",
+                        {"source": "simulator", "device": "iPhone XS Max (Simulator)",
+                         "os": "iOS 18.5, 18.6 Simulator (Xcode 16.4, macOS 15.7.9)", "version": "18.6",
+                         "clients": "Safari 18.5, 18.6"}),
+    # URLSession from a command-line tool in the Simulator: the QUIC stack of the apps, but
+    # no app (it offers TLS 1.0 and 1.1), so it only lends its parameter rotation (LENDERS)
+    "cfnetwork_sim_18": (r"^urlsession-sim .*CFNetwork/3826\.",
+                         {"source": "simulator", "device": "iPhone XS Max (Simulator)",
+                          "os": "iOS 18.5, 18.6 Simulator (Xcode 16.4, macOS 15.7.9)", "version": "3826.600.41",
+                          "clients": "URLSession (command-line tool)"}),
+    # the other Simulator and macOS clients, and the capture script's own markers
+    "_other": (r"^urlsession-|^curl/|\(Macintosh;", {}),
     "safari_ios_26.6": (r"Version/26\.6[ .]|iPhone OS 26_[67]_\d like Mac OS X\).*CriOS/",
                         {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 26.6.1, 26.7.3",
                          "version": "26.6", "clients": "Safari 26.6.1, 26.6.3; Chrome iOS 159"}),
@@ -84,6 +103,11 @@ APPLE_CLIENTS: dict[str, tuple[str, dict]] = {
 }
 
 
+# transport parameters only the iOS Simulator and macOS send (a phone never does):
+# 0xff080808, one byte (06 on iOS 18, 07 on iOS 26, 04 on macOS 15)
+SIMULATOR_TPS: frozenset[int] = frozenset({0xFF080808})
+
+
 # Apple's stack before iOS 17 takes the header order from a hash table: it depends on
 # the set of headers (adding Referer reorders the rest), so the captured orders are
 # kept, and a request picks the one that has its headers
@@ -93,7 +117,9 @@ HASHED_HEADER_ORDER: frozenset[str] = frozenset({"safari_ios_16.6", "cfnetwork_i
 # captured less: one connection takes the other's transport parameter rotation when
 # its order is a rotation of the same cycle, and a ClientHello sent to an IP address
 # (no server_name) takes the other's when it is the same apart from that
-SAME_STACK: dict[str, str] = {"cfnetwork_ios_16": "safari_ios_16.6"}
+SAME_STACK: dict[str, str] = {"cfnetwork_ios_16": "safari_ios_16.6", "safari_ios_18.6": "cfnetwork_sim_18"}
+# captures that only lend to SAME_STACK, not written out
+LENDERS: frozenset[str] = frozenset({"cfnetwork_sim_18"})
 
 
 def _num(name: str) -> int:
@@ -317,9 +343,12 @@ def device_caps(files: list[str], peer: str | None) -> dict[str, list[dict]]:
                 continue
             ua = next((v for q in r["h3"]["requests"] for k, v in q.get("headers", []) if k == "user-agent"), "")
             name = next((n for n, (pattern, _) in APPLE_CLIENTS.items() if re.search(pattern, ua)), None)
-            if name is None:
+            if name is None or name.startswith("_"):
                 continue
             conn = {k: r[k] for k in ("tls", "transport_parameters", "quic", "h3")}
+            if APPLE_CLIENTS[name][1]["source"] == "simulator":
+                conn["transport_parameters"] = [t for t in conn["transport_parameters"]
+                                                if t.get("id") not in SIMULATOR_TPS]
             path = dict(conn["h3"]["requests"][0].get("headers", [])).get(":path", "")
             nav = path in ("/", "/urlsession") or path.startswith(("/auto", "/urlsession?"))
             cap = {"ok": True, "build": APPLE_CLIENTS[name][1], "client": {"version": APPLE_CLIENTS[name][1]["version"]},
@@ -413,6 +442,8 @@ def main() -> None:
             notes.append("ClientHello with server_name (captured to an IP address)")
         if notes:
             c["note"] = f"{' and '.join(notes)} from {like} (same iOS)"
+    for name in LENDERS:
+        captures.pop(name, None)
     profiles = {}
     missing = []
     known = known_profiles()

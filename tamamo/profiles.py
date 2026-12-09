@@ -49,8 +49,8 @@ HTTP3_FINGERPRINTS: Final[frozenset[str]] = frozenset({
     "firefox_104", "firefox_105", "firefox_106", "firefox_108", "firefox_110", "firefox_117",
     "firefox_120", "firefox_123", "firefox_132", "firefox_133", "firefox_135", "firefox_146_PSK",
     "firefox_147", "firefox_147_PSK", "firefox_148", "firefox_159", "firefox_161", "opera_89",
-    "opera_90", "opera_91", "safari_ios_16_0", "safari_ios_16_7", "safari_ios_26_0",
-    "safari_ios_26_7", "safari_ios_27_2",
+    "opera_90", "opera_91", "safari_ios_16_0", "safari_ios_16_7", "safari_ios_18_5",
+    "safari_ios_26_0", "safari_ios_26_7", "safari_ios_27_2",
 })
 # --- HTTP3_FINGERPRINTS end ---
 
