@@ -310,7 +310,7 @@ def _firefox_headers(identifier: str, os_name: str) -> dict[str, str]:
 # branch after iOS 27, ships Safari 26.6.x, iOS 27.2.1 ships Safari 27.2. Captured on an
 # iPhone (26.6.1, 26.7.3, 27.2.1); the 26.0 UA from real traffic (top-user-agents).
 _SAFARI_IOS_UA: Final[dict[str, tuple[str, str]]] = {
-    "safari_ios_16_7": ("16_7_8", "16.6"),  # iPhone 8 capture: before iOS 26 the UA has the OS version
+    "safari_ios_16_7": ("16_7_16", "16.6.2"),  # iPhone 8: before iOS 26 the UA has the OS version; 16.7.8 had 16.6
     "safari_ios_26_0": ("18_6", "26.0"),
     "safari_ios_26_7": ("18_7", "26.6.3"),
     "safari_ios_27_2": ("18_7", "27.2"),

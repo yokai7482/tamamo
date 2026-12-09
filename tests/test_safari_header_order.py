@@ -3,7 +3,7 @@ iPhone sends them over HTTP/2.
 
 Expected orders: Safari 26.6.1, 26.6.3 and 27.2, Chrome on iOS 159 and Shortcuts
 (URLSession) on an iPhone 13 Pro with iOS 26.6.1, 26.7.3 and 27.2.1, and Safari 16.6 and
-Shortcuts on an iPhone 8 with iOS 16.7.8, recorded with scripts/device_capture.py: page
+Shortcuts on an iPhone 8 with iOS 16.7.8 and 16.7.16, recorded with scripts/device_capture.py: page
 and subresource loads, a fetch() POST with a JSON body and a "Get Contents of URL" action.
 """
 from __future__ import annotations
@@ -70,8 +70,8 @@ URLSESSION_16_GET = [":method", ":scheme", ":path", ":authority", "user-agent", 
 def test_safari_16_orders_by_the_set_of_headers():
     wire = _wire("safari_ios_16_7")
     assert [name for name, _ in wire] == SAFARI_16_NAVIGATION
-    assert dict(wire)["user-agent"] == ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_7_8 like Mac OS X) AppleWebKit/605.1.15 "
-                                        "(KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1")
+    assert dict(wire)["user-agent"] == ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_7_16 like Mac OS X) AppleWebKit/605.1.15 "
+                                        "(KHTML, like Gecko) Version/16.6.2 Mobile/15E148 Safari/604.1")
     assert [name for name, _ in _wire("safari_ios_16_7", headers={"Referer": "https://localhost/2"})] \
         == SAFARI_16_GET_WITH_REFERER
     headers = {"Origin": "https://localhost", "Referer": "https://localhost/", "Accept": "*/*",

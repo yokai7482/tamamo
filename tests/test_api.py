@@ -144,9 +144,9 @@ def test_ios_device_profiles_headers(native):
     assert app["accept"] == "*/*" and "CFNetwork/3896.200.61 Darwin/27.2.0" in app["user-agent"]
     for ident in ("safari_ios_27_2", "chrome_ios_26_7", "cfnetwork_ios_26_7"):
         assert validate_os(None, ident) == "ios"
-    # iPhone 8 (iOS 16.7.8): before iOS 26 Safari's UA has the real OS version
+    # iPhone 8 (iOS 16.7.16): before iOS 26 Safari's UA has the real OS version
     old = default_headers("safari_ios_16_7")
-    assert "iPhone OS 16_7_8 like Mac OS X" in old["user-agent"] and "Version/16.6 " in old["user-agent"]
+    assert "iPhone OS 16_7_16 like Mac OS X" in old["user-agent"] and "Version/16.6.2 " in old["user-agent"]
     assert old["accept-encoding"] == "gzip, deflate, br" and old["sec-fetch-site"] == "none"
     assert "CFNetwork/1410.1 Darwin/22.6.0" in default_headers("cfnetwork_ios_16_7")["user-agent"]
 

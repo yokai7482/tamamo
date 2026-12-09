@@ -58,9 +58,9 @@ PROFILE_SOURCES["chrome_ios_26_7"] = ("safari_ios_26.6", "captured (" + _WEBKIT 
 PROFILE_SOURCES["safari_ios_27_2"] = ("safari_ios_27.2", "captured (" + _WEBKIT + ")")
 PROFILE_SOURCES["chrome_ios_27_2"] = ("safari_ios_27.2", "captured (" + _WEBKIT + ")")
 PROFILE_SOURCES["cfnetwork_ios_26_7"] = ("cfnetwork_ios_26", "captured (URLSession, Shortcuts)")
-# iOS 16: iPhone 8 capture of 16.7.8, 2026-12-09; iOS 16.0 is not captured, its TCP TLS
-# and HTTP/2 SETTINGS match 16.6
-PROFILE_SOURCES["safari_ios_16_7"] = ("safari_ios_16.6", "captured (Safari 16.6 on the iPhone)")
+# iOS 16: iPhone 8 captures of 16.7.8 and 16.7.16, 2026-12-09 (the same network side);
+# iOS 16.0 is not captured, its TCP TLS and HTTP/2 SETTINGS match 16.6
+PROFILE_SOURCES["safari_ios_16_7"] = ("safari_ios_16.6", "captured (Safari 16.6 and 16.6.2 on the iPhone)")
 PROFILE_SOURCES["safari_ios_16_0"] = ("safari_ios_16.6", "Safari 16.6 of iOS 16.7 (its TCP TLS and HTTP/2 match 16.0)")
 PROFILE_SOURCES["cfnetwork_ios_16_7"] = ("cfnetwork_ios_16", "captured (URLSession, Shortcuts)")
 PROFILE_SOURCES["cfnetwork_ios_27_2"] = ("cfnetwork_ios_27", "captured (URLSession, Shortcuts)")
@@ -73,9 +73,9 @@ APPLE_CLIENTS: dict[str, tuple[str, dict]] = {
     "safari_ios_27.2": (r"Version/27\.2[ .]|iPhone OS 27_2_\d like Mac OS X\).*CriOS/",
                         {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 27.2.1",
                          "version": "27.2", "clients": "Safari 27.2; Chrome iOS 159"}),
-    "safari_ios_16.6": (r"Version/16\.6[ .]", {"source": "device", "device": "iPhone 8", "os": "iOS 16.7.8",
-                                              "version": "16.6", "clients": "Safari 16.6"}),
-    "cfnetwork_ios_16": (r"CFNetwork/1410\.", {"source": "device", "device": "iPhone 8", "os": "iOS 16.7.8",
+    "safari_ios_16.6": (r"Version/16\.6[ .]", {"source": "device", "device": "iPhone 8", "os": "iOS 16.7.8, 16.7.16",
+                                              "version": "16.6", "clients": "Safari 16.6, 16.6.2"}),
+    "cfnetwork_ios_16": (r"CFNetwork/1410\.", {"source": "device", "device": "iPhone 8", "os": "iOS 16.7.8, 16.7.16",
                                                "version": "1410.1", "clients": "Shortcuts (URLSession)"}),
     "cfnetwork_ios_26": (r"CFNetwork/3860\.", {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 26.6.1, 26.7.3",
                                                "version": "3860.700", "clients": "Shortcuts (URLSession)"}),
