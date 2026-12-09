@@ -30,7 +30,7 @@ BASE="https://$HOST:8443"
 grep -q " $HOST\$" /etc/hosts || echo "127.0.0.1 $HOST" | sudo tee -a /etc/hosts >/dev/null
 
 PYTHONPATH=scripts:tests:. python3 scripts/device_capture.py serve --ip 127.0.0.1 --no-mdns --name "$HOST" \
-  --extra-ports --out "$OUT" --state "$STATE" > "$OUT/server.log" 2>&1 &
+  --extra-ports --tcp-delay-after-quic 2 --out "$OUT" --state "$STATE" > "$OUT/server.log" 2>&1 &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null' EXIT
 for _ in $(seq 60); do
