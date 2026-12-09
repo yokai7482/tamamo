@@ -56,6 +56,8 @@ type h3Capture struct {
 		PriorityHeader    bool                `json:"priority_header"`
 		PriorityAfter     string              `json:"priority_after"`
 		PseudoHeaderOrder []string            `json:"pseudo_header_order"`
+		MaxPushID         *uint64             `json:"max_push_id"`
+		HeaderOrders      [][]string          `json:"header_orders"`
 		QPACK             *struct {
 			Open         bool `json:"open"`
 			DecoderFirst bool `json:"decoder_first"`
@@ -253,6 +255,10 @@ func applyH3Capture(p profiles.ClientProfile, c *h3Capture) (profiles.ClientProf
 		DefaultPriority:   c.H3.Priority,
 		PriorityHeader:    c.H3.PriorityHeader,
 		PriorityAfter:     c.H3.PriorityAfter,
+		HeaderOrders:      c.H3.HeaderOrders,
+	}
+	if c.H3.MaxPushID != nil {
+		fp.Control.SendMaxPushID, fp.Control.MaxPushID = true, *c.H3.MaxPushID
 	}
 	if q := c.H3.QPACK; q != nil {
 		fp.QPACK = &http3.QPACKStreams{Open: q.Open, DecoderFirst: q.DecoderFirst, Eager: q.Eager, ZeroCapacity: q.ZeroCapacity}

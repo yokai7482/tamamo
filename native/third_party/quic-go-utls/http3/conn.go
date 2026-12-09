@@ -56,6 +56,10 @@ type Conn struct {
 	idleTimer   *time.Timer
 
 	qlogger qlogwriter.Recorder
+
+	// refusePushes: the client sent MAX_PUSH_ID, so push streams are cancelled
+	// rather than a connection error (tamamo)
+	refusePushes bool
 }
 
 func newConnection(
@@ -305,6 +309,9 @@ func (c *Conn) handleUnidirectionalStreams(hijack func(StreamType, quic.Connecti
 				if c.isServer {
 					// only the server can push
 					c.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "")
+				} else if c.refusePushes {
+					// a push the MAX_PUSH_ID allowed: not wanted (tamamo)
+					str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 				} else {
 					// we never increased the Push ID, so we don't expect any push streams
 					c.CloseWithError(quic.ApplicationErrorCode(ErrCodeIDError), "")

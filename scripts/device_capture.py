@@ -584,8 +584,9 @@ class PlainServer:
 # ---------------------------------------------------------------------------
 
 class H3Server:
-    def __init__(self, ip: str, port: int, chain: str, key: str, log: Log):
+    def __init__(self, ip: str, port: int, chain: str, key: str, log: Log, idle: float = 60.0):
         self.recorder = Recorder()
+        self.idle = idle
         self.log = log
         self.loop = asyncio.SelectorEventLoop()
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -600,7 +601,8 @@ class H3Server:
     def _run(self, ready):
         asyncio.set_event_loop(self.loop)
         recorder, log, srv = self.recorder, self.log, self
-        cfg = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN, max_datagram_frame_size=65536)
+        cfg = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN, max_datagram_frame_size=65536,
+                                idle_timeout=self.idle)
         cfg.load_cert_chain(self.chain, self.key)
 
         class Proto(QuicConnectionProtocol):
@@ -746,6 +748,8 @@ def main() -> None:
     s.add_argument("--state", default=str(Path.home() / "src" / "tamamo-notes" / "capture-ca"))
     s.add_argument("--no-alt-svc", action="store_true", help="do not advertise HTTP/3")
     s.add_argument("--idle", type=float, default=4.0, help="close TCP connections idle this long (s)")
+    s.add_argument("--quic-idle", type=float, default=60.0,
+                   help="the QUIC idle timeout (s): a short one makes each load open a new connection")
     s.add_argument("--name", default="tamamo-capture.local", help="the host name answered over mDNS")
     s.add_argument("--no-mdns", action="store_true")
     s.add_argument("--extra-ports", action="store_true",
@@ -770,7 +774,7 @@ def main() -> None:
     landing = LANDING.format(ip=a.ip, host=host, tls=TLS_PORT, ca_name=ca_name).encode()
     PlainServer(a.ip, HTTP_PORT, landing, ca.public_bytes(serialization.Encoding.DER), log)
     TLSServer(a.ip, TLS_PORT, chain, key, log, alt_svc=not a.no_alt_svc, idle=a.idle)
-    H3Server(a.ip, TLS_PORT, chain, key, log)
+    H3Server(a.ip, TLS_PORT, chain, key, log, idle=a.quic_idle)
     main_origin = f"https://{host}:{TLS_PORT}"
     AUTO_ORIGINS[:] = [main_origin]
     if a.extra_ports:

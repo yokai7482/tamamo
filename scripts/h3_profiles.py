@@ -58,6 +58,11 @@ PROFILE_SOURCES["chrome_ios_26_7"] = ("safari_ios_26.6", "captured (" + _WEBKIT 
 PROFILE_SOURCES["safari_ios_27_2"] = ("safari_ios_27.2", "captured (" + _WEBKIT + ")")
 PROFILE_SOURCES["chrome_ios_27_2"] = ("safari_ios_27.2", "captured (" + _WEBKIT + ")")
 PROFILE_SOURCES["cfnetwork_ios_26_7"] = ("cfnetwork_ios_26", "captured (URLSession, Shortcuts)")
+# iOS 16: iPhone 8 capture of 16.7.8, 2026-12-09; iOS 16.0 is not captured, its TCP TLS
+# and HTTP/2 SETTINGS match 16.6
+PROFILE_SOURCES["safari_ios_16_7"] = ("safari_ios_16.6", "captured (Safari 16.6 on the iPhone)")
+PROFILE_SOURCES["safari_ios_16_0"] = ("safari_ios_16.6", "Safari 16.6 of iOS 16.7 (its TCP TLS and HTTP/2 match 16.0)")
+PROFILE_SOURCES["cfnetwork_ios_16_7"] = ("cfnetwork_ios_16", "captured (URLSession, Shortcuts)")
 PROFILE_SOURCES["cfnetwork_ios_27_2"] = ("cfnetwork_ios_27", "captured (URLSession, Shortcuts)")
 
 # device capture name -> the user agents of its requests, and what it was
@@ -68,11 +73,27 @@ APPLE_CLIENTS: dict[str, tuple[str, dict]] = {
     "safari_ios_27.2": (r"Version/27\.2[ .]|iPhone OS 27_2_\d like Mac OS X\).*CriOS/",
                         {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 27.2.1",
                          "version": "27.2", "clients": "Safari 27.2; Chrome iOS 159"}),
+    "safari_ios_16.6": (r"Version/16\.6[ .]", {"source": "device", "device": "iPhone 8", "os": "iOS 16.7.8",
+                                              "version": "16.6", "clients": "Safari 16.6"}),
+    "cfnetwork_ios_16": (r"CFNetwork/1410\.", {"source": "device", "device": "iPhone 8", "os": "iOS 16.7.8",
+                                               "version": "1410.1", "clients": "Shortcuts (URLSession)"}),
     "cfnetwork_ios_26": (r"CFNetwork/3860\.", {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 26.6.1, 26.7.3",
                                                "version": "3860.700", "clients": "Shortcuts (URLSession)"}),
     "cfnetwork_ios_27": (r"CFNetwork/3896\.", {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 27.2.1",
                                                "version": "3896.200.61", "clients": "Shortcuts (URLSession)"}),
 }
+
+
+# Apple's stack before iOS 17 takes the header order from a hash table: it depends on
+# the set of headers (adding Referer reorders the rest), so the captured orders are
+# kept, and a request picks the one that has its headers
+HASHED_HEADER_ORDER: frozenset[str] = frozenset({"safari_ios_16.6", "cfnetwork_ios_16"})
+
+# a client on the same QUIC stack (Network.framework of the same iOS) as another,
+# captured less: one connection takes the other's transport parameter rotation when
+# its order is a rotation of the same cycle, and a ClientHello sent to an IP address
+# (no server_name) takes the other's when it is the same apart from that
+SAME_STACK: dict[str, str] = {"cfnetwork_ios_16": "safari_ios_16.6"}
 
 
 def _num(name: str) -> int:
@@ -265,6 +286,19 @@ def build(caps: list[dict], name: str, device: bool = False) -> dict:
         i = names.index("priority")
         if i > 0:
             entry["h3"]["priority_after"] = names[i - 1]
+    # the value is in captures recorded since the MAX_PUSH_ID frame is parsed
+    push = next((f["value"] for c in firsts + later for u in c["h3"]["uni_streams"] if u["type"] == "control"
+                 for f in u.get("frames", []) if f["type"] == "MAX_PUSH_ID" and f.get("value") is not None), None)
+    if push is not None:
+        entry["h3"]["max_push_id"] = push
+    if name in HASHED_HEADER_ORDER:
+        orders: list[list[str]] = []
+        for c in [first] + later + [x for cap in caps[1:] for x in cap["connections"][:1]]:
+            for r in c["h3"]["requests"]:
+                o = [k for k, _ in r.get("headers", []) if not k.startswith(":") and k != "cookie"]
+                if o not in orders:
+                    orders.append(o)
+        entry["h3"]["header_orders"] = sorted(orders, key=len)
     if len(caps) < 2:
         entry["note"] = f"one capture: order randomisation of {name} not verified"
     return entry
@@ -360,6 +394,25 @@ def main() -> None:
         if any(c["quic"]["dcid_len"] == 0 for c in members):
             for c in members:
                 c["quic"]["dcid_len"] = 0
+    for name, like in SAME_STACK.items():
+        c, sib = captures.get(name), captures.get(like)
+        if not c or not sib:
+            continue
+        notes = []
+        ids = [t.get("id", "grease") for t in c["quic"]["transport_parameters"]]
+        cycle = [t.get("id", "grease") for t in sib["quic"]["transport_parameters"]]
+        if sib["quic"].get("rotate_transport_parameters") and not c["quic"].get("rotate_transport_parameters") \
+                and any(ids == cycle[i:] + cycle[:i] for i in range(len(cycle))):
+            c["quic"]["rotate_transport_parameters"] = True
+            c["quic"]["shuffle_transport_parameters"] = False
+            notes.append("transport parameter rotation")
+        ja4, sib_ja4 = c["quic"]["ja4"], sib["quic"]["ja4"]
+        if ja4[3] == "i" and sib_ja4[3] == "d" and ja4.split("_")[1:] == sib_ja4.split("_")[1:] \
+                and int(sib_ja4[6:8]) == int(ja4[6:8]) + 1:
+            c["quic"]["client_hello"], c["quic"]["ja4"] = sib["quic"]["client_hello"], sib_ja4
+            notes.append("ClientHello with server_name (captured to an IP address)")
+        if notes:
+            c["note"] = f"{' and '.join(notes)} from {like} (same iOS)"
     profiles = {}
     missing = []
     known = known_profiles()

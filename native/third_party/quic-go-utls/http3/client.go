@@ -164,6 +164,7 @@ func newClientConn(
 	c.requestWriter = newRequestWriterWithPseudoHeaderOrder(c.pseudoHeaderOrder, c.priorityParam)
 	if fingerprint != nil {
 		c.requestWriter.priorityAfter = fingerprint.PriorityAfter
+		c.requestWriter.headerOrders = fingerprint.HeaderOrders
 	}
 	if fingerprint != nil && fingerprint.PriorityHeader {
 		c.requestWriter.priorityValue = fingerprint.DefaultPriority
@@ -177,6 +178,7 @@ func newClientConn(
 		0,
 	)
 	c.conn.decoder = c.decoder
+	c.conn.refusePushes = fingerprint != nil && fingerprint.SendMaxPushID
 	if c.qpack != nil {
 		go func() {
 			select {
@@ -238,6 +240,12 @@ func (c *ClientConn) setupConn() error {
 		OtherOrder:          c.additionalSettingsOrder,
 		MaxFieldSectionSize: c.announcedMaxFieldSection,
 	}).Append(b)
+	if c.fingerprint != nil && c.fingerprint.SendMaxPushID {
+		// MAX_PUSH_ID (RFC 9114, 7.2.7) right after SETTINGS, as Apple's stack sends it
+		b = quicvarint.Append(b, 0xd)
+		b = quicvarint.Append(b, uint64(quicvarint.Len(c.fingerprint.MaxPushID)))
+		b = quicvarint.Append(b, c.fingerprint.MaxPushID)
+	}
 	if c.conn.qlogger != nil {
 		sf := qlog.SettingsFrame{
 			MaxFieldSectionSize: c.announcedMaxFieldSection,

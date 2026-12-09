@@ -9,7 +9,7 @@ Many servers and CDNs identify a client by how it connects, not only by its `Use
 ## Features
 
 * 101 browser and app profiles: Chrome, Edge, Brave, Opera, Firefox, Safari on macOS, iOS, and iPadOS, Chrome on iOS, iOS apps on URLSession, Tor Browser, Android apps built on okhttp, the Zalando, Nike, Mesh, MMS, and Confirmed mobile apps, and the cloudscraper Python library. Each profile sets the TLS ClientHello, the HTTP/2 settings, and the default headers for its browser and operating system.
-* HTTP/3 over QUIC for 62 profiles, with fingerprints captured from real browsers and an iPhone: QUIC ClientHello, transport parameters, packet layout, HTTP/3 SETTINGS, priorities, and QPACK streams.
+* HTTP/3 over QUIC for 65 profiles, with fingerprints captured from real browsers and an iPhone: QUIC ClientHello, transport parameters, packet layout, HTTP/3 SETTINGS, priorities, and QPACK streams.
 * HTTP/1.1, HTTP/2, HTTP/3, and h2c, with strict version selection: when you ask for HTTP/2, tamamo never silently falls back to HTTP/1.1.
 * Sync and asyncio sessions. Cancelling an asyncio task cancels the request on the wire, and Ctrl+C interrupts a sync request.
 * Typed errors, automatic retries, streaming downloads, and separate timeouts for connecting, reading, writing, and the whole request.

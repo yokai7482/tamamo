@@ -31,8 +31,9 @@ type requestWriter struct {
 	headerBuf         *bytes.Buffer
 	pseudoHeaderOrder []string
 	priorityParam     uint32
-	priorityValue     string // added as the priority header when the request has none
-	priorityAfter     string // the header the priority header follows (tamamo)
+	priorityValue     string     // added as the priority header when the request has none
+	priorityAfter     string     // the header the priority header follows (tamamo)
+	headerOrders      [][]string // ClientFingerprint.HeaderOrders (tamamo)
 }
 
 func newRequestWriter() *requestWriter {
@@ -255,6 +256,25 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 					order[k] = 2 * v
 				}
 				order["priority"] = 2*i + 1
+			}
+		}
+		if len(w.headerOrders) > 0 && !ownHeaderOrder(req.Context()) {
+			names := make([]string, 0, len(headers))
+			for k := range headers {
+				names = append(names, k)
+			}
+			if o := pickHeaderOrder(w.headerOrders, names); o != nil {
+				fixed := make(map[string]int, len(o)+len(order))
+				for i, n := range o {
+					fixed[n] = i
+				}
+				// the rest after them, in the request's order
+				for n, i := range order {
+					if _, ok := fixed[n]; !ok {
+						fixed[n] = len(o) + i
+					}
+				}
+				order = fixed
 			}
 		}
 		sortedHeaders, _ := headers.SortedKeyValuesBy(order, nil)

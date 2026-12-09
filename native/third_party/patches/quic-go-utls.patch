@@ -693,7 +693,7 @@ diff --git a/http3/client.go b/http3/client.go
  ) *ClientConn {
  	c := &ClientConn{
  		enableDatagrams:         enableDatagrams,
-@@ -114,19 +128,46 @@
+@@ -114,19 +128,47 @@
  		priorityParam:           priorityParam,
  		disableCompression:      disableCompression,
  		logger:                  logger,
@@ -736,6 +736,7 @@ diff --git a/http3/client.go b/http3/client.go
  	c.requestWriter = newRequestWriterWithPseudoHeaderOrder(c.pseudoHeaderOrder, c.priorityParam)
 +	if fingerprint != nil {
 +		c.requestWriter.priorityAfter = fingerprint.PriorityAfter
++		c.requestWriter.headerOrders = fingerprint.HeaderOrders
 +	}
 +	if fingerprint != nil && fingerprint.PriorityHeader {
 +		c.requestWriter.priorityValue = fingerprint.DefaultPriority
@@ -743,11 +744,12 @@ diff --git a/http3/client.go b/http3/client.go
  	c.conn = newConnection(
  		conn.Context(),
  		conn,
-@@ -135,6 +176,20 @@
+@@ -135,6 +177,21 @@
  		c.logger,
  		0,
  	)
 +	c.conn.decoder = c.decoder
++	c.conn.refusePushes = fingerprint != nil && fingerprint.SendMaxPushID
 +	if c.qpack != nil {
 +		go func() {
 +			select {
@@ -764,7 +766,7 @@ diff --git a/http3/client.go b/http3/client.go
  	// send the SETTINGs frame, using 0-RTT data, if possible
  	go func() {
  		if err := c.setupConn(); err != nil {
-@@ -157,10 +212,22 @@
+@@ -157,10 +214,22 @@
  }
  
  func (c *ClientConn) setupConn() error {
@@ -787,13 +789,19 @@ diff --git a/http3/client.go b/http3/client.go
  	}
  	b := make([]byte, 0, 64)
  	b = quicvarint.Append(b, streamTypeControlStream)
-@@ -169,11 +236,11 @@
+@@ -169,11 +238,17 @@
  		Datagram:            c.enableDatagrams,
  		Other:               c.additionalSettings,
  		OtherOrder:          c.additionalSettingsOrder,
 -		MaxFieldSectionSize: int64(c.maxResponseHeaderBytes),
 +		MaxFieldSectionSize: c.announcedMaxFieldSection,
  	}).Append(b)
++	if c.fingerprint != nil && c.fingerprint.SendMaxPushID {
++		// MAX_PUSH_ID (RFC 9114, 7.2.7) right after SETTINGS, as Apple's stack sends it
++		b = quicvarint.Append(b, 0xd)
++		b = quicvarint.Append(b, uint64(quicvarint.Len(c.fingerprint.MaxPushID)))
++		b = quicvarint.Append(b, c.fingerprint.MaxPushID)
++	}
  	if c.conn.qlogger != nil {
  		sf := qlog.SettingsFrame{
 -			MaxFieldSectionSize: int64(c.maxResponseHeaderBytes),
@@ -801,7 +809,7 @@ diff --git a/http3/client.go b/http3/client.go
  			Other:               maps.Clone(c.additionalSettings),
  		}
  		if c.enableDatagrams {
-@@ -201,6 +268,9 @@
+@@ -201,6 +276,9 @@
  	// Send GREASE frames if enabled (Chrome behavior)
  	if c.sendGreaseFrames {
  		b = appendGreaseFrame(b)
@@ -811,7 +819,7 @@ diff --git a/http3/client.go b/http3/client.go
  	}
  
  	_, err = str.Write(b)
-@@ -324,6 +394,15 @@
+@@ -324,6 +402,15 @@
  			return nil, req.Context().Err()
  		}
  	}
@@ -827,7 +835,7 @@ diff --git a/http3/client.go b/http3/client.go
  
  	// It is only possible to send an Extended CONNECT request once the SETTINGS were received.
  	// See section 3 of RFC 8441.
-@@ -362,6 +441,9 @@
+@@ -362,6 +449,9 @@
  		case <-req.Context().Done():
  			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
  			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
@@ -837,7 +845,7 @@ diff --git a/http3/client.go b/http3/client.go
  		case <-reqDone:
  		}
  	}()
-@@ -439,6 +521,14 @@
+@@ -439,6 +529,14 @@
  
  func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Response, error) {
  	trace := httptrace.ContextClientTrace(req.Context())
@@ -856,7 +864,7 @@ diff --git a/http3/client_fingerprint.go b/http3/client_fingerprint.go
 new file mode 100644
 --- /dev/null
 +++ b/http3/client_fingerprint.go
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,120 @@
 +package http3
 +
 +import (
@@ -886,6 +894,53 @@ new file mode 100644
 +	// when the request's header order names it (CFNetwork: after accept on HTTP/3,
 +	// after user-agent on HTTP/2). (tamamo)
 +	PriorityAfter string
++	// SendMaxPushID sends a MAX_PUSH_ID frame with MaxPushID right after SETTINGS
++	// (Apple's stack before iOS 26). Pushes it allows are refused: their streams
++	// are cancelled, their PUSH_PROMISE frames skipped. (tamamo)
++	SendMaxPushID bool
++	MaxPushID     uint64
++	// HeaderOrders: the header orders a client sends, when they depend on the set
++	// of headers (Apple's stack before iOS 17 iterates a hash table). A request
++	// takes the order whose names are exactly its own, else the shortest one that
++	// has them all (their order in it); unlisted headers follow in the request's
++	// order. Requests with their own order (WithOwnHeaderOrder) keep it. (tamamo)
++	HeaderOrders [][]string
++}
++
++// pickHeaderOrder returns the order for a request with these (lowercase) header
++// names, nil if none of the orders has them all. (tamamo)
++func pickHeaderOrder(orders [][]string, names []string) []string {
++	known := map[string]bool{}
++	for _, o := range orders {
++		for _, n := range o {
++			known[n] = true
++		}
++	}
++	have := map[string]bool{}
++	for _, n := range names {
++		if known[n] {
++			have[n] = true
++		}
++	}
++	var best []string
++	for _, o := range orders {
++		hits := 0
++		for _, n := range o {
++			if have[n] {
++				hits++
++			}
++		}
++		if hits != len(have) {
++			continue
++		}
++		if len(o) == len(have) {
++			return o
++		}
++		if best == nil || len(o) < len(best) {
++			best = o
++		}
++	}
++	return best
 +}
 +
 +const framePriorityUpdate = 0xf0700
@@ -933,7 +988,18 @@ new file mode 100644
 diff --git a/http3/conn.go b/http3/conn.go
 --- a/http3/conn.go
 +++ b/http3/conn.go
-@@ -178,7 +178,7 @@
+@@ -56,6 +56,10 @@
+ 	idleTimer   *time.Timer
+ 
+ 	qlogger qlogwriter.Recorder
++
++	// refusePushes: the client sent MAX_PUSH_ID, so push streams are cancelled
++	// rather than a connection error (tamamo)
++	refusePushes bool
+ }
+ 
+ func newConnection(
+@@ -178,7 +182,7 @@
  	trace := httptrace.ContextClientTrace(ctx)
  	return newRequestStream(
  		newStream(hstr, c, trace, func(r io.Reader, hf *headersFrame) error {
@@ -942,7 +1008,7 @@ diff --git a/http3/conn.go b/http3/conn.go
  			if err != nil {
  				return err
  			}
-@@ -194,24 +194,32 @@
+@@ -194,24 +198,32 @@
  	), nil
  }
  
@@ -978,7 +1044,7 @@ diff --git a/http3/conn.go b/http3/conn.go
  		maybeQlogInvalidHeadersFrame(c.qlogger, streamID, hf.Length)
  		return nil, err
  	}
-@@ -281,8 +289,11 @@
+@@ -281,8 +293,11 @@
  			case streamTypeQPACKEncoderStream:
  				if isFirst := rcvdQPACKEncoderStr.CompareAndSwap(false, true); !isFirst {
  					c.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "duplicate QPACK encoder stream")
@@ -992,6 +1058,16 @@ diff --git a/http3/conn.go b/http3/conn.go
  				return
  			case streamTypeQPACKDecoderStream:
  				if isFirst := rcvdQPACKDecoderStr.CompareAndSwap(false, true); !isFirst {
+@@ -294,6 +309,9 @@
+ 				if c.isServer {
+ 					// only the server can push
+ 					c.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "")
++				} else if c.refusePushes {
++					// a push the MAX_PUSH_ID allowed: not wanted (tamamo)
++					str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+ 				} else {
+ 					// we never increased the Push ID, so we don't expect any push streams
+ 					c.CloseWithError(quic.ApplicationErrorCode(ErrCodeIDError), "")
 diff --git a/http3/error.go b/http3/error.go
 --- a/http3/error.go
 +++ b/http3/error.go
@@ -1404,16 +1480,17 @@ diff --git a/http3/request_writer.go b/http3/request_writer.go
  	"errors"
  	"fmt"
  	"io"
-@@ -30,6 +31,8 @@
+@@ -30,6 +31,9 @@
  	headerBuf         *bytes.Buffer
  	pseudoHeaderOrder []string
  	priorityParam     uint32
-+	priorityValue     string // added as the priority header when the request has none
-+	priorityAfter     string // the header the priority header follows (tamamo)
++	priorityValue     string     // added as the priority header when the request has none
++	priorityAfter     string     // the header the priority header follows (tamamo)
++	headerOrders      [][]string // ClientFingerprint.HeaderOrders (tamamo)
  }
  
  func newRequestWriter() *requestWriter {
-@@ -71,6 +74,21 @@
+@@ -71,6 +75,21 @@
  	trace := httptrace.ContextClientTrace(req.Context())
  	traceWroteHeaders(trace)
  	return nil
@@ -1435,7 +1512,7 @@ diff --git a/http3/request_writer.go b/http3/request_writer.go
  }
  
  func (w *requestWriter) writeHeaders(wr io.Writer, req *http.Request, gzip bool, streamID quic.StreamID, qlogger qlogwriter.Recorder) error {
-@@ -202,7 +220,9 @@
+@@ -202,7 +221,9 @@
  		if _, ok := headers["accept-encoding"]; !ok && addGzipHeader {
  			headers["accept-encoding"] = []string{"gzip"}
  		}
@@ -1446,7 +1523,7 @@ diff --git a/http3/request_writer.go b/http3/request_writer.go
  			// Send standard Chrome priority format if priorityParam is set (RFC 9218).
  			headers["priority"] = []string{"u=0, i"}
  		}
-@@ -228,6 +248,13 @@
+@@ -228,6 +249,32 @@
  			order = make(map[string]int, len(headerOrder))
  			for i, name := range headerOrder {
  				order[strings.ToLower(name)] = i
@@ -1457,6 +1534,25 @@ diff --git a/http3/request_writer.go b/http3/request_writer.go
 +					order[k] = 2 * v
 +				}
 +				order["priority"] = 2*i + 1
++			}
++		}
++		if len(w.headerOrders) > 0 && !ownHeaderOrder(req.Context()) {
++			names := make([]string, 0, len(headers))
++			for k := range headers {
++				names = append(names, k)
++			}
++			if o := pickHeaderOrder(w.headerOrders, names); o != nil {
++				fixed := make(map[string]int, len(o)+len(order))
++				for i, n := range o {
++					fixed[n] = i
++				}
++				// the rest after them, in the request's order
++				for n, i := range order {
++					if _, ok := fixed[n]; !ok {
++						fixed[n] = len(o) + i
++					}
++				}
++				order = fixed
  			}
  		}
  		sortedHeaders, _ := headers.SortedKeyValuesBy(order, nil)

@@ -108,8 +108,8 @@ def native():
 # ---------------------------------------------------------------------------
 
 def test_profiles_are_upstream_v116_profiles():
-    # 83 upstream v1.16.0 profiles + 18 extras implemented in the native adapter
-    assert len(ALL_IDENTIFIERS) == 101
+    # 83 upstream v1.16.0 profiles + 20 extras implemented in the native adapter
+    assert len(ALL_IDENTIFIERS) == 103
     assert Profiles.CHROME_152 == "chrome_152"
     assert find("firefox_1")[-2:] == ["firefox_159", "firefox_161"]
     assert find("chrome_15") == ["chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK"]
@@ -144,6 +144,11 @@ def test_ios_device_profiles_headers(native):
     assert app["accept"] == "*/*" and "CFNetwork/3896.200.61 Darwin/27.2.0" in app["user-agent"]
     for ident in ("safari_ios_27_2", "chrome_ios_26_7", "cfnetwork_ios_26_7"):
         assert validate_os(None, ident) == "ios"
+    # iPhone 8 (iOS 16.7.8): before iOS 26 Safari's UA has the real OS version
+    old = default_headers("safari_ios_16_7")
+    assert "iPhone OS 16_7_8 like Mac OS X" in old["user-agent"] and "Version/16.6 " in old["user-agent"]
+    assert old["accept-encoding"] == "gzip, deflate, br" and old["sec-fetch-site"] == "none"
+    assert "CFNetwork/1410.1 Darwin/22.6.0" in default_headers("cfnetwork_ios_16_7")["user-agent"]
 
 
 def test_client_os_validation():

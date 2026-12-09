@@ -1338,7 +1338,7 @@ class _Core:
         (profiles.header_slots), else the order the headers were set (None)."""
         if requested is not None or self.header_order is not None: return requested
         if self.custom is not None or self.header_style == "okhttp": return None
-        slots = header_slots(self.client_identifier, method, self.client_os)
+        slots = header_slots(self.client_identifier, method, self.client_os, list(headers))
         if slots is None: return None
         known = set(slots)
         return [*slots, *(name for name in headers if name.lower() not in known)]

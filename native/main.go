@@ -233,9 +233,13 @@ var extraProfiles = map[string]profiles.ClientProfile{
  // Chrome on iOS loads pages with WebKit over the same stack (iPhone captures)
  "chrome_ios_26_7": noHeaderPriority(profiles.Safari_IOS_26_0),
  "chrome_ios_27_2": noHeaderPriority(profiles.Safari_IOS_26_0),
+ // Safari 16.6 of iOS 16.7.x (iPhone 8 capture of 16.7.8): the TLS and HTTP/2 of
+ // safari_ios_16_0; the HEADERS priority is set in resolveProfile
+ "safari_ios_16_7": profiles.Safari_IOS_16_0,
  // URLSession (CFNetwork) in an iOS app: Safari's TLS, its own HTTP/2 preface
- "cfnetwork_ios_26_7": cfnetworkProfile(),
- "cfnetwork_ios_27_2": cfnetworkProfile(),
+ "cfnetwork_ios_16_7": cfnetworkProfile(false),
+ "cfnetwork_ios_26_7": cfnetworkProfile(true),
+ "cfnetwork_ios_27_2": cfnetworkProfile(true),
 }
 
 // noHeaderPriority: Safari 26.6-27.2 and URLSession send their HEADERS frames without
@@ -251,19 +255,24 @@ func noHeaderPriority(p profiles.ClientProfile) profiles.ClientProfile {
  return q
 }
 
-// cfnetworkProfile: URLSession on iOS 26.6.1-27.2.1 (iPhone captures): the TLS of
-// Safari, SETTINGS 2:0;4:524288;3:100;9:1, WINDOW_UPDATE 10485760, pseudo-headers
-// m,s,p,a and no HEADERS priority.
-func cfnetworkProfile() profiles.ClientProfile {
+// cfnetworkProfile: URLSession in an iOS app (iPhone captures): the TLS of Safari,
+// WINDOW_UPDATE 10485760, pseudo-headers m,s,p,a and no HEADERS priority. iOS 26.6.1
+// to 27.2.1 (ios26): SETTINGS 2:0;4:524288;3:100;9:1; iOS 16.7.8: 4:524288;3:100.
+func cfnetworkProfile(ios26 bool) profiles.ClientProfile {
  safari := profiles.Safari_IOS_26_0
  settings := map[http2.SettingID]uint32{
-  http2.SettingEnablePush:           0,
   http2.SettingInitialWindowSize:    524288,
   http2.SettingMaxConcurrentStreams: 100,
-  http2.SettingNoRFC7540Priorities:  1,
  }
- order := []http2.SettingID{http2.SettingEnablePush, http2.SettingInitialWindowSize,
-  http2.SettingMaxConcurrentStreams, http2.SettingNoRFC7540Priorities}
+ order := []http2.SettingID{http2.SettingInitialWindowSize, http2.SettingMaxConcurrentStreams}
+ if ios26 {
+  settings[http2.SettingEnablePush] = 0
+  settings[http2.SettingNoRFC7540Priorities] = 1
+  order = []http2.SettingID{http2.SettingEnablePush, http2.SettingInitialWindowSize,
+   http2.SettingMaxConcurrentStreams, http2.SettingNoRFC7540Priorities}
+ } else {
+  safari = profiles.Safari_IOS_16_0
+ }
  return profiles.NewClientProfile(safari.GetClientHelloId(), settings, order,
   []string{":method", ":scheme", ":path", ":authority"}, 10485760, nil, &http2.PriorityParam{}, 0, false, nil, nil, 0, nil, false)
 }
@@ -297,6 +306,12 @@ func resolveProfile(name string) profiles.ClientProfile {
  if !ok {
   if ep, isExtra := lookupExtraProfile(name); isExtra { p = ep } else { p = profiles.DefaultClientProfile }
  }
+ if safariHeaderPriority[name] {
+  p = profiles.NewClientProfile(p.GetClientHelloId(), p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
+   p.GetConnectionFlow(), p.GetPriorities(), &http2.PriorityParam{StreamDep: 0, Exclusive: false, Weight: 254},
+   p.GetStreamID(), p.GetAllowHTTP(), p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(),
+   p.GetHttp3PseudoHeaderOrder(), p.GetHttp3SendGreaseFrames())
+ }
  if firefoxHeaderPriority[name] {
   p = profiles.NewClientProfile(p.GetClientHelloId(), p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
    p.GetConnectionFlow(), p.GetPriorities(), &http2.PriorityParam{StreamDep: 0, Exclusive: false, Weight: 41},
@@ -324,6 +339,14 @@ func resolveProfile(name string) profiles.ClientProfile {
 }
 
 var fixedProfiles sync.Map
+
+// safariHeaderPriority: Safari before iOS 17 sends its HEADERS frames with weight
+// 255, not exclusive, on stream 0 (iPhone 8 capture of Safari 16.6, iOS 16.7.8);
+// tls-client's profiles leave it unset, which is fhttp's exclusive weight 256. The
+// same TLS and HTTP/2 SETTINGS make it likely for Safari 15 too (not captured).
+var safariHeaderPriority = map[string]bool{
+ "safari_ios_16_7": true, "safari_ios_16_0": true, "safari_ios_15_6": true, "safari_ios_15_5": true,
+}
 
 // fixKeyShares: every key share must belong to an offered group (RFC 8446
 // 4.2.8). Upstream's nike_android_mobile sends a GREASE key share without a

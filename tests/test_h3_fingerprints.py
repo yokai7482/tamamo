@@ -158,6 +158,11 @@ def test_profile_sends_the_captured_browser_handshake(server, profile):
     kinds = [f["type"] for f in frames]
     assert kinds[0] == "SETTINGS"
     assert (kinds[1:2] == ["GREASE"]) == h3["grease_frame"]
+    if h3.get("max_push_id") is not None:
+        # MAX_PUSH_ID right after SETTINGS (Apple before iOS 26)
+        assert kinds[1] == "MAX_PUSH_ID" and frames[1]["value"] == h3["max_push_id"]
+    else:
+        assert "MAX_PUSH_ID" not in kinds
     updates = [f for f in frames if f["type"] == "PRIORITY_UPDATE"]
     if h3["priority_updates"]:
         # one PRIORITY_UPDATE per request: streams 0, 4 (and 8 after an extra request)
@@ -167,7 +172,12 @@ def test_profile_sends_the_captured_browser_handshake(server, profile):
         assert not updates
     req = conn["h3"]["requests"][0]["headers"]
     assert [k for k, _ in req if k.startswith(":")] == h3["pseudo_header_order"]
-    if h3.get("priority_after"):
+    if h3.get("header_orders"):
+        # a hashed header order (Apple before iOS 17): the captured order that has them
+        names = [k for k, _ in req if not k.startswith(":")]
+        best = min((o for o in h3["header_orders"] if set(names) <= set(o)), key=len)
+        assert names == [n for n in best if n in names], names
+    elif h3.get("priority_after"):
         names = [k for k, _ in req]
         assert names[names.index("priority") - 1] == h3["priority_after"], names
     assert dict(req).get("priority") == (h3["priority"] if h3["priority_header"] else dict(req).get("priority"))
@@ -220,6 +230,28 @@ def test_an_explicit_header_order_keeps_its_priority_slot(server):
         req = _capture(server, "cfnetwork_ios_27_2", **options)["h3"]["requests"][0]["headers"]
         names = [k for k, _ in req]
         assert names[names.index("priority") - 1] == before, (options, names)
+
+
+def test_safari_16_takes_the_hashed_header_order_of_its_headers(server):
+    # Safari 16.6 over HTTP/3 (iPhone 8, iOS 16.7.8): the order depends on the set of
+    # headers; a page load with a Referer and a fetch() POST, as captured
+    orders = DATA["captures"]["safari_ios_16.6"]["h3"]["header_orders"]
+    req = _capture(server, "safari_ios_16_7", headers={"Referer": "https://localhost/"})["h3"]["requests"][0]
+    assert [k for k, _ in req["headers"] if not k.startswith(":")] == orders[0]
+    with server.recorder.lock:
+        server.recorder.conns.clear()
+        server.recorder.by_addr.clear()
+    headers = {"Origin": "https://localhost", "Referer": "https://localhost/", "Accept": "*/*",
+               "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin"}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with tamamo.Session(client_identifier="safari_ios_16_7", verify=False, timeout=8, http_version="3") as s:
+            assert s.post(f"https://localhost:{server.port}/", json={"a": 1}, headers=headers).used_protocol == "HTTP/3.0"
+            deadline = time.monotonic() + 3
+            while not server.recorder.results() and time.monotonic() < deadline:
+                time.sleep(0.02)
+    req = server.recorder.results()[0]["h3"]["requests"][0]
+    assert [k for k, _ in req["headers"] if not k.startswith(":")] == orders[1]
 
 
 @pytest.mark.parametrize("profile", ["chrome_144", "firefox_147"])

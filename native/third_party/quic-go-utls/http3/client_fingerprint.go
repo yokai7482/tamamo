@@ -27,6 +27,53 @@ type ClientFingerprint struct {
 	// when the request's header order names it (CFNetwork: after accept on HTTP/3,
 	// after user-agent on HTTP/2). (tamamo)
 	PriorityAfter string
+	// SendMaxPushID sends a MAX_PUSH_ID frame with MaxPushID right after SETTINGS
+	// (Apple's stack before iOS 26). Pushes it allows are refused: their streams
+	// are cancelled, their PUSH_PROMISE frames skipped. (tamamo)
+	SendMaxPushID bool
+	MaxPushID     uint64
+	// HeaderOrders: the header orders a client sends, when they depend on the set
+	// of headers (Apple's stack before iOS 17 iterates a hash table). A request
+	// takes the order whose names are exactly its own, else the shortest one that
+	// has them all (their order in it); unlisted headers follow in the request's
+	// order. Requests with their own order (WithOwnHeaderOrder) keep it. (tamamo)
+	HeaderOrders [][]string
+}
+
+// pickHeaderOrder returns the order for a request with these (lowercase) header
+// names, nil if none of the orders has them all. (tamamo)
+func pickHeaderOrder(orders [][]string, names []string) []string {
+	known := map[string]bool{}
+	for _, o := range orders {
+		for _, n := range o {
+			known[n] = true
+		}
+	}
+	have := map[string]bool{}
+	for _, n := range names {
+		if known[n] {
+			have[n] = true
+		}
+	}
+	var best []string
+	for _, o := range orders {
+		hits := 0
+		for _, n := range o {
+			if have[n] {
+				hits++
+			}
+		}
+		if hits != len(have) {
+			continue
+		}
+		if len(o) == len(have) {
+			return o
+		}
+		if best == nil || len(o) < len(best) {
+			best = o
+		}
+	}
+	return best
 }
 
 const framePriorityUpdate = 0xf0700

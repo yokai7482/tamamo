@@ -28,7 +28,7 @@ These limitations apply with `http_version="3"`. For more information about HTTP
 
 ### Safari and app profiles have hybrid HTTP/3 fingerprints
 
-With `http_version="3"`, Safari profiles other than `safari_ios_26_0`, `safari_ios_26_7`, and `safari_ios_27_2`, and the mobile app profiles (`mesh_*`, `mms_*`, `nike_*`, `zalando_*`, and `confirmed_*`) emit a warning. Only the 62 profiles in `profiles.HTTP3_FINGERPRINTS` have QUIC and HTTP/3 layers captured from real clients: Chromium 99-152, Opera 89-91, Firefox 102-161, and Safari, Chrome, and URLSession on an iPhone with iOS 26.6-27.2. Edge and Brave profiles reuse the Chromium capture of the same major version. Capturing the other clients would need the devices, so their QUIC and HTTP/3 layers use the library's defaults, and the result is a hybrid fingerprint. To avoid it, use HTTP/2 with these profiles.
+With `http_version="3"`, Safari profiles other than `safari_ios_16_0`, `safari_ios_16_7`, `safari_ios_26_0`, `safari_ios_26_7`, and `safari_ios_27_2`, and the mobile app profiles (`mesh_*`, `mms_*`, `nike_*`, `zalando_*`, and `confirmed_*`) emit a warning. Only the 65 profiles in `profiles.HTTP3_FINGERPRINTS` have QUIC and HTTP/3 layers captured from real clients: Chromium 99-152, Opera 89-91, Firefox 102-161, and Safari, Chrome, and URLSession on an iPhone with iOS 26.6-27.2, and Safari and URLSession on iOS 16.7. Edge and Brave profiles reuse the Chromium capture of the same major version. Capturing the other clients would need the devices, so their QUIC and HTTP/3 layers use the library's defaults, and the result is a hybrid fingerprint. To avoid it, use HTTP/2 with these profiles.
 
 ### Some clients reject HTTP/3
 

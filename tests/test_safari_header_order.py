@@ -2,9 +2,9 @@
 iPhone sends them over HTTP/2.
 
 Expected orders: Safari 26.6.1, 26.6.3 and 27.2, Chrome on iOS 159 and Shortcuts
-(URLSession) on an iPhone 13 Pro with iOS 26.6.1, 26.7.3 and 27.2.1, recorded with
-scripts/device_capture.py: page and subresource loads, a fetch() POST with a JSON body
-and a "Get Contents of URL" action.
+(URLSession) on an iPhone 13 Pro with iOS 26.6.1, 26.7.3 and 27.2.1, and Safari 16.6 and
+Shortcuts on an iPhone 8 with iOS 16.7.8, recorded with scripts/device_capture.py: page
+and subresource loads, a fetch() POST with a JSON body and a "Get Contents of URL" action.
 """
 from __future__ import annotations
 
@@ -52,6 +52,44 @@ def test_urlsession(identifier):
     wire = _wire(identifier)
     assert [name for name, _ in wire] == URLSESSION_GET
     assert dict(wire)["priority"] == "u=3"
+
+
+# Safari 16.6: the order depends on the set of headers (a hash table)
+SAFARI_16_NAVIGATION = [":method", ":scheme", ":path", ":authority", "accept", "sec-fetch-site", "accept-encoding",
+                        "sec-fetch-mode", "user-agent", "accept-language", "sec-fetch-dest"]
+SAFARI_16_GET_WITH_REFERER = [":method", ":scheme", ":path", ":authority", "accept", "sec-fetch-site",
+                              "sec-fetch-dest", "accept-language", "sec-fetch-mode", "user-agent", "referer",
+                              "accept-encoding"]
+SAFARI_16_FETCH_POST = [":method", ":scheme", ":path", ":authority", "content-type", "accept", "sec-fetch-site",
+                        "accept-language", "accept-encoding", "sec-fetch-mode", "origin", "user-agent", "referer",
+                        "content-length", "sec-fetch-dest"]
+URLSESSION_16_GET = [":method", ":scheme", ":path", ":authority", "user-agent", "accept", "accept-language",
+                     "accept-encoding"]
+
+
+def test_safari_16_orders_by_the_set_of_headers():
+    wire = _wire("safari_ios_16_7")
+    assert [name for name, _ in wire] == SAFARI_16_NAVIGATION
+    assert dict(wire)["user-agent"] == ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_7_8 like Mac OS X) AppleWebKit/605.1.15 "
+                                        "(KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1")
+    assert [name for name, _ in _wire("safari_ios_16_7", headers={"Referer": "https://localhost/2"})] \
+        == SAFARI_16_GET_WITH_REFERER
+    headers = {"Origin": "https://localhost", "Referer": "https://localhost/", "Accept": "*/*",
+               "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin"}
+    assert [name for name, _ in _wire("safari_ios_16_7", "POST", json={"a": 1}, headers=headers)] \
+        == SAFARI_16_FETCH_POST
+
+
+def test_urlsession_16():
+    assert [name for name, _ in _wire("cfnetwork_ios_16_7")] == URLSESSION_16_GET
+
+
+@pytest.mark.parametrize("identifier", ["safari_ios_16_7", "safari_ios_16_0", "cfnetwork_ios_16_7"])
+def test_ios_16_sends_no_priority_header_over_http2(identifier):
+    # (the HEADERS frame priority: test_custom_ja3.py)
+    with Session(client_identifier=identifier, verify=False, http_version="2") as s:
+        r = s._core._request("GET", "https://localhost/", _describe=True)
+    assert "priority" not in dict(r.fingerprint["request_headers"])
 
 
 def test_an_explicit_order_wins():

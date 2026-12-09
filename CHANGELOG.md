@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Added
 - `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_26_7`, `chrome_ios_27_2`, `cfnetwork_ios_26_7`, and `cfnetwork_ios_27_2` profiles, recorded from an iPhone on iOS 26.6.1, 26.7.3, and 27.2.1: Safari, Chrome on iOS, and an app that loads URLs with URLSession. TLS, HTTP/2, HTTP/3 and QUIC, the default headers, and their order match the iPhone. `Profiles.LATEST_SAFARI_IOS`, `Profiles.LATEST_CHROME_IOS`, and `Profiles.LATEST_CFNETWORK_IOS` point to the iOS 27.2 profiles.
+- `safari_ios_16_7` and `cfnetwork_ios_16_7` profiles, recorded from an iPhone 8 on iOS 16.7.8: Safari 16.6 and an app on URLSession. TLS, HTTP/2, HTTP/3 and QUIC, the default headers, and their order match the iPhone. Over HTTP/3, the control stream sends `MAX_PUSH_ID` like Safari 16, and server push streams are refused.
+- `safari_ios_16_0` uses the HTTP/2 HEADERS priority, the header order, and the HTTP/3 and QUIC layers recorded from Safari 16.6, and no longer warns with `http_version="3"`.
 - `safari_ios_26_0` uses the HTTP/3 and QUIC layers recorded from Safari 26.6 instead of the library's defaults, and no longer warns with `http_version="3"`.
 - `scripts/device_capture.py` records a phone in the local network, and `scripts/apple_capture.sh` records the iOS Simulator and macOS. For more information, see [Developing tamamo](docs/development.md#capture-an-iphone).
 
@@ -14,6 +16,7 @@ All notable changes to this project are documented in this file. The format foll
 - `client_os="ios"` on a `chrome_*` profile sends the headers of Chrome on iOS with `Sec-Fetch-*`, in WebKit's order, with `priority` before `accept-encoding`.
 
 ### Fixed
+- `safari_ios_15_5`, `safari_ios_15_6`, and `safari_ios_16_0` send HTTP/2 HEADERS frames with Safari's priority, weight 255 and not exclusive, instead of Chrome's exclusive weight 256.
 - A Safari or Chrome on iOS request with a body that a 301, 302, or 303 redirect turns into a GET sends the GET in Safari's page load order, not in the order of the request with a body.
 - Over HTTP/3, a `header_order` that names `priority` keeps it in place with the `safari_ios_*` and `cfnetwork_ios_*` profiles recorded from an iPhone.
 

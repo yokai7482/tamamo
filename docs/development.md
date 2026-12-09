@@ -259,6 +259,7 @@ The Safari, Chrome on iOS, and URLSession profiles are recorded from an iPhone w
 
 1. On the phone, open `http://192.168.1.239:8080/`. Download the certificate, install it, and turn on full trust for it in Settings > General > About > Certificate Trust Settings. The certificate is valid for 14 days and only for the computer's address.
 1. Follow the Start link in Safari and in the other browsers that you want to record. Each page loads a stylesheet, an image, a script, a `fetch()` POST, and an XHR, and links to a second page.
+1. To record more than one HTTP/3 connection, reload the page a few times with a pause of about 5 seconds. Start the server with `--quic-idle 3`, so that the server closes an idle QUIC connection and every reload opens a new one. With the default, 60 seconds, all reloads share one connection, and the capture has one QUIC handshake.
 1. To record URLSession, run a Shortcuts action "Get Contents of URL" with the `/urlsession` address from the landing page.
 1. Press Ctrl+C on the computer. To summarize a capture, run `python scripts/device_capture.py summary captures/capture-<time>.jsonl`.
 1. Delete the certificate profile on the phone: Settings > General > VPN & Device Management.
@@ -269,7 +270,7 @@ To build HTTP/3 profiles from a phone capture, add the client's User-Agent patte
 python scripts/h3_profiles.py --device captures/capture-<time>.jsonl --peer 192.168.1.154 --merge
 ```
 
-`--peer` keeps only the requests from the phone's address. `--merge` keeps the existing captures in the file. Then rebuild the native library and run `tests/test_h3_fingerprints.py`.
+`--peer` keeps only the requests from the phone's address. `--merge` keeps the existing captures in the file. `--device` can be given more than once to combine several captures of one phone. Then rebuild the native library and run `tests/test_h3_fingerprints.py`.
 
 `scripts/apple_capture.sh` records Safari and a URLSession client in every iOS Simulator runtime and on macOS without a device. It needs macOS with Xcode and sudo. The `apple-capture` workflow runs it on GitHub Actions on `capture/*` branches or by hand, and uploads the captures as artifacts.
 

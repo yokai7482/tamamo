@@ -220,6 +220,8 @@ def parse_h3_frames(data: bytes) -> list[dict]:
                 else:
                     settings.append([H3_SETTING_NAMES.get(sid, f"0x{sid:x}"), val])
             f["settings"] = settings
+        elif ftype in (0x07, 0x0D) and n:  # GOAWAY, MAX_PUSH_ID
+            f["value"] = _varint(payload, 0)[0]
         elif ftype == 0xF0700:
             r = 0
             elem, r = _varint(payload, r)
@@ -311,6 +313,7 @@ class ConnCapture:
                                "len": len(data)}
                 if stype == 0x00:
                     entry["frames"] = parse_h3_frames(data[p:])
+                    entry["hex"] = data[:256].hex()
                 elif stype in (0x02, 0x03):
                     entry["data"] = data[p:p + 32].hex()
                 uni.append(entry)

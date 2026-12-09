@@ -1,5 +1,106 @@
 {
  "captures": {
+  "cfnetwork_ios_16": {
+   "h3": {
+    "grease_frame": false,
+    "grease_frame_max_len": 0,
+    "header_orders": [
+     [
+      "accept",
+      "priority",
+      "user-agent",
+      "accept-language",
+      "accept-encoding"
+     ]
+    ],
+    "max_push_id": 99,
+    "priority": "u=3",
+    "priority_after": "accept",
+    "priority_header": true,
+    "priority_updates": false,
+    "pseudo_header_order": [
+     ":method",
+     ":scheme",
+     ":authority",
+     ":path"
+    ],
+    "qpack": null,
+    "settings": [
+     [
+      1,
+      16383
+     ],
+     [
+      7,
+      100
+     ],
+     [
+      "GREASE"
+     ]
+    ]
+   },
+   "note": "transport parameter rotation and ClientHello with server_name (captured to an IP address) from safari_ios_16.6 (same iOS)",
+   "quic": {
+    "chaos": "off",
+    "client_hello": "01000104030323bf5c37ecd4b659b3e6faf77090583f3774b114ed57d7470e6d52b0316b638f0000081a1a130113021303010000d34a4a000000000019001700001474616d616d6f2d636170747572652e6c6f63616c000a000c000a2a2a001d001700180019001000050003026833000500050100000000000d0018001604030804040105030203080508050501080606010201001200000033002b00292a2a000100001d00209a830d3908c0771d7ecfaeb450ff71c56fdf837cb8e56fe567a98d2cf555c545002d00020101002b0005049a9a0304003900220e0240400f0004048200000005048020000006048020000007048020000009024067001b00030200013a3a000100",
+    "dcid_len": 8,
+    "ech_grease_payload_lens": [],
+    "first_packet_number": 0,
+    "initial_packet_number_len": 1,
+    "initial_packet_size": 1200,
+    "initial_padding_last": true,
+    "ja4": "q13d0311h3_55b375c5d22e_0e9637bee5d3",
+    "pad_with_zeros": false,
+    "rotate_transport_parameters": true,
+    "scid_len": 0,
+    "shuffle_extensions": false,
+    "shuffle_transport_parameters": false,
+    "transport_parameters": [
+     {
+      "id": 4,
+      "kind": "varint",
+      "value": 33554432
+     },
+     {
+      "id": 5,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 6,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 7,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 9,
+      "kind": "varint",
+      "value": 103
+     },
+     {
+      "id": 14,
+      "kind": "varint",
+      "value": 64
+     },
+     {
+      "id": 15,
+      "kind": "scid"
+     }
+    ]
+   },
+   "source": {
+    "client_version": "1410.1",
+    "clients": "Shortcuts (URLSession)",
+    "device": "iPhone 8",
+    "os": "iOS 16.7.8",
+    "source": "device",
+    "version": "1410.1"
+   }
+  },
   "cfnetwork_ios_26": {
    "h3": {
     "grease_frame": false,
@@ -5830,6 +5931,124 @@
     "version": "91.0.4516.77"
    }
   },
+  "safari_ios_16.6": {
+   "h3": {
+    "grease_frame": false,
+    "grease_frame_max_len": 0,
+    "header_orders": [
+     [
+      "accept",
+      "sec-fetch-site",
+      "accept-encoding",
+      "priority",
+      "sec-fetch-mode",
+      "user-agent",
+      "referer",
+      "sec-fetch-dest",
+      "accept-language"
+     ],
+     [
+      "content-type",
+      "accept",
+      "sec-fetch-site",
+      "priority",
+      "accept-language",
+      "accept-encoding",
+      "sec-fetch-mode",
+      "origin",
+      "user-agent",
+      "referer",
+      "content-length",
+      "sec-fetch-dest"
+     ]
+    ],
+    "max_push_id": 99,
+    "priority": "u=0, i",
+    "priority_after": "accept-encoding",
+    "priority_header": true,
+    "priority_updates": false,
+    "pseudo_header_order": [
+     ":method",
+     ":scheme",
+     ":authority",
+     ":path"
+    ],
+    "qpack": null,
+    "settings": [
+     [
+      1,
+      16383
+     ],
+     [
+      7,
+      100
+     ],
+     [
+      "GREASE"
+     ]
+    ]
+   },
+   "quic": {
+    "chaos": "off",
+    "client_hello": "01000104030323bf5c37ecd4b659b3e6faf77090583f3774b114ed57d7470e6d52b0316b638f0000081a1a130113021303010000d34a4a000000000019001700001474616d616d6f2d636170747572652e6c6f63616c000a000c000a2a2a001d001700180019001000050003026833000500050100000000000d0018001604030804040105030203080508050501080606010201001200000033002b00292a2a000100001d00209a830d3908c0771d7ecfaeb450ff71c56fdf837cb8e56fe567a98d2cf555c545002d00020101002b0005049a9a0304003900220e0240400f0004048200000005048020000006048020000007048020000009024067001b00030200013a3a000100",
+    "dcid_len": 8,
+    "ech_grease_payload_lens": [],
+    "first_packet_number": 0,
+    "initial_packet_number_len": 1,
+    "initial_packet_size": 1200,
+    "initial_padding_last": true,
+    "ja4": "q13d0311h3_55b375c5d22e_0e9637bee5d3",
+    "pad_with_zeros": false,
+    "rotate_transport_parameters": true,
+    "scid_len": 0,
+    "shuffle_extensions": false,
+    "shuffle_transport_parameters": false,
+    "transport_parameters": [
+     {
+      "id": 14,
+      "kind": "varint",
+      "value": 64
+     },
+     {
+      "id": 15,
+      "kind": "scid"
+     },
+     {
+      "id": 4,
+      "kind": "varint",
+      "value": 33554432
+     },
+     {
+      "id": 5,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 6,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 7,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 9,
+      "kind": "varint",
+      "value": 103
+     }
+    ]
+   },
+   "source": {
+    "client_version": "16.6",
+    "clients": "Safari 16.6",
+    "device": "iPhone 8",
+    "os": "iOS 16.7.8",
+    "source": "device",
+    "version": "16.6"
+   }
+  },
   "safari_ios_26.6": {
    "h3": {
     "grease_frame": false,
@@ -6027,6 +6246,10 @@
   "brave_146_PSK": {
    "capture": "chrome_146",
    "relation": "Chromium of the same major version (same network stack)"
+  },
+  "cfnetwork_ios_16_7": {
+   "capture": "cfnetwork_ios_16",
+   "relation": "captured (URLSession, Shortcuts)"
   },
   "cfnetwork_ios_26_7": {
    "capture": "cfnetwork_ios_26",
@@ -6255,6 +6478,14 @@
   "opera_91": {
    "capture": "opera_91.0.4516.77",
    "relation": "captured"
+  },
+  "safari_ios_16_0": {
+   "capture": "safari_ios_16.6",
+   "relation": "Safari 16.6 of iOS 16.7 (its TCP TLS and HTTP/2 match 16.0)"
+  },
+  "safari_ios_16_7": {
+   "capture": "safari_ios_16.6",
+   "relation": "captured (Safari 16.6 on the iPhone)"
   },
   "safari_ios_26_0": {
    "capture": "safari_ios_26.6",
