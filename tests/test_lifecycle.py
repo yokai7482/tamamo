@@ -291,7 +291,8 @@ def test_opening_a_connection_is_not_cut_at_30_seconds(raw):
         started = time.monotonic()
         with pytest.raises(ProxyError, match="403"):
             session.get("https://example.test/")
-    assert time.monotonic() - started >= 31
+    # past 30 s; not >= 31: on Windows the 31 s wait can measure 30.99999
+    assert time.monotonic() - started >= 30.5
 
 
 def test_connect_timeout_on_stalled_tls_handshake(raw):
