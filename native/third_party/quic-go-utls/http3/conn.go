@@ -147,6 +147,15 @@ func (c *Conn) clearStream(id quic.StreamID) {
 	}
 }
 
+// forgetEarlyStreams drops the request streams of 0-RTT data the server rejected:
+// quic-go numbers the streams from 0 again (tamamo).
+func (c *Conn) forgetEarlyStreams() {
+	c.streamMx.Lock()
+	defer c.streamMx.Unlock()
+	clear(c.streams)
+	c.lastStreamID = invalidStreamID
+}
+
 func (c *Conn) openRequestStream(
 	ctx context.Context,
 	requestWriter *requestWriter,

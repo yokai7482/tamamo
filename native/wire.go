@@ -227,6 +227,10 @@ type connTrace struct {
 	cipher     uint16
 	resumed    bool
 	headers    [][2]string
+	// the connection, read again when the response is in: a request sent as 0-RTT
+	// data gets its connection before the handshake is done (HTTP/3)
+	state interface{ ConnectionState() tls.ConnectionState }
+	early interface{ Used0RTT() bool }
 }
 
 func (t *connTrace) clientTrace() *httptrace.ClientTrace {
@@ -236,11 +240,12 @@ func (t *connTrace) clientTrace() *httptrace.ClientTrace {
 			defer t.mu.Unlock()
 			t.got, t.reused, t.wasIdle, t.headers = true, info.Reused, info.WasIdle, nil
 			t.haveTLS, t.negotiated, t.tlsVersion, t.resumed, t.cipher = false, "", 0, false, 0
+			t.state, t.early = nil, nil
 			if cs, ok := info.Conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
-				st := cs.ConnectionState()
-				t.haveTLS, t.negotiated, t.tlsVersion, t.resumed = true, st.NegotiatedProtocol, st.Version, st.DidResume
-				t.cipher = st.CipherSuite
+				t.state = cs
+				t.readState()
 			}
+			t.early, _ = info.Conn.(interface{ Used0RTT() bool })
 		},
 		WroteHeaderField: func(key string, values []string) {
 			t.mu.Lock()
@@ -250,6 +255,12 @@ func (t *connTrace) clientTrace() *httptrace.ClientTrace {
 			}
 		},
 	}
+}
+
+func (t *connTrace) readState() {
+	st := t.state.ConnectionState()
+	t.haveTLS, t.negotiated, t.tlsVersion, t.resumed = true, st.NegotiatedProtocol, st.Version, st.DidResume
+	t.cipher = st.CipherSuite
 }
 
 func (t *connTrace) report(out map[string]any, resp *http.Response) {
@@ -262,6 +273,9 @@ func (t *connTrace) report(out map[string]any, resp *http.Response) {
 		return
 	}
 	out["connection_reused"] = t.reused
+	if t.state != nil {
+		t.readState()
+	}
 	if t.haveTLS {
 		out["alpn_negotiated"] = t.negotiated
 		out["tls_version"] = map[uint16]string{0x0304: "1.3", 0x0303: "1.2", 0x0302: "1.1", 0x0301: "1.0"}[t.tlsVersion]
@@ -269,6 +283,10 @@ func (t *connTrace) report(out map[string]any, resp *http.Response) {
 		if t.cipher != 0 {
 			out["tls_cipher"] = tls.CipherSuiteName(t.cipher)
 		}
+	}
+	if t.early != nil {
+		// the server accepted the connection's 0-RTT data (HTTP/3)
+		out["tls_early_data"] = t.early.Used0RTT()
 	}
 	headers := t.headers
 	if resp != nil && resp.ProtoMajor == 1 {

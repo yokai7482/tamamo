@@ -25,7 +25,11 @@ type UQUICConn struct {
 //
 // The config's MinVersion must be at least TLS 1.3.
 func UQUICClient(config *QUICConfig, clientHelloID ClientHelloID) *UQUICConn {
-	return newUQUICConn(UClient(nil, config.TLSConfig, clientHelloID, false, false, false))
+	q := newUQUICConn(UClient(nil, config.TLSConfig, clientHelloID, false, false, false))
+	// tamamo: like QUICClient. Without session events quic-go never sees a ticket: it
+	// stores none of its transport parameters with it and, resuming, cannot send 0-RTT.
+	q.conn.quic.enableSessionEvents = config.EnableSessionEvents
+	return q
 }
 
 func newUQUICConn(uconn *UConn) *UQUICConn {
@@ -70,6 +74,13 @@ func (q *UQUICConn) NextEvent() QUICEvent {
 		// Write over some of the previous event's data,
 		// to catch callers erroniously retaining it.
 		qs.events[last].Data[0] = 0
+	}
+	if qs.nextEvent >= len(qs.events) && qs.waitingForDrain {
+		// tamamo: as QUICConn.NextEvent; a QUICResumeSession event holds the handshake
+		// until its handler has run (it decides on 0-RTT)
+		qs.waitingForDrain = false
+		<-qs.signalc
+		<-qs.blockedc
 	}
 	if qs.nextEvent >= len(qs.events) {
 		qs.events = qs.events[:0]

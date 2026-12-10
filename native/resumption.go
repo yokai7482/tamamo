@@ -71,10 +71,16 @@ func specHasPreSharedKey(id tls.ClientHelloID) bool {
 }
 
 // withResumption returns the profile with pre_shared_key in its ClientHello (on) or
-// without it (off). The HTTP/3 layer stays as it is: QUIC sessions are not resumed.
+// without it (off). Over QUIC the hello is the browser's resumable one (on), with
+// pre_shared_key and early_data, and safe requests go out as 0-RTT data; or the one
+// that never resumes (off).
 func withResumption(p profiles.ClientProfile, on bool) profiles.ClientProfile {
+	fp := p.GetHTTP3Fingerprint().WithResumption(on)
 	orig := p.GetClientHelloId()
 	if specHasPreSharedKey(orig) == on {
+		if fp != nil {
+			p = p.WithHTTP3Fingerprint(fp)
+		}
 		return p
 	}
 	id := orig
@@ -93,7 +99,7 @@ func withResumption(p profiles.ClientProfile, on bool) profiles.ClientProfile {
 		p.GetConnectionFlow(), p.GetPriorities(), p.GetHeaderPriority(), p.GetStreamID(), p.GetAllowHTTP(),
 		p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(), p.GetHttp3PseudoHeaderOrder(),
 		p.GetHttp3SendGreaseFrames())
-	if fp := p.GetHTTP3Fingerprint(); fp != nil {
+	if fp != nil {
 		q = q.WithHTTP3Fingerprint(fp)
 	}
 	return q

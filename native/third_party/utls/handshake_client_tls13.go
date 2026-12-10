@@ -435,6 +435,8 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
 							hs.uconn.Extensions[cookieIndex:]...)...)
 				}
 			}
+			// tamamo: no early_data in the second hello (RFC 8446, Section 4.2.10)
+			hs.uconn.HandshakeState.Hello.EarlyData = false
 			if err := hs.uconn.MarshalClientHelloNoECH(); err != nil {
 				return err
 			}

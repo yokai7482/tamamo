@@ -46,6 +46,33 @@ def _run(sniffer, ident=None, n=3, ports=None, after_first=None, **kw):
     return [parse_hello(h) for h in sniffer.hellos[start:]], resumed
 
 
+def nss_ech_growth(psk: bytes, early_data: bool = False) -> int:
+    """How much NSS grows the GREASE ECH payload for this pre_shared_key: its length with
+    the header, without the binders, plus early_data, padded (Firefox 162 captures: TCP
+    208-byte ticket +256, 32-byte ticket with early_data +96; QUIC 40-62-byte tickets with
+    early_data +96, 63 and more +128)."""
+    n = int.from_bytes(psk[0:2], "big")
+    binders = psk[2 + n + 2:]
+    size, i = len(psk) + 4, 0
+    while i < len(binders):
+        size -= 1 + binders[i]
+        i += 1 + binders[i]
+    size += 4 if early_data else 0
+    return (size + 47) // 32 * 32
+
+
+def test_nss_ech_growth_matches_captures():
+    def psk(ticket, binder):
+        ids = len(ticket).to_bytes(2, "big") + ticket + b"\0" * 4
+        bs = bytes([binder]) + b"\0" * binder
+        return len(ids).to_bytes(2, "big") + ids + len(bs).to_bytes(2, "big") + bs
+    assert nss_ech_growth(psk(b"t" * 208, 32)) == 256
+    assert nss_ech_growth(psk(b"t" * 32, 32), early_data=True) == 96
+    for t, early, grow in [(40, True, 96), (48, True, 96), (62, True, 96), (63, True, 128), (63, False, 96),
+                           (67, False, 128), (69, False, 128)]:
+        assert nss_ech_growth(psk(b"t" * t, 48), early_data=early) == grow
+
+
 def _identity(hello):
     psk = hello["exts"].get(PSK)
     if psk is None:
@@ -103,11 +130,12 @@ def test_chrome_resumed_hello(sniffer):
 
 
 def test_firefox_resumed_hello(sniffer):
-    # Firefox 162: 35 dropped, 41 last, the GREASE ECH payload grows by 41 rounded up to 32
+    # Firefox 162: 35 dropped, 41 last, the GREASE ECH payload grows by 41 without its
+    # binders, padded like NSS pads the inner hello
     hellos, _ = _run(sniffer, "firefox_162", n=2)
     first, again = hellos
     assert again["order"] == [t for t in first["order"] if t != SESSION_TICKET] + [PSK]
-    grow = (len(again["exts"][PSK]) + 4 + 31) // 32 * 32
+    grow = nss_ech_growth(again["exts"][PSK])
     assert len(again["exts"][ECH]) == len(first["exts"][ECH]) + grow
 
 

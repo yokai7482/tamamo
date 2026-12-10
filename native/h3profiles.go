@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +37,7 @@ type h3Capture struct {
 		ClientHello                string                 `json:"client_hello"`
 		ECHGreasePayloadLens       []uint16               `json:"ech_grease_payload_lens"`
 		ShuffleExtensions          bool                   `json:"shuffle_extensions"`
+		ShuffleFixedTail           int                    `json:"shuffle_fixed_tail"` // left at the end by the shuffle (Firefox: 57, 65037)
 		TransportParameters        []h3TransportParameter `json:"transport_parameters"`
 		ShuffleTransportParameters bool                   `json:"shuffle_transport_parameters"`
 		RotateTransportParameters  bool                   `json:"rotate_transport_parameters"`
@@ -67,6 +69,8 @@ type h3Capture struct {
 			ZeroCapacity bool `json:"zero_capacity"`
 		} `json:"qpack"`
 	} `json:"h3"`
+
+	name string // the key in captures
 }
 
 type h3Profiles struct {
@@ -83,7 +87,13 @@ var (
 )
 
 func loadH3Profiles() (*h3Profiles, error) {
-	h3Once.Do(func() { h3Err = json.Unmarshal(h3ProfilesJSON, &h3Data) })
+	h3Once.Do(func() {
+		if h3Err = json.Unmarshal(h3ProfilesJSON, &h3Data); h3Err == nil {
+			for name, c := range h3Data.Captures {
+				c.name = name
+			}
+		}
+	})
 	return &h3Data, h3Err
 }
 
@@ -127,6 +137,61 @@ var chaosModes = map[string]quic.ChaosMode{
 	"sni_slice": quic.ChaosSNISlice,
 }
 
+// where a resumable QUIC hello puts early_data (42)
+type earlyDataPlace int
+
+const (
+	earlyDataNone          earlyDataPlace = iota // no 0-RTT: pre_shared_key only
+	earlyDataShuffled                            // among the shuffled extensions
+	earlyDataAfterKeyShare                       // right after key_share (NSS's order)
+)
+
+// quicEarlyData: how a browser's resumed QUIC hello offers 0-RTT. Chrome 160 shuffles
+// early_data with the other extensions, Firefox 162 with the shuffled ones, before the
+// fixed quic_transport_parameters and ECH (tamamo-notes/resumption-captures.md); NSS
+// before Firefox shuffled QUIC extensions puts it after key_share, as it does over TCP.
+// Apple's clients were not captured resuming over QUIC: their hello gets pre_shared_key
+// and no 0-RTT.
+func quicEarlyData(c *h3Capture) earlyDataPlace {
+	switch {
+	case c.QUIC.ShuffleExtensions:
+		return earlyDataShuffled
+	case strings.HasPrefix(c.name, "firefox"):
+		return earlyDataAfterKeyShare
+	}
+	return earlyDataNone
+}
+
+// quicHelloExtensions orders the extensions of a QUIC hello for one connection: the
+// shuffled ones (all but the fixed tail), and for a resumable hello early_data and
+// pre_shared_key last. Both are left out of a hello without a ticket, so a resumable
+// hello is the first one until the session holds a ticket of the host.
+func quicHelloExtensions(exts []tls.TLSExtension, shuffle bool, tail int, resumable bool, early earlyDataPlace) []tls.TLSExtension {
+	if tail < 0 || tail > len(exts) {
+		tail = 0
+	}
+	head := append([]tls.TLSExtension(nil), exts[:len(exts)-tail]...)
+	if resumable && early != earlyDataNone {
+		at := len(head)
+		if early == earlyDataAfterKeyShare {
+			for i, e := range head {
+				if _, ok := e.(*tls.KeyShareExtension); ok {
+					at = i + 1
+				}
+			}
+		}
+		head = append(head[:at], append([]tls.TLSExtension{&tls.EarlyDataExtension{}}, head[at:]...)...)
+	}
+	if shuffle {
+		head = tls.ShuffleChromeTLSExtensions(head)
+	}
+	out := append(head, exts[len(exts)-tail:]...)
+	if resumable {
+		out = append(out, &tls.UtlsPreSharedKeyExtension{OmitEmptyPsk: true})
+	}
+	return out
+}
+
 // applyH3Capture gives a profile the HTTP/3 layer of a real browser.
 func applyH3Capture(p profiles.ClientProfile, c *h3Capture) (profiles.ClientProfile, error) {
 	hs, err := hex.DecodeString(c.QUIC.ClientHello)
@@ -136,23 +201,33 @@ func applyH3Capture(p profiles.ClientProfile, c *h3Capture) (profiles.ClientProf
 	// uTLS parses a ClientHello in a TLS record
 	raw := append([]byte{0x16, 0x03, 0x01, byte(len(hs) >> 8), byte(len(hs))}, hs...)
 	shuffle := c.QUIC.ShuffleExtensions
+	tail := c.QUIC.ShuffleFixedTail
 	echLens := c.QUIC.ECHGreasePayloadLens
-	hello := func() (*tls.ClientHelloSpec, error) {
-		spec := &tls.ClientHelloSpec{}
-		if err := spec.FromRaw(raw, true); err != nil {
-			return nil, err
-		}
-		for _, e := range spec.Extensions {
-			if g, ok := e.(*tls.GREASEEncryptedClientHelloExtension); ok && len(echLens) > 0 {
-				g.CandidatePayloadLens = echLens
+	nss := strings.HasPrefix(c.name, "firefox")
+	early := quicEarlyData(c)
+	hello := func(resumable bool) func() (*tls.ClientHelloSpec, error) {
+		return func() (*tls.ClientHelloSpec, error) {
+			spec := &tls.ClientHelloSpec{}
+			if err := spec.FromRaw(raw, true); err != nil {
+				return nil, err
 			}
+			for i, e := range spec.Extensions {
+				if g, ok := e.(*tls.GREASEEncryptedClientHelloExtension); ok {
+					if len(echLens) > 0 {
+						g.CandidatePayloadLens = echLens
+					}
+					if nss && resumable {
+						// the payload grows with the ticket (Firefox 162: 282 -> 410)
+						spec.Extensions[i] = &tls.NSSGREASEEncryptedClientHelloExtension{GREASEEncryptedClientHelloExtension: g}
+					}
+				}
+			}
+			spec.Extensions = quicHelloExtensions(spec.Extensions, shuffle, tail, resumable, early)
+			return spec, nil
 		}
-		if shuffle {
-			spec.Extensions = tls.ShuffleChromeTLSExtensions(spec.Extensions)
-		}
-		return spec, nil
 	}
-	if _, err := hello(); err != nil {
+	first := hello(false)
+	if _, err := first(); err != nil {
 		return p, fmt.Errorf("h3 profile: client hello: %w", err)
 	}
 
@@ -207,8 +282,9 @@ func applyH3Capture(p profiles.ClientProfile, c *h3Capture) (profiles.ClientProf
 		tp.Pinned = t.Pinned
 		tps = append(tps, tp)
 	}
+	fp.Hellos = &profiles.HTTP3Hellos{First: first, Resumable: hello(true), ResumableEarlyData: early != earlyDataNone}
 	fp.QUIC = &quic.Fingerprint{
-		ClientHello:                hello,
+		ClientHello:                first,
 		TransportParameters:        tps,
 		ShuffleTransportParameters: c.QUIC.ShuffleTransportParameters,
 		RotateTransportParameters:  c.QUIC.RotateTransportParameters,

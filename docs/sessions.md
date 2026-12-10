@@ -169,7 +169,13 @@ s = Session(client_identifier="safari_ios_27_2", tls_resumption=True)  # resume,
 * A TLS 1.3 ticket is used once, and tickets are kept separately for each host and port. Chrome profiles use the newest ticket and keep reusing a TLS 1.2 ticket. Firefox profiles use the oldest ticket first and use a TLS 1.2 ticket once too.
 * Tickets live as long as the session. `reset_connection()` and a new session start without them.
 
-Resumption covers TLS over TCP. HTTP/3 connections always do a full handshake, and no profile sends early data (0-RTT). For more information, see [Known limitations](limitations.md#quic-session-resumption-and-0-rtt-are-not-emulated).
+HTTP/3 connections resume too, with the hello the browser sends when it resumes a QUIC session. Chrome, Edge, Brave, Opera, and Firefox profiles also send early data (0-RTT), as Chrome 160 and Firefox 162 do:
+
+* `GET`, `HEAD`, `OPTIONS`, and `TRACE` requests go out as 0-RTT data, before the handshake completes. Requests with other methods wait for the handshake.
+* If the server rejects the early data, the connection sends the requests again after the handshake, on the same connection, as the browsers do.
+* `r.connection_info["tls_early_data"]` is `True` when the server accepted the 0-RTT data.
+
+Safari, Chrome on iOS, and URLSession were not recorded resuming over QUIC. With `tls_resumption=True`, these profiles resume HTTP/3 connections without early data. Over TCP, no profile sends early data. For more information, see [Known limitations](limitations.md#some-details-of-session-resumption-are-not-emulated).
 
 ## Change the size of the AsyncSession thread pool
 

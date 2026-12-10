@@ -940,8 +940,13 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
 
  profile, _, adv, perr := customJa3Profile(in, rawPayload)
  if perr != nil { return nil, sessionId, false, src.NewTLSClientError(perr) }
- // tls_resumption= given: pre_shared_key added or dropped; otherwise the JA3 decides (41)
- if on := tlsResumptionFrom(rawPayload); on != nil { profile = withResumption(profile, *on) }
+ // tls_resumption= given: pre_shared_key added or dropped; otherwise the JA3 decides (41),
+ // over QUIC as well
+ if on := tlsResumptionFrom(rawPayload); on != nil {
+  profile = withResumption(profile, *on)
+ } else if fp := profile.GetHTTP3Fingerprint(); fp != nil && specHasPreSharedKey(profile.GetClientHelloId()) {
+  profile = profile.WithHTTP3Fingerprint(fp.WithResumption(true))
+ }
 
  timeoutMs := in.TimeoutMilliseconds
  if timeoutMs == 0 && in.TimeoutSeconds != 0 { timeoutMs = in.TimeoutSeconds * 1000 }

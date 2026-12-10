@@ -380,7 +380,8 @@ def request_trace(response: Any, *, redact: Iterable[str] = (), values: bool = T
                      "headers": _headers(responseHeaders, extra, values, redact_query), "body": body},
         "redirects": [{"status": hop.status_code, "url": _url(hop.url, redact_query)} for hop in response.history],
         "connection": {key: info[key] for key in ("alpn_negotiated", "tls_version", "tls_cipher", "tls_resumed",
-                                                   "connection_reused", "remote_address", "timings")
+                                                   "tls_early_data", "connection_reused", "remote_address",
+                                                   "timings")
                        if key in info},
         "tls": {key: fp[key] for key in ("ja3", "ja3_hash_md5", "ja4", "ja4_r", "akamai_fingerprint",
                                          "alpn_offered", "tls_extensions", "client_hello_len", "source")

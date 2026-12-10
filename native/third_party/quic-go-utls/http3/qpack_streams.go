@@ -78,6 +78,10 @@ func (q *qpackStreams) open(conn *Conn) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.conn = conn
+	// a second open follows a 0-RTT rejection, which dropped the streams (tamamo)
+	q.encoder, q.decoder, q.encW, q.decW = nil, nil, nil, nil
+	q.encTyped, q.decTyped, q.failed = false, false, false
+	q.typed, q.typedW = nil, nil
 	if !q.cfg.Open && !q.cfg.Eager {
 		return
 	}

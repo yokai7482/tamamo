@@ -45,9 +45,11 @@ func (e *NSSSessionTicketExtension) Read(b []byte) (int, error) {
 }
 
 // NSSGREASEEncryptedClientHelloExtension is the GREASE ECH extension (65037) of NSS:
-// its payload stands for the inner hello, so it grows by pre_shared_key and early_data,
-// rounded up to 32 bytes (Firefox 162: 282 bytes without a ticket, 538 with a 208-byte
-// ticket, 378 with a 32-byte ticket and early_data, 410 over QUIC with a 64-byte one).
+// its payload stands for the inner hello, so it grows by pre_shared_key without its
+// binders and by early_data, padded to 32 bytes the way NSS pads the inner hello
+// (Firefox 162: 282 bytes without a ticket; over TCP 538 with a 208-byte ticket and 378
+// with a 32-byte one and early_data; over QUIC 378 with tickets of 40 to 62 bytes and
+// early_data, 410 with 63 bytes and more).
 type NSSGREASEEncryptedClientHelloExtension struct {
 	*GREASEEncryptedClientHelloExtension
 	uc    *UConn
@@ -65,10 +67,18 @@ func (e *NSSGREASEEncryptedClientHelloExtension) growth() int {
 	if e.uc == nil {
 		return 0
 	}
-	n := 0
+	n, psk := 0, false
 	for _, ext := range e.uc.Extensions {
 		switch x := ext.(type) {
 		case PreSharedKeyExtension:
+			if l := x.Len(); l > 0 {
+				psk = true
+				n += l
+				for _, b := range x.GetPreSharedKeyCommon().Binders {
+					n -= 1 + len(b)
+				}
+			}
+		case *EarlyDataExtension:
 			n += x.Len()
 		case *GenericExtension:
 			if x.Id == ExtensionEarlyData {
@@ -76,10 +86,12 @@ func (e *NSSGREASEEncryptedClientHelloExtension) growth() int {
 			}
 		}
 	}
-	if n == 0 {
+	if !psk {
 		return 0
 	}
-	return (n + 31) / 32 * 32
+	// NSS sizes the payload before it writes the binders; the rule fits every
+	// capture (binders of 32 bytes over TCP, 48 over QUIC, with and without early_data)
+	return (n + 47) / 32 * 32
 }
 
 func (e *NSSGREASEEncryptedClientHelloExtension) Len() int {

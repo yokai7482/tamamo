@@ -153,7 +153,9 @@ def test_profile_sends_the_captured_browser_handshake(server, profile):
         acks = [p for p in quic["initial_packets"] if p["frames"] == ["ACK"]]
         assert all(p["len"] == q["initial_packet_size"] for p in acks), "Initial ACKs go alone, padded"
     if q.get("initial_packet_number_len"):
-        assert {p["pn_len"] for p in first} == {q["initial_packet_number_len"]}
+        # one byte while the number fits (neqo: the bytes of pn+1; Firefox 162 sent 224 in one)
+        n = q["initial_packet_number_len"]
+        assert all(p["pn_len"] == (n if p["pn"] < 255 else 2) for p in first), first
 
     # HTTP/3: SETTINGS, control stream, priorities, QPACK streams, pseudo-headers
     control = next(u for u in conn["h3"]["uni_streams"] if u["type"] == "control")

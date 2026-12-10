@@ -38,14 +38,13 @@ With `http_version="3"`, clients in `profiles.NO_HTTP3` (OkHttp, Conscrypt, clou
 
 Firefox 159 and later list QUIC version 2 among the available versions in the `version_information` transport parameter. A server that supports version 2 then switches the connection to it during the handshake, which tamamo cannot do. So the `firefox_*` profiles of version 159 and later leave version 2 out of the list, and the server stays on version 1. The rest of the transport parameters match the capture. There is no workaround.
 
-### QUIC session resumption and 0-RTT are not emulated
+### Some details of session resumption are not emulated
 
-Every QUIC connection does a full handshake. Chrome and Firefox resume a QUIC session when they have a ticket from the server, and send `GET` requests as early data (0-RTT) before the handshake completes. There is no workaround for QUIC.
+Profiles resume TLS and QUIC sessions like their browser (see [Resume TLS sessions](sessions.md#resume-tls-sessions)), with these differences:
 
-Over TCP, profiles resume TLS sessions like their browser (see [Resume TLS sessions](sessions.md#resume-tls-sessions)), with two differences:
-
-* Firefox sends `GET` requests as early data over TCP when the server's ticket allows it. tamamo never sends early data, so a Firefox profile resumes without it.
+* Firefox sends `GET` requests as early data over TCP when the server's ticket allows it. tamamo sends early data only over QUIC, so a Firefox profile resumes a TCP session without it.
 * Chrome resumes a TLS 1.2 session by its session ID when the server issues no tickets. tamamo resumes TLS 1.2 only with a ticket.
+* Safari, Chrome on iOS, and URLSession were not recorded resuming a QUIC session. With `tls_resumption=True`, their profiles resume HTTP/3 connections without early data, which the real clients might send.
 
 ### QUIC through SOCKS5 resolves DNS locally
 

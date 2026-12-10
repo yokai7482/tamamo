@@ -139,7 +139,7 @@ type packetPacker struct {
 
 	chaos   ChaosMode // layout of the client's first flight
 	zeroPad bool      // pad datagrams with Initial packets with zeros after the packets
-	// one-byte packet numbers in Initial packets while they fit (Network.framework, tamamo)
+	// one-byte packet numbers in Initial packets while they fit (Network.framework, neqo; tamamo)
 	initialPNLen1 bool
 	// PADDING after the frames of Initial packets (Network.framework, tamamo)
 	initialPadLast bool
@@ -889,8 +889,10 @@ func (p *packetPacker) PackPathProbePacket(connID protocol.ConnectionID, frames 
 
 func (p *packetPacker) getLongHeader(encLevel protocol.EncryptionLevel, v protocol.Version) *wire.ExtendedHeader {
 	pn, pnLen := p.pnManager.PeekPacketNumber(encLevel)
-	if p.initialPNLen1 && encLevel == protocol.EncryptionInitial && pn < 64 {
-		// unambiguous: the peer has seen at most a few dozen Initial packets (tamamo)
+	if p.initialPNLen1 && encLevel == protocol.EncryptionInitial && pn < 255 {
+		// as neqo before an ACK: as many bytes as pn+1 needs, so one byte up to 254,
+		// also for its random first packet numbers above 64 (Firefox 162: 224, one
+		// byte); unambiguous for a peer that has seen no packet yet (tamamo)
 		pnLen = protocol.PacketNumberLen1
 	}
 	hdr := &wire.ExtendedHeader{

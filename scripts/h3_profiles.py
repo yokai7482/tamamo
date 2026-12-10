@@ -192,6 +192,20 @@ def _shuffled(values: list) -> bool:
     return len({json.dumps(v) for v in values}) > 1
 
 
+def _fixed_tail(name: str, orders: list[list]) -> int:
+    """How many extensions end every hello in the same order while the rest are shuffled:
+    NSS (Firefox) shuffles all but quic_transport_parameters and encrypted_client_hello;
+    BoringSSL shuffles all. pre_shared_key and early_data, which only a resumed hello has,
+    are left out."""
+    if name.startswith(("chrome", "chromium", "opera", "edge", "brave")) or not _shuffled(orders):
+        return 0
+    orders = [[e for e in o if str(e) not in ("41", "42")] for o in orders]
+    n = 0
+    while all(len(o) > n for o in orders) and len({json.dumps(o[-1 - n]) for o in orders}) == 1:
+        n += 1
+    return n
+
+
 def _is_rotation(order: list, cycle: list) -> bool:
     return len(order) == len(cycle) and any(order == cycle[i:] + cycle[:i] for i in range(len(cycle)))
 
@@ -316,6 +330,7 @@ def build(caps: list[dict], name: str, device: bool = False) -> dict:
             "ech_grease_payload_lens": ech,
             "ja4": tls["ja4"],
             "shuffle_extensions": _shuffled(ext_orders),
+            "shuffle_fixed_tail": _fixed_tail(name, ext_orders),
             "transport_parameters": params,
             "shuffle_transport_parameters": _shuffled(tp_orders),
             "initial_packet_size": first["quic"]["initial_datagrams"][0],

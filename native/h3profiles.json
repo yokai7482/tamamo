@@ -54,6 +54,7 @@
     "rotate_transport_parameters": true,
     "scid_len": 0,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -145,6 +146,7 @@
     "rotate_transport_parameters": true,
     "scid_len": 0,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -236,6 +238,7 @@
     "rotate_transport_parameters": true,
     "scid_len": 0,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -331,6 +334,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -455,6 +459,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -579,6 +584,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -703,6 +709,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -832,6 +839,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -961,6 +969,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -1090,6 +1099,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -1219,6 +1229,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -1348,6 +1359,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -1477,6 +1489,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -1606,6 +1619,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -1735,6 +1749,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -1857,6 +1872,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -1979,6 +1995,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -2110,6 +2127,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -2241,6 +2259,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -2372,6 +2391,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -2503,6 +2523,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -2634,6 +2655,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -2769,6 +2791,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -2904,6 +2927,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -3034,6 +3058,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -3169,6 +3194,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -3304,6 +3330,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -3430,6 +3457,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -3552,6 +3580,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -3676,6 +3705,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -3800,6 +3830,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -3924,6 +3955,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -4053,6 +4085,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -4182,6 +4215,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -4311,6 +4345,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -4442,6 +4477,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -4573,6 +4609,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -4704,6 +4741,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -4825,6 +4863,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -4946,6 +4985,7 @@
     "pad_with_zeros": false,
     "scid_len": 3,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 2,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -5079,6 +5119,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 2,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -5212,6 +5253,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 2,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -5345,6 +5387,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 2,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -5478,6 +5521,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 2,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -5616,6 +5660,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 2,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -5755,6 +5800,7 @@
     "pad_with_zeros": true,
     "scid_len": 3,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 2,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -5882,6 +5928,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -6004,6 +6051,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -6126,6 +6174,7 @@
     "pad_with_zeros": false,
     "scid_len": 0,
     "shuffle_extensions": true,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": true,
     "transport_parameters": [
      {
@@ -6276,6 +6325,7 @@
     "rotate_transport_parameters": true,
     "scid_len": 0,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -6367,6 +6417,7 @@
     "rotate_transport_parameters": true,
     "scid_len": 0,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -6464,6 +6515,7 @@
     "rotate_transport_parameters": true,
     "scid_len": 0,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -6555,6 +6607,7 @@
     "rotate_transport_parameters": true,
     "scid_len": 0,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -6650,6 +6703,7 @@
     "rotate_transport_parameters": true,
     "scid_len": 0,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {
@@ -6747,6 +6801,7 @@
     "rotate_transport_parameters": true,
     "scid_len": 0,
     "shuffle_extensions": false,
+    "shuffle_fixed_tail": 0,
     "shuffle_transport_parameters": false,
     "transport_parameters": [
      {

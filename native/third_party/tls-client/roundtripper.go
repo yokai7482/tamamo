@@ -288,6 +288,7 @@ func buildHTTP3Transport(cfg *http3Config) (http.RoundTripper, error) {
 		}
 		t3.QPACKStreams = fp.QPACK
 		t3.Fingerprint = fp.Control
+		t3.EarlyData = fp.EarlyData && cfg.clientSessionCache != nil
 	}
 
 	if cfg.proxyURL != "" {

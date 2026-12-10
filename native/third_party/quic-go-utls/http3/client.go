@@ -96,12 +96,76 @@ type ClientConn struct {
 
 	fingerprint  *ClientFingerprint
 	controlReady chan struct{} // closed once setupConn has opened the control stream
+	controlOnce  sync.Once     // closes controlReady
 	controlMu    sync.Mutex
 	controlStr   *quic.SendStream
 	controlW     *queuedWriter // later control stream frames (PRIORITY_UPDATE)
+
+	// earlyData: requests of a safe method go out as 0-RTT data on a connection
+	// that resumes with early data, before the handshake completes (tamamo; Chrome and
+	// Firefox send GET, HEAD, OPTIONS and TRACE early, other methods wait)
+	earlyData bool
+	// redone: for a connection created during its handshake, closed once the fate of
+	// its 0-RTT data is known: accepted, or rejected and the streams open again (tamamo)
+	redone chan struct{}
 }
 
 var _ http.RoundTripper = &ClientConn{}
+
+// safeForEarlyData: a request a browser sends as early data, of a safe method (RFC
+// 9110, 9.2.1) and with a body that can be sent again (tamamo).
+func safeForEarlyData(req *http.Request) bool {
+	switch req.Method {
+	case "", http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
+	default:
+		return false
+	}
+	return req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+}
+
+// earlyDataRejected waits for the handshake of a connection that sent early data and
+// reports whether the server rejected it (tamamo).
+func (c *ClientConn) earlyDataRejected(ctx context.Context) bool {
+	select {
+	case <-c.conn.HandshakeComplete():
+	case <-c.conn.Context().Done():
+		return false // the handshake failed
+	case <-ctx.Done():
+		return false
+	}
+	return !c.conn.ConnectionState().Used0RTT
+}
+
+// afterEarlyData waits for the handshake of a connection that sent 0-RTT data (its
+// control and QPACK streams, safe requests). When the server rejects the data, quic-go
+// drops every stream opened in it and numbers streams from 0 again; like Chrome and
+// Firefox, the connection carries on: the streams are opened again in the same order,
+// and the requests that went early are sent again on it (roundTrip) (tamamo).
+func (c *ClientConn) afterEarlyData(
+	setupErr error,
+	streamHijacker func(FrameType, quic.ConnectionTracingID, *quic.Stream, error) (hijacked bool, err error),
+	uniStreamHijacker func(StreamType, quic.ConnectionTracingID, *quic.ReceiveStream, error) (hijacked bool),
+) error {
+	defer close(c.redone)
+	select {
+	case <-c.conn.HandshakeComplete():
+	case <-c.conn.Context().Done():
+		return setupErr
+	}
+	if c.conn.ConnectionState().Used0RTT {
+		return setupErr
+	}
+	if _, err := c.conn.conn.NextConnection(c.conn.Context()); err != nil {
+		return err
+	}
+	c.conn.forgetEarlyStreams()
+	// the stream accept loops ended with the rejection
+	if streamHijacker != nil {
+		go c.handleBidirectionalStreams(streamHijacker)
+	}
+	go c.conn.handleUnidirectionalStreams(uniStreamHijacker)
+	return c.setupConn()
+}
 
 func newClientConn(
 	conn *quic.Conn,
@@ -192,9 +256,19 @@ func newClientConn(
 			c.decoder.Fail(errors.New("http3: connection closed"))
 		}()
 	}
+	// tamamo: a connection still in its handshake sends early data
+	select {
+	case <-conn.HandshakeComplete():
+	default:
+		c.redone = make(chan struct{})
+	}
 	// send the SETTINGs frame, using 0-RTT data, if possible
 	go func() {
-		if err := c.setupConn(); err != nil {
+		err := c.setupConn()
+		if c.redone != nil {
+			err = c.afterEarlyData(err, streamHijacker, uniStreamHijacker)
+		}
+		if err != nil {
 			if c.logger != nil {
 				c.logger.Debug("Setting up connection failed", "error", err)
 			}
@@ -214,7 +288,7 @@ func (c *ClientConn) OpenRequestStream(ctx context.Context) (*RequestStream, err
 }
 
 func (c *ClientConn) setupConn() error {
-	defer close(c.controlReady)
+	defer c.controlOnce.Do(func() { close(c.controlReady) })
 	if c.qpack != nil {
 		defer c.qpack.abandon() // no-op once open ran
 	}
@@ -226,6 +300,7 @@ func (c *ClientConn) setupConn() error {
 	c.controlMu.Lock()
 	defer c.controlMu.Unlock()
 	c.controlStr = str
+	c.controlW = nil // after a 0-RTT rejection: bound to the dropped control stream
 	if c.qpack != nil {
 		c.qpack.open(c.conn)
 		// eager QPACK stream types go out before the SETTINGS, as neqo sends them
@@ -382,6 +457,22 @@ func (c *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
+	early := false
+	rsp, err := c.roundTripEarly(req, &early)
+	if err != nil && early && req.Context().Err() == nil && c.earlyDataRejected(req.Context()) {
+		// tamamo: the server dropped the request with the rest of the 0-RTT data; it
+		// goes again on this connection, after its control stream (afterEarlyData)
+		if req, err = rewindRequest(err, req); err != nil {
+			return nil, err
+		}
+		return c.roundTripEarly(req, &early)
+	}
+	return rsp, err
+}
+
+func (c *ClientConn) roundTripEarly(req *http.Request, earlyOut *bool) (*http.Response, error) {
+	early := false
+	defer func() { *earlyOut = early }()
 	// Immediately send out this request, if this is a 0-RTT request.
 	switch req.Method {
 	case MethodGet0RTT:
@@ -395,11 +486,28 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 		req = &reqCopy
 		req.Method = http.MethodHead
 	default:
+		// tamamo: a resumed connection carries safe requests as early data
+		select {
+		case <-c.conn.HandshakeComplete():
+		default:
+			early = c.earlyData && safeForEarlyData(req)
+		}
+		if early {
+			break
+		}
 		// wait for the handshake to complete
 		select {
 		case <-c.conn.HandshakeComplete():
 		case <-req.Context().Done():
 			return nil, req.Context().Err()
+		}
+		if c.redone != nil {
+			// tamamo: after a 0-RTT rejection, the control stream goes first again
+			select {
+			case <-c.redone:
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			}
 		}
 	}
 	if c.fingerprint != nil {

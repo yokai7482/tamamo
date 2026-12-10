@@ -640,7 +640,9 @@ func (s *SendStream) SetWriteDeadline(t time.Time) error {
 // The peer will NOT be informed about this: the stream is closed without sending a FIN or RST.
 func (s *SendStream) closeForShutdown(err error) {
 	s.mutex.Lock()
-	if s.shutdownErr == nil && !s.finishedWriting {
+	// tamamo: a stream of rejected 0-RTT data is dead even when it was finished: its
+	// ID belongs to a new stream, which a later CancelWrite must not reset
+	if s.shutdownErr == nil && (!s.finishedWriting || err == Err0RTTRejected) {
 		s.shutdownErr = err
 		s.returnFramesToPool()
 	}

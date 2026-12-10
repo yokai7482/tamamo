@@ -262,12 +262,13 @@ Every field of `r.connection_info` refers to the last request, after redirects.
 | `tls_version` | `str` | The TLS version. |
 | `tls_cipher` | `str` | The TLS cipher suite. |
 | `tls_resumed` | `bool` | `True` if the TLS session was resumed. See [Resume TLS sessions](sessions.md#resume-tls-sessions). |
+| `tls_early_data` | `bool` | HTTP/3 only. `True` if the server accepted the 0-RTT data of the connection. See [Resume TLS sessions](sessions.md#resume-tls-sessions). |
 | `http_protocol` | `str` | The protocol of the response. |
 | `remote_address` | `str` | The server address. Through a proxy, the address of the proxy. |
 | `local_address` | `str` | The local address of the connection. |
 | `timings` | `dict` | Stage timings in seconds. |
 
-For `http://` and for HTTP/3, there are no TLS fields and no `alpn_negotiated`, because the QUIC handshake is not recorded.
+For `http://`, there are no TLS fields and no `alpn_negotiated`.
 
 ### Timing fields
 

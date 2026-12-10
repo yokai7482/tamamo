@@ -14,6 +14,7 @@ Usage:
   python scripts/h3_capture.py chrome --exe PATH [--headless new|old|none] --out FILE
   python scripts/h3_capture.py firefox --exe PATH --out FILE
   python scripts/h3_capture.py tamamo --profile chrome_144 --out FILE
+  python scripts/h3_capture.py chrome --exe PATH --resume --out FILE   # + a resumed connection
   python scripts/h3_capture.py serve [--port N]       # run until Ctrl+C, print captures
   python scripts/h3_capture.py diff A.json B.json     # compare two captures
 
@@ -36,12 +37,14 @@ import threading
 import time
 from pathlib import Path
 
+from aioquic import tls as aiotls
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.asyncio.server import QuicServer
 from aioquic.buffer import Buffer
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.h3.events import HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.connection import QuicConnection
 from aioquic.quic.crypto import CryptoPair
 from aioquic.quic.events import StreamDataReceived
 from aioquic.quic.packet import QuicProtocolVersion
@@ -258,6 +261,8 @@ class ConnCapture:
         self.stream_order: list[int] = []
         self.requests: list[dict] = []
         self.started = time.monotonic()
+        self.zero_rtt_packets: list[int] = []  # sizes of the client's 0-RTT packets
+        self.resumption: dict | None = None  # filled by a resuming CaptureServer
 
     def crypto_data(self) -> bytes:
         out = b""
@@ -326,12 +331,15 @@ class ConnCapture:
         return {"uni_streams": uni, "requests": req}
 
     def result(self) -> dict:
-        return {
+        out = {
             "quic": {"version": f"0x{self.version:08x}", "dcid_len": len(self.odcid), "scid_len": self.scid_len,
                      "token_len": self.token_len, "initial_datagrams": self.datagrams[:8], "datagram_trailers": self.trailers,
                      "initial_packets": self.packets[:8]},
             "tls": self.hello, "transport_parameters": self.tp, "h3": self.h3_summary(),
         }
+        if self.resumption is not None:
+            out["resumption"] = {**self.resumption, "zero_rtt_packets": self.zero_rtt_packets}
+        return out
 
 
 class Recorder:
@@ -357,6 +365,7 @@ class Recorder:
                 sl = data[q]; q += 1 + sl
                 ptype = (first & 0x30) >> 4
                 initial = ptype == (1 if version == VERSION_2 else 0)
+                zero_rtt = ptype == (2 if version == VERSION_2 else 1)
                 token_len = 0
                 if initial:
                     token_len, q = _varint(data, q)
@@ -374,6 +383,8 @@ class Recorder:
                         cap.datagrams.append(len(data))
                     if cap.hello is None or len(cap.packets) < 8:
                         cap.initial_packet(data[p:end], q)
+                elif zero_rtt and (cap := self.by_addr.get(addr)) is not None:
+                    cap.zero_rtt_packets.append(end - p)
                 first_in_dgram = False
                 p = end
             cap = self.by_addr.get(addr)
@@ -484,11 +495,38 @@ class _TCPFallback:
             pass
 
 
+def _record_zero_rtt_streams() -> None:
+    """Make aioquic note on each connection (_tamamo_0rtt) the streams whose STREAM
+    frames arrived in 0-RTT packets. The frame handlers are bound in
+    QuicConnection.__init__, so this patches the class before any connection."""
+    if getattr(QuicConnection, "_tamamo_patched", False):
+        return
+    orig = QuicConnection._handle_stream_frame
+
+    def handle(self, context, frame_type, buf):
+        if context.epoch == aiotls.Epoch.ZERO_RTT:
+            pos = buf.tell()
+            sid = buf.pull_uint_var()
+            buf.seek(pos)
+            if not hasattr(self, "_tamamo_0rtt"):
+                self._tamamo_0rtt = set()
+            self._tamamo_0rtt.add(sid)
+        return orig(self, context, frame_type, buf)
+
+    QuicConnection._handle_stream_frame = handle
+    QuicConnection._tamamo_patched = True
+
+
 class CaptureServer:
     """HTTP/3 server on 127.0.0.1 recording every client connection."""
 
-    def __init__(self, port: int = 0, tcp: bool = False):
+    def __init__(self, port: int = 0, tcp: bool = False, resume: bool = False):
+        """resume: issue session tickets that allow 0-RTT, accept them, and close each
+        connection after its first page so the page's reload needs a new connection;
+        every connection records whether it resumed and which streams came in 0-RTT."""
         import socket
+        self.resume = resume
+        self.tickets: dict[bytes, aiotls.SessionTicket] = {}
         self.dir = tempfile.mkdtemp(prefix="h3cap")
         self.cert, self.key, self.ca, self.spki = make_cert(self.dir)
         self.recorder = Recorder()
@@ -527,16 +565,27 @@ class CaptureServer:
         recorder = self.recorder
         cfg = QuicConfiguration(is_client=False, alpn_protocols=H3_ALPN + ["h3-29"], max_datagram_frame_size=65536)
         cfg.load_cert_chain(self.cert, self.key)
+        resume, loop = self.resume, self._loop
+        if resume:
+            _record_zero_rtt_streams()
 
         class Proto(QuicConnectionProtocol):
             def __init__(self, *a, **kw):
                 super().__init__(*a, **kw)
                 self.h3 = H3Connection(self._quic, enable_webtransport=False)
                 self.cap = None
+                self.closing = False
 
             def quic_event_received(self, event):
                 if self.cap is None:
                     self.cap = recorder.conn_for(self._quic._original_destination_connection_id)
+                if resume and self.cap is not None:
+                    with recorder.lock:
+                        self.cap.resumption = {
+                            "resumed": self._quic.tls.session_resumed,
+                            "early_data_accepted": self._quic.tls.early_data_accepted,
+                            "zero_rtt_streams": sorted(getattr(self._quic, "_tamamo_0rtt", ())),
+                        }
                 if isinstance(event, StreamDataReceived) and self.cap is not None:
                     with recorder.lock:
                         if event.stream_id not in self.cap.streams:
@@ -556,12 +605,25 @@ class CaptureServer:
                                                             (b"content-length", str(len(body)).encode())])
                         self.h3.send_data(ev.stream_id, body, end_stream=True)
                         self.transmit()
-                        if path == b"/":
+                        if path == b"/" and not resume:
                             recorder.got_request.set()
+                        elif path == b"/" and not self.closing:
+                            self.closing = True
+                            if self.cap is not None and (self.cap.resumption or {}).get("resumed"):
+                                recorder.got_request.set()
+                            loop.call_later(0.5, self.close_quietly)
+
+            def close_quietly(self):
+                self._quic.close(error_code=0x100)  # H3_NO_ERROR
+                self.transmit()
+
+        tickets = self.tickets
+        extra = {"session_ticket_handler": lambda t: tickets.__setitem__(t.ticket, t),
+                 "session_ticket_fetcher": lambda label: tickets.pop(label, None)} if resume else {}
 
         async def start():
             _, server = await self._loop.create_datagram_endpoint(
-                lambda: QuicServer(configuration=cfg, create_protocol=Proto), sock=self._udp)
+                lambda: QuicServer(configuration=cfg, create_protocol=Proto, **extra), sock=self._udp)
             orig = server.datagram_received
 
             def tap(data, addr):
@@ -596,8 +658,8 @@ def _wait(srv: CaptureServer, timeout: float, settle: float = 1.5) -> bool:
 
 
 def capture_chrome(exe: str, headless: str = "new", timeout: float = 40,
-                   extra_args: list[str] | None = None) -> dict:
-    srv = CaptureServer()
+                   extra_args: list[str] | None = None, resume: bool = False) -> dict:
+    srv = CaptureServer(resume=resume)
     profile = tempfile.mkdtemp(prefix="h3chrome")
     url = f"https://{HOST}:{srv.port}/"
     args = [exe, f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
@@ -619,7 +681,7 @@ def capture_chrome(exe: str, headless: str = "new", timeout: float = 40,
         _kill_tree(proc)
         shutil.rmtree(profile, ignore_errors=True)
     out = {"client": {"kind": "chrome", "exe": exe, "version": _exe_version(exe), "headless": headless,
-                      "extra_args": list(extra_args or [])},
+                      "extra_args": list(extra_args or []), "resume": resume},
            "ok": ok, "connections": srv.recorder.results()}
     srv.close()
     return out
@@ -640,8 +702,8 @@ FIREFOX_PREFS = {
 }
 
 
-def capture_firefox(exe: str, headless: bool = True, timeout: float = 60) -> dict:
-    srv = CaptureServer(tcp=True)
+def capture_firefox(exe: str, headless: bool = True, timeout: float = 60, resume: bool = False) -> dict:
+    srv = CaptureServer(tcp=True, resume=resume)
     profile = tempfile.mkdtemp(prefix="h3firefox")
     prefs = dict(FIREFOX_PREFS)
     prefs["network.http.http3.alt-svc-mapping-for-testing"] = f"{HOST};h3=:{srv.port}"
@@ -663,7 +725,7 @@ def capture_firefox(exe: str, headless: bool = True, timeout: float = 60) -> dic
         _kill_tree(proc)
         shutil.rmtree(profile, ignore_errors=True)
     out = {"client": {"kind": "firefox", "exe": exe, "version": _exe_version(exe), "headless": headless,
-                      "tcp_requests": srv.tcp.requests},
+                      "tcp_requests": srv.tcp.requests, "resume": resume},
            "ok": ok, "connections": srv.recorder.results()}
     srv.close()
     return out
@@ -811,6 +873,10 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("chrome"); c.add_argument("--exe", required=True); c.add_argument("--headless", default="new")
     c.add_argument("--out"); c.add_argument("--timeout", type=float, default=40)
+    c.add_argument("--resume", action="store_true", help="also record a resumed (0-RTT) connection")
+    f = sub.add_parser("firefox"); f.add_argument("--exe", required=True); f.add_argument("--out")
+    f.add_argument("--timeout", type=float, default=60); f.add_argument("--headful", action="store_true")
+    f.add_argument("--resume", action="store_true", help="also record a resumed (0-RTT) connection")
     y = sub.add_parser("tamamo"); y.add_argument("--profile", required=True); y.add_argument("--out")
     s = sub.add_parser("serve"); s.add_argument("--port", type=int, default=4433)
     d = sub.add_parser("diff"); d.add_argument("a"); d.add_argument("b")
@@ -828,7 +894,12 @@ def main() -> None:
         except KeyboardInterrupt:
             print(json.dumps(srv.recorder.results(), indent=1))
         return
-    cap = capture_chrome(args.exe, args.headless, args.timeout) if args.cmd == "chrome" else capture_tamamo(args.profile)
+    if args.cmd == "chrome":
+        cap = capture_chrome(args.exe, args.headless, args.timeout, resume=args.resume)
+    elif args.cmd == "firefox":
+        cap = capture_firefox(args.exe, not args.headful, args.timeout, resume=args.resume)
+    else:
+        cap = capture_tamamo(args.profile)
     text = json.dumps(cap, indent=1, ensure_ascii=False)
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")

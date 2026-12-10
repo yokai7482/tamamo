@@ -188,6 +188,11 @@ func (uconn *UConn) uLoadSession() error {
 			uconn.sessionController.setSessionTicketToUConn()
 		} else {
 			uconn.sessionController.initPskExt(session, earlySecret, binderKey, hello.pskIdentities)
+			// tamamo: loadSession decided on 0-RTT (QUIC, a ticket that allows it) in a
+			// copy of the hello; keep it when the spec can say so (EarlyDataExtension)
+			if hello.earlyData && specOffersEarlyData(uconn.Extensions) {
+				uconn.HandshakeState.Hello.EarlyData = true
+			}
 		}
 	}
 

@@ -505,7 +505,7 @@ var newClientConnection = func(
 		destConnID,
 		params,
 		tlsConf,
-		enable0RTT && hello == nil,
+		enable0RTT, // tamamo: a fingerprinted hello offers 0-RTT when its spec has early_data
 		s.rttStats,
 		s.qlogger,
 		logger,

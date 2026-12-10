@@ -103,6 +103,12 @@ type Transport struct {
 	// Fingerprint shapes the control stream and request priorities (see ClientFingerprint).
 	Fingerprint *ClientFingerprint
 
+	// EarlyData sends requests of a safe method as 0-RTT data when a connection resumes
+	// a session whose ticket allows it, as browsers do. Other methods wait for the
+	// handshake. When the server rejects the early data, the connection opens its
+	// streams again and sends the requests again on it, as Chrome and Firefox do (tamamo).
+	EarlyData bool
+
 	// PriorityParam specifies the PRIORITY header field value to send with requests.
 	// Chrome sends this value in HTTP/3 requests to indicate request priority.
 	// If 0, no PRIORITY header is sent.
@@ -154,7 +160,7 @@ var (
 func (t *Transport) init() error {
 	if t.newClientConn == nil {
 		t.newClientConn = func(conn *quic.Conn) clientConn {
-			return newClientConn(
+			c := newClientConn(
 				conn,
 				t.EnableDatagrams,
 				t.AdditionalSettings,
@@ -170,6 +176,8 @@ func (t *Transport) init() error {
 				t.QPACKStreams,
 				t.Fingerprint,
 			)
+			c.earlyData = t.EarlyData
+			return c
 		}
 	}
 	if t.QUICConfig == nil {
@@ -310,6 +318,11 @@ func canRetryRequest(err error, req *http.Request) (*http.Request, error) {
 	if !errors.As(err, &e) || e.ErrorCode != ErrCodeRequestRejected {
 		return nil, err
 	}
+	return rewindRequest(err, req)
+}
+
+// rewindRequest returns the request with its body ready to be sent again.
+func rewindRequest(err error, req *http.Request) (*http.Request, error) {
 	// if the body is nil (or http.NoBody), it's safe to reuse this request and its body
 	if req.Body == nil || req.Body == http.NoBody {
 		return req, nil
