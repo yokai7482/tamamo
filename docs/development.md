@@ -272,7 +272,7 @@ python scripts/h3_profiles.py --device captures/capture-<time>.jsonl --peer 192.
 
 `--peer` keeps only the requests from the phone's address. `--merge` keeps the existing captures in the file. `--device` can be given more than once to combine several captures of one phone. Then rebuild the native library and run `tests/test_h3_fingerprints.py`.
 
-`scripts/apple_capture.sh` records Safari and a URLSession client in every iOS Simulator runtime and on macOS without a device. It needs macOS with Xcode and sudo. The `apple-capture` workflow runs it on GitHub Actions on `capture/*` branches or by hand, and uploads the captures as artifacts; the `os` input picks the runner images, for example `gh workflow run apple-capture.yml -f os='["macos-15"]'`.
+`scripts/apple_capture.sh` records Safari and a URLSession client in every iOS Simulator runtime and on macOS without a device. It needs macOS with Xcode and sudo. The `apple-capture` workflow runs it on GitHub Actions on `capture/*` branches or by hand, and uploads the captures as artifacts; the `os` input picks the runner images, for example `gh workflow run apple-capture.yml -f os='["macos-15"]'`, and the `args` input passes more arguments to the script: `--no-sim` skips the Simulator, and `--mac-rounds 5` opens the macOS Safari pages five times, each in a new Safari process, for more QUIC connections.
 
 The Simulator sends what an iPhone of the same iOS sends in TLS over TCP, HTTP/2, the headers, and the HTTP/3 layer: Safari 26.4 and 26.5 in the Simulator send the same TLS, HTTP/2 settings, and QUIC ClientHello as Safari 26.6 on an iPhone. Two things to know:
 
@@ -352,7 +352,7 @@ Four GitHub Actions workflows run the checks, the release, and the Apple capture
 | `.github/workflows/test.yml` | Every push and pull request | `third_party.py check`, the native build, Go tests, and pytest on Windows, Linux, and Intel macOS. |
 | `.github/workflows/govulncheck.yml` | Every push and pull request, and every Monday | `govulncheck` on the native library. It fails when the code calls a function with a known vulnerability in a Go module or in the standard library of the Go version that CI uses. It does not check the upstream projects of the copies in `native/third_party`. |
 | `.github/workflows/release.yml` | A published GitHub Release, or a manual run with the `publish` input | Builds 4 wheels (Windows x64, manylinux2014 x86_64 and aarch64, macOS universal2) and runs `check_wheel.py`. Smoke-tests each wheel on 4 runners with Python 3.11 to 3.14 and on images with glibc 2.17, then publishes to PyPI through Trusted Publishing. A separate job smoke-tests the macOS wheel on Apple silicon; publishing does not wait for it. |
-| `.github/workflows/apple-capture.yml` | A push to a `capture/**` branch, or a manual run with the `runtimes` and `os` inputs | Runs `apple_capture.sh` on macOS runner images, by default `macos-15-intel`, `macos-15`, and `macos-26`, and uploads the captures as artifacts. For more information, see [Capture an iPhone](#capture-an-iphone). |
+| `.github/workflows/apple-capture.yml` | A push to a `capture/**` branch, or a manual run with the `runtimes`, `os`, and `args` inputs | Runs `apple_capture.sh` on macOS runner images, by default `macos-15-intel`, `macos-15`, and `macos-26`, and uploads the captures as artifacts. For more information, see [Capture an iPhone](#capture-an-iphone). |
 
 ## Further reading
 

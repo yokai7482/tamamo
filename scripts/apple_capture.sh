@@ -4,7 +4,10 @@
 # macOS and a URLSession client on macOS. Uses scripts/device_capture.py (pages /auto
 # and /urlsession) on 127.0.0.1; the captures go to $OUT (default ./captures).
 #
-#   bash scripts/apple_capture.sh [--no-sim] [--no-mac] [--runtimes REGEX]
+#   bash scripts/apple_capture.sh [--no-sim] [--no-mac] [--runtimes REGEX] [--mac-rounds N]
+#
+# --mac-rounds N opens the macOS Safari pages N times, each in a new Safari process
+# (more QUIC connections to tell the stable parts from the random ones).
 #
 # Needs Xcode with simulator runtimes, python3 with aioquic h2 hpack cryptography,
 # and sudo (for /etc/hosts and the macOS trust settings).
@@ -13,12 +16,13 @@ cd "$(dirname "$0")/.."
 HOST=tamamo-capture.test
 OUT=${OUT:-$PWD/captures}
 STATE=${TMPDIR:-/tmp}/tamamo-capture-ca  # not in $OUT: it holds the CA key
-SIM=1 MAC=1 RUNTIMES=.
+SIM=1 MAC=1 RUNTIMES=. MAC_ROUNDS=1
 while [ $# -gt 0 ]; do
   case $1 in
     --no-sim) SIM=0 ;;
     --no-mac) MAC=0 ;;
     --runtimes) RUNTIMES=$2; shift ;;
+    --mac-rounds) MAC_ROUNDS=$2; shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
   shift
@@ -121,11 +125,14 @@ if [ "$MAC" = 1 ]; then
   echo "::group::macOS"
   sudo security authorizationdb write com.apple.trust-settings.admin allow
   sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$STATE/ca.pem"
-  N=$(done_count)
-  mark "macos-safari-$(sw_vers -productVersion)"
-  open -a Safari "$BASE/auto"
-  wait_done "$N" 180 || { echo "macOS Safari did not finish"; screencapture -x "$OUT/macos.png" || true; }
-  osascript -e 'quit app "Safari"' || true
+  for ROUND in $(seq "$MAC_ROUNDS"); do
+    N=$(done_count)
+    mark "macos-safari-$(sw_vers -productVersion)-$ROUND"
+    open -a Safari "$BASE/auto"
+    wait_done "$N" 180 || { echo "macOS Safari did not finish"; screencapture -x "$OUT/macos-$ROUND.png" || true; }
+    osascript -e 'quit app "Safari"' || true
+    sleep 3
+  done
   if swiftc "$OUT/urlsession.swift" -o "$OUT/urlsession-mac"; then
     mark "macos-urlsession-$(sw_vers -productVersion)"
     "$OUT/urlsession-mac" "$BASE" > "$OUT/urlsession-macos.txt" 2>&1 || true
