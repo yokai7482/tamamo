@@ -486,8 +486,10 @@ class Comparison:
                 plan.append((q["method"], q["path"], headers, body))
             sent = self._send(profile, version, plan)["requests"]
             for q, got in zip(reqs, sent):
+                # a reload (Cache-Control) has an order of its own
+                kind = q["kind"] + (" reload" if any(k.lower() == "cache-control" for k, _ in q["headers"]) else "")
                 for d in _diff_request(got, q["headers"], mode, proto):
-                    out.append(f"{cid}: {proto} {q['kind']} {q['method']}"
+                    out.append(f"{cid}: {proto} {kind} {q['method']}"
                                f"{' (all headers passed)' if mode == 'all' else ''}: {d}")
         return sorted(set(out))
 
@@ -519,9 +521,6 @@ def _cell(entry: dict, captures: dict, h3: dict) -> str:
     status = entry["status"]
     if status in ("unrecorded", "not-sent"):
         return STATUS_MARK[status]
-    if entry.get("h3_capture"):
-        src = h3["captures"][entry["h3_capture"]]["source"]
-        return f'{STATUS_MARK[status]}: {src["clients"]}, {src["os"]} (`{entry["h3_capture"]}`)'
     def clients(names: list[str]) -> list[str]:
         who: list[str] = []
         for n in names:
@@ -531,6 +530,10 @@ def _cell(entry: dict, captures: dict, h3: dict) -> str:
         return who
 
     who = clients(entry.get("captures", []))
+    if entry.get("h3_capture"):
+        src = h3["captures"][entry["h3_capture"]]["source"]
+        cell = f'{STATUS_MARK[status]}: {src["clients"]}, {src["os"]} (`{entry["h3_capture"]}`)'
+        return cell + (f'; requests compared with: {"; ".join(who)}' if who else "")
     cell = f'{STATUS_MARK[status]}: {"; ".join(who)}' if who else STATUS_MARK[status]
     other = clients(entry.get("other_captures", []))
     return cell + (f'; partly from another version: {"; ".join(other)}' if other else "")
@@ -557,7 +560,8 @@ def render_doc(prov: dict, ref: dict, h3: dict) -> str:
            "pseudo-header order, and the priority of the HEADERS frame. **Headers (HTTP/2)** is the header "
            "names, values, and order of every request recorded over HTTP/2. **HTTP/1.1** is the same over "
            "HTTP/1.1. **QUIC** and **HTTP/3** name the capture in `native/h3profiles.json` that the profile "
-           "sends; `tests/test_h3_fingerprints.py` compares them byte for byte.", ""]
+           "sends; `tests/test_h3_fingerprints.py` compares them byte for byte. For **HTTP/3**, every "
+           "request recorded over HTTP/3 is also compared, as over HTTP/2.", ""]
     short = {"recorded": "rec", "same-stack": "stack", "other-version": "other", "unrecorded": "-",
              "not-sent": "n/a"}
     out += ["## Summary", "",

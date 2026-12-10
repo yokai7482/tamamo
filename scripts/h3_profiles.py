@@ -427,11 +427,15 @@ def build(caps: list[dict], name: str, device: bool = False) -> dict:
         entry["h3"]["max_push_id"] = push
     if name in HASHED_HEADER_ORDER:
         orders: list[list[str]] = []
-        for c in [first] + later + [x for cap in caps[1:] for x in cap["connections"][:1]]:
-            for r in c["h3"]["requests"]:
-                o = [k for k, _ in r.get("headers", []) if not k.startswith(":") and k != "cookie"]
-                if o not in orders:
-                    orders.append(o)
+        # every request recorded (a reload, with Cache-Control, has an order of its own),
+        # Cookie included: the hash table places it as well (Safari 17.0: before
+        # Sec-Fetch-Dest); a request without one takes the order without it
+        recorded = caps[0].get("h3_requests") or [r.get("headers", []) for cap in caps for c in cap["connections"]
+                                                   for r in c["h3"]["requests"]]
+        for headers in recorded:
+            o = [k.lower() for k, _ in headers if not k.startswith(":")]
+            if o not in orders:
+                orders.append(o)
         entry["h3"]["header_orders"] = sorted(orders, key=len)
     if len(caps) < 2:
         entry["note"] = f"one capture: order randomisation of {name} not verified"
@@ -442,21 +446,34 @@ def device_caps(files: list[str], peer: str | None) -> dict[str, list[dict]]:
     """The QUIC connections in device_capture.py logs, one capture each, grouped by
     the Apple client their requests name; a connection with a navigation first."""
     groups: dict[str, list[dict]] = {}
+    # every HTTP/3 request of a client: a "quic" record holds only the first ones
+    # of its connection
+    requests: dict[str, list[list]] = {}
+
+    def client(marker: str, ua: str) -> str | None:
+        name = next((n for n, (pattern, _) in MARKER_CLIENTS.items()
+                     if re.search(pattern, marker) and re.search(MAC_SAFARI_UA, ua)), None)
+        name = name or next((n for n, (pattern, _) in APPLE_CLIENTS.items() if re.search(pattern, ua)), None)
+        return None if name is None or name.startswith("_") else name
+
     for f in files:
         marker = ""
         for line in Path(f).read_text(encoding="utf-8").splitlines():
             r = json.loads(line)
             if r.get("kind") == "request" and "/api/marker?client=" in r.get("path", ""):
                 marker = r["path"].split("client=", 1)[1]
+            if peer and r.get("peer") and not str(r["peer"]).startswith(peer + ":"):
+                continue
+            if r.get("kind") == "request" and r.get("proto") == "h3":
+                name = client(marker, next((v for k, v in r["headers"] if k.lower() == "user-agent"), ""))
+                if name is not None:
+                    requests.setdefault(name, []).append(r["headers"])
+                continue
             if r.get("kind") != "quic" or not r["h3"]["requests"] or not r.get("tls"):
                 continue
-            if peer and not str(r.get("peer", "")).startswith(peer + ":"):
-                continue
             ua = next((v for q in r["h3"]["requests"] for k, v in q.get("headers", []) if k == "user-agent"), "")
-            name = next((n for n, (pattern, _) in MARKER_CLIENTS.items()
-                         if re.search(pattern, marker) and re.search(MAC_SAFARI_UA, ua)), None)
-            name = name or next((n for n, (pattern, _) in APPLE_CLIENTS.items() if re.search(pattern, ua)), None)
-            if name is None or name.startswith("_"):
+            name = client(marker, ua)
+            if name is None:
                 continue
             conn = {k: r[k] for k in ("tls", "transport_parameters", "quic", "h3")}
             path = dict(conn["h3"]["requests"][0].get("headers", [])).get(":path", "")
@@ -464,8 +481,9 @@ def device_caps(files: list[str], peer: str | None) -> dict[str, list[dict]]:
             cap = {"ok": True, "build": ALL_CLIENTS[name][1], "client": {"version": ALL_CLIENTS[name][1]["version"]},
                    "connections": [conn], "_nav": nav}
             groups.setdefault(name, []).append(cap)
-    for caps in groups.values():
+    for name, caps in groups.items():
         caps.sort(key=lambda c: not c.pop("_nav"))
+        caps[0]["h3_requests"] = requests.get(name, [])
     return groups
 
 

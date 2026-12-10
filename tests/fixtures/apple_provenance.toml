@@ -68,11 +68,13 @@ headers = { status = "other-version", captures = ["iphone-ios16.7.8-safari"], di
   { match = "iphone-ios16.7.8-safari: h2 navigation GET: missing sec-fetch-*", why = "Safari 16.0 predates Fetch Metadata (Safari 16.4)" },
 ] }
 http1 = { status = "other-version", captures = ["sim-ios17.0-safari"], differences = [
-  { match = "sim-ios17.0-safari: http/1.1 navigation GET: missing Sec-Fetch-*", why = "Safari 16.0 predates Fetch Metadata (Safari 16.4)" },
+  { match = "sim-ios17.0-safari: http/1.1 navigation* GET: missing Sec-Fetch-*", why = "Safari 16.0 predates Fetch Metadata (Safari 16.4)" },
 ] }
 user_agent = { status = "unrecorded" }
 quic = { status = "other-version", h3_capture = "safari_ios_16.6" }
-http3 = { status = "other-version", h3_capture = "safari_ios_16.6" }
+http3 = { status = "other-version", h3_capture = "safari_ios_16.6", captures = ["iphone-ios16.7.8-safari"], differences = [
+  { match = "iphone-ios16.7.8-safari: h3 navigation GET: missing sec-fetch-*", why = "Safari 16.0 predates Fetch Metadata (Safari 16.4)" },
+] }
 
 [profiles.safari_ios_16_7]
 family = "ios"
@@ -83,7 +85,7 @@ headers = { status = "recorded", captures = ["iphone-ios16.7.8-safari"], other_c
 http1 = { status = "other-version", captures = ["sim-ios17.0-safari"], note = "Safari 17.0's orders: its HTTP/2 orders are 16.6's", guesses = ["requests without a Cookie or without a Referer: the Simulator sent both with every HTTP/1.1 request, so these take the recorded order without the missing names, which a hash table need not keep"] }
 user_agent = { status = "recorded", captures = ["iphone-ios16.7.16-safari"] }
 quic = { status = "recorded", h3_capture = "safari_ios_16.6" }
-http3 = { status = "recorded", h3_capture = "safari_ios_16.6" }
+http3 = { status = "recorded", h3_capture = "safari_ios_16.6", captures = ["iphone-ios16.7.8-safari", "iphone-ios16.7.16-safari"], guesses = ["requests with a Cookie or a Cache-Control (a reload): the iPhone sent neither over HTTP/3, so these take the recorded order with the Cookie and Cache-Control last, which a hash table need not do"] }
 
 [profiles.safari_ios_17_0]
 family = "ios"
@@ -94,7 +96,9 @@ headers = { status = "recorded", captures = ["sim-ios17.0-safari"] }
 http1 = { status = "recorded", captures = ["sim-ios17.0-safari"], guesses = ["requests without a Cookie or without a Referer: the Simulator sent both with every HTTP/1.1 request, so these take the recorded order without the missing names, which a hash table need not keep"] }
 user_agent = { status = "recorded", captures = ["sim-ios17.0-safari"] }
 quic = { status = "recorded", h3_capture = "safari_ios_17.0" }
-http3 = { status = "recorded", h3_capture = "safari_ios_17.0" }
+http3 = { status = "recorded", h3_capture = "safari_ios_17.0", captures = ["sim-ios17.0-safari"], guesses = ["requests without a Cookie: the Simulator sent one with every HTTP/3 request, so these take the recorded order without it, which a hash table need not keep"], differences = [
+  { match = "*: h3 favicon GET: value priority", why = "Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon" },
+] }
 
 [profiles.safari_ios_18_0]
 family = "ios"
@@ -109,7 +113,10 @@ http1 = { status = "recorded", captures = ["sim-ios18.0-safari"], differences = 
 ] }
 user_agent = { status = "recorded", captures = ["sim-ios18.0-safari"] }
 quic = { status = "same-stack", h3_capture = "safari_ios_18.0", note = "URLSession, iOS 18.0 Simulator" }
-http3 = { status = "other-version", h3_capture = "safari_ios_18.0", note = "Safari 18.6" }
+http3 = { status = "other-version", h3_capture = "safari_ios_18.0", captures = ["sim-ios18.6-safari"], note = "Safari 18.6", differences = [
+  { match = "*: h3 favicon GET: value priority", why = "Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon" },
+  { match = "sim-ios18.6-safari: h3 navigation reload GET*: order", why = "Safari 18.0 starts a reload with Sec-Fetch-Site, as it did over HTTP/2 and HTTP/1.1 in the iOS 18.0 Simulator; Safari 18.6 starts it with Accept. Safari 18.0 made no request over HTTP/3, so its HTTP/2 order is assumed there too" },
+] }
 
 [profiles.safari_ios_18_5]
 family = "ios"
@@ -124,7 +131,9 @@ http1 = { status = "recorded", captures = ["sim-ios18.5-safari", "sim-ios18.6-sa
 ] }
 user_agent = { status = "recorded", captures = ["sim-ios18.5-safari"] }
 quic = { status = "other-version", h3_capture = "safari_ios_18.6" }
-http3 = { status = "other-version", h3_capture = "safari_ios_18.6" }
+http3 = { status = "other-version", h3_capture = "safari_ios_18.6", captures = ["sim-ios18.6-safari"], differences = [
+  { match = "*: h3 favicon GET: value priority", why = "Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon" },
+] }
 
 [profiles.safari_ios_26_0]
 family = "ios"
@@ -139,7 +148,9 @@ http1 = { status = "other-version", captures = ["sim-ios26.0.1-safari", "sim-ios
 ] }
 user_agent = { status = "unrecorded", note = "Version/26.0" }
 quic = { status = "other-version", h3_capture = "safari_ios_26.6" }
-http3 = { status = "other-version", h3_capture = "safari_ios_26.6" }
+http3 = { status = "other-version", h3_capture = "safari_ios_26.6", captures = ["sim-ios26.0.1-safari", "sim-ios26.1-safari"], differences = [
+  { match = "*: h3 favicon GET: value priority", why = "Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon" },
+] }
 
 [profiles.safari_ios_26_7]
 family = "ios"
@@ -154,7 +165,7 @@ http1 = { status = "other-version", captures = ["sim-ios26.5-safari"], differenc
 ] }
 user_agent = { status = "recorded", captures = ["iphone-ios26.7.3-safari"] }
 quic = { status = "recorded", h3_capture = "safari_ios_26.6" }
-http3 = { status = "recorded", h3_capture = "safari_ios_26.6" }
+http3 = { status = "recorded", h3_capture = "safari_ios_26.6", captures = ["iphone-ios26.7.3-safari"] }
 
 [profiles.safari_ios_27_2]
 family = "ios"
@@ -167,7 +178,7 @@ http1 = { status = "other-version", captures = ["sim-ios26.5-safari"], differenc
 ] }
 user_agent = { status = "recorded", captures = ["iphone-ios27.2.1-safari"] }
 quic = { status = "recorded", h3_capture = "safari_ios_27.2" }
-http3 = { status = "recorded", h3_capture = "safari_ios_27.2" }
+http3 = { status = "recorded", h3_capture = "safari_ios_27.2", captures = ["iphone-ios27.2.1-safari"] }
 
 [profiles.chrome_ios_26_7]
 family = "ios"
@@ -186,7 +197,7 @@ http1 = { status = "other-version", captures = ["sim-ios26.5-safari"], note = "S
 ] }
 user_agent = { status = "recorded", captures = ["iphone-ios26.7.3-chrome"] }
 quic = { status = "recorded", h3_capture = "safari_ios_26.6" }
-http3 = { status = "recorded", h3_capture = "safari_ios_26.6" }
+http3 = { status = "recorded", h3_capture = "safari_ios_26.6", captures = ["iphone-ios26.6.1-chrome", "iphone-ios26.7.3-chrome"] }
 
 [profiles.chrome_ios_27_2]
 family = "ios"
@@ -199,7 +210,7 @@ http1 = { status = "other-version", captures = ["sim-ios26.5-safari"], note = "S
 ] }
 user_agent = { status = "recorded", captures = ["iphone-ios27.2.1-chrome"] }
 quic = { status = "recorded", h3_capture = "safari_ios_27.2" }
-http3 = { status = "recorded", h3_capture = "safari_ios_27.2" }
+http3 = { status = "recorded", h3_capture = "safari_ios_27.2", captures = ["iphone-ios27.2.1-chrome"] }
 
 [profiles.cfnetwork_ios_16_7]
 family = "ios"
@@ -210,7 +221,7 @@ headers = { status = "recorded", captures = ["iphone-ios16.7.8-shortcuts"] }
 http1 = { status = "unrecorded" }
 user_agent = { status = "recorded", captures = ["iphone-ios16.7.8-shortcuts"] }
 quic = { status = "recorded", h3_capture = "cfnetwork_ios_16" }
-http3 = { status = "recorded", h3_capture = "cfnetwork_ios_16" }
+http3 = { status = "recorded", h3_capture = "cfnetwork_ios_16", captures = ["iphone-ios16.7.8-shortcuts", "iphone-ios16.7.16-shortcuts"] }
 
 [profiles.cfnetwork_ios_26_7]
 family = "ios"
@@ -221,7 +232,7 @@ headers = { status = "recorded", captures = ["iphone-ios26.7.3-shortcuts"] }
 http1 = { status = "unrecorded" }
 user_agent = { status = "recorded", captures = ["iphone-ios26.7.3-shortcuts"] }
 quic = { status = "recorded", h3_capture = "cfnetwork_ios_26" }
-http3 = { status = "recorded", h3_capture = "cfnetwork_ios_26" }
+http3 = { status = "recorded", h3_capture = "cfnetwork_ios_26", captures = ["iphone-ios26.7.3-shortcuts"] }
 
 [profiles.cfnetwork_ios_27_2]
 family = "ios"
@@ -232,7 +243,7 @@ headers = { status = "recorded", captures = ["iphone-ios27.2.1-shortcuts"] }
 http1 = { status = "unrecorded" }
 user_agent = { status = "recorded", captures = ["iphone-ios27.2.1-shortcuts"] }
 quic = { status = "recorded", h3_capture = "cfnetwork_ios_27" }
-http3 = { status = "recorded", h3_capture = "cfnetwork_ios_27" }
+http3 = { status = "recorded", h3_capture = "cfnetwork_ios_27", captures = ["iphone-ios27.2.1-shortcuts"] }
 
 # ---------------------------------------------------------------------------
 # Safari on macOS
@@ -284,7 +295,9 @@ http1 = { status = "other-version", captures = ["mac-macos15.7.9-safari"], diffe
 ] }
 user_agent = { status = "unrecorded", note = "Version/18.0" }
 quic = { status = "same-stack", h3_capture = "safari_macos_15" }
-http3 = { status = "other-version", h3_capture = "safari_macos_15" }
+http3 = { status = "other-version", h3_capture = "safari_macos_15", captures = ["mac-macos15.7.9-safari"], differences = [
+  { match = "*: h3 favicon GET: value priority", why = "Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon" },
+] }
 
 [profiles.safari_macos_26_0]
 family = "macos"
@@ -301,7 +314,10 @@ http1 = { status = "other-version", captures = ["mac-macos26.6.1-safari"], diffe
 ] }
 user_agent = { status = "unrecorded", note = "Version/26.0" }
 quic = { status = "same-stack", h3_capture = "safari_macos_26" }
-http3 = { status = "other-version", h3_capture = "safari_macos_26" }
+http3 = { status = "other-version", h3_capture = "safari_macos_26", captures = ["mac-macos26.6.1-safari"], differences = [
+  { match = "*: h3 favicon GET: value priority", why = "Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon" },
+  { match = "mac-macos26.6.1-safari: * value accept-encoding", why = "a guess: this Mac recording is Safari 26.6, which sends zstd; the profile assumes Safari 26.0 did not, as Safari before 26.4 in the iOS 26.0.1-26.2 Simulator" },
+] }
 
 [profiles.safari_macos_26_6]
 family = "macos"
@@ -316,7 +332,9 @@ http1 = { status = "recorded", captures = ["mac-macos26.6.1-safari"], difference
 ] }
 user_agent = { status = "recorded", captures = ["mac-macos26.6.1-safari"] }
 quic = { status = "recorded", h3_capture = "safari_macos_26" }
-http3 = { status = "recorded", h3_capture = "safari_macos_26" }
+http3 = { status = "recorded", h3_capture = "safari_macos_26", captures = ["mac-macos26.6.1-safari"], differences = [
+  { match = "*: h3 favicon GET: value priority", why = "Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon" },
+] }
 
 [profiles.safari_macos_26_6_on_15]
 family = "macos"
@@ -331,7 +349,9 @@ http1 = { status = "recorded", captures = ["mac-macos15.7.9-safari"], difference
 ] }
 user_agent = { status = "recorded", captures = ["mac-macos15.7.9-safari"] }
 quic = { status = "recorded", h3_capture = "safari_macos_15" }
-http3 = { status = "recorded", h3_capture = "safari_macos_15" }
+http3 = { status = "recorded", h3_capture = "safari_macos_15", captures = ["mac-macos15.7.9-safari"], differences = [
+  { match = "*: h3 favicon GET: value priority", why = "Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon" },
+] }
 
 [profiles.safari_macos_27_2]
 family = "macos"
@@ -346,7 +366,9 @@ http1 = { status = "recorded", captures = ["mac-macos26.7.2-safari", "mac-macos2
 ] }
 user_agent = { status = "recorded", captures = ["mac-macos26.7.2-safari", "mac-macos26.7.3-safari"] }
 quic = { status = "recorded", h3_capture = "safari_macos_26" }
-http3 = { status = "recorded", h3_capture = "safari_macos_26" }
+http3 = { status = "recorded", h3_capture = "safari_macos_26", captures = ["mac-macos26.7.2-safari", "mac-macos26.7.3-safari"], differences = [
+  { match = "*: h3 favicon GET: value priority", why = "Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon" },
+] }
 
 # ---------------------------------------------------------------------------
 # Apps from tls-client

@@ -4,8 +4,8 @@ tests/fixtures/apple_provenance.toml says where each layer of each Apple profile
 from and which recordings (tests/fixtures/apple_captures.json, scripts/apple_reference.py)
 it must match. Here each profile goes to the servers that recorded the clients
 (scripts/device_capture.py) and what arrives is compared with those recordings: the
-ClientHello, the HTTP/2 preface, the User-Agent, and every recorded request over HTTP/2
-and HTTP/1.1, replayed with what its page passed (names, values and order of the rest
+ClientHello, the HTTP/2 preface, the User-Agent, and every recorded request over HTTP/2,
+HTTP/1.1 and HTTP/3, replayed with what its page passed (names, values and order of the rest
 come from the profile) and again with every recorded header passed (order). A
 difference fails unless the table lists it, with why; so does a listed one that no
 longer occurs. docs/provenance.md is rendered from the table.
@@ -34,7 +34,7 @@ REF = json.loads(ar.FIXTURE.read_text(encoding="utf-8"))
 H3 = ar.load_h3()
 STATUSES = {"recorded", "same-stack", "other-version", "unrecorded", "not-sent"}
 COMPARED = {"recorded", "same-stack", "other-version"}
-WIRE_LAYERS = ("tls", "http2", "headers", "http1", "user_agent")
+WIRE_LAYERS = ("tls", "http2", "headers", "http1", "user_agent", "http3")
 CASES = [(name, layer) for name, p in PROV.items() for layer in WIRE_LAYERS if p[layer]["status"] in COMPARED]
 
 
@@ -59,7 +59,7 @@ def _differences(c: ar.Comparison, name: str, layer: str, cid: str) -> list[str]
         return c.http2(name, cid)
     if layer == "user_agent":
         return c.user_agent(name, cid)
-    return c.headers(name, cid, "h2" if layer == "headers" else "http/1.1")
+    return c.headers(name, cid, {"headers": "h2", "http1": "http/1.1", "http3": "h3"}[layer])
 
 
 @pytest.mark.parametrize("name,layer", CASES, ids=[f"{n}-{x}" for n, x in CASES])
@@ -87,7 +87,7 @@ def test_table_covers_every_apple_profile():
 def test_table_is_well_formed():
     for name, p in PROV.items():
         assert p["family"] in ("ios", "macos", "apps"), name
-        for layer in (*WIRE_LAYERS, "quic", "http3"):
+        for layer in (*WIRE_LAYERS, "quic"):
             e = p[layer]
             assert e["status"] in STATUSES, (name, layer)
             assert set(e) <= {"status", "captures", "other_captures", "guesses", "differences", "note",

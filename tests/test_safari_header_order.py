@@ -253,6 +253,43 @@ def test_priority_follows_the_destination(identifier):
     assert dict(r.fingerprint["request_headers"])["priority"] == "u=2"
 
 
+@pytest.mark.parametrize("identifier", ["safari_ios_27_2", "chrome_ios_27_2"])
+def test_a_session_priority_wins_even_the_default_value(identifier):
+    # the session's Priority is the caller's even when it is the profile's u=0, i;
+    # a copy of session.headers keeps the profile's own, which follows the destination
+    image = {"Sec-Fetch-Dest": "image"}
+    for options, set_after, want in (({"headers": {"Priority": "u=0, i"}}, None, "u=0, i"),
+                                     ({}, "u=0, i", "u=0, i"), ({}, "copy", "u=5, i")):
+        with Session(client_identifier=identifier, verify=False, http_version="2", **options) as s:
+            if set_after == "copy":
+                s.headers = dict(s.headers)
+            elif set_after:
+                s.headers["priority"] = set_after
+            r = s._core._request("GET", "https://localhost/", _describe=True, headers=image)
+        assert dict(r.fingerprint["request_headers"])["priority"] == want, (options, set_after)
+
+
+@pytest.mark.parametrize("identifier", ["safari_ios_27_2", "chrome_ios_27_2", "safari_macos_26_6"])
+def test_a_priority_removed_from_the_session_is_not_sent(identifier, recorder):
+    # like Priority: None, on every protocol (HTTP/3: test_h3_fingerprints.py)
+    with Session(client_identifier=identifier, verify=False, http_version="2") as s:
+        del s.headers["Priority"]
+        r = s._core._request("GET", "https://localhost/", _describe=True, headers={"Sec-Fetch-Dest": "image"})
+        assert "priority" not in dict(r.fingerprint["request_headers"])
+    with Session(client_identifier=identifier, timeout=5) as s:
+        del s.headers["Priority"]
+        s.get(recorder + "/", headers={"Sec-Fetch-Dest": "image"})
+    assert "Priority" not in _Recorder.seen[0][1]
+
+
+@pytest.mark.parametrize("identifier", ["safari_ios_17_0", "safari_ios_27_2"])
+def test_connection_none_is_not_sent_over_http1(identifier, recorder):
+    # the HTTP/1.1 order names Connection; the request without it sends none
+    with Session(client_identifier=identifier, timeout=5) as s:
+        s.get(recorder + "/", headers={"Connection": None})
+    assert "Connection" not in _Recorder.seen[0][1] and "Host" in _Recorder.seen[0][1]
+
+
 def test_priority_by_destination_for_chrome_with_ios():
     with Session(client_identifier="chrome_152", client_os="ios", verify=False, http_version="2") as s:
         r = s._core._request("GET", "https://localhost/", _describe=True, headers={"Sec-Fetch-Dest": "script"})

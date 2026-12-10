@@ -881,6 +881,11 @@ def _encodeBody(*, data: Any, jsonBody: Any, files: Any, headers: dict[str, str]
 
 
 
+class _ProfileValue(str):
+    """A default header value of the profile rather than one the caller set."""
+    __slots__ = ()
+
+
 def _hostFirst(order: Sequence[str]) -> list[str]:
     """A header order with Host first, as the HTTP/1.1 request line's next field."""
     return [*(() if any(k.lower() == "host" for k in order) else ("Host",)), *order]
@@ -1286,6 +1291,12 @@ class _Core:
         # session.headers starts as the profile+OS default set; dict(=) keeps insertion order,
         # which is exactly the wire header order when no explicit header_order is given
         self.headers = Headers(default_headers(self.client_identifier, self.client_os, self.header_style))
+        # the profile's own Priority (Safari 18+, Chrome on iOS) is marked, so that a
+        # request can tell it from one the caller set, even to the same value
+        self._profilePriority = False
+        for key, value in list(self.headers.items()):
+            if key.lower() == "priority" and isinstance(value, str):
+                self.headers[key], self._profilePriority = _ProfileValue(value), True
         if headers: self.headers.update(headers)
         self.header_order: list[str] | None = list(header_order) if header_order else None
         self.cookies = cookies if isinstance(cookies, CookieJar) else CookieJar(cookies)
@@ -1434,14 +1445,19 @@ class _Core:
         # None removes a header (requests semantics), also one the transport would add
         removed = [key.lower() for key, value in merged.items() if value is None]
         for key in removed: del merged[key]
-        # Safari 18+ and Chrome on iOS: the priority of the destination (Sec-Fetch-Dest),
-        # unless the request sets one or the session changed the profile's
+        # Safari 16+ and Chrome on iOS: the priority of the destination (Sec-Fetch-Dest),
+        # unless the request or the session sets one (the session's own is _ProfileValue)
         priority = webkit_priority(self.client_identifier, self.client_os, merged) \
             if self.custom is None and self.header_style not in _LAYER_STYLES else None
+        setPriority = merged.get("priority")
+        if setPriority is None and self._profilePriority and "priority" not in removed:
+            # the caller took the profile's Priority out of session.headers: sent on no
+            # protocol, like headers={"Priority": None}, rather than added back by HTTP/2
+            # and HTTP/3 only
+            removed.append("priority")
         if priority is not None and "priority" not in removed \
-                and not (headers and any(str(k).lower() == "priority" for k in headers)) \
-                and merged.get("priority", "u=0, i") == "u=0, i":
-            if "priority" in merged: merged["priority"] = priority
+                and (setPriority is None or isinstance(setPriority, _ProfileValue)):
+            if setPriority is not None: merged["priority"] = priority
         else:
             priority = None
         for key, value in merged.items():

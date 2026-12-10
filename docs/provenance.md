@@ -9,7 +9,7 @@ Every layer of every Apple profile is either recorded from a real client or take
 * **other version**: recorded from another version of the client; the profile assumes this version sends the same.
 * **not recorded**: the model the profile came with (from tls-client), not compared with a recording.
 
-Layers: **TLS** is the TCP ClientHello. **HTTP/2 preface** is SETTINGS, WINDOW_UPDATE, the pseudo-header order, and the priority of the HEADERS frame. **Headers (HTTP/2)** is the header names, values, and order of every request recorded over HTTP/2. **HTTP/1.1** is the same over HTTP/1.1. **QUIC** and **HTTP/3** name the capture in `native/h3profiles.json` that the profile sends; `tests/test_h3_fingerprints.py` compares them byte for byte.
+Layers: **TLS** is the TCP ClientHello. **HTTP/2 preface** is SETTINGS, WINDOW_UPDATE, the pseudo-header order, and the priority of the HEADERS frame. **Headers (HTTP/2)** is the header names, values, and order of every request recorded over HTTP/2. **HTTP/1.1** is the same over HTTP/1.1. **QUIC** and **HTTP/3** name the capture in `native/h3profiles.json` that the profile sends; `tests/test_h3_fingerprints.py` compares them byte for byte. For **HTTP/3**, every request recorded over HTTP/3 is also compared, as over HTTP/2.
 
 ## Summary
 
@@ -20,12 +20,12 @@ rec: recorded, stack: same stack, other: other version, -: not recorded, n/a: no
 | `safari_ios_15_5` | other | other | - | - | - | n/a | n/a |
 | `safari_ios_15_6` | other | other | - | - | - | n/a | n/a |
 | `safari_ipad_15_6` | other | other* | - | - | - | n/a | n/a |
-| `safari_ios_16_0` | other | other | other* | other* | - | other | other |
-| `safari_ios_16_7` | rec | rec | rec+ | other† | rec | rec | rec |
-| `safari_ios_17_0` | rec | rec | rec | rec† | rec | rec | rec |
-| `safari_ios_18_0` | rec | rec | rec* | rec* | rec | stack | other |
-| `safari_ios_18_5` | rec | rec | rec* | rec* | rec | other | other |
-| `safari_ios_26_0` | other | other | other* | other* | - | other | other |
+| `safari_ios_16_0` | other | other | other* | other* | - | other | other* |
+| `safari_ios_16_7` | rec | rec | rec+ | other† | rec | rec | rec† |
+| `safari_ios_17_0` | rec | rec | rec | rec† | rec | rec | rec*† |
+| `safari_ios_18_0` | rec | rec | rec* | rec* | rec | stack | other* |
+| `safari_ios_18_5` | rec | rec | rec* | rec* | rec | other | other* |
+| `safari_ios_26_0` | other | other | other* | other* | - | other | other* |
 | `safari_ios_26_7` | rec | rec | rec* | other* | rec | rec | rec |
 | `safari_ios_27_2` | rec | rec | rec | other* | rec | rec | rec |
 | `chrome_ios_26_7` | other | other | other* | other* | rec | rec | rec |
@@ -36,11 +36,11 @@ rec: recorded, stack: same stack, other: other version, -: not recorded, n/a: no
 | `safari_15_6_1` | - | - | - | - | - | n/a | n/a |
 | `safari_16_0` | - | - | - | - | - | n/a | n/a |
 | `safari_macos_17_0` | - | - | - | - | - | n/a | n/a |
-| `safari_macos_18_0` | stack | stack | other* | other* | - | stack | other |
-| `safari_macos_26_0` | stack | stack | other* | other* | - | stack | other |
-| `safari_macos_26_6` | rec | rec | rec* | rec* | rec | rec | rec |
-| `safari_macos_26_6_on_15` | rec | rec | rec* | rec* | rec | rec | rec |
-| `safari_macos_27_2` | rec | rec | rec* | rec* | rec | rec | rec |
+| `safari_macos_18_0` | stack | stack | other* | other* | - | stack | other* |
+| `safari_macos_26_0` | stack | stack | other* | other* | - | stack | other* |
+| `safari_macos_26_6` | rec | rec | rec* | rec* | rec | rec | rec* |
+| `safari_macos_26_6_on_15` | rec | rec | rec* | rec* | rec | rec | rec* |
+| `safari_macos_27_2` | rec | rec | rec* | rec* | rec | rec | rec* |
 | `zalando_ios_mobile` | - | - | - | - | - | n/a | n/a |
 | `nike_ios_mobile` | - | - | - | - | - | n/a | n/a |
 | `mesh_ios` | - | - | - | - | - | n/a | n/a |
@@ -112,12 +112,13 @@ Safari 16.0 is not recorded. TLS, HTTP/2 preface, header order and HTTP/3 are th
 | HTTP/1.1 | other version: Safari 17.0, iOS 17.0 (21A328) |  |
 | User-Agent | not recorded |  |
 | QUIC | other version: Safari 16.6, 16.6.2, iOS 16.7.8, 16.7.16 (`safari_ios_16.6`) |  |
-| HTTP/3 | other version: Safari 16.6, 16.6.2, iOS 16.7.8, 16.7.16 (`safari_ios_16.6`) |  |
+| HTTP/3 | other version: Safari 16.6, 16.6.2, iOS 16.7.8, 16.7.16 (`safari_ios_16.6`); requests compared with: Safari 16.6, iOS 16.7.8 |  |
 
 Known differences from the recordings:
 
 * Headers (HTTP/2): Safari 16.0 predates Fetch Metadata (Safari 16.4)
 * HTTP/1.1: Safari 16.0 predates Fetch Metadata (Safari 16.4)
+* HTTP/3: Safari 16.0 predates Fetch Metadata (Safari 16.4)
 
 ### `safari_ios_16_7`
 
@@ -131,11 +132,12 @@ Safari 16.6 on iOS 16.7.8 and Safari 16.6.2 on iOS 16.7.16 (iPhone 8). The secon
 | HTTP/1.1 | other version: Safari 17.0, iOS 17.0 (21A328) | Safari 17.0's orders: its HTTP/2 orders are 16.6's |
 | User-Agent | recorded: Safari 16.6.2, iOS 16.7.16 |  |
 | QUIC | recorded: Safari 16.6, 16.6.2, iOS 16.7.8, 16.7.16 (`safari_ios_16.6`) |  |
-| HTTP/3 | recorded: Safari 16.6, 16.6.2, iOS 16.7.8, 16.7.16 (`safari_ios_16.6`) |  |
+| HTTP/3 | recorded: Safari 16.6, 16.6.2, iOS 16.7.8, 16.7.16 (`safari_ios_16.6`); requests compared with: Safari 16.6, iOS 16.7.8; Safari 16.6.2, iOS 16.7.16 |  |
 
 Assumed, not recorded:
 
 * HTTP/1.1: requests without a Cookie or without a Referer: the Simulator sent both with every HTTP/1.1 request, so these take the recorded order without the missing names, which a hash table need not keep
+* HTTP/3: requests with a Cookie or a Cache-Control (a reload): the iPhone sent neither over HTTP/3, so these take the recorded order with the Cookie and Cache-Control last, which a hash table need not do
 
 ### `safari_ios_17_0`
 
@@ -149,11 +151,16 @@ Safari 17.0 in the iOS 17.0 Simulator (iPhone XS Max) on GitHub's macos-26-intel
 | HTTP/1.1 | recorded: Safari 17.0, iOS 17.0 (21A328) |  |
 | User-Agent | recorded: Safari 17.0, iOS 17.0 (21A328) |  |
 | QUIC | recorded: Safari 17.0, iOS 17.0 Simulator (Xcode 26.6, macOS 26.7.3) (`safari_ios_17.0`) |  |
-| HTTP/3 | recorded: Safari 17.0, iOS 17.0 Simulator (Xcode 26.6, macOS 26.7.3) (`safari_ios_17.0`) |  |
+| HTTP/3 | recorded: Safari 17.0, iOS 17.0 Simulator (Xcode 26.6, macOS 26.7.3) (`safari_ios_17.0`); requests compared with: Safari 17.0, iOS 17.0 (21A328) |  |
+
+Known differences from the recordings:
+
+* HTTP/3: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 
 Assumed, not recorded:
 
 * HTTP/1.1: requests without a Cookie or without a Referer: the Simulator sent both with every HTTP/1.1 request, so these take the recorded order without the missing names, which a hash table need not keep
+* HTTP/3: requests without a Cookie: the Simulator sent one with every HTTP/3 request, so these take the recorded order without it, which a hash table need not keep
 
 ### `safari_ios_18_0`
 
@@ -167,12 +174,14 @@ Safari 18.0 in the iOS 18.0 Simulator. Safari 18.0 there kept TCP: QUIC is that 
 | HTTP/1.1 | recorded: Safari 18.0, iOS 18.0 (22A3351) |  |
 | User-Agent | recorded: Safari 18.0, iOS 18.0 (22A3351) |  |
 | QUIC | same stack: URLSession (QUIC); Safari 18.6 (HTTP/3), iOS 18.0 Simulator (Xcode 26.6, macOS 26.7.3) (`safari_ios_18.0`) | URLSession, iOS 18.0 Simulator |
-| HTTP/3 | other version: URLSession (QUIC); Safari 18.6 (HTTP/3), iOS 18.0 Simulator (Xcode 26.6, macOS 26.7.3) (`safari_ios_18.0`) | Safari 18.6 |
+| HTTP/3 | other version: URLSession (QUIC); Safari 18.6 (HTTP/3), iOS 18.0 Simulator (Xcode 26.6, macOS 26.7.3) (`safari_ios_18.0`); requests compared with: Safari 18.6, iOS 18.6 | Safari 18.6 |
 
 Known differences from the recordings:
 
 * Headers (HTTP/2): Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 * HTTP/1.1: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
+* HTTP/3: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
+* HTTP/3: Safari 18.0 starts a reload with Sec-Fetch-Site, as it did over HTTP/2 and HTTP/1.1 in the iOS 18.0 Simulator; Safari 18.6 starts it with Accept. Safari 18.0 made no request over HTTP/3, so its HTTP/2 order is assumed there too
 
 ### `safari_ios_18_5`
 
@@ -186,12 +195,13 @@ Safari 18.5 in the iOS 18.5 Simulator; Safari 18.6 sends the same over TCP. HTTP
 | HTTP/1.1 | recorded: Safari 18.5, iOS 18.5; Safari 18.6, iOS 18.6 |  |
 | User-Agent | recorded: Safari 18.5, iOS 18.5 |  |
 | QUIC | other version: Safari 18.5, 18.6, iOS 18.5, 18.6 Simulator (Xcode 16.4, macOS 15.7.9) (`safari_ios_18.6`) |  |
-| HTTP/3 | other version: Safari 18.5, 18.6, iOS 18.5, 18.6 Simulator (Xcode 16.4, macOS 15.7.9) (`safari_ios_18.6`) |  |
+| HTTP/3 | other version: Safari 18.5, 18.6, iOS 18.5, 18.6 Simulator (Xcode 16.4, macOS 15.7.9) (`safari_ios_18.6`); requests compared with: Safari 18.6, iOS 18.6 |  |
 
 Known differences from the recordings:
 
 * Headers (HTTP/2): Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 * HTTP/1.1: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
+* HTTP/3: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 
 ### `safari_ios_26_0`
 
@@ -205,12 +215,13 @@ Safari 26.0.1 and 26.1 in the iOS Simulator (Safari 26.0 itself is not recorded)
 | HTTP/1.1 | other version: Safari 26.0.1, iOS 26.0.1; Safari 26.1, iOS 26.1 |  |
 | User-Agent | not recorded | Version/26.0 |
 | QUIC | other version: Safari 26.6.1, 26.6.3; Chrome iOS 159, iOS 26.6.1, 26.7.3 (`safari_ios_26.6`) |  |
-| HTTP/3 | other version: Safari 26.6.1, 26.6.3; Chrome iOS 159, iOS 26.6.1, 26.7.3 (`safari_ios_26.6`) |  |
+| HTTP/3 | other version: Safari 26.6.1, 26.6.3; Chrome iOS 159, iOS 26.6.1, 26.7.3 (`safari_ios_26.6`); requests compared with: Safari 26.0.1, iOS 26.0.1; Safari 26.1, iOS 26.1 |  |
 
 Known differences from the recordings:
 
 * Headers (HTTP/2): Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 * HTTP/1.1: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
+* HTTP/3: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 
 ### `safari_ios_26_7`
 
@@ -224,7 +235,7 @@ Safari 26.6.3 on iOS 26.7.3 (iPhone 13 Pro). The iPhone made no HTTP/1.1 request
 | HTTP/1.1 | other version: Safari 26.5, iOS 26.5 |  |
 | User-Agent | recorded: Safari 26.6.3, iOS 26.7.3 |  |
 | QUIC | recorded: Safari 26.6.1, 26.6.3; Chrome iOS 159, iOS 26.6.1, 26.7.3 (`safari_ios_26.6`) |  |
-| HTTP/3 | recorded: Safari 26.6.1, 26.6.3; Chrome iOS 159, iOS 26.6.1, 26.7.3 (`safari_ios_26.6`) |  |
+| HTTP/3 | recorded: Safari 26.6.1, 26.6.3; Chrome iOS 159, iOS 26.6.1, 26.7.3 (`safari_ios_26.6`); requests compared with: Safari 26.6.3, iOS 26.7.3 |  |
 
 Known differences from the recordings:
 
@@ -243,7 +254,7 @@ Safari 27.2 on iOS 27.2.1 (iPhone 13 Pro). HTTP/1.1 is Safari 26.5's in the iOS 
 | HTTP/1.1 | other version: Safari 26.5, iOS 26.5 |  |
 | User-Agent | recorded: Safari 27.2, iOS 27.2.1 |  |
 | QUIC | recorded: Safari 27.2; Chrome iOS 159, iOS 27.2.1 (`safari_ios_27.2`) |  |
-| HTTP/3 | recorded: Safari 27.2; Chrome iOS 159, iOS 27.2.1 (`safari_ios_27.2`) |  |
+| HTTP/3 | recorded: Safari 27.2; Chrome iOS 159, iOS 27.2.1 (`safari_ios_27.2`); requests compared with: Safari 27.2, iOS 27.2.1 |  |
 
 Known differences from the recordings:
 
@@ -261,7 +272,7 @@ Chrome 159 on iOS loads pages with WebKit over the system's network stack. On iO
 | HTTP/1.1 | other version: Safari 26.5, iOS 26.5 | Safari 26.5's |
 | User-Agent | recorded: Chrome 159 on iOS, iOS 26.7.3 |  |
 | QUIC | recorded: Safari 26.6.1, 26.6.3; Chrome iOS 159, iOS 26.6.1, 26.7.3 (`safari_ios_26.6`) |  |
-| HTTP/3 | recorded: Safari 26.6.1, 26.6.3; Chrome iOS 159, iOS 26.6.1, 26.7.3 (`safari_ios_26.6`) |  |
+| HTTP/3 | recorded: Safari 26.6.1, 26.6.3; Chrome iOS 159, iOS 26.6.1, 26.7.3 (`safari_ios_26.6`); requests compared with: Chrome 159 on iOS, iOS 26.6.1; Chrome 159 on iOS, iOS 26.7.3 |  |
 
 Known differences from the recordings:
 
@@ -284,7 +295,7 @@ Chrome 159 on iOS 27.2.1: its pages went over HTTP/3. TLS, the HTTP/2 preface an
 | HTTP/1.1 | other version: Safari 26.5, iOS 26.5 | Safari 26.5's |
 | User-Agent | recorded: Chrome 159 on iOS, iOS 27.2.1 |  |
 | QUIC | recorded: Safari 27.2; Chrome iOS 159, iOS 27.2.1 (`safari_ios_27.2`) |  |
-| HTTP/3 | recorded: Safari 27.2; Chrome iOS 159, iOS 27.2.1 (`safari_ios_27.2`) |  |
+| HTTP/3 | recorded: Safari 27.2; Chrome iOS 159, iOS 27.2.1 (`safari_ios_27.2`); requests compared with: Chrome 159 on iOS, iOS 27.2.1 |  |
 
 Known differences from the recordings:
 
@@ -302,7 +313,7 @@ URLSession on iOS 16.7.8 (Shortcuts, iPhone 8). The User-Agent names your app: o
 | HTTP/1.1 | not recorded |  |
 | User-Agent | recorded: Shortcuts (URLSession), iOS 16.7.8 |  |
 | QUIC | recorded: Shortcuts (URLSession), iOS 16.7.8, 16.7.16 (`cfnetwork_ios_16`) |  |
-| HTTP/3 | recorded: Shortcuts (URLSession), iOS 16.7.8, 16.7.16 (`cfnetwork_ios_16`) |  |
+| HTTP/3 | recorded: Shortcuts (URLSession), iOS 16.7.8, 16.7.16 (`cfnetwork_ios_16`); requests compared with: Shortcuts (URLSession), iOS 16.7.8; Shortcuts (URLSession), iOS 16.7.16 |  |
 
 ### `cfnetwork_ios_26_7`
 
@@ -316,7 +327,7 @@ URLSession on iOS 26.7.3 (Shortcuts, iPhone 13 Pro).
 | HTTP/1.1 | not recorded |  |
 | User-Agent | recorded: Shortcuts (URLSession), iOS 26.7.3 |  |
 | QUIC | recorded: Shortcuts (URLSession), iOS 26.6.1, 26.7.3 (`cfnetwork_ios_26`) |  |
-| HTTP/3 | recorded: Shortcuts (URLSession), iOS 26.6.1, 26.7.3 (`cfnetwork_ios_26`) |  |
+| HTTP/3 | recorded: Shortcuts (URLSession), iOS 26.6.1, 26.7.3 (`cfnetwork_ios_26`); requests compared with: Shortcuts (URLSession), iOS 26.7.3 |  |
 
 ### `cfnetwork_ios_27_2`
 
@@ -330,7 +341,7 @@ URLSession on iOS 27.2.1 (Shortcuts, iPhone 13 Pro).
 | HTTP/1.1 | not recorded |  |
 | User-Agent | recorded: Shortcuts (URLSession), iOS 27.2.1 |  |
 | QUIC | recorded: Shortcuts (URLSession), iOS 27.2.1 (`cfnetwork_ios_27`) |  |
-| HTTP/3 | recorded: Shortcuts (URLSession), iOS 27.2.1 (`cfnetwork_ios_27`) |  |
+| HTTP/3 | recorded: Shortcuts (URLSession), iOS 27.2.1 (`cfnetwork_ios_27`); requests compared with: Shortcuts (URLSession), iOS 27.2.1 |  |
 
 ## Safari on macOS
 
@@ -388,12 +399,13 @@ Safari 18 runs on macOS 15: the network stack (TLS, HTTP/2, QUIC) is macOS 15's,
 | HTTP/1.1 | other version: Safari 26.6, macOS 15.7.9 |  |
 | User-Agent | not recorded | Version/18.0 |
 | QUIC | same stack: Safari 26.6, macOS 15.7.9 (`safari_macos_15`) |  |
-| HTTP/3 | other version: Safari 26.6, macOS 15.7.9 (`safari_macos_15`) |  |
+| HTTP/3 | other version: Safari 26.6, macOS 15.7.9 (`safari_macos_15`); requests compared with: Safari 26.6, macOS 15.7.9 |  |
 
 Known differences from the recordings:
 
 * Headers (HTTP/2): Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 * HTTP/1.1: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
+* HTTP/3: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 
 ### `safari_macos_26_0`
 
@@ -407,7 +419,7 @@ Safari 26.0 on macOS 26.0 is not recorded: the network stack is macOS 26's (Safa
 | HTTP/1.1 | other version: Safari 26.6, macOS 26.6.1 |  |
 | User-Agent | not recorded | Version/26.0 |
 | QUIC | same stack: Safari 26.6, 27.2, macOS 26.6.1 (x86_64), 26.7.2 (arm64) (`safari_macos_26`) |  |
-| HTTP/3 | other version: Safari 26.6, 27.2, macOS 26.6.1 (x86_64), 26.7.2 (arm64) (`safari_macos_26`) |  |
+| HTTP/3 | other version: Safari 26.6, 27.2, macOS 26.6.1 (x86_64), 26.7.2 (arm64) (`safari_macos_26`); requests compared with: Safari 26.6, macOS 26.6.1 |  |
 
 Known differences from the recordings:
 
@@ -415,6 +427,8 @@ Known differences from the recordings:
 * Headers (HTTP/2): a guess: this Mac recording is Safari 26.6, which sends zstd; the profile assumes Safari 26.0 did not, as Safari before 26.4 in the iOS 26.0.1-26.2 Simulator
 * HTTP/1.1: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 * HTTP/1.1: a guess: this Mac recording is Safari 26.6, which sends zstd; the profile assumes Safari 26.0 did not, as Safari before 26.4 in the iOS 26.0.1-26.2 Simulator
+* HTTP/3: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
+* HTTP/3: a guess: this Mac recording is Safari 26.6, which sends zstd; the profile assumes Safari 26.0 did not, as Safari before 26.4 in the iOS 26.0.1-26.2 Simulator
 
 ### `safari_macos_26_6`
 
@@ -428,12 +442,13 @@ Safari 26.6 on macOS 26.6.1 (GitHub's macos-26-intel runner).
 | HTTP/1.1 | recorded: Safari 26.6, macOS 26.6.1 |  |
 | User-Agent | recorded: Safari 26.6, macOS 26.6.1 |  |
 | QUIC | recorded: Safari 26.6, 27.2, macOS 26.6.1 (x86_64), 26.7.2 (arm64) (`safari_macos_26`) |  |
-| HTTP/3 | recorded: Safari 26.6, 27.2, macOS 26.6.1 (x86_64), 26.7.2 (arm64) (`safari_macos_26`) |  |
+| HTTP/3 | recorded: Safari 26.6, 27.2, macOS 26.6.1 (x86_64), 26.7.2 (arm64) (`safari_macos_26`); requests compared with: Safari 26.6, macOS 26.6.1 |  |
 
 Known differences from the recordings:
 
 * Headers (HTTP/2): Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 * HTTP/1.1: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
+* HTTP/3: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 
 ### `safari_macos_26_6_on_15`
 
@@ -447,12 +462,13 @@ Safari 26.6 on macOS 15.7.9 (GitHub's macos-15-intel runner).
 | HTTP/1.1 | recorded: Safari 26.6, macOS 15.7.9 |  |
 | User-Agent | recorded: Safari 26.6, macOS 15.7.9 |  |
 | QUIC | recorded: Safari 26.6, macOS 15.7.9 (`safari_macos_15`) |  |
-| HTTP/3 | recorded: Safari 26.6, macOS 15.7.9 (`safari_macos_15`) |  |
+| HTTP/3 | recorded: Safari 26.6, macOS 15.7.9 (`safari_macos_15`); requests compared with: Safari 26.6, macOS 15.7.9 |  |
 
 Known differences from the recordings:
 
 * Headers (HTTP/2): Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 * HTTP/1.1: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
+* HTTP/3: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 
 ### `safari_macos_27_2`
 
@@ -466,12 +482,13 @@ Safari 27.2 on macOS 26.7.2 and 26.7.3 (GitHub's macos-26 runners). macOS 27 is 
 | HTTP/1.1 | recorded: Safari 27.2, macOS 26.7.2; Safari 27.2, macOS 26.7.3 |  |
 | User-Agent | recorded: Safari 27.2, macOS 26.7.2; Safari 27.2, macOS 26.7.3 |  |
 | QUIC | recorded: Safari 26.6, 27.2, macOS 26.6.1 (x86_64), 26.7.2 (arm64) (`safari_macos_26`) |  |
-| HTTP/3 | recorded: Safari 26.6, 27.2, macOS 26.6.1 (x86_64), 26.7.2 (arm64) (`safari_macos_26`) |  |
+| HTTP/3 | recorded: Safari 26.6, 27.2, macOS 26.6.1 (x86_64), 26.7.2 (arm64) (`safari_macos_26`); requests compared with: Safari 27.2, macOS 26.7.2; Safari 27.2, macOS 26.7.3 |  |
 
 Known differences from the recordings:
 
 * Headers (HTTP/2): Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 * HTTP/1.1: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
+* HTTP/3: Safari asks for the favicon at u=3, i; its Sec-Fetch-Dest (image) gives u=5, i: pass priority for a favicon
 
 ## Apps and older profiles from tls-client
 

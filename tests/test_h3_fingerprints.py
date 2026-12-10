@@ -37,7 +37,7 @@ def server():
     srv.close()
 
 
-def _capture(server, profile: str, decoder: bool = False, **options) -> dict:
+def _capture(server, profile: str, decoder: bool = False, prepare=None, **options) -> dict:
     with server.recorder.lock:
         server.recorder.conns.clear()
         server.recorder.by_addr.clear()
@@ -45,6 +45,8 @@ def _capture(server, profile: str, decoder: bool = False, **options) -> dict:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with tamamo.Session(client_identifier=profile, verify=False, timeout=8, http_version="3", **options) as s:
+            if prepare:
+                prepare(s)
             for path in ("", "favicon.ico"):  # a second request: QPACK decoder stream, PRIORITY_UPDATE
                 r = s.get(url + path)
                 assert r.used_protocol == "HTTP/3.0"
@@ -269,10 +271,12 @@ def test_an_explicit_header_order_keeps_its_priority_slot(server):
 def test_safari_16_and_17_take_the_hashed_header_order_of_their_headers(server, profile, capture):
     # Safari 16.6 over HTTP/3 (iPhone 8, iOS 16.7.8) and Safari 17.0 (the iOS 17.0
     # Simulator): the order depends on the set of headers; a page load with a Referer
-    # and a fetch() POST, as captured
+    # and a fetch() POST, as captured (17.0 sent a Cookie with each: the order without it)
     orders = DATA["captures"][capture]["h3"]["header_orders"]
+    nav = next(o for o in orders if "content-type" not in o and "cache-control" not in o)
+    post = next(o for o in orders if "content-type" in o)
     req = _capture(server, profile, headers={"Referer": "https://localhost/"})["h3"]["requests"][0]
-    assert [k for k, _ in req["headers"] if not k.startswith(":")] == orders[0]
+    assert [k for k, _ in req["headers"] if not k.startswith(":")] == [n for n in nav if n != "cookie"]
     with server.recorder.lock:
         server.recorder.conns.clear()
         server.recorder.by_addr.clear()
@@ -286,7 +290,17 @@ def test_safari_16_and_17_take_the_hashed_header_order_of_their_headers(server, 
             while not server.recorder.results() and time.monotonic() < deadline:
                 time.sleep(0.02)
     req = server.recorder.results()[0]["h3"]["requests"][0]
-    assert [k for k, _ in req["headers"] if not k.startswith(":")] == orders[1]
+    assert [k for k, _ in req["headers"] if not k.startswith(":")] == [n for n in post if n != "cookie"]
+
+
+def test_safari_17_places_cookie_and_cache_control_over_http3_as_recorded(server):
+    # the Simulator's page loads and reloads, each with a Cookie
+    orders = DATA["captures"]["safari_ios_17.0"]["h3"]["header_orders"]
+    for extra, want in (({}, next(o for o in orders if "content-type" not in o and "cache-control" not in o)),
+                        ({"Cache-Control": "max-age=0"}, next(o for o in orders if "cache-control" in o))):
+        req = _capture(server, "safari_ios_17_0", headers={"Referer": "https://localhost/", "Cookie": "a=1", **extra})
+        req = req["h3"]["requests"][0]
+        assert [k for k, _ in req["headers"] if not k.startswith(":")] == want, extra
 
 
 @pytest.mark.parametrize("profile", ["chrome_144", "firefox_147"])
@@ -321,3 +335,14 @@ def test_safari_priority_follows_the_destination_over_http3(server, profile):
     for dest, want in (("script", "u=1, i"), ("empty", "u=3, i"), ("image", "u=5, i")):
         reqs = _capture(server, profile, headers={"Sec-Fetch-Dest": dest})["h3"]["requests"]
         assert [dict(r["headers"]).get("priority") for r in reqs[:2]] == [want, want], (dest, reqs)
+
+
+def test_a_priority_removed_from_the_session_is_not_sent_over_http3(server):
+    # HTTP/3 does not add the fingerprint's priority back (test_safari_header_order.py)
+    def remove(s):
+        del s.headers["Priority"]
+
+    for profile, options in (("safari_ios_27_2", {"prepare": remove}), ("safari_ios_27_2", {"headers": {"Priority": None}}),
+                             ("safari_ios_17_0", {"headers": {"Priority": None}})):
+        reqs = _capture(server, profile, **options)["h3"]["requests"]
+        assert not any("priority" in dict(r["headers"]) for r in reqs), (profile, options)

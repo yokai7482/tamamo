@@ -6387,6 +6387,20 @@
       "accept-language",
       "user-agent",
       "referer",
+      "cookie",
+      "sec-fetch-dest"
+     ],
+     [
+      "accept",
+      "sec-fetch-site",
+      "priority",
+      "accept-language",
+      "accept-encoding",
+      "sec-fetch-mode",
+      "cache-control",
+      "user-agent",
+      "referer",
+      "cookie",
       "sec-fetch-dest"
      ],
      [
@@ -6401,7 +6415,8 @@
       "user-agent",
       "referer",
       "content-length",
-      "sec-fetch-dest"
+      "sec-fetch-dest",
+      "cookie"
      ]
     ],
     "priority": "u=0, i",
