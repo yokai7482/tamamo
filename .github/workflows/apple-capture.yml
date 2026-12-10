@@ -13,7 +13,7 @@ on:
         description: JSON list of runner images
         default: '["macos-15-intel", "macos-15", "macos-26"]'
       args:
-        description: more arguments for apple_capture.sh (--no-sim, --mac-rounds N)
+        description: more arguments for apple_capture.sh (--no-sim, --mac-rounds N, --download 18.0,17.0)
         default: ""
 jobs:
   capture:
