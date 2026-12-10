@@ -210,9 +210,50 @@ func conscryptOkhttpProfile() profiles.ClientProfile {
  return profiles.NewClientProfile(helloID, settings, order, pseudo, 16711681, nil, &http2.PriorityParam{}, 3, false, nil, nil, 0, nil, false)
 }
 
+// okhttpAndroidFixes: the upstream okhttp4_android_* profiles against captures of
+// okhttp 4.12.0 on the Android emulator (API 24 to 36):
+//   - the first request goes on stream 3 (Http2Connection.nextStreamId = 3);
+//     upstream leaves fhttp's stream 1;
+//   - Android 7 (API 24) offers P-256 only in supported_groups, where upstream
+//     lists P-256, P-384 and P-521 (real JA3 md5 4cac4602af19b7791ed9d3cfa05594e2);
+//   - the TLS 1.2 hellos of Android 7 to 9 have an empty session ID, 32 bytes only
+//     with a ticket.
+func okhttpAndroidFixes(name string, p profiles.ClientProfile) profiles.ClientProfile {
+ id := p.GetClientHelloId()
+ tls12 := name == "okhttp4_android_7" || name == "okhttp4_android_8" || name == "okhttp4_android_9"
+ if tls12 {
+  orig := id.SpecFactory
+  id.SpecFactory = func() (tls.ClientHelloSpec, error) {
+   s, err := orig()
+   if err != nil { return s, err }
+   s.EmptySessionIDWithoutTicket = true
+   if name != "okhttp4_android_7" { return s, nil }
+   for i, e := range s.Extensions {
+    if _, ok := e.(*tls.SupportedCurvesExtension); ok {
+     s.Extensions[i] = &tls.SupportedCurvesExtension{Curves: []tls.CurveID{tls.CurveP256}}
+    }
+   }
+   return s, nil
+  }
+ }
+ q := profiles.NewClientProfile(id, p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
+  p.GetConnectionFlow(), p.GetPriorities(), p.GetHeaderPriority(), 3, p.GetAllowHTTP(),
+  p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(), p.GetHttp3PseudoHeaderOrder(),
+  p.GetHttp3SendGreaseFrames())
+ if fp := p.GetHTTP3Fingerprint(); fp != nil {
+  q = q.WithHTTP3Fingerprint(fp)
+ }
+ return q
+}
+
 var extraProfiles = map[string]profiles.ClientProfile{
  "conscrypt_android_latest": conscryptOkhttpProfile(),
  "okhttp4_conscrypt":        conscryptOkhttpProfile(),
+ // okhttp 4.12.0 on Android 14, 15 and 16 (API 34 to 36 captures) sends the
+ // ClientHello and HTTP/2 of Android 13 byte for byte
+ "okhttp4_android_14": conscryptOkhttpProfile(),
+ "okhttp4_android_15": conscryptOkhttpProfile(),
+ "okhttp4_android_16": conscryptOkhttpProfile(),
  // Edge (Chromium TLS stack): edge_99/edge_101 mirror curl_cffi names, edge_131 is current
  "edge_99":     chromiumProfile(tls.HelloChrome_100, 99),
  "edge_101":    chromiumProfile(tls.HelloChrome_110, 101),
@@ -323,6 +364,9 @@ func resolveProfile(name string) profiles.ClientProfile {
  if cp, isChrome, _ := chromeProfileFor(name); isChrome { p, ok = cp, true }
  if !ok {
   if ep, isExtra := lookupExtraProfile(name); isExtra { p = ep } else { p = profiles.DefaultClientProfile }
+ }
+ if strings.HasPrefix(name, "okhttp4_android_") {
+  p = okhttpAndroidFixes(name, p)
  }
  if appleNoHeaderPriority[name] {
   p = noHeaderPriority(p)

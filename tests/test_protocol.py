@@ -286,6 +286,17 @@ def test_http2_prior_knowledge_on_plain_http(native, identifier):
         srv.close()
 
 
+@pytest.mark.parametrize("identifier", ["okhttp4_android_7", "okhttp4_android_9", "okhttp4_android_13",
+                                        "okhttp4_android_16", "okhttp4_conscrypt"])
+def test_okhttp_requests_start_on_stream_3(h2, identifier):
+    # okhttp's Http2Connection.nextStreamId starts at 3 (stream 1 is for an HTTP/1.1
+    # upgrade): its first request goes on stream 3, the next on 5
+    with Session(client_identifier=identifier, verify=False, timeout=5) as s:
+        assert s.get(f"https://127.0.0.1:{h2.port}/a").used_protocol == "HTTP/2.0"
+        s.get(f"https://127.0.0.1:{h2.port}/b")
+    assert [stream for kind, _, stream, _ in h2.frames if kind == 1] == [3, 5]
+
+
 def test_redirect_from_http_to_https_keeps_the_profile(native):
     # http:// requests share the session's client: on a separate one, redirects to https://
     # would go through Go's default TLS stack (Go's ClientHello, verify=False ignored)

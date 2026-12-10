@@ -60,6 +60,9 @@ type UConn struct {
 
 	// echCtx is the echContex returned by makeClientHello()
 	echCtx *echClientContext
+
+	// tamamo: ClientHelloSpec.EmptySessionIDWithoutTicket of the applied spec
+	emptySessionIDWithoutTicket bool
 }
 
 // UClient returns a new uTLS client, with behavior depending on clientHelloID.
@@ -149,6 +152,7 @@ func (uconn *UConn) buildHandshakeState(loadSession bool) error {
 				return err
 			}
 		}
+		uconn.applyEmptySessionID()
 
 		err = uconn.MarshalClientHello()
 		if err != nil {

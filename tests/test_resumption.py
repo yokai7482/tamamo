@@ -84,7 +84,7 @@ def _identity(hello):
 RESUMING = ["chrome_160", "chrome_131", "edge_131", "brave_146", "opera_91", "firefox_162", "firefox_148",
             "okhttp4_android_13", "conscrypt_android_latest", "zalando_android_mobile"]
 NOT_RESUMING = ["safari_ios_27_2", "safari_macos_27_2", "safari_ios_16_7", "cfnetwork_ios_27_2",
-                "chrome_ios_27_2", "tor_145", "mms_ios", "zalando_ios_mobile"]
+                "chrome_ios_27_2", "tor_145", "mms_ios", "zalando_ios_mobile", "okhttp4_android_8"]
 
 
 def test_resumes_by_default_covers_every_profile():
@@ -155,10 +155,23 @@ def test_chrome_tls12_reuses_its_ticket(sniffer):
     assert hellos[1]["exts"][SESSION_TICKET] == hellos[2]["exts"][SESSION_TICKET] != b""
 
 
-def test_okhttp_android_7_resumes_tls12(sniffer):
-    hellos, resumed = _run(sniffer, "okhttp4_android_7", n=2)
+@pytest.mark.parametrize("ident", ["okhttp4_android_7", "okhttp4_android_9"])
+def test_okhttp_old_android_resumes_tls12(sniffer, ident):
+    sniffer.ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    hellos, resumed = _run(sniffer, ident, n=2)
     assert resumed == [False, True]
-    assert hellos[1]["exts"][SESSION_TICKET] != b""
+    # API 24 and 28 captures: the ticket and a 32-byte session ID, then padding
+    first, again = hellos
+    assert first["sid_len"] == 0 and again["sid_len"] == 32
+    assert again["exts"][SESSION_TICKET] != b"" and again["order"] == first["order"] + [PADDING]
+
+
+def test_okhttp_android_8_keeps_sending_an_empty_ticket(sniffer):
+    # API 26 capture: session_ticket stays in the hello, empty, on every connection
+    sniffer.ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+    hellos, resumed = _run(sniffer, "okhttp4_android_8", n=2)
+    assert resumed == [False, False]
+    assert all(h["exts"][SESSION_TICKET] == b"" and h["sid_len"] == 0 for h in hellos)
 
 
 @pytest.mark.parametrize("ident, used", [("chrome_160", 2), ("firefox_162", 2), ("okhttp4_android_13", 2)])

@@ -20,6 +20,7 @@ ALL_IDENTIFIERS: Final[tuple[str, ...]] = (
     "safari_ios_16_7", "safari_ios_26_7", "safari_ios_27_2",
     "chrome_ios_26_7", "chrome_ios_27_2",
     "cfnetwork_ios_16_7", "cfnetwork_ios_26_7", "cfnetwork_ios_27_2",
+    "okhttp4_android_14", "okhttp4_android_15", "okhttp4_android_16",
     "conscrypt_android_latest", "okhttp4_conscrypt",
 )
 ClientIdentifier: TypeAlias = Literal[tuple(ALL_IDENTIFIERS)]
@@ -35,7 +36,7 @@ HeaderStyle: TypeAlias = Literal["okhttp", "raw"]
 ALL_HEADER_STYLES: Final[tuple[str, ...]] = ("okhttp", "raw")
 # profiles whose HTTP client is okhttp: header_style defaults to "okhttp"
 OKHTTP_IDENTIFIERS: Final[frozenset[str]] = frozenset(
-    {"okhttp4_conscrypt", "conscrypt_android_latest"} | {f"okhttp4_android_{v}" for v in range(7, 14)})
+    {"okhttp4_conscrypt", "conscrypt_android_latest"} | {f"okhttp4_android_{v}" for v in range(7, 17)})
 
 
 # HTTP/3: profiles whose QUIC handshake and HTTP/3 layer come from captures of the
@@ -61,7 +62,7 @@ HTTP3_FINGERPRINTS: Final[frozenset[str]] = frozenset({
 
 # Clients that never speak HTTP/3: http_version="3" is rejected for them.
 NO_HTTP3: Final[dict[str, str]] = {
-    **{f"okhttp4_android_{v}": "OkHttp 4 has no HTTP/3" for v in range(7, 14)},
+    **{f"okhttp4_android_{v}": "OkHttp 4 has no HTTP/3" for v in range(7, 17)},
     "okhttp4_conscrypt": "OkHttp 4 has no HTTP/3",
     "conscrypt_android_latest": "OkHttp 4 has no HTTP/3",
     "cloudscraper": "cloudscraper (Python requests) has no HTTP/3",
@@ -83,6 +84,10 @@ _RESUMING_PREFIXES = ("chrome_", "brave_", "opera_", "edge_", "firefox_", "okhtt
 def resumes_by_default(identifier: str) -> bool:
     """Whether the profile resumes TLS sessions unless ``tls_resumption=`` says otherwise."""
     if identifier.startswith(("chrome_ios_", "safari_", "cfnetwork_", "tor_", "mms_")) or identifier == "cloudscraper":
+        return False
+    # okhttp on Android 8.0 (API 26 emulator) never offered a session, though the server
+    # issued tickets; Android 7.0 and 9 did
+    if identifier == "okhttp4_android_8":
         return False
     return identifier.startswith(_RESUMING_PREFIXES) or "_android" in identifier
 

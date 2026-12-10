@@ -49,7 +49,7 @@ Session(client_identifier="okhttp4_android_13")   # an Android app on okhttp
 ```python
 from tamamo import ALL_IDENTIFIERS, find
 
-print(len(ALL_IDENTIFIERS))   # 108
+print(len(ALL_IDENTIFIERS))   # 111
 print(find("safari_ios"))
 # ['safari_ios_15_5', 'safari_ios_15_6', ..., 'safari_ios_26_7', 'safari_ios_27_2']
 ```
@@ -253,7 +253,7 @@ The okhttp style follows these rules:
 
 ## Profile list
 
-tamamo ships 108 profiles. The table lists every identifier, what it impersonates, the platform it uses when you do not pass `client_os`, and where its HTTP/3 fingerprint comes from.
+tamamo ships 111 profiles. The table lists every identifier, what it impersonates, the platform it uses when you do not pass `client_os`, and where its HTTP/3 fingerprint comes from.
 
 | Family | Identifiers | Default `client_os` | HTTP/3 |
 | --- | --- | --- | --- |
@@ -268,7 +268,7 @@ tamamo ships 108 profiles. The table lists every identifier, what it impersonate
 | Chrome on iOS | `chrome_ios_26_7`, `chrome_ios_27_2` | `ios` | Captured from an iPhone |
 | iOS apps on URLSession (CFNetwork) | `cfnetwork_ios_16_7`, `cfnetwork_ios_26_7`, `cfnetwork_ios_27_2` | `ios` | Captured from an iPhone |
 | Android apps on okhttp, older Android | `okhttp4_android_7`, `okhttp4_android_8`, `okhttp4_android_9` | `android` | Not supported: okhttp 4 has no HTTP/3 |
-| Android apps on okhttp, current Android | `okhttp4_android_10`, `okhttp4_android_11`, `okhttp4_android_12`, `okhttp4_android_13`, `okhttp4_conscrypt`, `conscrypt_android_latest` | `android` | Not supported: okhttp 4 has no HTTP/3 |
+| Android apps on okhttp, current Android | `okhttp4_android_10`, `okhttp4_android_11`, `okhttp4_android_12`, `okhttp4_android_13`, `okhttp4_android_14`, `okhttp4_android_15`, `okhttp4_android_16`, `okhttp4_conscrypt`, `conscrypt_android_latest` | `android` | Not supported: okhttp 4 has no HTTP/3 |
 | Mobile apps | `zalando_android_mobile`, `zalando_ios_mobile`, `nike_android_mobile`, `nike_ios_mobile`, `mms_ios`, `mms_ios_1`, `mms_ios_2`, `mms_ios_3`, `mesh_ios`, `mesh_ios_1`, `mesh_ios_2`, `mesh_android`, `mesh_android_1`, `mesh_android_2`, `confirmed_ios`, `confirmed_android` | From the name: `ios` or `android` | Library defaults |
 | Python scripts | `cloudscraper` (TLS 1.2, CBC cipher suites only) | `windows` | Not supported: Python `requests` has no HTTP/3 |
 
@@ -285,7 +285,7 @@ Two suffixes mark variants of a browser version:
 
 ### Profile sources
 
-The upstream tls-client library v1.16.0 provides 83 profiles. tamamo adds 25: `edge_99`, `edge_101`, `edge_131`, `edge_latest`, `chrome_160`, `chrome_160_PSK`, `firefox_159`, `firefox_161`, `firefox_162`, `tor_145`, `safari_macos_17_0`, `safari_macos_18_0`, `safari_macos_26_0`, `safari_macos_26_6`, `safari_macos_27_2`, `safari_ios_16_7`, `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_26_7`, `chrome_ios_27_2`, `cfnetwork_ios_16_7`, `cfnetwork_ios_26_7`, `cfnetwork_ios_27_2`, `conscrypt_android_latest`, and `okhttp4_conscrypt`. tamamo also replaces the ClientHello of every upstream `firefox_*` profile with a capture of stock Firefox, see [Notes by family](#notes-by-family).
+The upstream tls-client library v1.16.0 provides 83 profiles. tamamo adds 28: `edge_99`, `edge_101`, `edge_131`, `edge_latest`, `chrome_160`, `chrome_160_PSK`, `firefox_159`, `firefox_161`, `firefox_162`, `tor_145`, `safari_macos_17_0`, `safari_macos_18_0`, `safari_macos_26_0`, `safari_macos_26_6`, `safari_macos_27_2`, `safari_ios_16_7`, `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_26_7`, `chrome_ios_27_2`, `cfnetwork_ios_16_7`, `cfnetwork_ios_26_7`, `cfnetwork_ios_27_2`, `okhttp4_android_14`, `okhttp4_android_15`, `okhttp4_android_16`, `conscrypt_android_latest`, and `okhttp4_conscrypt`. tamamo also replaces the ClientHello of every upstream `firefox_*` profile with a capture of stock Firefox, see [Notes by family](#notes-by-family).
 
 The reference ClientHello of each profile (JA3, JA4, ALPN, extension order, and the Akamai HTTP/2 fingerprint) is stored in `tests/fixtures/profiles.json`, and a test checks every build against it. For more information, see [Developing tamamo](development.md).
 
@@ -303,7 +303,7 @@ Each family has details that affect what the server sees:
 * Safari versions: Safari on iOS is updated with iOS, but its version is not the version of iOS. iOS 26.7 ships Safari 26.6.3, because Apple released no Safari 26.7, and iOS 27.2.1 ships Safari 27.2. The User-Agent of Safari 26 and later also freezes the OS version: `18_6` on iOS 26.0, and `18_7` from iOS 26.0.1. `safari_ios_26_7` sends `Version/26.6.3`, and `safari_ios_27_2` sends `Version/27.2`.
 * Chrome on iOS: Chrome on iOS loads pages with WebKit through the system network stack, so `chrome_ios_*` profiles have the TLS, HTTP/2, and HTTP/3 of Safari of the same iOS version. The User-Agent is `CriOS` with the real iOS version, and the headers are Safari's. Chrome on iOS also loads some resources, such as the favicon, through its own Chromium network stack, with a Chrome ClientHello and Chrome HTTP/2 settings. The profiles reproduce page loads only.
 * iOS apps on URLSession: `cfnetwork_ios_*` profiles reproduce an app that loads URLs with URLSession, recorded from Shortcuts on an iPhone. TLS and QUIC are Safari's, without the iOS 27 `max_idle_timeout`. HTTP/2 has its own preface: the Akamai fingerprint `2:0;4:524288;3:100;9:1|10485760|0|m,s,p,a`, without a priority in HEADERS frames. Requests carry `priority: u=3` over HTTP/2 and HTTP/3. `cfnetwork_ios_16_7` is URLSession of iOS 16.7.8 (CFNetwork 1410.1): the TLS of Safari 16, the Akamai fingerprint `4:524288;3:100|10485760|0|m,s,p,a`, and no `priority` header over HTTP/2. Its headers are `user-agent`, `accept`, `accept-language`, `accept-encoding` over HTTP/2, and `accept`, `priority`, `user-agent`, `accept-language`, `accept-encoding` over HTTP/3.
-* Android apps on okhttp: `okhttp4_android_7` to `okhttp4_android_9` send the TLS 1.2 ClientHello of old Android. `okhttp4_android_10` to `okhttp4_android_13`, `conscrypt_android_latest`, and `okhttp4_conscrypt` send one and the same ClientHello of modern Android: okhttp on top of the system Conscrypt, TLS 1.3, 15 cipher suites without GREASE, 13 extensions with padding to 512 bytes, and X25519 as the only key share. A repeat connection with a session ticket sends a resumption ClientHello with `pre_shared_key`. To turn this off, set `tls_resumption=False`. HTTP/2 is like okhttp, with the Akamai fingerprint `4:16777216|16711681|0|m,p,a,s`. For an app on current Android, use `conscrypt_android_latest` or `okhttp4_conscrypt`.
+* Android apps on okhttp: `okhttp4_android_7` to `okhttp4_android_9` send the TLS 1.2 ClientHello of old Android. `okhttp4_android_7` offers only the P-256 group, as okhttp does on Android 7.0. Like Android, these three send an empty session ID unless they resume with a session ticket, and `okhttp4_android_8` never resumes, as Android 8.0 does not. `okhttp4_android_10` to `okhttp4_android_16`, `conscrypt_android_latest`, and `okhttp4_conscrypt` send one and the same ClientHello of modern Android: okhttp on top of the system Conscrypt, TLS 1.3, 15 cipher suites without GREASE, 13 extensions with padding to 512 bytes, and X25519 as the only key share. A repeat connection with a session ticket sends a resumption ClientHello with `pre_shared_key`. To turn this off, set `tls_resumption=False`. HTTP/2 is like okhttp, with the Akamai fingerprint `4:16777216|16711681|0|m,p,a,s`, and every `okhttp4_*` profile sends its first request on stream 3, as okhttp does. These profiles were checked against okhttp 4.12.0 on the Android 7.0 to 16 emulators. For an app on current Android, use `conscrypt_android_latest` or `okhttp4_conscrypt`.
 * cloudscraper: The `cloudscraper` profile sends TLS 1.2 with CBC cipher suites only and `encrypt_then_mac` (RFC 7366). `encrypt_then_mac` is fully implemented and works with OpenSSL servers. The default headers are those of `chrome_131`.
 
 ## Default headers
@@ -380,7 +380,7 @@ The `tamamo.profiles` module holds the profile data and helpers. `Profiles`, `AL
 | Name | Type | Description |
 | --- | --- | --- |
 | `Profiles` | Class | One constant per identifier, named in upper case, for example `Profiles.FIREFOX_148`. `Profiles.LATEST_CHROME` is `"chrome_160"`, `Profiles.LATEST_FIREFOX` is `"firefox_162"`, `Profiles.LATEST_SAFARI_IOS` is `"safari_ios_27_2"`, `Profiles.LATEST_SAFARI_MACOS` is `"safari_macos_27_2"`, `Profiles.LATEST_CHROME_IOS` is `"chrome_ios_27_2"`, and `Profiles.LATEST_CFNETWORK_IOS` is `"cfnetwork_ios_27_2"`. |
-| `ALL_IDENTIFIERS` | `tuple[str, ...]` | All 108 identifiers. |
+| `ALL_IDENTIFIERS` | `tuple[str, ...]` | All 111 identifiers. |
 | `ALL_CLIENT_OS` | `tuple[str, ...]` | `("windows", "android", "ios", "macos")`. |
 | `ALL_HEADER_STYLES` | `tuple[str, ...]` | `("okhttp", "raw")`. |
 | `HTTP3_FINGERPRINTS` | `frozenset[str]` | The 73 identifiers with a captured HTTP/3 fingerprint. Edge and Brave profiles use the capture of Chromium of the same major version, and Chrome on iOS shares the capture of Safari of the same iOS version: the iPhone sent the same QUIC and HTTP/3 from both. `safari_ios_16_0`, `safari_ios_18_5`, and `safari_ios_26_0` use the captures of Safari 16.6, 18.6, and 26.6, whose TLS and HTTP/2 match theirs, `safari_macos_18_0` the capture of Safari on macOS 15, and `safari_macos_26_0` the capture of Safari on macOS 26. The others use a capture of their own client. |

@@ -188,10 +188,44 @@ diff --git a/handshake_messages.go b/handshake_messages.go
  		default:
  			// Ignore unknown extensions.
  			continue
+diff --git a/u_common.go b/u_common.go
+--- a/u_common.go
++++ b/u_common.go
+@@ -210,6 +210,12 @@
+ 	// GreaseStyle: currently only random
+ 	// sessionID may or may not depend on ticket; nil => random
+ 	GetSessionID func(ticket []byte) [32]byte
++
++	// tamamo: EmptySessionIDWithoutTicket sends an empty session ID unless the hello
++	// offers a TLS 1.2 session ticket, as TLS 1.2 clients without the TLS 1.3
++	// middlebox compatibility mode do (Conscrypt on Android 7.0 to 9). utls otherwise
++	// always sends 32 random bytes.
++	EmptySessionIDWithoutTicket bool
+ 
+ 	// TLSFingerprintLink string // ?? link to tlsfingerprint.io for informational purposes
+ }
 diff --git a/u_conn.go b/u_conn.go
 --- a/u_conn.go
 +++ b/u_conn.go
-@@ -188,6 +188,11 @@
+@@ -60,6 +60,9 @@
+ 
+ 	// echCtx is the echContex returned by makeClientHello()
+ 	echCtx *echClientContext
++
++	// tamamo: ClientHelloSpec.EmptySessionIDWithoutTicket of the applied spec
++	emptySessionIDWithoutTicket bool
+ }
+ 
+ // UClient returns a new uTLS client, with behavior depending on clientHelloID.
+@@ -149,6 +152,7 @@
+ 				return err
+ 			}
+ 		}
++		uconn.applyEmptySessionID()
+ 
+ 		err = uconn.MarshalClientHello()
+ 		if err != nil {
+@@ -188,6 +192,11 @@
  			uconn.sessionController.setSessionTicketToUConn()
  		} else {
  			uconn.sessionController.initPskExt(session, earlySecret, binderKey, hello.pskIdentities)
@@ -203,6 +237,17 @@ diff --git a/u_conn.go b/u_conn.go
  		}
  	}
  
+diff --git a/u_parrots.go b/u_parrots.go
+--- a/u_parrots.go
++++ b/u_parrots.go
+@@ -3343,6 +3343,7 @@
+ 		return err
+ 	}
+ 	uconn.HandshakeState.Hello = privateHello.getPublicPtr()
++	uconn.emptySessionIDWithoutTicket = p.EmptySessionIDWithoutTicket
+ 	if clientKeySharePrivate != nil {
+ 		uconn.HandshakeState.State13.KeyShareKeys = clientKeySharePrivate.ToPublic()
+ 	} else {
 diff --git a/u_public.go b/u_public.go
 --- a/u_public.go
 +++ b/u_public.go
@@ -463,4 +508,23 @@ new file mode 100644
 +	g.payload = append(append(make([]byte, 0, len(base)+grow), base...), e.extra[:grow]...)
 +	defer func() { g.payload = base }()
 +	return g.Read(b)
++}
+diff --git a/u_tamamo_session_id.go b/u_tamamo_session_id.go
+new file mode 100644
+--- /dev/null
++++ b/u_tamamo_session_id.go
+@@ -0,0 +1,14 @@
++package tls
++
++// applyEmptySessionID: a TLS 1.2 client sends a session ID only to resume. With a
++// ticket (RFC 5077) the random ID stays: the server echoes it to accept the
++// ticket, as the resumed hellos of Conscrypt carry 32 bytes. Without one the ID
++// is empty, and a server ID in the ServerHello cannot be taken for a resumption.
++func (uconn *UConn) applyEmptySessionID() {
++	if !uconn.emptySessionIDWithoutTicket || uconn.quic != nil {
++		return
++	}
++	if len(uconn.HandshakeState.Hello.SessionTicket) == 0 {
++		uconn.HandshakeState.Hello.SessionId = nil
++	}
 +}

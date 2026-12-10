@@ -349,6 +349,17 @@ def test_non_chromium_profiles_keep_fixed_order(sniffer, ident):
     assert orders[0] == orders[1] == orders[2]
 
 
-def test_upstream_okhttp_android_13_is_conscrypt(sniffer):
-    _, w = _get(sniffer, client_identifier="okhttp4_android_13")
+@pytest.mark.parametrize("ident", [f"okhttp4_android_{v}" for v in range(10, 17)])
+def test_okhttp_android_10_and_later_is_conscrypt(sniffer, ident):
+    # okhttp 4.12.0 captures on API 29 to 36 (Android 10 to 16): one hello, byte for byte
+    _, w = _get(sniffer, client_identifier=ident)
     assert w["ja3_md5"] == CONSCRYPT_JA3_MD5 and w["order"] == CONSCRYPT_EXT_ORDER
+
+
+def test_okhttp_android_7_offers_p256_only(sniffer):
+    # okhttp 4.12.0 on API 24 (Android 7.0): supported_groups is P-256 alone
+    _, w = _get(sniffer, client_identifier="okhttp4_android_7")
+    assert w["groups"] == [23]
+    assert w["ja3"] == ("771,49195-49196-52393-49199-49200-52392-49171-49172-156-157-47-53,"
+                        "65281-0-23-35-13-16-11-10,23,0")
+    assert w["ja4"] == "t12d1208h2_d34a8e72043a_31a7e1922da8"

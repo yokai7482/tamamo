@@ -11,11 +11,18 @@ All notable changes to this project are documented in this file. The format foll
 - `tls_resumption` session option. Profiles now resume TLS sessions when their client does: Chrome, Edge, Brave, Opera, Firefox, and Android profiles by default; Safari, Chrome on iOS, CFNetwork, Tor, and the other profiles never. The resumed ClientHello and the way tickets are kept follow captures of Chrome 160 and Firefox 162: Firefox profiles drop `session_ticket` and grow the GREASE ECH extension, a TLS 1.3 ticket is used once, and tickets are kept per host and port. `tamamo.profiles.resumes_by_default()` and `describe()["tls_resumption"]` report the default.
 - HTTP/3 connections resume QUIC sessions too, with the resumed hello of Chrome 160 and Firefox 162, and Chrome, Edge, Brave, Opera, and Firefox profiles send `GET`, `HEAD`, `OPTIONS`, and `TRACE` requests as early data (0-RTT). When the server rejects the early data, the requests are sent again on the same connection, as the browsers do. `connection_info["tls_early_data"]` reports whether the server accepted it.
 - `connection_info` has the TLS fields (`tls_version`, `tls_cipher`, `tls_resumed`, `alpn_negotiated`) for HTTP/3 too.
+- `okhttp4_android_14`, `okhttp4_android_15`, and `okhttp4_android_16` profiles. okhttp 4.12.0 on the Android 14, 15, and 16 emulators sends the ClientHello and HTTP/2 of Android 13, byte for byte.
 
 ### Changed
 - Chrome, Edge, Brave, Opera, and Firefox profiles resume TLS sessions on repeat connections by default, as the `_PSK` profiles did, and a `_PSK` profile is now the same as the profile without the suffix. To get a full handshake on every connection, set `tls_resumption=False`.
 - `Profiles.LATEST_CHROME` (the default profile) is `"chrome_160"`.
 - `Profiles.LATEST_FIREFOX` is `"firefox_162"`.
+
+### Fixed
+- `okhttp4_android_7` to `okhttp4_android_13` send their first HTTP/2 request on stream 3, as okhttp does and as `okhttp4_conscrypt` and `conscrypt_android_latest` already did. Before, they started on stream 1. The okhttp profiles were checked against okhttp 4.12.0 on the Android 7.0 to 16 emulators.
+- `okhttp4_android_7` offers only the P-256 group, as okhttp on Android 7.0 does. Before, it offered P-256, P-384, and P-521. Its JA3 is now that of the device.
+- `okhttp4_android_7`, `okhttp4_android_8`, and `okhttp4_android_9` send an empty session ID in the ClientHello unless they resume with a session ticket, as Android 7.0 to 9 do. Before, they sent 32 random bytes.
+- `okhttp4_android_8` does not resume TLS sessions by default: okhttp on Android 8.0 never offered a session.
 
 ## [0.3.1] — 2026-12-10
 

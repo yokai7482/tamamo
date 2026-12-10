@@ -3343,6 +3343,7 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
 		return err
 	}
 	uconn.HandshakeState.Hello = privateHello.getPublicPtr()
+	uconn.emptySessionIDWithoutTicket = p.EmptySessionIDWithoutTicket
 	if clientKeySharePrivate != nil {
 		uconn.HandshakeState.State13.KeyShareKeys = clientKeySharePrivate.ToPublic()
 	} else {

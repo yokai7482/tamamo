@@ -211,6 +211,12 @@ type ClientHelloSpec struct {
 	// sessionID may or may not depend on ticket; nil => random
 	GetSessionID func(ticket []byte) [32]byte
 
+	// tamamo: EmptySessionIDWithoutTicket sends an empty session ID unless the hello
+	// offers a TLS 1.2 session ticket, as TLS 1.2 clients without the TLS 1.3
+	// middlebox compatibility mode do (Conscrypt on Android 7.0 to 9). utls otherwise
+	// always sends 32 random bytes.
+	EmptySessionIDWithoutTicket bool
+
 	// TLSFingerprintLink string // ?? link to tlsfingerprint.io for informational purposes
 }
 
