@@ -8,7 +8,7 @@ You select a profile with the `client_identifier` parameter of `Session` or `Asy
 
 * TLS ClientHello: cipher suites, extensions and their order, groups and key shares, Application-Layer Protocol Negotiation (ALPN), GREASE, and Encrypted Client Hello (ECH).
 * HTTP/2: SETTINGS, WINDOW_UPDATE, priorities, and the pseudo-header order.
-* HTTP/3 and QUIC, for 65 profiles: the ClientHello inside QUIC, transport parameters, the layout of Initial packets, SETTINGS, and QPACK.
+* HTTP/3 and QUIC, for 66 profiles: the ClientHello inside QUIC, transport parameters, the layout of Initial packets, SETTINGS, and QPACK.
 * Default headers and the HTTP layer: browser style or okhttp style.
 
 The default profile is `Profiles.LATEST_CHROME`, which is `"chrome_152"`. An unknown identifier raises `SessionConfigurationError` before any network access, and the message suggests similar names: `unknown client_identifier 'chrome_15'; did you mean: chrome_152, chrome_150, chrome_105`.
