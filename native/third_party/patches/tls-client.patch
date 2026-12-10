@@ -16,7 +16,7 @@ diff --git a/client.go b/client.go
  	clientProfile := config.clientProfile
  
 -	transport, err := newRoundTripper(clientProfile, config.transportOptions, config.serverNameOverwrite, config.insecureSkipVerify, config.withRandomTlsExtensionOrder, config.forceHttp1, config.disableHttp3, config.disableSessionTickets, config.enableProtocolRacing, config.certificatePins, config.badPinHandler, config.disableIPV6, config.disableIPV4, bandwidthTracker, config.proxyUrl, dialer)
-+	transport, err := newRoundTripper(clientProfile, config.transportOptions, config.serverNameOverwrite, config.insecureSkipVerify, config.withRandomTlsExtensionOrder, config.forceHttp1, config.disableHttp3, config.disableSessionTickets, config.enableProtocolRacing, config.certificatePins, config.badPinHandler, config.disableIPV6, config.disableIPV4, bandwidthTracker, config.http3Proxy(), dialer)
++	transport, err := newRoundTripper(clientProfile, config.transportOptions, config.serverNameOverwrite, config.insecureSkipVerify, config.withRandomTlsExtensionOrder, config.forceHttp1, config.disableHttp3, config.disableSessionTickets, config.sessionCachePolicy, config.enableProtocolRacing, config.certificatePins, config.badPinHandler, config.disableIPV6, config.disableIPV4, bandwidthTracker, config.http3Proxy(), dialer)
  	if err != nil {
  		return nil, nil, nil, clientProfile, err
  	}
@@ -38,7 +38,7 @@ diff --git a/client.go b/client.go
  	}
  
 -	transport, err := newRoundTripper(c.config.clientProfile, c.config.transportOptions, c.config.serverNameOverwrite, c.config.insecureSkipVerify, c.config.withRandomTlsExtensionOrder, c.config.forceHttp1, c.config.disableHttp3, c.config.disableSessionTickets, c.config.enableProtocolRacing, c.config.certificatePins, c.config.badPinHandler, c.config.disableIPV6, c.config.disableIPV4, c.bandwidthTracker, c.config.proxyUrl, dialer)
-+	transport, err := newRoundTripper(c.config.clientProfile, c.config.transportOptions, c.config.serverNameOverwrite, c.config.insecureSkipVerify, c.config.withRandomTlsExtensionOrder, c.config.forceHttp1, c.config.disableHttp3, c.config.disableSessionTickets, c.config.enableProtocolRacing, c.config.certificatePins, c.config.badPinHandler, c.config.disableIPV6, c.config.disableIPV4, c.bandwidthTracker, c.config.http3Proxy(), dialer)
++	transport, err := newRoundTripper(c.config.clientProfile, c.config.transportOptions, c.config.serverNameOverwrite, c.config.insecureSkipVerify, c.config.withRandomTlsExtensionOrder, c.config.forceHttp1, c.config.disableHttp3, c.config.disableSessionTickets, c.config.sessionCachePolicy, c.config.enableProtocolRacing, c.config.certificatePins, c.config.badPinHandler, c.config.disableIPV6, c.config.disableIPV4, c.bandwidthTracker, c.config.http3Proxy(), dialer)
  	if err != nil {
  		return err
  	}
@@ -64,7 +64,15 @@ diff --git a/client_options.go b/client_options.go
  	serverNameOverwrite         string
  	clientProfile               profiles.ClientProfile
  	timeout                     time.Duration
-@@ -108,6 +113,24 @@
+@@ -90,6 +95,7 @@
+ 	forceHttp1                  bool
+ 	disableHttp3                bool
+ 	disableSessionTickets       bool
++	sessionCachePolicy          SessionCachePolicy // tamamo
+ 	enableProtocolRacing        bool
+ 
+ 	// Establish a connection to origin server via ipv4 only
+@@ -108,6 +114,24 @@
  // proxyUrl should be formatted as:
  //
  //	"http://user:pass@host:port"
@@ -89,6 +97,21 @@ diff --git a/client_options.go b/client_options.go
  func WithProxyUrl(proxyUrl string) HttpClientOption {
  	return func(config *httpClientConfig) {
  		config.proxyUrl = proxyUrl
+@@ -283,6 +307,14 @@
+ func WithDisableSessionTickets() HttpClientOption {
+ 	return func(config *httpClientConfig) {
+ 		config.disableSessionTickets = true
++	}
++}
++
++// WithSessionCachePolicy sets how the TLS session cache keeps and hands out sessions
++// (tamamo, session_cache.go). Without it the cache is crypto/tls's: one session per key, reused.
++func WithSessionCachePolicy(policy SessionCachePolicy) HttpClientOption {
++	return func(config *httpClientConfig) {
++		config.sessionCachePolicy = policy
+ 	}
+ }
+ 
 diff --git a/h2c.go b/h2c.go
 new file mode 100644
 --- /dev/null
@@ -291,7 +314,7 @@ diff --git a/profiles/http3_fingerprint.go b/profiles/http3_fingerprint.go
 new file mode 100644
 --- /dev/null
 +++ b/profiles/http3_fingerprint.go
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,78 @@
 +package profiles
 +
 +import (
@@ -299,6 +322,7 @@ new file mode 100644
 +
 +	quic "github.com/bogdanfinn/quic-go-utls"
 +	"github.com/bogdanfinn/quic-go-utls/http3"
++	tls "github.com/bogdanfinn/utls"
 +)
 +
 +// HTTP3Fingerprint is how a client looks over QUIC and HTTP/3: its ClientHello,
@@ -324,6 +348,39 @@ new file mode 100644
 +	GreaseSetting bool
 +	Control       *http3.ClientFingerprint
 +	QPACK         *http3.QPACKStreams
++
++	// Hellos: the QUIC ClientHello without and with session resumption, nil when the
++	// fingerprint has one hello only (tamamo). QUIC.ClientHello is one of the two.
++	Hellos *HTTP3Hellos
++	// EarlyData: requests of a safe method go out as 0-RTT data on a connection that
++	// resumes a session whose ticket allows it (http3.Transport.EarlyData).
++	EarlyData bool
++}
++
++// HTTP3Hellos are the two QUIC ClientHellos of a browser (tamamo).
++type HTTP3Hellos struct {
++	// First never resumes: no pre_shared_key, no early_data.
++	First func() (*tls.ClientHelloSpec, error)
++	// Resumable carries pre_shared_key when there is a ticket of the host, and
++	// early_data when ResumableEarlyData and the ticket allows 0-RTT; without a
++	// ticket it is the same as First.
++	Resumable          func() (*tls.ClientHelloSpec, error)
++	ResumableEarlyData bool
++}
++
++// WithResumption returns the fingerprint with the resumable ClientHello (on) or the
++// first one (off); the fingerprint itself when it has one hello only (tamamo).
++func (fp *HTTP3Fingerprint) WithResumption(on bool) *HTTP3Fingerprint {
++	if fp == nil || fp.QUIC == nil || fp.Hellos == nil {
++		return fp
++	}
++	n, q := *fp, *fp.QUIC
++	q.ClientHello, n.EarlyData = fp.Hellos.First, false
++	if on {
++		q.ClientHello, n.EarlyData = fp.Hellos.Resumable, fp.Hellos.ResumableEarlyData
++	}
++	n.QUIC = &q
++	return &n
 +}
 +
 +// WithHTTP3Fingerprint returns the profile with an HTTP/3 fingerprint.
@@ -1589,7 +1646,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  }
  
  func (rt *roundTripper) getHttp3Settings() map[uint64]uint64 {
-@@ -220,6 +272,23 @@
+@@ -220,6 +272,24 @@
  		TLSClientConfig: utlsConfig,
  		EnableDatagrams: true, // Chrome enables H3_DATAGRAM (setting 0x33)
  	}
@@ -1609,11 +1666,12 @@ diff --git a/roundtripper.go b/roundtripper.go
 +		}
 +		t3.QPACKStreams = fp.QPACK
 +		t3.Fingerprint = fp.Control
++		t3.EarlyData = fp.EarlyData && cfg.clientSessionCache != nil
 +	}
  
  	if cfg.proxyURL != "" {
  		parsedURL, parseErr := url.Parse(cfg.proxyURL)
-@@ -250,7 +319,7 @@
+@@ -250,7 +320,7 @@
  	// Add random GREASE setting only for browsers that send it (Chrome)
  	// Firefox sends GREASE frames but not random GREASE settings
  	// Use priority parameter as identification: Chrome has it, Firefox doesn't
@@ -1622,7 +1680,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  		greaseID := generateGREASESettingID()
  		greaseValue := generateGREASESettingValue()
  
-@@ -303,6 +372,10 @@
+@@ -303,6 +373,10 @@
  	} else {
  		t3.MaxResponseHeaderBytes = profileDefaultMaxResponseHeaderBytes(cfg)
  	}
@@ -1633,7 +1691,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  
  	return t3, nil
  }
-@@ -322,6 +395,10 @@
+@@ -322,6 +396,10 @@
  	}
  
  	rt.cachedTransportsLck.Lock()
@@ -1644,7 +1702,13 @@ diff --git a/roundtripper.go b/roundtripper.go
  	if _, ok := rt.cachedTransports[addr]; !ok {
  		if err := rt.getTransport(req, addr); err != nil {
  			rt.cachedTransportsLck.Unlock()
-@@ -407,6 +484,7 @@
+@@ -402,11 +480,12 @@
+ 		host = rt.serverNameOverwrite
+ 	}
+ 
+-	tlsConfig := &tls.Config{ClientSessionCache: rt.clientSessionCache, ServerName: host, InsecureSkipVerify: rt.insecureSkipVerify, OmitEmptyPsk: true}
++	tlsConfig := &tls.Config{ClientSessionCache: ScopedSessionCache(rt.clientSessionCache, "tcp", addr), ServerName: host, InsecureSkipVerify: rt.insecureSkipVerify, OmitEmptyPsk: true}
+ 	if rt.transportOptions != nil {
  		tlsConfig.RootCAs = rt.transportOptions.RootCAs
  		tlsConfig.KeyLogWriter = rt.transportOptions.KeyLogWriter
  		tlsConfig.Certificates = rt.transportOptions.Certificates
@@ -1652,7 +1716,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  	}
  
  	rawConn = rt.bandwidthTracker.TrackConnection(ctx, rawConn)
-@@ -475,6 +553,7 @@
+@@ -475,6 +554,7 @@
  
  		t2 := http2.Transport{
  			DialTLS:         rt.dialTLSHTTP2,
@@ -1660,7 +1724,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  			TLSClientConfig: utlsConfig,
  			ConnectionFlow:  rt.connectionFlow,
  			HeaderPriority:  rt.headerPriority,
-@@ -550,6 +629,7 @@
+@@ -550,6 +630,7 @@
  			http3PriorityParam:     rt.http3PriorityParam,
  			http3PseudoHeaderOrder: rt.http3PseudoHeaderOrder,
  			http3SendGreaseFrames:  rt.http3SendGreaseFrames,
@@ -1668,7 +1732,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  			proxyURL:               rt.proxyURL,
  		})
  		if err != nil {
-@@ -616,6 +696,10 @@
+@@ -616,6 +697,10 @@
  	return rt.dialTLS(context.Background(), network, addr)
  }
  
@@ -1679,7 +1743,16 @@ diff --git a/roundtripper.go b/roundtripper.go
  // dialTLSForWebsocket establishes a TLS connection for WebSocket use.
  // Unlike dialTLS, this method doesn't cache connections or create transports -
  // it simply performs the TLS handshake with the same fingerprinting configuration.
-@@ -652,6 +736,7 @@
+@@ -643,7 +728,7 @@
+ 	}
+ 
+ 	tlsConfig := &tls.Config{
+-		ClientSessionCache: rt.clientSessionCache,
++		ClientSessionCache: ScopedSessionCache(rt.clientSessionCache, "tcp", addr),
+ 		ServerName:         host,
+ 		InsecureSkipVerify: rt.insecureSkipVerify,
+ 		OmitEmptyPsk:       true,
+@@ -652,6 +737,7 @@
  		tlsConfig.RootCAs = rt.transportOptions.RootCAs
  		tlsConfig.KeyLogWriter = rt.transportOptions.KeyLogWriter
  		tlsConfig.Certificates = rt.transportOptions.Certificates
@@ -1687,7 +1760,26 @@ diff --git a/roundtripper.go b/roundtripper.go
  	}
  
  	rawConn = rt.bandwidthTracker.TrackConnection(ctx, rawConn)
-@@ -726,6 +811,7 @@
+@@ -681,7 +767,7 @@
+ 	return net.JoinHostPort(host, "443")
+ }
+ 
+-func newRoundTripper(clientProfile profiles.ClientProfile, transportOptions *TransportOptions, serverNameOverwrite string, insecureSkipVerify, withRandomTlsExtensionOrder, forceHttp1, disableHttp3, disableSessionTickets, enableH3Racing bool, certificatePins map[string][]string, badPinHandlerFunc BadPinHandlerFunc, disableIPV6, disableIPV4 bool, bandwidthTracker bandwidth.BandwidthTracker, proxyURL string, dialer ...proxy.ContextDialer) (http.RoundTripper, error) {
++func newRoundTripper(clientProfile profiles.ClientProfile, transportOptions *TransportOptions, serverNameOverwrite string, insecureSkipVerify, withRandomTlsExtensionOrder, forceHttp1, disableHttp3, disableSessionTickets bool, sessionCachePolicy SessionCachePolicy, enableH3Racing bool, certificatePins map[string][]string, badPinHandlerFunc BadPinHandlerFunc, disableIPV6, disableIPV4 bool, bandwidthTracker bandwidth.BandwidthTracker, proxyURL string, dialer ...proxy.ContextDialer) (http.RoundTripper, error) {
+ 	pinner, err := NewCertificatePinner(certificatePins)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("can not instantiate certificate pinner: %w", err)
+@@ -692,7 +778,8 @@
+ 	withSessionResumption := !disableSessionTickets && supportsSessionResumption(clientProfile.GetClientHelloId())
+ 
+ 	if withSessionResumption {
+-		clientSessionCache = tls.NewLRUClientSessionCache(32)
++		// tamamo: per host, port and protocol, with the policy of the browser (session_cache.go)
++		clientSessionCache = NewSessionCache(64, sessionCachePolicy)
+ 	}
+ 
+ 	rt := &roundTripper{
+@@ -726,6 +813,7 @@
  		http3PriorityParam:          clientProfile.GetHttp3PriorityParam(),
  		http3PseudoHeaderOrder:      clientProfile.GetHttp3PseudoHeaderOrder(),
  		http3SendGreaseFrames:       clientProfile.GetHttp3SendGreaseFrames(),
@@ -1695,7 +1787,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  		proxyURL:                    proxyURL,
  	}
  
-@@ -750,6 +836,8 @@
+@@ -750,6 +838,8 @@
  			clientProfile.GetHttp3SendGreaseFrames(),
  			proxyURL,
  		)
@@ -1704,3 +1796,170 @@ diff --git a/roundtripper.go b/roundtripper.go
  	}
  
  	if len(dialer) > 0 {
+diff --git a/session_cache.go b/session_cache.go
+new file mode 100644
+--- /dev/null
++++ b/session_cache.go
+@@ -0,0 +1,162 @@
++package tls_client
++
++import (
++	"container/list"
++	"net"
++	"sync"
++
++	tls "github.com/bogdanfinn/utls"
++)
++
++// tamamo: the TLS session cache of a browser instead of crypto/tls's LRU cache.
++//
++// crypto/tls keeps one session per server name and hands it out again and again.
++// Browsers key sessions by host and port and use a TLS 1.3 session once: Chrome takes
++// the newest (SSLClientSessionCache, SSL_SESSION_should_be_single_use) and reuses a
++// TLS 1.2 ticket; Firefox keeps two per host and port, takes the oldest and uses a
++// TLS 1.2 ticket once too (SSLTokensCache). QUIC sessions carry transport parameters
++// and are kept apart from TCP ones. Captures of Chrome 160 and Firefox 162.
++
++// SessionCachePolicy is how a session cache keeps and hands out sessions.
++type SessionCachePolicy struct {
++	// PerKey: sessions kept per host, port and protocol, the newest first (crypto/tls: 1).
++	PerKey int
++	// SingleUse: a TLS 1.3 session is handed out once, as in Chrome and Firefox.
++	SingleUse bool
++	// SingleUseTLS12: a TLS 1.2 session is handed out once too, as in Firefox.
++	SingleUseTLS12 bool
++	// OldestFirst: the oldest session of a key is handed out first, as in Firefox.
++	OldestFirst bool
++}
++
++// DefaultSessionCachePolicy is crypto/tls's: one session per key, reused.
++var DefaultSessionCachePolicy = SessionCachePolicy{PerKey: 1}
++
++// SessionCache is a ClientSessionCache with a policy. Scope gives the view of one
++// protocol and port, which the dialers hand to each connection.
++type SessionCache struct {
++	mu       sync.Mutex
++	policy   SessionCachePolicy
++	capacity int
++	entries  map[string]*list.Element
++	lru      *list.List // of *sessionEntry, the most recent first
++}
++
++type sessionEntry struct {
++	key      string
++	sessions []*tls.ClientSessionState // the newest first
++}
++
++// NewSessionCache returns a cache of up to capacity keys.
++func NewSessionCache(capacity int, policy SessionCachePolicy) *SessionCache {
++	if capacity < 1 {
++		capacity = 64
++	}
++	if policy.PerKey < 1 {
++		policy.PerKey = 1
++	}
++	return &SessionCache{policy: policy, capacity: capacity, entries: map[string]*list.Element{}, lru: list.New()}
++}
++
++// Get returns the newest session of key (the oldest with OldestFirst). A single-use
++// session leaves the cache.
++func (c *SessionCache) Get(key string) (*tls.ClientSessionState, bool) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	el, ok := c.entries[key]
++	if !ok {
++		return nil, false
++	}
++	e := el.Value.(*sessionEntry)
++	i := 0
++	if c.policy.OldestFirst {
++		i = len(e.sessions) - 1
++	}
++	cs := e.sessions[i]
++	if v := cs.Vers(); (c.policy.SingleUse && v == tls.VersionTLS13) || (c.policy.SingleUseTLS12 && v != tls.VersionTLS13) {
++		e.sessions = append(e.sessions[:i:i], e.sessions[i+1:]...)
++		if len(e.sessions) == 0 {
++			c.lru.Remove(el)
++			delete(c.entries, key)
++			return cs, true
++		}
++	}
++	c.lru.MoveToFront(el)
++	return cs, true
++}
++
++// Put adds a session to key, the newest first; nil drops every session of key (what
++// crypto/tls does after a failed resumption).
++func (c *SessionCache) Put(key string, cs *tls.ClientSessionState) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	el, ok := c.entries[key]
++	if cs == nil {
++		if ok {
++			c.lru.Remove(el)
++			delete(c.entries, key)
++		}
++		return
++	}
++	if ok {
++		e := el.Value.(*sessionEntry)
++		e.sessions = append([]*tls.ClientSessionState{cs}, e.sessions...)
++		if len(e.sessions) > c.policy.PerKey {
++			e.sessions = e.sessions[:c.policy.PerKey]
++		}
++		c.lru.MoveToFront(el)
++		return
++	}
++	c.entries[key] = c.lru.PushFront(&sessionEntry{key: key, sessions: []*tls.ClientSessionState{cs}})
++	if c.lru.Len() > c.capacity {
++		last := c.lru.Back()
++		c.lru.Remove(last)
++		delete(c.entries, last.Value.(*sessionEntry).key)
++	}
++}
++
++// Len is the number of sessions in the cache.
++func (c *SessionCache) Len() int {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	n := 0
++	for el := c.lru.Front(); el != nil; el = el.Next() {
++		n += len(el.Value.(*sessionEntry).sessions)
++	}
++	return n
++}
++
++// Scope is the cache of one protocol and port ("tcp/443", "quic/443"): crypto/tls
++// looks sessions up by server name only.
++func (c *SessionCache) Scope(scope string) tls.ClientSessionCache {
++	return scopedSessionCache{c: c, scope: scope}
++}
++
++type scopedSessionCache struct {
++	c     *SessionCache
++	scope string
++}
++
++func (s scopedSessionCache) Get(key string) (*tls.ClientSessionState, bool) {
++	return s.c.Get(s.scope + " " + key)
++}
++
++func (s scopedSessionCache) Put(key string, cs *tls.ClientSessionState) {
++	s.c.Put(s.scope+" "+key, cs)
++}
++
++// ScopedSessionCache is the view of cache for one protocol ("tcp", "quic") and the port
++// of addr (443 without one); a cache without scopes is returned as it is.
++func ScopedSessionCache(cache tls.ClientSessionCache, protocol, addr string) tls.ClientSessionCache {
++	s, ok := cache.(interface {
++		Scope(string) tls.ClientSessionCache
++	})
++	if !ok {
++		return cache
++	}
++	port := "443"
++	if _, p, err := net.SplitHostPort(addr); err == nil && p != "" {
++		port = p
++	}
++	return s.Scope(protocol + "/" + port)
++}

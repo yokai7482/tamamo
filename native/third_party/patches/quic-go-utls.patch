@@ -380,7 +380,7 @@ diff --git a/connection.go b/connection.go
  		params,
  		tlsConf,
 -		enable0RTT,
-+		enable0RTT && hello == nil,
++		enable0RTT, // tamamo: a fingerprinted hello offers 0-RTT when its spec has early_data
  		s.rttStats,
  		s.qlogger,
  		logger,
@@ -602,6 +602,19 @@ new file mode 100644
 +		}
 +	}
 +}
+diff --git a/framer.go b/framer.go
+--- a/framer.go
++++ b/framer.go
+@@ -280,6 +280,9 @@
+ 	for id := range f.activeStreams {
+ 		delete(f.activeStreams, id)
+ 	}
++	// tamamo: the RESET_STREAM, STOP_SENDING and MAX_STREAM_DATA of the dropped streams
++	// would go out for the new streams with their IDs
++	clear(f.streamsWithControlFrames)
+ 	var j int
+ 	for i, frame := range f.controlFrames {
+ 		switch frame.(type) {
 diff --git a/http3/body.go b/http3/body.go
 --- a/http3/body.go
 +++ b/http3/body.go
@@ -670,7 +683,7 @@ diff --git a/http3/client.go b/http3/client.go
  
  	// disableCompression, if true, prevents the Transport from requesting compression with an
  	// "Accept-Encoding: gzip" request header when the Request contains no existing Accept-Encoding value.
-@@ -87,6 +92,13 @@
+@@ -87,9 +92,90 @@
  
  	requestWriter *requestWriter
  	decoder       *qpack.Decoder
@@ -678,13 +691,90 @@ diff --git a/http3/client.go b/http3/client.go
 +
 +	fingerprint  *ClientFingerprint
 +	controlReady chan struct{} // closed once setupConn has opened the control stream
++	controlOnce  sync.Once     // closes controlReady
 +	controlMu    sync.Mutex
 +	controlStr   *quic.SendStream
 +	controlW     *queuedWriter // later control stream frames (PRIORITY_UPDATE)
++
++	// earlyData: requests of a safe method go out as 0-RTT data on a connection
++	// that resumes with early data, before the handshake completes (tamamo; Chrome and
++	// Firefox send GET, HEAD, OPTIONS and TRACE early, other methods wait)
++	earlyData bool
++	// redone: for a connection created during its handshake, closed once the fate of
++	// its 0-RTT data is known: accepted, or rejected and the streams open again (tamamo)
++	redone chan struct{}
++	// earlyMu: a request that goes early opens its stream under the read lock, and
++	// afterEarlyData opens the streams again under the write lock, so that no early
++	// request gets a stream of the new numbering before the control stream (tamamo)
++	earlyMu sync.RWMutex
  }
  
  var _ http.RoundTripper = &ClientConn{}
-@@ -104,6 +116,8 @@
++
++// safeForEarlyData: a request a browser sends as early data, of a safe method (RFC
++// 9110, 9.2.1) and with a body that can be sent again (tamamo).
++func safeForEarlyData(req *http.Request) bool {
++	switch req.Method {
++	case "", http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
++	default:
++		return false
++	}
++	return req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
++}
++
++// earlyDataRejected waits for the handshake of a connection that sent early data and
++// reports whether the server rejected it (tamamo).
++func (c *ClientConn) earlyDataRejected(ctx context.Context) bool {
++	select {
++	case <-c.conn.HandshakeComplete():
++	case <-c.conn.Context().Done():
++		return false // the handshake failed
++	case <-ctx.Done():
++		return false
++	}
++	return !c.conn.ConnectionState().Used0RTT
++}
++
++// afterEarlyData waits for the handshake of a connection that sent 0-RTT data (its
++// control and QPACK streams, safe requests). When the server rejects the data, quic-go
++// drops every stream opened in it and numbers streams from 0 again; like Chrome and
++// Firefox, the connection carries on: the streams are opened again in the same order,
++// and the requests that went early are sent again on it (roundTrip) (tamamo).
++func (c *ClientConn) afterEarlyData(
++	setupErr error,
++	streamHijacker func(FrameType, quic.ConnectionTracingID, *quic.Stream, error) (hijacked bool, err error),
++	uniStreamHijacker func(StreamType, quic.ConnectionTracingID, *quic.ReceiveStream, error) (hijacked bool),
++) error {
++	defer close(c.redone)
++	select {
++	case <-c.conn.HandshakeComplete():
++	case <-c.conn.Context().Done():
++		return setupErr
++	}
++	if c.conn.ConnectionState().Used0RTT {
++		return setupErr
++	}
++	c.earlyMu.Lock()
++	defer c.earlyMu.Unlock()
++	if _, err := c.conn.conn.NextConnection(c.conn.Context()); err != nil {
++		return err
++	}
++	c.conn.forgetEarlyStreams()
++	c.decoder.ForgetCancelled()
++	err := c.setupConn()
++	// the stream accept loops ended with the rejection. They start again once the
++	// control and QPACK streams are open: the server's SETTINGS make the QPACK encoder
++	// stream send its instructions.
++	if streamHijacker != nil {
++		go c.handleBidirectionalStreams(streamHijacker)
++	}
++	go c.conn.handleUnidirectionalStreams(uniStreamHijacker)
++	return err
++}
+ 
+ func newClientConn(
+ 	conn *quic.Conn,
+@@ -104,6 +190,8 @@
  	maxResponseHeaderBytes int,
  	disableCompression bool,
  	logger *slog.Logger,
@@ -693,7 +783,7 @@ diff --git a/http3/client.go b/http3/client.go
  ) *ClientConn {
  	c := &ClientConn{
  		enableDatagrams:         enableDatagrams,
-@@ -114,19 +128,47 @@
+@@ -114,19 +202,47 @@
  		priorityParam:           priorityParam,
  		disableCompression:      disableCompression,
  		logger:                  logger,
@@ -744,7 +834,7 @@ diff --git a/http3/client.go b/http3/client.go
  	c.conn = newConnection(
  		conn.Context(),
  		conn,
-@@ -135,6 +177,21 @@
+@@ -135,9 +251,37 @@
  		c.logger,
  		0,
  	)
@@ -763,14 +853,31 @@ diff --git a/http3/client.go b/http3/client.go
 +			c.decoder.Fail(errors.New("http3: connection closed"))
 +		}()
 +	}
++	// tamamo: a connection still in its handshake sends early data
++	select {
++	case <-conn.HandshakeComplete():
++		// a connection dialed with DialEarly may have had its 0-RTT rejected before:
++		// no stream was opened in it, and the new stream numbering starts now
++		conn.NextConnection(conn.Context())
++	default:
++		c.redone = make(chan struct{})
++	}
  	// send the SETTINGs frame, using 0-RTT data, if possible
  	go func() {
- 		if err := c.setupConn(); err != nil {
-@@ -157,10 +214,22 @@
+-		if err := c.setupConn(); err != nil {
++		err := c.setupConn()
++		if c.redone != nil {
++			err = c.afterEarlyData(err, streamHijacker, uniStreamHijacker)
++		}
++		if err != nil {
+ 			if c.logger != nil {
+ 				c.logger.Debug("Setting up connection failed", "error", err)
+ 			}
+@@ -157,10 +301,23 @@
  }
  
  func (c *ClientConn) setupConn() error {
-+	defer close(c.controlReady)
++	defer c.controlOnce.Do(func() { close(c.controlReady) })
 +	if c.qpack != nil {
 +		defer c.qpack.abandon() // no-op once open ran
 +	}
@@ -782,6 +889,7 @@ diff --git a/http3/client.go b/http3/client.go
 +	c.controlMu.Lock()
 +	defer c.controlMu.Unlock()
 +	c.controlStr = str
++	c.controlW = nil // after a 0-RTT rejection: bound to the dropped control stream
 +	if c.qpack != nil {
 +		c.qpack.open(c.conn)
 +		// eager QPACK stream types go out before the SETTINGS, as neqo sends them
@@ -789,7 +897,7 @@ diff --git a/http3/client.go b/http3/client.go
  	}
  	b := make([]byte, 0, 64)
  	b = quicvarint.Append(b, streamTypeControlStream)
-@@ -169,11 +238,17 @@
+@@ -169,11 +326,17 @@
  		Datagram:            c.enableDatagrams,
  		Other:               c.additionalSettings,
  		OtherOrder:          c.additionalSettingsOrder,
@@ -809,7 +917,7 @@ diff --git a/http3/client.go b/http3/client.go
  			Other:               maps.Clone(c.additionalSettings),
  		}
  		if c.enableDatagrams {
-@@ -201,6 +276,9 @@
+@@ -201,6 +364,9 @@
  	// Send GREASE frames if enabled (Chrome behavior)
  	if c.sendGreaseFrames {
  		b = appendGreaseFrame(b)
@@ -819,23 +927,79 @@ diff --git a/http3/client.go b/http3/client.go
  	}
  
  	_, err = str.Write(b)
-@@ -324,6 +402,15 @@
- 			return nil, req.Context().Err()
- 		}
- 	}
+@@ -304,6 +470,30 @@
+ }
+ 
+ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
++	early := false
++	rsp, err := c.roundTripEarly(req, &early)
++	if err != nil && early && errors.Is(err, quic.Err0RTTRejected) && req.Context().Err() == nil &&
++		c.earlyDataRejected(req.Context()) {
++		// tamamo: the server dropped the request with the rest of the 0-RTT data; it
++		// goes again on this connection, after its control stream (afterEarlyData)
++		if req, err = rewindRequest(err, req); err != nil {
++			return nil, err
++		}
++		return c.roundTripEarly(req, &early)
++	}
++	return rsp, err
++}
++
++func (c *ClientConn) roundTripEarly(req *http.Request, earlyOut *bool) (*http.Response, error) {
++	early, earlyLocked := false, false
++	defer func() { *earlyOut = early }()
++	unlockEarly := func() {
++		if earlyLocked {
++			earlyLocked = false
++			c.earlyMu.RUnlock()
++		}
++	}
++	defer unlockEarly()
+ 	// Immediately send out this request, if this is a 0-RTT request.
+ 	switch req.Method {
+ 	case MethodGet0RTT:
+@@ -317,9 +507,40 @@
+ 		req = &reqCopy
+ 		req.Method = http.MethodHead
+ 	default:
++		// tamamo: a resumed connection carries safe requests as early data, until its
++		// stream is open under earlyMu
++		if c.redone != nil && c.earlyData && safeForEarlyData(req) {
++			c.earlyMu.RLock()
++			select {
++			case <-c.conn.HandshakeComplete():
++				c.earlyMu.RUnlock()
++			default:
++				early, earlyLocked = true, true
++			}
++		}
++		if early {
++			break
++		}
+ 		// wait for the handshake to complete
+ 		select {
+ 		case <-c.conn.HandshakeComplete():
++		case <-req.Context().Done():
++			return nil, req.Context().Err()
++		}
++		if c.redone != nil {
++			// tamamo: after a 0-RTT rejection, the control stream goes first again
++			select {
++			case <-c.redone:
++			case <-req.Context().Done():
++				return nil, req.Context().Err()
++			}
++		}
++	}
 +	if c.fingerprint != nil {
 +		// tamamo: like a browser, SETTINGS (and the QPACK streams) go out before
 +		// the first request, not in whatever order the two goroutines get there
 +		select {
 +		case <-c.controlReady:
-+		case <-req.Context().Done():
-+			return nil, req.Context().Err()
-+		}
-+	}
- 
- 	// It is only possible to send an Extended CONNECT request once the SETTINGS were received.
- 	// See section 3 of RFC 8441.
-@@ -362,6 +449,9 @@
+ 		case <-req.Context().Done():
+ 			return nil, req.Context().Err()
+ 		}
+@@ -362,9 +583,22 @@
  		case <-req.Context().Done():
  			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
  			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
@@ -845,11 +1009,7 @@ diff --git a/http3/client.go b/http3/client.go
  		case <-reqDone:
  		}
  	}()
-@@ -439,6 +529,14 @@
- 
- func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Response, error) {
- 	trace := httptrace.ContextClientTrace(req.Context())
-+	str.ctx = req.Context()
++
 +	if fp := c.fingerprint; fp != nil && fp.PriorityUpdates {
 +		value := req.Header.Get("Priority")
 +		if value == "" {
@@ -857,6 +1017,16 @@ diff --git a/http3/client.go b/http3/client.go
 +		}
 +		c.sendPriorityUpdate(req.Context(), str.StreamID(), value)
 +	}
++	// the stream and its PRIORITY_UPDATE belong to the 0-RTT data now (tamamo)
++	unlockEarly()
+ 
+ 	rsp, err := c.doRequest(req, str)
+ 	if err != nil { // if any error occurred
+@@ -439,6 +673,7 @@
+ 
+ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Response, error) {
+ 	trace := httptrace.ContextClientTrace(req.Context())
++	str.ctx = req.Context()
  	var sendingReqFailed bool
  	if err := str.sendRequestHeader(req); err != nil {
  		traceWroteRequest(trace, err)
@@ -999,7 +1169,41 @@ diff --git a/http3/conn.go b/http3/conn.go
  }
  
  func newConnection(
-@@ -178,7 +182,7 @@
+@@ -126,11 +130,15 @@
+ 	c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "idle timeout")
+ }
+ 
+-func (c *Conn) clearStream(id quic.StreamID) {
++func (c *Conn) clearStream(str *stateTrackingStream) {
+ 	c.streamMx.Lock()
+ 	defer c.streamMx.Unlock()
+ 
+-	delete(c.streams, id)
++	// tamamo: a stream of rejected 0-RTT data leaves the new stream with its ID alone
++	if c.streams[str.StreamID()] != str {
++		return
++	}
++	delete(c.streams, str.StreamID())
+ 	if c.idleTimeout > 0 && len(c.streams) == 0 {
+ 		c.idleTimer.Reset(c.idleTimeout)
+ 	}
+@@ -141,6 +149,15 @@
+ 			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+ 		}
+ 	}
++}
++
++// forgetEarlyStreams drops the request streams of 0-RTT data the server rejected:
++// quic-go numbers the streams from 0 again (tamamo).
++func (c *Conn) forgetEarlyStreams() {
++	c.streamMx.Lock()
++	defer c.streamMx.Unlock()
++	clear(c.streams)
++	c.lastStreamID = invalidStreamID
+ }
+ 
+ func (c *Conn) openRequestStream(
+@@ -178,7 +195,7 @@
  	trace := httptrace.ContextClientTrace(ctx)
  	return newRequestStream(
  		newStream(hstr, c, trace, func(r io.Reader, hf *headersFrame) error {
@@ -1008,7 +1212,7 @@ diff --git a/http3/conn.go b/http3/conn.go
  			if err != nil {
  				return err
  			}
-@@ -194,24 +198,32 @@
+@@ -194,24 +211,32 @@
  	), nil
  }
  
@@ -1044,7 +1248,7 @@ diff --git a/http3/conn.go b/http3/conn.go
  		maybeQlogInvalidHeadersFrame(c.qlogger, streamID, hf.Length)
  		return nil, err
  	}
-@@ -281,8 +293,11 @@
+@@ -281,8 +306,11 @@
  			case streamTypeQPACKEncoderStream:
  				if isFirst := rcvdQPACKEncoderStr.CompareAndSwap(false, true); !isFirst {
  					c.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "duplicate QPACK encoder stream")
@@ -1058,7 +1262,7 @@ diff --git a/http3/conn.go b/http3/conn.go
  				return
  			case streamTypeQPACKDecoderStream:
  				if isFirst := rcvdQPACKDecoderStr.CompareAndSwap(false, true); !isFirst {
-@@ -294,6 +309,9 @@
+@@ -294,6 +322,9 @@
  				if c.isServer {
  					// only the server can push
  					c.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "")
@@ -1119,7 +1323,7 @@ diff --git a/http3/qpack_streams.go b/http3/qpack_streams.go
 new file mode 100644
 --- /dev/null
 +++ b/http3/qpack_streams.go
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,213 @@
 +package http3
 +
 +import (
@@ -1200,6 +1404,10 @@ new file mode 100644
 +	q.mu.Lock()
 +	defer q.mu.Unlock()
 +	q.conn = conn
++	// a second open follows a 0-RTT rejection, which dropped the streams (tamamo)
++	q.encoder, q.decoder, q.encW, q.decW = nil, nil, nil, nil
++	q.encTyped, q.decTyped, q.failed = false, false, false
++	q.typed, q.typedW = nil, nil
 +	if !q.cfg.Open && !q.cfg.Eager {
 +		return
 +	}
@@ -1556,6 +1764,36 @@ diff --git a/http3/request_writer.go b/http3/request_writer.go
  			}
  		}
  		sortedHeaders, _ := headers.SortedKeyValuesBy(order, nil)
+diff --git a/http3/state_tracking_stream.go b/http3/state_tracking_stream.go
+--- a/http3/state_tracking_stream.go
++++ b/http3/state_tracking_stream.go
+@@ -35,7 +35,7 @@
+ var _ datagramStream = &stateTrackingStream{}
+ 
+ type streamClearer interface {
+-	clearStream(quic.StreamID)
++	clearStream(*stateTrackingStream)
+ }
+ 
+ func newStateTrackingStream(s *quic.Stream, clearer streamClearer, sendDatagram func([]byte) error) *stateTrackingStream {
+@@ -61,7 +61,7 @@
+ 	// and receive are finished
+ 	if s.sendErr == nil {
+ 		if s.recvErr != nil {
+-			s.clearer.clearStream(s.StreamID())
++			s.clearer.clearStream(s)
+ 		}
+ 		s.sendErr = e
+ 	}
+@@ -75,7 +75,7 @@
+ 	// and receive are finished
+ 	if s.recvErr == nil {
+ 		if s.sendErr != nil {
+-			s.clearer.clearStream(s.StreamID())
++			s.clearer.clearStream(s)
+ 		}
+ 		s.recvErr = e
+ 		s.signalHasDatagram()
 diff --git a/http3/stream.go b/http3/stream.go
 --- a/http3/stream.go
 +++ b/http3/stream.go
@@ -1631,32 +1869,93 @@ diff --git a/http3/stream.go b/http3/stream.go
  		res.ContentLength = -1
  		s.responseBody = newGzipReader(respBody)
  		res.Uncompressed = true
+diff --git a/http3/trace.go b/http3/trace.go
+--- a/http3/trace.go
++++ b/http3/trace.go
+@@ -31,6 +31,10 @@
+ func (c *fakeConn) SetWriteDeadline(t time.Time) error { panic("connection operation prohibited") }
+ func (c *fakeConn) RemoteAddr() net.Addr               { return c.conn.RemoteAddr() }
+ func (c *fakeConn) LocalAddr() net.Addr                { return c.conn.LocalAddr() }
++
++// ConnectionState and Used0RTT report the TLS state of the connection (tamamo).
++func (c *fakeConn) ConnectionState() tls.ConnectionState { return c.conn.ConnectionState().TLS }
++func (c *fakeConn) Used0RTT() bool                       { return c.conn.ConnectionState().Used0RTT }
+ 
+ func traceGotConn(trace *httptrace.ClientTrace, conn *quic.Conn, reused bool) {
+ 	if trace != nil && trace.GotConn != nil {
 diff --git a/http3/transport.go b/http3/transport.go
 --- a/http3/transport.go
 +++ b/http3/transport.go
-@@ -96,6 +96,12 @@
- 	// SendGreaseFrames, if true, sends GREASE frames on the HTTP/3 control stream.
+@@ -97,6 +97,18 @@
  	// Chrome sends GREASE frames to maintain protocol extensibility.
  	SendGreaseFrames bool
-+
+ 
 +	// QPACKStreams shapes the QPACK encoder and decoder streams (see QPACKStreams).
 +	QPACKStreams *QPACKStreams
 +
 +	// Fingerprint shapes the control stream and request priorities (see ClientFingerprint).
 +	Fingerprint *ClientFingerprint
- 
++
++	// EarlyData sends requests of a safe method as 0-RTT data when a connection resumes
++	// a session whose ticket allows it, as browsers do. Other methods wait for the
++	// handshake. When the server rejects the early data, the connection opens its
++	// streams again and sends the requests again on it, as Chrome and Firefox do (tamamo).
++	EarlyData bool
++
  	// PriorityParam specifies the PRIORITY header field value to send with requests.
  	// Chrome sends this value in HTTP/3 requests to indicate request priority.
-@@ -161,6 +167,8 @@
+ 	// If 0, no PRIORITY header is sent.
+@@ -148,7 +160,7 @@
+ func (t *Transport) init() error {
+ 	if t.newClientConn == nil {
+ 		t.newClientConn = func(conn *quic.Conn) clientConn {
+-			return newClientConn(
++			c := newClientConn(
+ 				conn,
+ 				t.EnableDatagrams,
+ 				t.AdditionalSettings,
+@@ -161,7 +173,11 @@
  				t.MaxResponseHeaderBytes,
  				t.DisableCompression,
  				t.Logger,
 +				t.QPACKStreams,
 +				t.Fingerprint,
  			)
++			c.earlyData = t.EarlyData
++			return c
  		}
  	}
-@@ -475,6 +483,8 @@
+ 	if t.QUICConfig == nil {
+@@ -302,6 +318,11 @@
+ 	if !errors.As(err, &e) || e.ErrorCode != ErrCodeRequestRejected {
+ 		return nil, err
+ 	}
++	return rewindRequest(err, req)
++}
++
++// rewindRequest returns the request with its body ready to be sent again.
++func rewindRequest(err error, req *http.Request) (*http.Request, error) {
+ 	// if the body is nil (or http.NoBody), it's safe to reuse this request and its body
+ 	if req.Body == nil || req.Body == http.NoBody {
+ 		return req, nil
+@@ -393,6 +414,16 @@
+ 	}
+ 	// Replace existing ALPNs by H3
+ 	tlsConf.NextProtos = []string{NextProtoH3}
++	// tamamo: QUIC sessions apart from TCP ones, per port (tls-client's SessionCache)
++	if s, ok := tlsConf.ClientSessionCache.(interface {
++		Scope(string) tls.ClientSessionCache
++	}); ok {
++		port := "443"
++		if _, p, err := net.SplitHostPort(hostname); err == nil && p != "" {
++			port = p
++		}
++		tlsConf.ClientSessionCache = s.Scope("quic/" + port)
++	}
+ 
+ 	dial := t.Dial
+ 	if dial == nil {
+@@ -475,6 +506,8 @@
  		t.MaxResponseHeaderBytes,
  		t.DisableCompression,
  		t.Logger,
@@ -1991,7 +2290,7 @@ diff --git a/packet_packer.go b/packet_packer.go
 +
 +	chaos   ChaosMode // layout of the client's first flight
 +	zeroPad bool      // pad datagrams with Initial packets with zeros after the packets
-+	// one-byte packet numbers in Initial packets while they fit (Network.framework, tamamo)
++	// one-byte packet numbers in Initial packets while they fit (Network.framework, neqo; tamamo)
 +	initialPNLen1 bool
 +	// PADDING after the frames of Initial packets (Network.framework, tamamo)
 +	initialPadLast bool
@@ -2095,18 +2394,20 @@ diff --git a/packet_packer.go b/packet_packer.go
  	return packet, nil
  }
  
-@@ -837,6 +889,10 @@
+@@ -837,6 +889,12 @@
  
  func (p *packetPacker) getLongHeader(encLevel protocol.EncryptionLevel, v protocol.Version) *wire.ExtendedHeader {
  	pn, pnLen := p.pnManager.PeekPacketNumber(encLevel)
-+	if p.initialPNLen1 && encLevel == protocol.EncryptionInitial && pn < 64 {
-+		// unambiguous: the peer has seen at most a few dozen Initial packets (tamamo)
++	if p.initialPNLen1 && encLevel == protocol.EncryptionInitial && pn < 255 {
++		// as neqo before an ACK: as many bytes as pn+1 needs, so one byte up to 254,
++		// also for its random first packet numbers above 64 (Firefox 162: 224, one
++		// byte); unambiguous for a peer that has seen no packet yet (tamamo)
 +		pnLen = protocol.PacketNumberLen1
 +	}
  	hdr := &wire.ExtendedHeader{
  		PacketNumber:    pn,
  		PacketNumberLen: pnLen,
-@@ -875,7 +931,8 @@
+@@ -875,7 +933,8 @@
  	}
  	payloadOffset := protocol.ByteCount(len(raw))
  
@@ -2116,7 +2417,7 @@ diff --git a/packet_packer.go b/packet_packer.go
  	if err != nil {
  		return nil, err
  	}
-@@ -951,6 +1008,12 @@
+@@ -951,6 +1010,12 @@
  // appendPacketPayload serializes the payload of a packet into the raw byte slice.
  // It modifies the order of payload.frames.
  func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen protocol.ByteCount, v protocol.Version) ([]byte, error) {
@@ -2129,7 +2430,7 @@ diff --git a/packet_packer.go b/packet_packer.go
  	payloadOffset := len(raw)
  	if pl.ack != nil {
  		var err error
-@@ -959,12 +1022,12 @@
+@@ -959,12 +1024,12 @@
  			return nil, err
  		}
  	}
@@ -2144,7 +2445,7 @@ diff --git a/packet_packer.go b/packet_packer.go
  		p.rand.Shuffle(len(pl.frames), func(i, j int) { pl.frames[i], pl.frames[j] = pl.frames[j], pl.frames[i] })
  	}
  	for _, f := range pl.frames {
-@@ -982,6 +1045,9 @@
+@@ -982,6 +1047,9 @@
  		}
  	}
  
@@ -2154,6 +2455,39 @@ diff --git a/packet_packer.go b/packet_packer.go
  	if payloadSize := protocol.ByteCount(len(raw)-payloadOffset) - paddingLen; payloadSize != pl.length {
  		return nil, fmt.Errorf("PacketPacker BUG: payload size inconsistent (expected %d, got %d bytes)", pl.length, payloadSize)
  	}
+diff --git a/receive_stream.go b/receive_stream.go
+--- a/receive_stream.go
++++ b/receive_stream.go
+@@ -398,6 +398,10 @@
+ func (s *ReceiveStream) closeForShutdown(err error) {
+ 	s.mutex.Lock()
+ 	s.closeForShutdownErr = err
++	if err == Err0RTTRejected {
++		// tamamo: its ID belongs to a new stream (see SendStream.closeForShutdown)
++		s.queuedStopSending, s.queuedMaxStreamData = false, false
++	}
+ 	s.mutex.Unlock()
+ 	s.signalRead()
+ }
+diff --git a/send_stream.go b/send_stream.go
+--- a/send_stream.go
++++ b/send_stream.go
+@@ -640,9 +640,14 @@
+ // The peer will NOT be informed about this: the stream is closed without sending a FIN or RST.
+ func (s *SendStream) closeForShutdown(err error) {
+ 	s.mutex.Lock()
+-	if s.shutdownErr == nil && !s.finishedWriting {
++	// tamamo: a stream of rejected 0-RTT data is dead even when it was finished: its
++	// ID belongs to a new stream, which a later CancelWrite must not reset
++	if s.shutdownErr == nil && (!s.finishedWriting || err == Err0RTTRejected) {
+ 		s.shutdownErr = err
+ 		s.returnFramesToPool()
++	}
++	if err == Err0RTTRejected {
++		s.queuedResetStreamFrame = nil
+ 	}
+ 	s.mutex.Unlock()
+ 	s.signalWrite()
 diff --git a/sys_conn.go b/sys_conn.go
 --- a/sys_conn.go
 +++ b/sys_conn.go
