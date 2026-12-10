@@ -108,10 +108,10 @@ def native():
 # ---------------------------------------------------------------------------
 
 def test_profiles_are_upstream_v116_profiles():
-    # 83 upstream v1.16.0 profiles + 22 extras implemented in the native adapter
-    assert len(ALL_IDENTIFIERS) == 105
+    # 83 upstream v1.16.0 profiles + 25 extras implemented in the native adapter
+    assert len(ALL_IDENTIFIERS) == 108
     assert Profiles.CHROME_152 == "chrome_152"
-    assert find("firefox_1")[-2:] == ["firefox_159", "firefox_161"]
+    assert find("firefox_1")[-1] == Profiles.LATEST_FIREFOX
     assert find("chrome_15") == ["chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK"]
     assert find("edge") == ["edge_99", "edge_101", "edge_131", "edge_latest"]
     with pytest.raises(SessionConfigurationError, match="chrome_152"):

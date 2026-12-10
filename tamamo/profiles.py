@@ -10,7 +10,11 @@ ALL_IDENTIFIERS: Final[tuple[str, ...]] = (
     "chrome_103", "chrome_104", "chrome_105", "chrome_106", "chrome_107", "chrome_108", "chrome_109", "chrome_110", "chrome_111", "chrome_112", "chrome_116_PSK", "chrome_116_PSK_PQ", "chrome_117", "chrome_120", "chrome_124", "chrome_130_PSK", "chrome_131", "chrome_131_PSK", "chrome_133", "chrome_133_PSK", "chrome_144", "chrome_144_PSK", "chrome_146", "chrome_146_PSK", "chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK", "brave_146", "brave_146_PSK", "safari_15_6_1", "safari_16_0", "safari_ipad_15_6", "safari_ios_15_5", "safari_ios_15_6", "safari_ios_16_0", "safari_ios_17_0", "safari_ios_18_0", "safari_ios_18_5", "safari_ios_26_0", "firefox_102", "firefox_104", "firefox_105", "firefox_106", "firefox_108", "firefox_110", "firefox_117", "firefox_120", "firefox_123", "firefox_132", "firefox_133", "firefox_135", "firefox_146_PSK", "firefox_147", "firefox_147_PSK", "firefox_148", "opera_89", "opera_90", "opera_91", "zalando_android_mobile", "zalando_ios_mobile", "nike_ios_mobile", "nike_android_mobile", "cloudscraper", "mms_ios", "mms_ios_1", "mms_ios_2", "mms_ios_3", "mesh_ios", "mesh_ios_1", "mesh_ios_2", "mesh_android", "mesh_android_1", "mesh_android_2", "confirmed_ios", "confirmed_android", "okhttp4_android_7", "okhttp4_android_8", "okhttp4_android_9", "okhttp4_android_10", "okhttp4_android_11", "okhttp4_android_12", "okhttp4_android_13",
     # extra profiles implemented in the native adapter (not upstream v1.16.0)
     "edge_99", "edge_101", "edge_131", "edge_latest",
-    "firefox_159", "firefox_161",
+    # --- captured releases begin --- (scripts/browser_update.py: Chrome and Firefox
+    # releases after upstream's newest, from native/chrome_hellos.json and firefox_hellos.json)
+    "chrome_160", "chrome_160_PSK",
+    "firefox_159", "firefox_161", "firefox_162",
+    # --- captured releases end ---
     "tor_145",
     "safari_macos_17_0", "safari_macos_18_0", "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2",
     "safari_ios_16_7", "safari_ios_26_7", "safari_ios_27_2",
@@ -44,14 +48,14 @@ HTTP3_FINGERPRINTS: Final[frozenset[str]] = frozenset({
     "chrome_109", "chrome_110", "chrome_111", "chrome_112", "chrome_116_PSK", "chrome_116_PSK_PQ",
     "chrome_117", "chrome_120", "chrome_124", "chrome_130_PSK", "chrome_131", "chrome_131_PSK",
     "chrome_133", "chrome_133_PSK", "chrome_144", "chrome_144_PSK", "chrome_146", "chrome_146_PSK",
-    "chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK", "chrome_ios_26_7",
-    "chrome_ios_27_2", "edge_101", "edge_131", "edge_99", "edge_latest", "firefox_102",
-    "firefox_104", "firefox_105", "firefox_106", "firefox_108", "firefox_110", "firefox_117",
-    "firefox_120", "firefox_123", "firefox_132", "firefox_133", "firefox_135", "firefox_146_PSK",
-    "firefox_147", "firefox_147_PSK", "firefox_148", "firefox_159", "firefox_161", "opera_89",
-    "opera_90", "opera_91", "safari_ios_16_0", "safari_ios_16_7", "safari_ios_18_5",
-    "safari_ios_26_0", "safari_ios_26_7", "safari_ios_27_2", "safari_macos_18_0",
-    "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2",
+    "chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK", "chrome_160", "chrome_160_PSK",
+    "chrome_ios_26_7", "chrome_ios_27_2", "edge_101", "edge_131", "edge_99", "edge_latest",
+    "firefox_102", "firefox_104", "firefox_105", "firefox_106", "firefox_108", "firefox_110",
+    "firefox_117", "firefox_120", "firefox_123", "firefox_132", "firefox_133", "firefox_135",
+    "firefox_146_PSK", "firefox_147", "firefox_147_PSK", "firefox_148", "firefox_159",
+    "firefox_161", "firefox_162", "opera_89", "opera_90", "opera_91", "safari_ios_16_0",
+    "safari_ios_16_7", "safari_ios_18_5", "safari_ios_26_0", "safari_ios_26_7", "safari_ios_27_2",
+    "safari_macos_18_0", "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2",
 })
 # --- HTTP3_FINGERPRINTS end ---
 
@@ -76,11 +80,13 @@ def resolve_header_style(identifier: str, header_style: str | None = None) -> He
 
 
 class Profiles:
-    LATEST_CHROME = "chrome_152"
+    LATEST_CHROME = "chrome_160"
+    CHROME_160 = "chrome_160"
     CHROME_152 = "chrome_152"
     CHROME_150 = "chrome_150"
     CHROME_144 = "chrome_144"
-    LATEST_FIREFOX = "firefox_161"
+    LATEST_FIREFOX = "firefox_162"
+    FIREFOX_162 = "firefox_162"
     FIREFOX_161 = "firefox_161"
     FIREFOX_159 = "firefox_159"
     FIREFOX_148 = "firefox_148"
@@ -187,9 +193,11 @@ def sec_ch_ua(major: int, brand: str | None = "Google Chrome", brand_version: st
 
 
 def _chromium_accept(major: int) -> str:
-    # signed-exchange q=0.9 until Chromium 109 (captures)
+    # signed-exchange q=0.9 until Chromium 109, image/jxl from Chromium 155 (captures:
+    # 154 without, 155, 156 and 160 with)
     q = "0.7" if major >= 110 else "0.9"
-    return ("text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,"
+    jxl = "image/jxl," if major >= 155 else ""
+    return (f"text/html,application/xhtml+xml,application/xml;q=0.9,{jxl}image/avif,image/webp,image/apng,*/*;q=0.8,"
             f"application/signed-exchange;v=b3;q={q}")
 
 

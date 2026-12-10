@@ -23,7 +23,7 @@ The wheels include the native library and have no Python dependencies. For other
 
 ## Send your first request
 
-For a single request, call a module-level function: `tamamo.get`, `post`, `put`, `patch`, `delete`, `head`, `options`, or `request`. Each call creates a session, sends the request, and closes the session again. By default, tamamo impersonates the latest Chrome, `chrome_152`.
+For a single request, call a module-level function: `tamamo.get`, `post`, `put`, `patch`, `delete`, `head`, `options`, or `request`. Each call creates a session, sends the request, and closes the session again. By default, tamamo impersonates the latest Chrome, `chrome_160`.
 
 ```python
 import tamamo
@@ -75,9 +75,9 @@ The `client_identifier` argument picks the browser or app that tamamo impersonat
 
 | Client | Profiles |
 | --- | --- |
-| Desktop Chrome | `chrome_152` (default), `chrome_146` |
+| Desktop Chrome | `chrome_160` (default), `chrome_152` |
 | Edge, Brave, and Opera | `edge_131`, `brave_146`, `opera_91` |
-| Firefox | `firefox_161`, `firefox_159` |
+| Firefox | `firefox_162`, `firefox_161` |
 | Safari | `safari_ios_27_2`, `safari_macos_27_2`, `safari_ipad_15_6` |
 | Chrome on iPhone, iOS apps | `chrome_ios_27_2`, `cfnetwork_ios_27_2` |
 | Android apps on okhttp | `okhttp4_android_13`, `okhttp4_conscrypt` |
@@ -90,7 +90,7 @@ import tamamo
 from tamamo import Profiles, Session
 
 print(len(tamamo.ALL_IDENTIFIERS))
-# 105
+# 108
 print(tamamo.find("firefox_14"))
 # ['firefox_146_PSK', 'firefox_147', 'firefox_147_PSK', 'firefox_148']
 

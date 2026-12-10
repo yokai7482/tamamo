@@ -1,7 +1,7 @@
 package main
 
 // Firefox ClientHellos captured from stock release builds (native/firefox_hellos.json,
-// written by scripts/firefox_capture.py). The TLS layer of every firefox_* profile is
+// written by scripts/browser_hellos.py). The TLS layer of every firefox_* profile is
 // rebuilt from the capture of its version, so the cipher suites, extensions, groups and
 // their parameters are the browser's own, byte for byte. The HTTP/2 and HTTP/3 layers
 // come from the base profile, which the captures confirm.
@@ -91,20 +91,30 @@ func firefoxProfileFor(name string) (profiles.ClientProfile, bool, error) {
 	if err != nil {
 		return profiles.ClientProfile{}, false, fmt.Errorf("firefox hellos: %w", err)
 	}
+	return capturedProfile("firefox", "Firefox", data, name,
+		func(raw []byte, c *firefoxCapture, psk bool) (tls.ClientHelloSpec, error) { return firefoxSpec(raw, c.ECHAEADs, psk) })
+}
+
+// capturedProfile builds the profile of a name from a capture file (firefox_hellos.json,
+// chrome_hellos.json): the TLS layer from the captured hello, rebuilt by spec for every
+// handshake, and HTTP/2 and HTTP/3 from the base profile. false when the name is not in
+// the file.
+func capturedProfile(kind, client string, data *firefoxHellos, name string,
+	spec func(raw []byte, c *firefoxCapture, psk bool) (tls.ClientHelloSpec, error)) (profiles.ClientProfile, bool, error) {
 	p, ok := data.Profiles[name]
 	if !ok {
 		return profiles.ClientProfile{}, false, nil
 	}
 	c := data.Captures[p.Capture]
 	if c == nil {
-		return profiles.ClientProfile{}, false, fmt.Errorf("firefox hellos: %s: no capture %q", name, p.Capture)
+		return profiles.ClientProfile{}, false, fmt.Errorf("%s hellos: %s: no capture %q", kind, name, p.Capture)
 	}
 	raw, err := hex.DecodeString(c.ClientHello)
 	if err != nil {
-		return profiles.ClientProfile{}, false, fmt.Errorf("firefox hellos: %s: %w", name, err)
+		return profiles.ClientProfile{}, false, fmt.Errorf("%s hellos: %s: %w", kind, name, err)
 	}
-	if _, err := firefoxSpec(raw, c.ECHAEADs, p.PSK); err != nil {
-		return profiles.ClientProfile{}, false, fmt.Errorf("firefox hellos: %s: %w", name, err)
+	if _, err := spec(raw, c, p.PSK); err != nil {
+		return profiles.ClientProfile{}, false, fmt.Errorf("%s hellos: %s: %w", kind, name, err)
 	}
 	baseName := p.Base
 	if baseName == "" {
@@ -112,12 +122,12 @@ func firefoxProfileFor(name string) (profiles.ClientProfile, bool, error) {
 	}
 	base, ok := profiles.MappedTLSClients[baseName]
 	if !ok {
-		return profiles.ClientProfile{}, false, fmt.Errorf("firefox hellos: %s: unknown base profile %q", name, baseName)
+		return profiles.ClientProfile{}, false, fmt.Errorf("%s hellos: %s: unknown base profile %q", kind, name, baseName)
 	}
-	aeads, psk := c.ECHAEADs, p.PSK
+	psk := p.PSK
 	id := tls.ClientHelloID{
-		Client: "Firefox", Version: p.Capture,
-		SpecFactory: func() (tls.ClientHelloSpec, error) { return firefoxSpec(raw, aeads, psk) },
+		Client: client, Version: p.Capture,
+		SpecFactory: func() (tls.ClientHelloSpec, error) { return spec(raw, c, psk) },
 	}
 	return profiles.NewClientProfile(id, base.GetSettings(), base.GetSettingsOrder(), base.GetPseudoHeaderOrder(),
 		base.GetConnectionFlow(), base.GetPriorities(), base.GetHeaderPriority(), base.GetStreamID(),

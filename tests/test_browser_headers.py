@@ -26,6 +26,20 @@ FIREFOX = {f"firefox_{v}": f"firefox_{v}.0" for v in (102, 104, 105, 106, 110, 1
 FIREFOX.update({"firefox_146_PSK": "firefox_146.0", "firefox_147_PSK": "firefox_147.0",
                 "firefox_159": "firefox_159.0", "firefox_161": "firefox_161.0.1"})
 OPERA = {"opera_89": "opera_89.0.4447.83", "opera_90": "opera_90.0.4480.84", "opera_91": "opera_91.0.4516.77"}
+# versions added from captures (scripts/browser_update.py): every profile of
+# chrome_hellos.json and firefox_hellos.json with a header capture of its build
+_NATIVE = Path(__file__).resolve().parents[1] / "native"
+for _table, _browser in ((CHROME, "chrome"), (FIREFOX, "firefox")):
+    for _name, _entry in json.loads((_NATIVE / f"{_browser}_hellos.json").read_text("utf-8"))["profiles"].items():
+        _key = f"chrome_{_entry['capture'].split('.')[0]}" if _browser == "chrome" else f"firefox_{_entry['capture']}"
+        if _key in DATA["http2"] and _name in tamamo.ALL_IDENTIFIERS:
+            _table.setdefault(_name, _key)
+HTTP1 = [("chrome_110", "chrome_110"), ("chrome_120", "chrome_120"), ("chrome_133", "chrome_133"),
+         ("chrome_152", "chrome_152"), ("firefox_102", "firefox_102.0"), ("firefox_123", "firefox_123.0"),
+         ("firefox_133", "firefox_133.0"), ("firefox_147", "firefox_147.0"), ("firefox_159", "firefox_159.0"),
+         ("firefox_161", "firefox_161.0.1"), ("tor_145", "firefox_128.0")]
+HTTP1 += sorted((name, key) for name, key in {**CHROME, **FIREFOX}.items()
+                if key in DATA["http1"] and not name.endswith("_PSK") and (name, key) not in HTTP1)
 
 
 @pytest.fixture(scope="module")
@@ -82,12 +96,7 @@ def test_tor_http2_headers_are_firefox_128s(native):
     _compare(_h2_headers("tor_145"), real, {"user-agent"})
 
 
-@pytest.mark.parametrize("identifier,capture", [("chrome_110", "chrome_110"), ("chrome_120", "chrome_120"),
-                                                ("chrome_133", "chrome_133"), ("chrome_152", "chrome_152"),
-                                                ("firefox_102", "firefox_102.0"), ("firefox_123", "firefox_123.0"),
-                                                ("firefox_133", "firefox_133.0"), ("firefox_147", "firefox_147.0"),
-                                                ("firefox_159", "firefox_159.0"), ("firefox_161", "firefox_161.0.1"),
-                                                ("tor_145", "firefox_128.0")])
+@pytest.mark.parametrize("identifier,capture", HTTP1)
 def test_http1_headers(native, identifier, capture):
     # Host first, Connection: keep-alive, names spelled as the browser does
     # (lowercase client hints in Chromium), not lowercase names with Host last

@@ -1,19 +1,24 @@
-"""Record what stock Firefox sends on its first HTTPS connection and build
-native/firefox_hellos.json, the TLS layer of every firefox_* profile.
+"""Record what stock Firefox and Chrome send on their first HTTPS connection and
+build native/firefox_hellos.json and native/chrome_hellos.json, the TLS layer of the
+firefox_* profiles and of the chrome_* profiles newer than the upstream ones.
 
-  python scripts/firefox_hellos.py capture 148.0 159.0 ... [--cache DIR] [--out DIR] [--repeat N]
-  python scripts/firefox_hellos.py build CAPTURE_DIR [--out native/firefox_hellos.json]
+  python scripts/browser_hellos.py capture [--browser firefox] 148.0 159.0 ... [--cache DIR] [--out DIR] [--repeat N]
+  python scripts/browser_hellos.py capture --browser chrome 160 ... [--alpn http/1.1]
+  python scripts/browser_hellos.py build CAPTURE_DIR [--browser chrome] [--merge] [--out FILE]
 
-capture downloads release builds from archive.mozilla.org (Windows x64, 7-Zip, see
-h3_browsers.py) and opens a local page in each with a fresh profile. The page's
-server records the TLS ClientHello and the first request: the HTTP/2 preface
-(SETTINGS, WINDOW_UPDATE, PRIORITY, HEADERS) and, with --alpn http/1.1, the
-HTTP/1.1 request head. The build trusts the server's CA through an enterprise
-policy written next to the downloaded executable and removed afterwards.
+capture downloads release builds (Firefox from archive.mozilla.org, Chrome from Chrome
+for Testing, the newest build of a milestone; Windows x64, 7-Zip, see h3_browsers.py)
+and opens a local page in each with a fresh profile. The page's server records the
+TLS ClientHello and the first request: the HTTP/2 preface (SETTINGS, WINDOW_UPDATE,
+PRIORITY, HEADERS) and, with --alpn http/1.1, the HTTP/1.1 request head. Firefox
+trusts the server's CA through an enterprise policy written next to the downloaded
+executable and removed afterwards, Chrome (--headless=new) through
+--ignore-certificate-errors-spki-list.
 
-build keeps the first ClientHello of every version. The native adapter parses it
-with uTLS for each handshake; what changes per connection (random, session ID,
-key shares, the GREASE ECH payload) is generated anew.
+build keeps the first ClientHello of every version (with --merge, on top of the
+captures already in the output file). The native adapter parses it with uTLS for each
+handshake; what changes per connection (random, session ID, key shares, GREASE, the
+GREASE ECH payload, Chrome's extension order) is generated anew.
 
 Needs cryptography and hpack. Loopback only.
 """
@@ -38,7 +43,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
 
-from h3_browsers import firefox_build  # noqa: E402
+from h3_browsers import chrome_build, firefox_build  # noqa: E402
 from test_wire import parse_hello  # noqa: E402
 
 HOST = "localhost"
@@ -66,6 +71,12 @@ PROFILES: dict[str, tuple[str, str | None, bool]] = {
     "firefox_159": ("159.0", "firefox_148", False),
     "firefox_161": ("161.0.1", "firefox_148", False),
 }
+
+# Chrome milestones after the upstream profiles (the newest is chrome_152): tamamo
+# profile -> (captured Chrome for Testing version, base profile for HTTP/2, PSK variant).
+# scripts/browser_update.py adds releases to native/*_hellos.json directly; build
+# --merge keeps them.
+CHROME_PROFILES: dict[str, tuple[str, str | None, bool]] = {}
 
 # NSS picks the AEAD of a GREASE ECH extension at random from these (HKDF-SHA256 with
 # AES-128-GCM or ChaCha20-Poly1305); one capture shows one of them
@@ -256,6 +267,49 @@ def summarize_h2(frames: list[tuple[int, int, int, bytes]]) -> dict:
     return {"error": "no HEADERS frame"}
 
 
+def _spki(chain: str) -> str:
+    """base64 SHA-256 of the leaf's public key, for --ignore-certificate-errors-spki-list."""
+    import base64
+    import hashlib
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    leaf = x509.load_pem_x509_certificates(Path(chain).read_bytes())[0]
+    der = leaf.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    return base64.b64encode(hashlib.sha256(der).digest()).decode()
+
+
+def _kill(proc: subprocess.Popen) -> None:
+    # the browser's own process tree only
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+    else:
+        proc.kill()
+    try:
+        proc.wait(10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def capture_chrome(exe: Path, alpn: str = "h2", timeout: float = 40) -> dict:
+    """Open a local page in a fresh profile of a downloaded Chrome build."""
+    server = Server(alpn)
+    profile = tempfile.mkdtemp(prefix="chprofile")
+    args = [str(exe), f"--user-data-dir={profile}", "--no-first-run", "--no-default-browser-check",
+            "--disable-extensions", "--disable-background-networking", "--disable-sync",
+            "--disable-component-update", "--disable-features=OptimizationHints,MediaRouter",
+            f"--ignore-certificate-errors-spki-list={_spki(os.path.join(server.dir, 'chain.pem'))}",
+            "--disable-field-trial-config", "--disable-gpu", "--headless=new", f"https://{HOST}:{server.port}/"]
+    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        server.done.wait(timeout)
+        time.sleep(1.5)
+    finally:
+        _kill(proc)
+        shutil.rmtree(profile, ignore_errors=True)
+        server.close()
+    return _result(server)
+
+
 def capture(exe: Path, alpn: str = "h2", timeout: float = 40) -> dict:
     """Open a local page in a fresh profile of a downloaded Firefox build."""
     server = Server(alpn)
@@ -273,18 +327,14 @@ def capture(exe: Path, alpn: str = "h2", timeout: float = 40) -> dict:
         server.done.wait(timeout)
         time.sleep(1.5)
     finally:
-        # the browser's own process tree only
-        if os.name == "nt":
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
-        else:
-            proc.kill()
-        try:
-            proc.wait(10)
-        except subprocess.TimeoutExpired:
-            pass
+        _kill(proc)
         shutil.rmtree(profile, ignore_errors=True)
         shutil.rmtree(policies, ignore_errors=True)
         server.close()
+    return _result(server)
+
+
+def _result(server: Server) -> dict:
     result: dict = {"ok": bool(server.hellos) and any("data" in r for r in server.requests),
                     "hellos": [record.hex() for record in server.hellos], "requests": []}
     for item in server.requests:
@@ -314,14 +364,23 @@ def _without_ech(hello: dict) -> tuple:
     return tuple(hello["ciphers"]), tuple(e for e in hello["order"] if e not in (0xFE0D, 21))
 
 
-def build_capture(caps: list[dict], version: str) -> dict:
+def build_capture(caps: list[dict], version: str, browser: str = "firefox") -> dict:
     """The first ClientHello of a version, checked against the other captures."""
     first = [bytes.fromhex(c["hellos"][0]) for c in caps if c.get("ok")]
     if not first:
         raise SystemExit(f"{version}: no usable capture")
     parsed = [parse_hello(r) for r in first]
     note = None
-    if len({h["ja4"] for h in parsed}) != 1:
+    if browser == "chrome":
+        # Chrome shuffles the extensions and draws GREASE, key shares and the GREASE ECH
+        # payload per connection; the rest (JA4, the trust anchors) must not change
+        if len({h["ja4"] for h in parsed}) != 1:
+            raise SystemExit(f"{version}: the first ClientHello differs between captures: "
+                             f"{sorted({h['ja4'] for h in parsed})}")
+        for ext in (0xCA34, 0x0010, 0x001B, 0x44CD):
+            if len({h["exts"].get(ext) for h in parsed}) != 1:
+                raise SystemExit(f"{version}: extension {ext:#06x} differs between captures")
+    elif len({h["ja4"] for h in parsed}) != 1:
         # Firefox 104 and 105 send GREASE ECH on some first connections and not on
         # others (never on the connections that follow): keep a hello without it,
         # the one these versions send most
@@ -332,12 +391,12 @@ def build_capture(caps: list[dict], version: str) -> dict:
         first, parsed = [r for r, _ in bare], [h for _, h in bare]
         note = "GREASE ECH on some first connections only; this hello has none"
     aeads = {a for h in parsed if (a := _ech_aead(h)) is not None}
-    if not aeads <= set(ECH_AEADS):
+    if browser == "firefox" and not aeads <= set(ECH_AEADS):
         raise SystemExit(f"{version}: unexpected GREASE ECH AEADs {sorted(aeads)}")
     h2 = next((r for c in caps for r in c.get("requests", []) if r.get("alpn") == "h2" and "akamai" in r), None)
     out = {
         "client_hello": first[0].hex(),
-        "ech_aeads": ECH_AEADS if aeads else [],
+        "ech_aeads": (ECH_AEADS if aeads else []) if browser == "firefox" else sorted(aeads),
         "ja3": parsed[0]["ja3"],
         "ja4": parsed[0]["ja4"],
         "build": caps[0]["build"],
@@ -351,17 +410,21 @@ def build_capture(caps: list[dict], version: str) -> dict:
     return out
 
 
-def build(directory: str) -> dict:
+def build(directory: str, browser: str = "firefox", merge: dict | None = None) -> dict:
+    """The hellos file from the captures in directory; with merge (the current file),
+    the captures of versions not in directory are kept."""
     groups: dict[str, list[dict]] = {}
-    for f in sorted(glob.glob(str(Path(directory) / "firefox_*.json"))):
+    for f in sorted(glob.glob(str(Path(directory) / f"{browser}_*.json"))):
         cap = json.loads(Path(f).read_text(encoding="utf-8"))
         if cap.get("alpn", "h2") != "h2":
             continue
-        version = re.sub(r"_\d+$", "", Path(f).stem).removeprefix("firefox_")
+        version = re.sub(r"_\d+$", "", Path(f).stem).removeprefix(f"{browser}_")
         groups.setdefault(version, []).append(cap)
-    captures = {v: build_capture(caps, v) for v, caps in sorted(groups.items())}
-    profiles, missing = {}, []
-    for name, (version, base, psk) in sorted(PROFILES.items()):
+    captures = dict((merge or {}).get("captures", {}))
+    captures.update({v: build_capture(caps, v, browser) for v, caps in sorted(groups.items())})
+    captures = dict(sorted(captures.items()))
+    profiles, missing = dict((merge or {}).get("profiles", {})), []
+    for name, (version, base, psk) in sorted((PROFILES if browser == "firefox" else CHROME_PROFILES).items()):
         if version not in captures:
             missing.append(name)
             continue
@@ -373,24 +436,29 @@ def build(directory: str) -> dict:
         profiles[name] = entry
     if missing:
         print(f"no capture for: {', '.join(missing)}", file=sys.stderr)
-    return {"format": "tamamo.firefox-hellos", "version": 1, "captures": captures, "profiles": profiles}
+    return {"format": f"tamamo.{browser}-hellos", "version": 1, "captures": captures, "profiles": profiles}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="command", required=True)
     c = sub.add_parser("capture")
-    c.add_argument("versions", nargs="+")
+    c.add_argument("versions", nargs="+", help="Firefox versions (148.0) or Chrome milestones (160)")
+    c.add_argument("--browser", default="firefox", choices=["firefox", "chrome"])
     c.add_argument("--cache", default=os.environ.get("TAMAMO_BROWSER_CACHE", "browsers"))
-    c.add_argument("--out", default="firefox_captures")
+    c.add_argument("--out", default="captures")
     c.add_argument("--repeat", type=int, default=2)
     c.add_argument("--alpn", default="h2", choices=["h2", "http/1.1"])
     b = sub.add_parser("build")
     b.add_argument("captures")
-    b.add_argument("--out", default=str(ROOT / "native" / "firefox_hellos.json"))
+    b.add_argument("--browser", default="firefox", choices=["firefox", "chrome"])
+    b.add_argument("--merge", action="store_true", help="keep the captures already in the output file")
+    b.add_argument("--out")
     args = ap.parse_args()
     if args.command == "build":
-        data = build(args.captures)
+        args.out = args.out or str(ROOT / "native" / f"{args.browser}_hellos.json")
+        current = json.loads(Path(args.out).read_text(encoding="utf-8")) if args.merge and Path(args.out).exists() else None
+        data = build(args.captures, args.browser, current)
         Path(args.out).write_text(json.dumps(data, indent=1, sort_keys=True) + "\n", encoding="utf-8")
         print(f"{args.out}: {len(data['captures'])} captures, {len(data['profiles'])} profiles")
         return
@@ -398,11 +466,15 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     for version in args.versions:
-        exe, build_info = firefox_build(version, Path(args.cache))
+        if args.browser == "chrome":
+            exe, build_info = chrome_build(int(version), Path(args.cache))
+            version, run = build_info["version"], capture_chrome
+        else:
+            (exe, build_info), run = firefox_build(version, Path(args.cache)), capture
         for i in range(args.repeat):
-            cap = capture(exe, args.alpn) | {"alpn": args.alpn, "build": build_info, "captured": today}
+            cap = run(exe, args.alpn) | {"alpn": args.alpn, "build": build_info, "captured": today}
             tag = "_h1" if args.alpn != "h2" else ""
-            path = out / f"firefox_{version}{tag}_{i}.json"
+            path = out / f"{args.browser}_{version}{tag}_{i}.json"
             path.write_text(json.dumps(cap, indent=1) + "\n", encoding="utf-8")
             ja4 = parse_hello(bytes.fromhex(cap["hellos"][0]))["ja4"] if cap["hellos"] else "-"
             print(f"{path.name}: ok={cap['ok']} ja4={ja4}", flush=True)

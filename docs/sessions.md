@@ -196,7 +196,7 @@ These parameters choose the client to impersonate and the headers it sends.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `client_identifier` | `str` | `"chrome_152"` | Client profile: TLS ClientHello, HTTP/2, HTTP/3, and default headers. For the list, see [Browser and app profiles](profiles.md). |
+| `client_identifier` | `str` | `"chrome_160"` | Client profile: TLS ClientHello, HTTP/2, HTTP/3, and default headers. For the list, see [Browser and app profiles](profiles.md). |
 | `client_os` | `str` | From the profile | `"windows"`, `"macos"`, `"android"`, or `"ios"`. Changes only the default headers (`User-Agent` and client hints), not TLS. |
 | `header_style` | `str` | From the profile | `"okhttp"`: The okhttp 4.x HTTP layer, the default for `okhttp4_*` and Conscrypt profiles. `"raw"`: Headers exactly as you pass them. |
 | `headers` | `dict` | `None` | Session headers, merged into the profile's default headers with `update()`. To replace the whole set, assign `s.headers = {...}` after you create the session. |

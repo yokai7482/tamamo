@@ -48,7 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from h3_capture import (H3_ALPN, H3Connection, HeadersReceived, QuicConfiguration,  # noqa: E402
                         QuicConnectionProtocol, QuicServer, Recorder, StreamDataReceived, _varint,
                         parse_client_hello)
-from firefox_hellos import _h2_frames, summarize_h2  # noqa: E402
+from browser_hellos import _h2_frames, summarize_h2  # noqa: E402
 
 HTTP_PORT, TLS_PORT = 8080, 8443
 AUX_H2_PORT, AUX_H1_PORT = 9443, 9444

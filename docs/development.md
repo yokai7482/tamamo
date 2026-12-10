@@ -177,28 +177,45 @@ The tests compare every build with reference fingerprints. When a profile change
 
 To compare the TLS, HTTP/2, and header fingerprints with the reference, or to update the reference, run `scripts/profile_fixtures.py`. For more information, see [Diagnostics and fingerprint checks](diagnostics.md).
 
-### Capture Firefox ClientHellos
+### Add a new Chrome or Firefox release
 
-The TLS layer of every `firefox_*` profile is a ClientHello recorded from a stock Firefox build on Windows x64. To add a Firefox version or record one again:
+Upstream's profiles end at `chrome_152` and `firefox_148`. Newer Chrome and Firefox releases are captured from the release build: the first TLS ClientHello, the HTTP/2 preface of a page load, the HTTP/1.1 request, and the QUIC and HTTP/3 handshake. `scripts/browser_update.py` does every step on Windows x64 with 7-Zip:
 
-1. Install cryptography and hpack.
-1. Download the builds and record the first connection of a fresh profile:
+```shell
+pip install ".[test]" hpack cryptography
+python scripts/browser_update.py check
+python scripts/browser_update.py update --chrome 160 --firefox 162.0 --report report.md
+```
 
-   ```shell
-   python scripts/firefox_hellos.py capture 159.0 161.0.1 --out captures
-   ```
+`check` compares the current stable releases with `Profiles.LATEST_CHROME` and `Profiles.LATEST_FIREFOX`. `update` downloads the builds (Chrome: the newest Chrome for Testing build of the milestone), captures them, and then:
 
-1. Map the profile to its capture in `PROFILES` in `scripts/firefox_hellos.py`. A new profile also needs an entry in `tamamo/profiles.py`.
-1. Build `native/firefox_hellos.json` from the captures:
+1. Adds the capture and the profile to `native/chrome_hellos.json` or `native/firefox_hellos.json`. Chrome gets two profiles, `chrome_<milestone>` and `chrome_<milestone>_PSK`.
+1. Adds the HTTP/3 capture to `native/h3profiles.json` and `profiles.HTTP3_FINGERPRINTS`.
+1. Adds the navigation headers to `tests/fixtures/browser_headers.json`.
+1. Adds the identifiers to `tamamo/profiles.py` and moves `Profiles.LATEST_CHROME` or `Profiles.LATEST_FIREFOX`. `LATEST_CHROME` is the default profile.
+1. Updates the profile counts, the default, and the profile tables in the documentation, and the `[Unreleased]` section of `CHANGELOG.md`.
+1. Rebuilds the native library, adds the new identifiers to `tests/fixtures/profiles.json`, and runs the tests that compare profiles with captures.
 
-   ```shell
-   python scripts/firefox_hellos.py build captures
-   ```
+A new release keeps the HTTP/2 layer of the family's base profile, `chrome_152` or `firefox_148`. If the capture's SETTINGS, WINDOW_UPDATE, pseudo-header order, or HEADERS priority differ from it, `update` stops before it changes anything: the release needs a Go profile in `extraProfiles` in `native/main.go`. Default headers are code in `tamamo/profiles.py`. If a release changes them, as Chrome 155 added `image/jxl` to `Accept`, `tests/test_browser_headers.py` fails and shows the difference.
 
-1. Rebuild the native library, because `native/firefox_hellos.json` is embedded in it at build time.
-1. Run `tests/test_firefox_hellos.py`. It compares each profile's ClientHello with its capture, field by field.
+Captures go to `--work`, by default `browser_update`. A second run with the same `--work` uses them again instead of capturing anew. The exit code is 0 when the tests pass, 1 when they fail, 2 when a step needs a hand edit, and 3 when nothing was added, for example because the release needs a Go profile; `--report` lists what changed and what needs a look. A release that needs a Go profile does not hold up the other browser.
 
-`build` keeps the first ClientHello of each version. The values that Firefox changes on every connection, such as the random, the key shares, and the GREASE ECH payload, are generated for each handshake.
+The `freshness` workflow runs `check` every Monday. When there is a newer release, it runs `update` on `windows-latest` and opens a pull request with the report as its description, a draft if the tests fail. For more information, see [CI workflows](#ci-workflows).
+
+### Capture Chrome and Firefox ClientHellos
+
+`scripts/browser_hellos.py` is the capture step of `browser_update.py`. To capture a release again or by hand:
+
+```shell
+python scripts/browser_hellos.py capture 159.0 161.0.1 --out captures
+python scripts/browser_hellos.py capture --browser chrome 160 --out captures
+python scripts/browser_hellos.py capture --browser chrome 160 --alpn http/1.1 --out captures
+python scripts/browser_hellos.py build captures --browser chrome --merge
+```
+
+`build --merge` adds the captures to `native/chrome_hellos.json` or `native/firefox_hellos.json` and keeps the profiles in them. The Firefox profiles of upstream versions are mapped to their captures in `PROFILES` in `scripts/browser_hellos.py`. Rebuild the native library afterwards, because the JSON files are embedded in it at build time. `tests/test_firefox_hellos.py` and `tests/test_chrome_hellos.py` compare each profile's ClientHello with its capture, field by field.
+
+`build` keeps the first ClientHello of each version. The values that the browser changes on every connection, such as the random, the key shares, the GREASE values, the GREASE ECH payload, and Chrome's extension order, are generated for each handshake.
 
 ### Capture HTTP/3 and QUIC fingerprints
 
@@ -325,7 +342,8 @@ The `scripts/` directory holds these tools.
 | `smoke_wheel.py` | Imports the installed wheel, loads the library, and sends sync and async requests to a local server. |
 | `third_party.py` | `check`, `diff`, and `sync` for the patched upstream modules. |
 | `profile_fixtures.py` | Compares the profile fingerprints with `tests/fixtures/profiles.json`. `--update` overwrites the reference. |
-| `firefox_hellos.py` | Records the ClientHello of stock Firefox builds and builds `native/firefox_hellos.json`. Windows x64 only. |
+| `browser_update.py` | Checks for new Chrome and Firefox releases and adds them as profiles. Windows x64 only. |
+| `browser_hellos.py` | Records the ClientHello and the first request of stock Chrome and Firefox builds and builds `native/chrome_hellos.json` and `native/firefox_hellos.json`. Windows x64 only. |
 | `h3_browsers.py` | Downloads browser builds and records their HTTP/3 handshake. Windows x64 only. |
 | `h3_capture.py` | Recording server for the QUIC and HTTP/3 handshake. Needs aioquic. |
 | `h3_profiles.py` | Builds `native/h3profiles.json` and `HTTP3_FINGERPRINTS` from captures. |
@@ -343,18 +361,19 @@ These environment variables affect the build and the tests.
 | `MACOSX_DEPLOYMENT_TARGET` | `12.0` | Minimum macOS version of the library. |
 | `CC` | `gcc` | C compiler that `build-native.ps1` uses. |
 | `GO_VERSION` | `1.26.12` | Go version that `build-linux-wheel.sh` installs in the Docker image. |
-| `TAMAMO_BROWSER_CACHE` | `browsers` | Download cache of `h3_browsers.py`. `h3_capture.py` reads it to find the browsers downloaded there. |
+| `TAMAMO_BROWSER_CACHE` | `browsers` | Download cache of `h3_browsers.py`, `browser_hellos.py`, and `browser_update.py`. `h3_capture.py` reads it to find the browsers downloaded there. |
 
 ## CI workflows
 
-Four GitHub Actions workflows run the checks, the release, and the Apple captures.
+Five GitHub Actions workflows run the checks, the release, the Apple captures, and the profile updates.
 
 | Workflow | Trigger | Jobs |
 | --- | --- | --- |
-| `.github/workflows/test.yml` | Every push and pull request | `third_party.py check`, the native build, Go tests, and pytest on Windows, Linux, and Intel macOS. |
+| `.github/workflows/test.yml` | Every push and pull request, and a manual run | `third_party.py check`, the native build, Go tests, and pytest on Windows, Linux, and Intel macOS. |
 | `.github/workflows/govulncheck.yml` | Every push and pull request, and every Monday | `govulncheck` on the native library. It fails when the code calls a function with a known vulnerability in a Go module or in the standard library of the Go version that CI uses. It does not check the upstream projects of the copies in `native/third_party`. |
 | `.github/workflows/release.yml` | A published GitHub Release, or a manual run with the `publish` input | Builds 4 wheels (Windows x64, manylinux2014 x86_64 and aarch64, macOS universal2) and runs `check_wheel.py`. Smoke-tests each wheel on 4 runners with Python 3.11 to 3.14 and on images with glibc 2.17, then publishes to PyPI through Trusted Publishing. A separate job smoke-tests the macOS wheel on Apple silicon; publishing does not wait for it. |
 | `.github/workflows/apple-capture.yml` | A push to a `capture/**` branch, or a manual run with the `runtimes`, `os`, and `args` inputs | Runs `apple_capture.sh` on macOS runner images, by default `macos-15-intel`, `macos-15`, and `macos-26`, and uploads the captures as artifacts. For more information, see [Capture an iPhone](#capture-an-iphone). |
+| `.github/workflows/freshness.yml` | Every Monday, or a manual run with the `chrome` and `firefox` inputs | Runs `browser_update.py check` and, for a newer Chrome or Firefox release, `browser_update.py update` on `windows-latest`. Pushes the result to a `freshness/*` branch and opens a pull request, a draft if the tests fail or a step needs a hand edit. Uploads the captures as an artifact and opens an issue when nothing could be added. While a `freshness/*` pull request is open, the workflow waits for it. With the default `GITHUB_TOKEN`, enable **Allow GitHub Actions to create and approve pull requests** in the repository settings; the workflow then starts `test.yml` on the branch itself. With a `FRESHNESS_TOKEN` secret, a token that may push and open pull requests, the push starts the tests as usual. |
 
 ## Further reading
 

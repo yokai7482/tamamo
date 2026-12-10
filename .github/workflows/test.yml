@@ -2,6 +2,8 @@ name: test
 on:
   push:
   pull_request:
+  # freshness.yml runs the tests on its pull requests with this
+  workflow_dispatch:
 jobs:
   python:
     strategy:

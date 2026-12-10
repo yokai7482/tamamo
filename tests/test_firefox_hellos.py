@@ -1,7 +1,7 @@
 """Every firefox_* profile against the stock Firefox ClientHello it is built from.
 
 native/firefox_hellos.json holds the first ClientHello of a fresh profile of each
-Firefox release build (scripts/firefox_hellos.py). tamamo's hello must match it
+Firefox release build (scripts/browser_hellos.py). tamamo's hello must match it
 field by field; only what Firefox itself changes per connection may differ: the
 random, the session ID, the key share values, the SNI, and the GREASE ECH payload.
 """
