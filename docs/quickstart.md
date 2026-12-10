@@ -90,7 +90,7 @@ import tamamo
 from tamamo import Profiles, Session
 
 print(len(tamamo.ALL_IDENTIFIERS))
-# 101
+# 103
 print(tamamo.find("firefox_14"))
 # ['firefox_146_PSK', 'firefox_147', 'firefox_147_PSK', 'firefox_148']
 
@@ -98,7 +98,7 @@ with Session(client_identifier=Profiles.SAFARI_IOS_27_2) as s:
     print(s.headers["User-Agent"])
 ```
 
-To present a browser on another operating system, pass `client_os`, for example `client_os="macos"`. It changes the `User-Agent` and `sec-ch-ua-platform` headers without touching the TLS fingerprint. For more information, see [Browser and app profiles](profiles.md).
+To present a browser on another operating system, pass `client_os`, for example `client_os="macos"`. It changes the platform headers, such as `User-Agent` and `sec-ch-ua-platform`, without touching the TLS fingerprint. For more information, see [Browser and app profiles](profiles.md).
 
 ## Set headers
 
@@ -115,7 +115,7 @@ with Session(client_identifier="firefox_148") as s:
     )
 ```
 
-A header set to `None` is removed from that request. Headers go on the wire in insertion order (Firefox profiles use the order of Firefox), and `header_order=[...]` puts the names you list first. If you don't set `Accept-Encoding`, the transport asks for compressed responses and tamamo decompresses them for you. To see the defaults of a profile, call `tamamo.default_headers("firefox_148")`. For more information, see [Making requests](requests.md).
+A header set to `None` is removed from that request. Headers go on the wire in insertion order, except with Firefox, Tor Browser, Safari 16 on iOS, Safari 18 and later, Chrome on iOS, and URLSession profiles, which use the order of their client. `header_order=[...]` puts the names you list first. If you don't set `Accept-Encoding`, the transport asks for compressed responses and tamamo decompresses them for you. To see the defaults of a profile, call `tamamo.default_headers("firefox_148")`. For more information, see [Making requests](requests.md).
 
 ## Send data
 

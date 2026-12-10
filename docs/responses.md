@@ -73,7 +73,7 @@ with Session() as s:
     r.url                                # https://httpbin.org/get
 ```
 
-With `allow_redirects=False`, or when there were no redirects, `r.history` is `[]`. A 3xx response that was not followed has `r.is_redirect == True` when it has a `Location` header.
+With `allow_redirects=False`, or when there were no redirects, `r.history` is `[]`. A 3xx response with a `Location` header has `r.is_redirect == True`, so a redirect that was not followed is the response itself and has it too.
 
 For the attributes of each redirect, see [Redirect history items](#redirect-history-items), later in this article.
 
@@ -201,7 +201,7 @@ These attributes are available on every response.
 | `encoding` | `str` | The encoding for `text` when the server did not specify one. Default `"utf-8"`. You can assign it. |
 | `url` | `str` | The final URL after redirects. |
 | `history` | `list[Response]` | Followed redirects, from first to last. |
-| `is_redirect` | `bool` | `True` for a 3xx response with `Location`, when the redirect was not followed. |
+| `is_redirect` | `bool` | `True` for a 3xx response with `Location`. A redirect that was not followed is the response itself; followed redirects are in `history`. |
 | `elapsed` | `float` | Request duration in seconds, including redirects. Without `stream=True`, it includes reading the body. With `stream=True`, it ends at the headers. |
 | `http_version` | `str` | `"1.1"`, `"2"`, or `"3"`. |
 | `used_protocol` | `str` | The protocol string of the transport: `"HTTP/1.1"`, `"HTTP/2.0"`, or `"HTTP/3.0"`. |
@@ -298,7 +298,7 @@ A reused connection had no ClientHello, so its TLS fields describe the handshake
 | `http_protocol` | `str` | The protocol of the response. |
 | `connection_reused` | `bool` | `True` if the request went over an open connection. |
 | `request_headers` | `list` | `[[name, value], ...]`: headers in the order and case that the transport wrote them to the connection. For HTTP/2 and HTTP/3, pseudo-headers are included. |
-| `source` | `str` | `"wire"`: Computed from the recorded TCP ClientHello. `"config"`: There was none (a request over `http://`, or any response over HTTP/3), so the values are computed from the configuration. |
+| `source` | `str` | `"wire"`: Computed from the recorded TCP ClientHello. `"config"`: There was none (a request over `http://`, any response over HTTP/3, or any response of an `http_version="3"` session with a `proxy` and no `udp_proxy`), so the values are computed from the configuration. |
 
 ## Streaming behavior
 

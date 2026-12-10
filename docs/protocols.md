@@ -120,7 +120,7 @@ The `http_version` parameter accepts these values.
 | Value | ALPN in the ClientHello | Result |
 | --- | --- | --- |
 | `"auto"` (default) | As in the profile, usually `h2, http/1.1` | HTTP/2 or HTTP/1.1, whichever the server picks, like a browser. |
-| `"2"` | As in the profile | HTTP/2 only. If the server picks `http/1.1` or sends no ALPN, `ProtocolError`, and the request is not sent. Over `http://`, h2c with prior knowledge. |
+| `"2"` | As in the profile, without `h3` | HTTP/2 only. If the server picks `http/1.1` or sends no ALPN, `ProtocolError`, and the request is not sent. Over `http://`, h2c with prior knowledge. |
 | `"1.1"`, or `force_http1=True` | Rewritten to `http/1.1` | HTTP/1.1. The ClientHello differs from the browser's, and so does the JA4. |
 | `"1.1"` with `keep_alpn=True` | As in the profile | HTTP/1.1 with the browser's ClientHello. If the server picks `h2`, `ProtocolError`, and no HTTP bytes are sent. |
 | `"3"` | As in the profile, plus QUIC | HTTP/3 raced against TCP, like Chrome. |
@@ -163,7 +163,7 @@ Each request goes through these steps:
 1. The session starts the QUIC handshake. After 300 ms, or right away if QUIC failed, it starts a TCP connection in parallel.
 1. The request is sent **once**, over the protocol that set up a connection first, or over a connection that is already open. The winning protocol is remembered for the host.
 1. After an error on the remembered protocol, the next requests race again on new connections. For HTTP/3, a timeout or a cancellation also resets the protocol, because UDP is often silently dropped. For HTTP/1.1 and HTTP/2, a timeout or a cancellation keeps the protocol and the connection.
-1. A failed request is sent again through racing if it is idempotent (GET, HEAD, OPTIONS, TRACE, or a request with an `Idempotency-Key` header) and time is left, or if it was definitely not sent.
+1. A failed request is sent again through racing if it is idempotent (GET, HEAD, OPTIONS, TRACE, or a request with an `Idempotency-Key` or `X-Idempotency-Key` header) and time is left, or if it was definitely not sent.
 
 ### Broken HTTP/3
 
@@ -194,9 +194,9 @@ For 66 profiles, listed in `profiles.HTTP3_FINGERPRINTS`, QUIC and HTTP/3 reprod
 * HTTP/3: SETTINGS and their order, the GREASE frame, the order and types of QPACK streams, PRIORITY_UPDATE, the `priority` header and its position, and the pseudo-header order.
 * QPACK: A decoder dynamic table, as in browsers. Without it, requests to servers that compress headers through the table fail, google.com for example.
 
-Profiles without a capture, such as Safari on macOS and the mobile apps that are not built on okhttp, work with `http_version="3"` but emit a warning: their QUIC and HTTP/3 use the library's defaults, not the device's values. The okhttp profiles raise `SessionConfigurationError` instead, because okhttp 4 has no HTTP/3. A custom JA3 with `fill_custom_with_chrome_defaults=True` takes the QUIC and HTTP/3 of `chrome_152`; without it, a custom JA3 gets the library's defaults and the warning. To capture a browser and add the capture, see [Developing tamamo](development.md).
+Profiles without a capture, such as Safari on macOS and the mobile apps that are not built on okhttp, work with `http_version="3"` but emit a warning: their QUIC and HTTP/3 use the library's defaults, not the device's values. The profiles in `profiles.NO_HTTP3` (OkHttp, Conscrypt, cloudscraper, and Tor Browser) raise `SessionConfigurationError` instead, because their client never sends HTTP/3. A custom JA3 with `fill_custom_with_chrome_defaults=True` takes the QUIC and HTTP/3 of `chrome_152`; without it, a custom JA3 gets the library's defaults and the warning. To capture a browser and add the capture, see [Developing tamamo](development.md).
 
-For responses over HTTP/3, with or without a proxy, `r.fingerprint["source"]` is `"config"`: the QUIC ClientHello is not recorded, and the values are computed from the configuration.
+For responses over HTTP/3, with or without a proxy, `r.fingerprint["source"]` is `"config"`: the QUIC ClientHello is not recorded, and the values are computed from the configuration. A session with `http_version="3"` and a `proxy` but no `udp_proxy` reports `"config"` for its HTTP/2 and HTTP/1.1 responses too: the TCP ClientHello is not recorded either.
 
 ### Timeouts with HTTP/3
 

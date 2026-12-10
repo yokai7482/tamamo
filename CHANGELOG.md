@@ -56,6 +56,7 @@ First release.
 - The JA3, JA4, and Akamai fingerprints of every request on its response.
 - Wheels for Windows x64, Linux x86_64 and aarch64, and macOS (universal2), for Python 3.11 and later.
 
+[Unreleased]: https://github.com/yokai7482/tamamo/compare/v0.2.1...HEAD
 [0.2.1]: https://github.com/yokai7482/tamamo/releases/tag/v0.2.1
 [0.2.0]: https://github.com/yokai7482/tamamo/releases/tag/v0.2.0
 [0.1.0]: https://github.com/yokai7482/tamamo/releases/tag/v0.1.0

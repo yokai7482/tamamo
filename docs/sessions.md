@@ -200,7 +200,7 @@ These parameters choose the client to impersonate and the headers it sends.
 | `client_os` | `str` | From the profile | `"windows"`, `"macos"`, `"android"`, or `"ios"`. Changes only the default headers (`User-Agent` and client hints), not TLS. |
 | `header_style` | `str` | From the profile | `"okhttp"`: The okhttp 4.x HTTP layer, the default for `okhttp4_*` and Conscrypt profiles. `"raw"`: Headers exactly as you pass them. |
 | `headers` | `dict` | `None` | Session headers, merged into the profile's default headers with `update()`. To replace the whole set, assign `s.headers = {...}` after you create the session. |
-| `header_order` | `list[str]` | `None` | Header order on the wire. By default, the insertion order of `s.headers`. |
+| `header_order` | `list[str]` | `None` | Header order on the wire. By default, the insertion order of `s.headers`, except for profiles with an order of their own: Firefox, Tor Browser, Safari 16 on iOS, Safari 18 and later, Chrome on iOS, and URLSession. For more information, see [Making requests](requests.md#header-order). |
 | `cookies` | `dict`, `list[dict]`, or `CookieJar` | `None` | Initial cookies: a `dict`, a list of dicts (a browser export), or anything else `CookieJar` accepts. A `CookieJar` is used as is, so the session shares it. |
 | `random_tls_extension_order` | `bool` | `True` | Shuffle the ClientHello extensions for each connection, like Chromium. Has no effect on non-Chromium profiles. Applies to `ja3_string` sessions too. |
 

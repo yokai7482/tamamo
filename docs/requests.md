@@ -124,7 +124,7 @@ body, content_type = encode_multipart(
 
 ## Change the session headers
 
-From the first request, a session has the profile's default headers: `User-Agent`, `sec-ch-ua`, `Accept`, `Sec-Fetch-*`, `Accept-Encoding`, and `Accept-Language`. These are the headers the browser sends when it navigates to a page, in the browser's order. For the default headers of each profile, see [Browser and app profiles](profiles.md).
+From the first request, a session has the profile's default headers, for Chrome: `User-Agent`, `sec-ch-ua`, `Accept`, `Sec-Fetch-*`, `Accept-Encoding`, and `Accept-Language`. These are the headers the browser sends when it navigates to a page, in the browser's order. Profiles with `header_style="okhttp"` start with no headers. For the default headers of each profile, see [Browser and app profiles](profiles.md).
 
 Change `s.headers` to change the headers of all following requests. Assigning a value to an existing header keeps its position, and a new header goes to the end.
 
@@ -306,10 +306,10 @@ Over HTTP/2 and HTTP/3, you cannot send `Connection` (except `keep-alive` and `c
 
 ### Header order
 
-* Without `header_order`, headers go out in dict order: session headers first, then new headers from the request. Firefox and Tor Browser profiles are the exception: `Content-Type`, `Content-Length`, `Origin`, `Alt-Used`, `Referer`, and `Cookie` go where Firefox sends them. For more information, see [Browser profiles](profiles.md#browser-profiles).
+* Without `header_order`, headers go out in dict order: session headers first, then new headers from the request. Firefox and Tor Browser profiles are an exception: `Content-Type`, `Content-Length`, `Origin`, `Alt-Used`, `Referer`, and `Cookie` go where Firefox sends them. For more information, see [Browser profiles](profiles.md#browser-profiles). Safari 16 on iOS, Safari 18 and later, Chrome on iOS, and URLSession profiles are the other exception: they put their headers in the order of their client, and other headers after them. For more information, see [Safari and app profiles](profiles.md#safari-and-app-profiles).
 * `header_order=[...]` on the session or the request sets the order explicitly. Headers not in the list come after the listed ones, in alphabetical order. To control the full order, list every header.
 * Over HTTP/1.1, `Host` goes first, as in all browsers, unless you put it elsewhere in `header_order`.
-* The transport adds its own fields where the browser puts them: `Content-Length`, `Cookie`, `priority` for Chromium (last over HTTP/2 and HTTP/3), and `te: trailers` for Firefox over HTTP/2.
+* The transport adds its own fields where the browser puts them: `Content-Length`, `Cookie`, `priority` for Chromium (last over HTTP/2 and HTTP/3) and for Safari 18 and later, Chrome on iOS, and URLSession on iOS 26 and 27 (where their client puts it, see [Safari and app profiles](profiles.md#safari-and-app-profiles)), and `te: trailers` for Firefox over HTTP/2.
 * If `Accept-Encoding` is in neither the session nor the request, the transport adds `Accept-Encoding: gzip, deflate, br` (`gzip` in okhttp style). To leave it out, pass `{"Accept-Encoding": None}`. The response is decompressed automatically.
 * The transport does not add `User-Agent` on its own, except in okhttp style. If you remove it from the session, it is not sent.
 

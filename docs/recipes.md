@@ -236,7 +236,7 @@ with Session(client_identifier="chrome_152", http_version="3") as s:
     print(r.http_version)
 ```
 
-`http_version="2"` requires HTTP/2 and raises `ProtocolError` instead of falling back to HTTP/1.1, and `http_version="1.1"` uses HTTP/1.1 only. Captured HTTP/3 fingerprints are available for 55 Chrome, Edge, Brave, Opera, and Firefox profiles. Through a proxy, HTTP/3 works only with SOCKS5, either as `proxy` or as `udp_proxy`. For more information, see [HTTP/1.1, HTTP/2, and HTTP/3](protocols.md).
+`http_version="2"` requires HTTP/2 and raises `ProtocolError` instead of falling back to HTTP/1.1, and `http_version="1.1"` uses HTTP/1.1 only. Captured HTTP/3 fingerprints are available for 66 profiles: Chrome, Edge, Brave, Opera, Firefox, Safari on iOS, Chrome on iOS, and URLSession. Through a proxy, HTTP/3 works only with SOCKS5, either as `proxy` or as `udp_proxy`. For more information, see [HTTP/1.1, HTTP/2, and HTTP/3](protocols.md).
 
 ## Check the fingerprint
 
@@ -252,7 +252,7 @@ with Session(client_identifier="firefox_148") as s:
     print(r.fingerprint["akamai_fingerprint"])  # HTTP/2
 ```
 
-To compare two fingerprints, call `tamamo.fingerprint_diff(a, b)`. To save the settings of a session, call `s.export_profile()` and recreate it with `Session.from_profile()`. For a trace that is safe to share in a bug report, call `r.trace()`. For more information, see [Diagnostics and fingerprint checks](diagnostics.md).
+To compare a fingerprint with the expected one, call `tamamo.fingerprint_diff(expected, actual)`. To save the settings of a session, call `s.export_profile()` and recreate it with `Session.from_profile()`. For a trace that is safe to share in a bug report, call `r.trace()`. For more information, see [Diagnostics and fingerprint checks](diagnostics.md).
 
 ## Use a custom TLS fingerprint
 

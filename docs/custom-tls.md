@@ -53,7 +53,7 @@ To make tamamo send the same ClientHello and HTTP/2 settings as a client you cap
 1. Set the extension contents: signatures, versions, key shares, ALPN, and ALPS. For more information, see [Set the extension contents](#set-the-extension-contents).
 1. For a client that is not based on Chromium, set `random_tls_extension_order=False`.
 1. Set the HTTP/2 parameters. For more information, see [Set HTTP/2 parameters](#set-http2-parameters).
-1. Send a request and compare `r.fingerprint` with the target using `tamamo.fingerprint_diff(r.fingerprint, target)`. For more information, see [Diagnostics and fingerprint checks](diagnostics.md).
+1. Send a request and compare `r.fingerprint` with the target using `tamamo.fingerprint_diff(target, r)`. For more information, see [Diagnostics and fingerprint checks](diagnostics.md).
 1. Save the setup with `s.export_profile()`, and create later sessions with `Session.from_profile(...)`.
 
 ## Set the extension contents
@@ -270,7 +270,7 @@ All parameters in this table require `ja3_string`. Unset values come from `chrom
 
 ## Supported JA3 extensions
 
-A JA3 can use extensions with these ids: `0 5 10 11 13 16 18 21 22 23 27 28 34 35 41 42 43 44 45 51 13172 17513 17613 51764 65037 65281`, and GREASE values (`2570`, `6682`, and so on up to `64250`).
+A JA3 can use extensions with these ids: `0 5 10 11 13 16 18 21 22 23 27 28 34 35 41 42 43 44 45 51 13172 17513 17613 51764 65037 65281`, and the GREASE placeholder `2570`. Other GREASE values, such as `6682` or `64250`, are not accepted: write each GREASE extension as `2570`.
 
 A JA3 with any other id cannot be built. The first request raises `InvalidRequestError` with kind `configuration` and the message `client creation failed: ja3_string: unknown extension with id N provided`.
 

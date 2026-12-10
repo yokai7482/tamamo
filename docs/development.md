@@ -297,7 +297,7 @@ sh scripts/build-linux-wheel.sh x86_64      # manylinux2014 in Docker
 
 The release workflow builds and publishes the wheels when you publish a GitHub Release.
 
-1. Set the version in `pyproject.toml` and in `__version__` in `tamamo/__init__.py`. A test checks that they match.
+1. Set the version in `pyproject.toml` and in `__version__` in `tamamo/__init__.py`. A test checks that they match. Update the version in the example output of `docs/installation.md` and `docs/diagnostics.md` too.
 1. In `CHANGELOG.md`, rename `[Unreleased]` to `[VERSION] — DATE`, and add the new version to the link definitions at the end of the file. Replace `VERSION` with the release number and `DATE` with the PyPI upload date in UTC.
 1. Make sure `test.yml` passes, and run `release.yml` on the branch without publishing:
 
@@ -345,13 +345,14 @@ These environment variables affect the build and the tests.
 
 ## CI workflows
 
-Three GitHub Actions workflows run the checks and the release.
+Four GitHub Actions workflows run the checks, the release, and the Apple captures.
 
 | Workflow | Trigger | Jobs |
 | --- | --- | --- |
 | `.github/workflows/test.yml` | Every push and pull request | `third_party.py check`, the native build, Go tests, and pytest on Windows, Linux, and Intel macOS. |
 | `.github/workflows/govulncheck.yml` | Every push and pull request, and every Monday | `govulncheck` on the native library. It fails when the code calls a function with a known vulnerability in a Go module or in the standard library of the Go version that CI uses. It does not check the upstream projects of the copies in `native/third_party`. |
 | `.github/workflows/release.yml` | A published GitHub Release, or a manual run with the `publish` input | Builds 4 wheels (Windows x64, manylinux2014 x86_64 and aarch64, macOS universal2) and runs `check_wheel.py`. Smoke-tests each wheel on 4 runners with Python 3.11 to 3.14 and on images with glibc 2.17, then publishes to PyPI through Trusted Publishing. A separate job smoke-tests the macOS wheel on Apple silicon; publishing does not wait for it. |
+| `.github/workflows/apple-capture.yml` | A push to a `capture/**` branch, or a manual run with the `runtimes` and `os` inputs | Runs `apple_capture.sh` on macOS runner images, by default `macos-15-intel`, `macos-15`, and `macos-26`, and uploads the captures as artifacts. For more information, see [Capture an iPhone](#capture-an-iphone). |
 
 ## Further reading
 

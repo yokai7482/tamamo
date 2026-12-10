@@ -40,7 +40,7 @@ Firefox 159 and later list QUIC version 2 among the available versions in the `v
 
 ### QUIC session resumption and 0-RTT are not emulated
 
-Every QUIC connection does a full handshake. A browser that has a ticket from the server sends `pre_shared_key` and early data instead. There is no workaround for QUIC. For TLS over TCP, resumption works with the `_PSK` profiles.
+Every QUIC connection does a full handshake. A browser that has a ticket from the server sends `pre_shared_key` and early data instead. There is no workaround for QUIC. For TLS over TCP, resumption works with the `_PSK` profiles and with the okhttp profiles of modern Android (`okhttp4_android_10` to `okhttp4_android_13`, `conscrypt_android_latest`, and `okhttp4_conscrypt`).
 
 ### QUIC through SOCKS5 resolves DNS locally
 
@@ -52,7 +52,7 @@ This limitation concerns the default headers of some profiles.
 
 ### Most Safari and app default headers are not captured
 
-The default headers of `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_*`, and `cfnetwork_ios_*` are recorded from an iPhone over HTTP/2 and HTTP/3. The default headers of the other Safari profiles (`safari_*` and `mms_*`) and of the mobile apps were not captured from devices. Safari 18 and later profiles send the set and order of the recorded Safari. The others are a short, plausible set without `Sec-Fetch-*` and `Priority`. The TLS and HTTP/2 fingerprints of these profiles do not depend on the headers. To send different headers, set them yourself. For more information, see [Browser and app profiles](profiles.md).
+The default headers of `safari_ios_16_7`, `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_*`, and `cfnetwork_ios_*` are recorded from an iPhone over HTTP/2 and HTTP/3, and those of `safari_ios_18_5` from Safari 18.5 in the iOS Simulator. The default headers of the other Safari profiles (`safari_*` and `mms_*`) and of the mobile apps were not captured from devices. Safari 18 and later profiles send the set and order of the recorded Safari. The others are a short, plausible set without `Sec-Fetch-*` and `Priority`. The TLS and HTTP/2 fingerprints of these profiles do not depend on the headers. To send different headers, set them yourself. For more information, see [Browser and app profiles](profiles.md).
 
 ### Safari headers over HTTP/1.1 are lower case
 

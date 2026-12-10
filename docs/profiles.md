@@ -48,7 +48,7 @@ Session(client_identifier="okhttp4_android_13")   # an Android app on okhttp
 ```python
 from tamamo import ALL_IDENTIFIERS, find
 
-print(len(ALL_IDENTIFIERS))   # 101
+print(len(ALL_IDENTIFIERS))   # 103
 print(find("safari_ios"))
 # ['safari_ios_15_5', 'safari_ios_15_6', ..., 'safari_ios_26_7', 'safari_ios_27_2']
 ```
@@ -160,16 +160,16 @@ For more information about session headers, `header_order`, and per-request head
 
 ## Emulate Safari and app headers exactly
 
-`safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_*`, and `cfnetwork_ios_*` send the headers recorded from an iPhone. The other Safari and app profiles have no header captures: their default headers are a plausible set, not a copy of a device. To match a real device or app, set the headers yourself.
+`safari_ios_16_7`, `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_*`, and `cfnetwork_ios_*` send the headers recorded from an iPhone, and `safari_ios_18_5` the headers recorded from Safari 18.5 in the iOS Simulator. The other Safari and app profiles have no header captures: their default headers are a plausible set, not a copy of a device. To match a real device or app, set the headers yourself.
 
 1. Capture the headers the device or app sends.
 1. Assign them to `s.headers` in the captured order. The new mapping replaces the whole set.
-1. If a request must use a different order, pass `header_order=` to that request.
+1. Profiles without an order of their own send the headers in the order you assigned them. Safari 16 on iOS, Safari 18 and later, Chrome on iOS, `cfnetwork_ios_*`, and Firefox profiles put them in the order of their client instead. To send another order with these profiles, or for one request, pass `header_order=` to the session or to the request.
 
 ```python
 from tamamo import Session
 
-with Session(client_identifier="safari_ios_18_5") as s:
+with Session(client_identifier="safari_ios_17_0") as s:
     s.headers = {
         "Accept": (
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
@@ -178,7 +178,7 @@ with Session(client_identifier="safari_ios_18_5") as s:
         "Accept-Encoding": "gzip, deflate, br",
         "Sec-Fetch-Mode": "navigate",
         "User-Agent": (
-            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) ..."
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) ..."
         ),
         "Accept-Language": "en-US,en;q=0.9",
         "Sec-Fetch-Dest": "document",
@@ -298,7 +298,7 @@ Each family has details that affect what the server sees:
 * Safari on macOS 17 and later: Safari sends the same ClientHello as Safari 16, so `safari_macos_*` has the same JA4 as `safari_16_0`. The headers differ.
 * Safari on iOS 26.7 and 27.2: `safari_ios_26_7` and `safari_ios_27_2` are recorded from an iPhone on iOS 26.6.1, 26.7.3, and 27.2.1, over HTTP/2 and HTTP/3. TLS and HTTP/2 come from the system network stack: they are the same in all three versions and the same as in `safari_ios_26_0`, except that `safari_ios_26_0` keeps the HEADERS frame priority of the tls-client profile it comes from. HTTP/2 HEADERS frames carry no priority, because Safari announces `SETTINGS_NO_RFC7540_PRIORITIES`. Over HTTP/3, Safari of iOS 27 adds the `max_idle_timeout` transport parameter, 300 seconds, which Safari of iOS 26 does not send. Safari sends the transport parameters in a new order on every connection, puts PADDING after the CRYPTO frames in Initial packets, and uses 1-byte packet numbers in them. The profiles do the same.
 * Safari on iOS 16: `safari_ios_16_7` is recorded from an iPhone 8 on iOS 16.7.8 (Safari 16.6) and 16.7.16 (Safari 16.6.2), over HTTP/2 and HTTP/3. The two updates changed only the User-Agent; the profile sends the newer one. `safari_ios_16_0` sends the same TLS ClientHello and HTTP/2 SETTINGS as the tls-client profile it comes from, so it now uses this recording for the HTTP/2 HEADERS priority, the header order, and HTTP/3 too; its User-Agent stays `iPhone OS 16_0` and `Version/16.0`. Safari 16 differs from Safari 26 in four ways. HTTP/2 HEADERS frames carry a priority, weight 255 on stream 0, not exclusive, and there is no `priority` header over HTTP/2. Over HTTP/3, the HTTP/3 control stream sends `MAX_PUSH_ID` 99 after SETTINGS; the profiles refuse server push streams. The User-Agent has the real iOS version, `iPhone OS 16_7_16`, and `Version/16.6.2`. The header order depends on the set of headers, see [Safari and app profiles](#safari-and-app-profiles). `safari_ios_15_5` and `safari_ios_15_6` have the same TLS ClientHello and HTTP/2 SETTINGS, so they get the same HEADERS frame priority; Safari 15 itself was not recorded.
-* Safari versions: Safari on iOS is updated with iOS, but its version is not the version of iOS. iOS 26.7 ships Safari 26.6.3, because Apple released no Safari 26.7, and iOS 27.2.1 ships Safari 27.2. The User-Agent of Safari 26 and later also freezes the OS version at `18_7`. `safari_ios_26_7` sends `Version/26.6.3`, and `safari_ios_27_2` sends `Version/27.2`.
+* Safari versions: Safari on iOS is updated with iOS, but its version is not the version of iOS. iOS 26.7 ships Safari 26.6.3, because Apple released no Safari 26.7, and iOS 27.2.1 ships Safari 27.2. The User-Agent of Safari 26 and later also freezes the OS version: `18_6` on iOS 26.0, and `18_7` from iOS 26.0.1. `safari_ios_26_7` sends `Version/26.6.3`, and `safari_ios_27_2` sends `Version/27.2`.
 * Chrome on iOS: Chrome on iOS loads pages with WebKit through the system network stack, so `chrome_ios_*` profiles have the TLS, HTTP/2, and HTTP/3 of Safari of the same iOS version. The User-Agent is `CriOS` with the real iOS version, and the headers are Safari's. Chrome on iOS also loads some resources, such as the favicon, through its own Chromium network stack, with a Chrome ClientHello and Chrome HTTP/2 settings. The profiles reproduce page loads only.
 * iOS apps on URLSession: `cfnetwork_ios_*` profiles reproduce an app that loads URLs with URLSession, recorded from Shortcuts on an iPhone. TLS and QUIC are Safari's, without the iOS 27 `max_idle_timeout`. HTTP/2 has its own preface: the Akamai fingerprint `2:0;4:524288;3:100;9:1|10485760|0|m,s,p,a`, without a priority in HEADERS frames. Requests carry `priority: u=3` over HTTP/2 and HTTP/3. `cfnetwork_ios_16_7` is URLSession of iOS 16.7.8 (CFNetwork 1410.1): the TLS of Safari 16, the Akamai fingerprint `4:524288;3:100|10485760|0|m,s,p,a`, and no `priority` header over HTTP/2. Its headers are `user-agent`, `accept`, `accept-language`, `accept-encoding` over HTTP/2, and `accept`, `priority`, `user-agent`, `accept-language`, `accept-encoding` over HTTP/3.
 * Android apps on okhttp: `okhttp4_android_7` to `okhttp4_android_9` send the TLS 1.2 ClientHello of old Android. `okhttp4_android_10` to `okhttp4_android_13`, `conscrypt_android_latest`, and `okhttp4_conscrypt` send one and the same ClientHello of modern Android: okhttp on top of the system Conscrypt, TLS 1.3, 15 cipher suites without GREASE, 13 extensions with padding to 512 bytes, and X25519 as the only key share. A repeat connection with a session ticket sends a resumption ClientHello with `pre_shared_key`. To turn this off, set `disable_session_tickets=True`. HTTP/2 is like okhttp, with the Akamai fingerprint `4:16777216|16711681|0|m,p,a,s`. For an app on current Android, use `conscrypt_android_latest` or `okhttp4_conscrypt`.
@@ -312,10 +312,10 @@ The default headers depend on the profile family. `default_headers(identifier)` 
 | --- | --- | --- |
 | Chrome, Edge, Brave, Opera | The browser's navigation headers, including `sec-ch-ua*` and `Sec-Fetch-*` | Yes, over HTTP/1.1 and HTTP/2 |
 | Firefox, Tor Browser | The browser's navigation headers, including `Sec-Fetch-*` | Yes, over HTTP/1.1 and HTTP/2 |
-| Safari on iOS 26.7 and 27.2, Chrome on iOS | Safari's navigation headers, including `Sec-Fetch-*`, in Safari's order | Yes, over HTTP/2 and HTTP/3, on an iPhone |
-| Other Safari 18 and later | The set and order of Safari on iOS 26.7, with `zstd` in `Accept-Encoding` from Safari 26 | No |
+| Safari on iOS 16.7, 26.7, and 27.2, Chrome on iOS | Safari's navigation headers, including `Sec-Fetch-*`, in Safari's order | Yes, over HTTP/2 and HTTP/3, on an iPhone |
+| Other Safari 18 and later | The set and order of Safari on iOS 26.7, with `zstd` in `Accept-Encoding` from Safari 26 | `safari_ios_18_5`: yes, in the iOS Simulator. The others: no |
 | `cfnetwork_ios_*` | `accept: */*`, `user-agent`, `accept-language`, `accept-encoding` | Yes, over HTTP/2 and HTTP/3, on an iPhone |
-| Safari 17 and earlier, `mms_*` | `user-agent`, `accept`, `accept-language`, `accept-encoding` | No |
+| Other Safari 17 and earlier, `mms_*` | `user-agent`, `accept`, `accept-language`, `accept-encoding` | No |
 | Other mobile apps on iOS | A WebView User-Agent, `accept: */*`, `accept-encoding`, `accept-language` | No |
 | Other mobile apps on Android | `user-agent: okhttp/4.12.0`, `accept: */*`, `accept-encoding: gzip` | No |
 | okhttp profiles | None with `header_style="okhttp"`; with `"raw"`, the same set as other Android apps | No |
@@ -337,24 +337,24 @@ The headers of Chrome, Edge, Brave, Opera, Firefox, and Tor Browser follow these
 
 ### Safari and app profiles
 
-Safari on iOS 26.7 and 27.2, Chrome on iOS, and `cfnetwork_ios_*` follow the headers recorded from an iPhone over HTTP/2 and HTTP/3. Safari 16 is different, see the end of this section:
+Safari 18 and later, Chrome on iOS, `cfnetwork_ios_26_7`, and `cfnetwork_ios_27_2` follow the headers recorded from an iPhone over HTTP/2 and HTTP/3. Safari 16 is different, see the end of this section. For `cfnetwork_ios_16_7`, see [Notes by family](#notes-by-family).
 
-* Safari sends `Sec-Fetch-Dest` first, `Sec-Fetch-Site` and `Sec-Fetch-Mode` after `Accept`, and `zstd` in `Accept-Encoding` from Safari 26. URLSession sends `accept: */*` first and no `Sec-Fetch-*` headers.
-* The network stack adds `priority` before `accept-encoding`: `u=0, i` for a page load and `u=3` for URLSession. Over HTTP/3, Safari puts it in the same place, and URLSession puts it right after `accept`.
+* Safari sends `Sec-Fetch-Dest` first, `Sec-Fetch-Site` and `Sec-Fetch-Mode` after `Accept`, and `zstd` in `Accept-Encoding` from Safari 26. URLSession of iOS 26 and 27 sends `accept: */*` first and no `Sec-Fetch-*` headers.
+* The network stack adds `priority` before `accept-encoding`: `u=0, i` for a page load and `u=3` for URLSession of iOS 26 and 27. Over HTTP/3, Safari puts it in the same place, and URLSession puts it right after `accept`.
 * `Referer` goes after `Accept`, as in Safari.
 * A request with a method other than GET and HEAD follows the order of a Safari `fetch()` with a body: `accept`, `content-type`, `sec-fetch-site`, `origin`, `sec-fetch-mode`, `user-agent`, `referer`, `sec-fetch-dest`, `content-length`, `accept-language`, `priority`, `accept-encoding`. When a 301, 302, or 303 redirect turns such a request into a GET, the GET goes in the page load order.
 * Other headers, such as `Cookie`, go after these, in the order you set them. Where Safari puts `Cookie` was not recorded.
 
 Safari 16 (`safari_ios_16_7`, and `safari_ios_16_0`) takes the header order from a hash table in the network stack, so the order depends on which headers the request has: adding `Referer` moves the others. The profiles store the orders recorded from Safari 16.6 and pick the one with exactly the headers of the request, else the shortest that has them all:
 
-* A page load typed into the address bar, the default headers: `accept`, `sec-fetch-site`, `accept-encoding`, `sec-fetch-mode`, `user-agent`, `accept-language`, `sec-fetch-dest`.
+* A page load typed into the address bar, the default headers of `safari_ios_16_7`: `accept`, `sec-fetch-site`, `accept-encoding`, `sec-fetch-mode`, `user-agent`, `accept-language`, `sec-fetch-dest`. `safari_ios_16_0` keeps its four default headers, without `Sec-Fetch-*`, and sends them in the order of this recording: `accept`, `accept-encoding`, `user-agent`, `accept-language`.
 * With `Referer`, over HTTP/2: `accept`, `sec-fetch-site`, `sec-fetch-dest`, `accept-language`, `sec-fetch-mode`, `user-agent`, `referer`, `accept-encoding`. Over HTTP/3, with `priority`, the order is another one, also recorded.
 * A `fetch()` with a body: `content-type`, `accept`, `sec-fetch-site`, `accept-language`, `accept-encoding`, `sec-fetch-mode`, `origin`, `user-agent`, `referer`, `content-length`, `sec-fetch-dest`.
 * Headers that none of the recorded orders has go after these, in the order you set them. A set of headers that Safari 16 was not recorded with gets the order of a larger recorded set, which can differ from what Safari sends.
 
-A `header_order` on the session or the request replaces this order. Over HTTP/3, a `priority` that it names stays in its place.
+A `header_order` on the session or the request replaces the order of all these profiles. Over HTTP/3, a `priority` that it names stays in its place with the `safari_ios_*` and `cfnetwork_ios_*` profiles recorded from an iPhone.
 
-Safari 18 and later profiles without a capture send the same set in the same order. Older Safari and the other app profiles are not checked against devices: they lack the `Sec-Fetch-*` and `Priority` headers. Over HTTP/1.1, the names of all Safari and app profiles are lower case, while Safari capitalizes them. HTTP/1.1 was not recorded. Over HTTP/2 and HTTP/3, case does not matter. For exact emulation, see [Emulate Safari and app headers exactly](#emulate-safari-and-app-headers-exactly).
+Safari 18 and later profiles without a capture send the same set in the same order. The other Safari 17 and earlier profiles and the other app profiles are not checked against devices: they lack the `Sec-Fetch-*` and `Priority` headers. Over HTTP/1.1, the names of all Safari and app profiles are lower case, while Safari capitalizes them. HTTP/1.1 was not recorded. Over HTTP/2 and HTTP/3, case does not matter. For exact emulation, see [Emulate Safari and app headers exactly](#emulate-safari-and-app-headers-exactly).
 
 ## Session parameters for profiles
 
@@ -378,7 +378,7 @@ The `tamamo.profiles` module holds the profile data and helpers. `Profiles`, `AL
 | `ALL_IDENTIFIERS` | `tuple[str, ...]` | All 103 identifiers. |
 | `ALL_CLIENT_OS` | `tuple[str, ...]` | `("windows", "android", "ios", "macos")`. |
 | `ALL_HEADER_STYLES` | `tuple[str, ...]` | `("okhttp", "raw")`. |
-| `HTTP3_FINGERPRINTS` | `frozenset[str]` | The 62 identifiers with a captured HTTP/3 fingerprint. Edge and Brave profiles use the capture of Chromium of the same major version, and Chrome on iOS shares the capture of Safari of the same iOS version: the iPhone sent the same QUIC and HTTP/3 from both. The others use a capture of their own client. |
+| `HTTP3_FINGERPRINTS` | `frozenset[str]` | The 66 identifiers with a captured HTTP/3 fingerprint. Edge and Brave profiles use the capture of Chromium of the same major version, and Chrome on iOS shares the capture of Safari of the same iOS version: the iPhone sent the same QUIC and HTTP/3 from both. `safari_ios_16_0`, `safari_ios_18_5`, and `safari_ios_26_0` use the captures of Safari 16.6, 18.6, and 26.6, whose TLS and HTTP/2 match theirs. The others use a capture of their own client. |
 | `NO_HTTP3` | `dict[str, str]` | Identifiers whose client never sends HTTP/3, with the reason. |
 | `OKHTTP_IDENTIFIERS` | `frozenset[str]` | Identifiers whose default `header_style` is `"okhttp"`. |
 | `FIREFOX_H2_EXTRA` | `tuple[tuple[str, str], ...]` | Headers Firefox adds over HTTP/2: `(("te", "trailers"),)`. |

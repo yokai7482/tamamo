@@ -116,7 +116,7 @@ For a runnable script, see [proxies.py](../examples/proxies.py). For more inform
 
 ## Handle proxy errors
 
-When the proxy does not respond, refuses the connection, rejects the credentials, or does not open the tunnel, the request raises `ProxyError`. Its `kind` is `proxy`, its `stage` is `connect`, and `retryable` is `True`. The original error text is in `str(exc)`, with credentials hidden, and in `exc.__cause__`.
+When the proxy refuses the connection, rejects the credentials, or does not open the tunnel, the request raises `ProxyError`. Its `kind` is `proxy`, its `stage` is `connect`, and `retryable` is `True`. The original error text is in `str(exc)`, with credentials hidden, and in `exc.__cause__`.
 
 ```python
 from tamamo import ProxyError, Session
@@ -128,7 +128,7 @@ except ProxyError as exc:
     print(exc.kind, exc.stage, exc.retryable)  # proxy connect True
 ```
 
-`ProxyError` is a subclass of `ConnectError`. For more information about errors and retries, see [Timeouts, retries, and errors](timeouts-and-errors.md).
+A proxy that accepts the connection but does not answer raises a timeout instead: `ConnectTimeout` when the `connect` limit expires, or `Timeout` for the `total` limit. `ProxyError` and `ConnectTimeout` are both subclasses of `ConnectError`, so `except ConnectError` catches both. For more information about errors and retries, see [Timeouts, retries, and errors](timeouts-and-errors.md).
 
 ## Proxy URL schemes
 
