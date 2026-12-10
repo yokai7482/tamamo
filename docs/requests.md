@@ -283,7 +283,7 @@ These rules apply to session headers and request headers.
 
 A name keeps the spelling it was first added with. `h["user-agent"] = ...` replaces the value of `User-Agent` without changing its spelling or position.
 
-Over HTTP/1.1, names go out spelled as they are in the dict. A browser profile writes `User-Agent`, but `sec-ch-ua`. HTTP/2 and HTTP/3 send the names in lower case, because the protocols require it.
+Over HTTP/1.1, names go out spelled as they are in the dict. A browser profile writes `User-Agent`, but `sec-ch-ua`, and a Safari profile writes `Sec-Fetch-Dest`. HTTP/2 and HTTP/3 send the names in lower case, because the protocols require it.
 
 ### Header removal
 
@@ -309,7 +309,7 @@ Over HTTP/2 and HTTP/3, you cannot send `Connection` (except `keep-alive` and `c
 * Without `header_order`, headers go out in dict order: session headers first, then new headers from the request. Firefox and Tor Browser profiles are an exception: `Content-Type`, `Content-Length`, `Origin`, `Alt-Used`, `Referer`, and `Cookie` go where Firefox sends them. For more information, see [Browser profiles](profiles.md#browser-profiles). Safari 16 on iOS, Safari 18 and later, Chrome on iOS, and URLSession profiles are the other exception: they put their headers in the order of their client, and other headers after them. For more information, see [Safari and app profiles](profiles.md#safari-and-app-profiles).
 * `header_order=[...]` on the session or the request sets the order explicitly. Headers not in the list come after the listed ones, in alphabetical order. To control the full order, list every header.
 * Over HTTP/1.1, `Host` goes first, as in all browsers, unless you put it elsewhere in `header_order`.
-* The transport adds its own fields where the browser puts them: `Content-Length`, `Cookie`, `priority` for Chromium (last over HTTP/2 and HTTP/3) and for Safari 18 and later, Chrome on iOS, and URLSession on iOS 26 and 27 (where their client puts it, see [Safari and app profiles](profiles.md#safari-and-app-profiles)), and `te: trailers` for Firefox over HTTP/2.
+* The transport adds its own fields where the browser puts them: `Content-Length`, `Cookie`, `priority` for Chromium (last over HTTP/2 and HTTP/3) and for URLSession on iOS 26 and 27 (where URLSession puts it, see [Safari and app profiles](profiles.md#safari-and-app-profiles)), and `te: trailers` for Firefox over HTTP/2. The default headers of Safari 18 and later and Chrome on iOS carry `Priority` themselves. If you replace them with headers that lack it, the transport still adds it over HTTP/2 and HTTP/3.
 * If `Accept-Encoding` is in neither the session nor the request, the transport adds `Accept-Encoding: gzip, deflate, br` (`gzip` in okhttp style). To leave it out, pass `{"Accept-Encoding": None}`. The response is decompressed automatically.
 * The transport does not add `User-Agent` on its own, except in okhttp style. If you remove it from the session, it is not sent.
 

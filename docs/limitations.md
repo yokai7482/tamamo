@@ -28,7 +28,7 @@ These limitations apply with `http_version="3"`. For more information about HTTP
 
 ### Safari and app profiles have hybrid HTTP/3 fingerprints
 
-With `http_version="3"`, Safari profiles other than `safari_ios_16_0`, `safari_ios_16_7`, `safari_ios_18_5`, `safari_ios_26_0`, `safari_ios_26_7`, and `safari_ios_27_2`, and the mobile app profiles (`mesh_*`, `mms_*`, `nike_*`, `zalando_*`, and `confirmed_*`) emit a warning. Only the 66 profiles in `profiles.HTTP3_FINGERPRINTS` have QUIC and HTTP/3 layers captured from real clients: Chromium 99-152, Opera 89-91, Firefox 102-161, and Safari, Chrome, and URLSession on an iPhone with iOS 26.6-27.2, Safari and URLSession on iOS 16.7, and Safari 18.6 in the iOS Simulator. Edge and Brave profiles reuse the Chromium capture of the same major version. Capturing the other clients would need the devices, so their QUIC and HTTP/3 layers use the library's defaults, and the result is a hybrid fingerprint. To avoid it, use HTTP/2 with these profiles.
+With `http_version="3"`, Safari profiles other than `safari_ios_16_0`, `safari_ios_16_7`, `safari_ios_18_5`, `safari_ios_26_0`, `safari_ios_26_7`, `safari_ios_27_2`, `safari_macos_18_0`, `safari_macos_26_0`, `safari_macos_26_6`, and `safari_macos_27_2`, and the mobile app profiles (`mesh_*`, `mms_*`, `nike_*`, `zalando_*`, and `confirmed_*`) emit a warning. Only the 70 profiles in `profiles.HTTP3_FINGERPRINTS` have QUIC and HTTP/3 layers captured from real clients: Chromium 99-152, Opera 89-91, Firefox 102-161, and Safari, Chrome, and URLSession on an iPhone with iOS 26.6-27.2, Safari and URLSession on iOS 16.7, Safari 18.6 in the iOS Simulator, and Safari 26.6 and 27.2 on macOS 15 and 26. Edge and Brave profiles reuse the Chromium capture of the same major version. Capturing the other clients would need the devices, so their QUIC and HTTP/3 layers use the library's defaults, and the result is a hybrid fingerprint. To avoid it, use HTTP/2 with these profiles.
 
 ### Some clients reject HTTP/3
 
@@ -52,11 +52,11 @@ This limitation concerns the default headers of some profiles.
 
 ### Most Safari and app default headers are not captured
 
-The default headers of `safari_ios_16_7`, `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_*`, and `cfnetwork_ios_*` are recorded from an iPhone over HTTP/2 and HTTP/3, and those of `safari_ios_18_5` from Safari 18.5 in the iOS Simulator. The default headers of the other Safari profiles (`safari_*` and `mms_*`) and of the mobile apps were not captured from devices. Safari 18 and later profiles send the set and order of the recorded Safari. The others are a short, plausible set without `Sec-Fetch-*` and `Priority`. The TLS and HTTP/2 fingerprints of these profiles do not depend on the headers. To send different headers, set them yourself. For more information, see [Browser and app profiles](profiles.md).
+The default headers of `safari_ios_16_7`, `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_*`, and `cfnetwork_ios_*` are recorded from an iPhone over HTTP/2 and HTTP/3, those of `safari_ios_18_5` from Safari 18.5 in the iOS Simulator, and those of `safari_macos_26_6` and `safari_macos_27_2` from Safari on macOS, over HTTP/1.1, HTTP/2, and HTTP/3. The default headers of the other Safari profiles (`safari_*` and `mms_*`) and of the mobile apps were not captured from devices. Safari 18 and later profiles send the set and order of the recorded Safari. The others are a short, plausible set without `Sec-Fetch-*` and `Priority`. The TLS and HTTP/2 fingerprints of these profiles do not depend on the headers. To send different headers, set them yourself. For more information, see [Browser and app profiles](profiles.md).
 
-### Safari headers over HTTP/1.1 are lower case
+### URLSession and Safari 17 and earlier over HTTP/1.1 are not captured
 
-Over HTTP/1.1, the header names of all Safari and app profiles are lower case, while Safari capitalizes them, for example `User-Agent`. Over HTTP/2 and HTTP/3, names are lower case in every client. The iPhone recordings cover HTTP/2 and HTTP/3 only. To send capitalized names over HTTP/1.1, set the headers yourself with the spelling you need.
+Over HTTP/1.1, Safari 18.5 to 27.2 was recorded in the iOS Simulator and on macOS: capitalized names, `Priority`, and `Connection: keep-alive` last. All Safari and URLSession profiles capitalize their names over HTTP/1.1, and all Safari profiles send `Connection: keep-alive` last. For URLSession and for Safari 17 and earlier, this follows Apple's API and is not checked against a device; URLSession profiles send no `Connection` header. To send other names over HTTP/1.1, set the headers yourself with the spelling you need.
 
 ### Chrome on iOS loads some resources through Chromium
 

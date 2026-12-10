@@ -279,6 +279,8 @@ The Simulator sends what an iPhone of the same iOS sends in TLS over TCP, HTTP/2
 - From iOS 18 to 26.2, and on macOS 15, Network.framework ends the QUIC transport parameters with `0xff080808` (one byte), outside their rotation. iOS 16 and iOS 26.4 or later leave it out, in the Simulator and on a phone. `h3_profiles.py` keeps it and marks it `pinned`, so it stays last while the other parameters rotate.
 - Safari 18 opens QUIC and TCP at once and, on a slow runner, keeps TCP. `apple_capture.sh` starts `device_capture.py` with `--tcp-delay-after-quic 2`, which holds the TLS handshake of a client that has just sent a QUIC ClientHello.
 
+Safari on a Mac sends the same User-Agent on macOS 15 and 26, `Intel Mac OS X 10_15_7`. `h3_profiles.py` tells the two apart by the client name that `apple_capture.sh` reports to `/api/marker` before each round, `macos-safari-15.*` or `macos-safari-26.*` (`MARKER_CLIENTS`), and stores them as `safari_macos_15` and `safari_macos_26`.
+
 A URLSession command-line tool is not an app: it offers TLS 1.0 and 1.1 and other HTTP/2 settings, so its captures only lend their transport parameter rotation (`LENDERS` in `h3_profiles.py`).
 
 ## Build wheels

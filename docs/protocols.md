@@ -186,7 +186,7 @@ These events do not mark HTTP/3 as broken, and the next request goes over a new 
 
 ### QUIC and HTTP/3 fingerprint
 
-For 66 profiles, listed in `profiles.HTTP3_FINGERPRINTS`, QUIC and HTTP/3 reproduce captures of real clients: Chromium 99-152, Opera 89-91, Firefox 102-161, and Safari, Chrome, and URLSession on an iPhone with iOS 26.6-27.2, Safari and URLSession on iOS 16.7, and Safari 18.6 in the iOS Simulator. Edge and Brave reuse the Chromium capture of the same major version. These parts match the client:
+For 70 profiles, listed in `profiles.HTTP3_FINGERPRINTS`, QUIC and HTTP/3 reproduce captures of real clients: Chromium 99-152, Opera 89-91, Firefox 102-161, and Safari, Chrome, and URLSession on an iPhone with iOS 26.6-27.2, Safari and URLSession on iOS 16.7, Safari 18.6 in the iOS Simulator, and Safari 26.6 and 27.2 on macOS 15 and 26. Edge and Brave reuse the Chromium capture of the same major version. These parts match the client:
 
 * ClientHello inside QUIC: It differs from the TCP ClientHello: TLS 1.3 only, and no GREASE in Chromium. Extension shuffling and ECH GREASE follow the browser.
 * Transport parameters: The set, values, and order, the GREASE parameter, `version_information`, `google_connection_options`, and `google_initial_rtt` on repeat connections. Safari rotates the order on every connection, and its profiles do the same.
@@ -194,7 +194,7 @@ For 66 profiles, listed in `profiles.HTTP3_FINGERPRINTS`, QUIC and HTTP/3 reprod
 * HTTP/3: SETTINGS and their order, the GREASE frame, the order and types of QPACK streams, PRIORITY_UPDATE, the `priority` header and its position, and the pseudo-header order.
 * QPACK: A decoder dynamic table, as in browsers. Without it, requests to servers that compress headers through the table fail, google.com for example.
 
-Profiles without a capture, such as Safari on macOS and the mobile apps that are not built on okhttp, work with `http_version="3"` but emit a warning: their QUIC and HTTP/3 use the library's defaults, not the device's values. The profiles in `profiles.NO_HTTP3` (OkHttp, Conscrypt, cloudscraper, and Tor Browser) raise `SessionConfigurationError` instead, because their client never sends HTTP/3. A custom JA3 with `fill_custom_with_chrome_defaults=True` takes the QUIC and HTTP/3 of `chrome_152`; without it, a custom JA3 gets the library's defaults and the warning. To capture a browser and add the capture, see [Developing tamamo](development.md).
+Profiles without a capture, such as `safari_macos_17_0` and the mobile apps that are not built on okhttp, work with `http_version="3"` but emit a warning: their QUIC and HTTP/3 use the library's defaults, not the device's values. The profiles in `profiles.NO_HTTP3` (OkHttp, Conscrypt, cloudscraper, and Tor Browser) raise `SessionConfigurationError` instead, because their client never sends HTTP/3. A custom JA3 with `fill_custom_with_chrome_defaults=True` takes the QUIC and HTTP/3 of `chrome_152`; without it, a custom JA3 gets the library's defaults and the warning. To capture a browser and add the capture, see [Developing tamamo](development.md).
 
 For responses over HTTP/3, with or without a proxy, `r.fingerprint["source"]` is `"config"`: the QUIC ClientHello is not recorded, and the values are computed from the configuration. A session with `http_version="3"` and a `proxy` but no `udp_proxy` reports `"config"` for its HTTP/2 and HTTP/1.1 responses too: the TCP ClientHello is not recorded either.
 

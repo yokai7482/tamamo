@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] — 2026-12-10
+
+### Added
+- `safari_macos_26_6` and `safari_macos_27_2` profiles, recorded from Safari 26.6 on macOS 26.6.1 and Safari 27.2 on macOS 26.7.2 over HTTP/1.1, HTTP/2, and HTTP/3. TLS, HTTP/2, HTTP/3 and QUIC, the default headers, and their order match the Mac. `Profiles.LATEST_SAFARI_MACOS` is `"safari_macos_27_2"`.
+- `safari_macos_18_0` and `safari_macos_26_0` use the HTTP/3 and QUIC layers recorded from Safari on macOS 15 and macOS 26, and no longer warn with `http_version="3"`.
+
+### Changed
+- `safari_macos_18_0` sends the TLS ClientHello and HTTP/2 of macOS 15, which are those of `safari_ios_18_5`, and `safari_macos_26_0` those of macOS 26, which are those of Safari 26 on iOS. Before, both sent the ClientHello of Safari 16.
+- Safari profiles capitalize header names over HTTP/1.1, as Safari does, and send `Connection: keep-alive` last. Safari 18 and later send `Priority: u=0, i` over HTTP/1.1 too. `cfnetwork_*` and `mms_*` profiles capitalize names as well. `default_headers()` returns these spellings.
+- Safari 18 and later profiles put `Cookie` after `Accept-Encoding`, where Safari puts it.
+- A `safari_macos_*` request with a method other than GET and HEAD puts `Origin` before `Sec-Fetch-Site`, as Safari on a Mac does.
+
+### Fixed
+- `safari_ios_26_0` sends HTTP/2 HEADERS frames without a priority, like Safari 26.
+- Safari sends `zstd` in `Accept-Encoding` from iOS and macOS 26.4, not from Safari 26.0: `safari_ios_26_0` and `safari_macos_26_0` no longer send it.
+
 ## [0.3.0] — 2026-12-10
 
 ### Added

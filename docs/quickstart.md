@@ -78,7 +78,7 @@ The `client_identifier` argument picks the browser or app that tamamo impersonat
 | Desktop Chrome | `chrome_152` (default), `chrome_146` |
 | Edge, Brave, and Opera | `edge_131`, `brave_146`, `opera_91` |
 | Firefox | `firefox_161`, `firefox_159` |
-| Safari | `safari_ios_27_2`, `safari_macos_26_0`, `safari_ipad_15_6` |
+| Safari | `safari_ios_27_2`, `safari_macos_27_2`, `safari_ipad_15_6` |
 | Chrome on iPhone, iOS apps | `chrome_ios_27_2`, `cfnetwork_ios_27_2` |
 | Android apps on okhttp | `okhttp4_android_13`, `okhttp4_conscrypt` |
 | Tor Browser | `tor_145` |
@@ -90,7 +90,7 @@ import tamamo
 from tamamo import Profiles, Session
 
 print(len(tamamo.ALL_IDENTIFIERS))
-# 103
+# 105
 print(tamamo.find("firefox_14"))
 # ['firefox_146_PSK', 'firefox_147', 'firefox_147_PSK', 'firefox_148']
 
