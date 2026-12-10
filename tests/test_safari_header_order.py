@@ -111,8 +111,8 @@ def test_urlsession_16():
     assert [name for name, _ in _wire("cfnetwork_ios_16_7")] == URLSESSION_16_GET
 
 
-@pytest.mark.parametrize("identifier", ["safari_ios_16_7", "safari_ios_16_0", "cfnetwork_ios_16_7"])
-def test_ios_16_sends_no_priority_header_over_http2(identifier):
+@pytest.mark.parametrize("identifier", ["safari_ios_16_7", "safari_ios_16_0", "safari_ios_17_0", "cfnetwork_ios_16_7"])
+def test_ios_16_and_17_send_no_priority_header_over_http2(identifier):
     # (the HEADERS frame priority: test_custom_ja3.py)
     with Session(client_identifier=identifier, verify=False, http_version="2") as s:
         r = s._core._request("GET", "https://localhost/", _describe=True)

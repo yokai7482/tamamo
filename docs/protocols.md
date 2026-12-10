@@ -185,7 +185,7 @@ These events do not mark HTTP/3 as broken, and the next request goes over a new 
 
 ### QUIC and HTTP/3 fingerprint
 
-For 76 profiles, listed in `profiles.HTTP3_FINGERPRINTS`, QUIC and HTTP/3 reproduce captures of real clients: Chromium 99-160, Opera 89-91, Firefox 102-162, and Safari, Chrome, and URLSession on an iPhone with iOS 26.6-27.2, Safari and URLSession on iOS 16.7, Safari 18.6 in the iOS Simulator, and Safari 26.6 and 27.2 on macOS 15 and 26. Edge and Brave reuse the Chromium capture of the same major version. These parts match the client:
+For 77 profiles, listed in `profiles.HTTP3_FINGERPRINTS`, QUIC and HTTP/3 reproduce captures of real clients: Chromium 99-160, Opera 89-91, Firefox 102-162, and Safari, Chrome, and URLSession on an iPhone with iOS 26.6-27.2, Safari and URLSession on iOS 16.7, Safari 17.0 and 18.6 and URLSession of iOS 18.0 in the iOS Simulator, and Safari 26.6 and 27.2 on macOS 15 and 26. Edge and Brave reuse the Chromium capture of the same major version. These parts match the client:
 
 * ClientHello inside QUIC: It differs from the TCP ClientHello: TLS 1.3 only, and no GREASE in Chromium. Extension shuffling and ECH GREASE follow the browser.
 * Transport parameters: The set, values, and order, the GREASE parameter, `version_information`, `google_connection_options`, and `google_initial_rtt` on repeat connections. Safari rotates the order on every connection, and its profiles do the same.

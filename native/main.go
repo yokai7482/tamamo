@@ -429,13 +429,14 @@ var appleNoHeaderPriority = map[string]bool{"safari_ios_26_0": true}
 
 // safariHeaderPriority: the HEADERS frame weight (minus one, as in PriorityParam) of
 // Safari profiles that send it not exclusive, on stream 0; tls-client's profiles leave
-// it unset, which is fhttp's exclusive weight 256. Safari before iOS 17: weight 255
-// (iPhone 8 capture of Safari 16.6, iOS 16.7.8; the same TLS and HTTP/2 SETTINGS make
-// it likely for Safari 15 too, not captured). Safari 18: weight 256, as safari_ios_18_5
-// (the iOS 18.5 and 18.6 Simulator, Safari 26.6 on macOS 15).
+// it unset, which is fhttp's exclusive weight 256. Safari before iOS 18: weight 255
+// (iPhone 8 capture of Safari 16.6, iOS 16.7.8; Safari 17.0 in the iOS 17.0 Simulator;
+// the same TLS and HTTP/2 SETTINGS make it likely for Safari 15 too, not captured).
+// Safari 18: weight 256, as safari_ios_18_5 (Safari 18.0, 18.5 and 18.6 in the iOS
+// Simulator, Safari 26.6 on macOS 15).
 var safariHeaderPriority = map[string]uint8{
- "safari_ios_16_7": 254, "safari_ios_16_0": 254, "safari_ios_15_6": 254, "safari_ios_15_5": 254,
- "safari_ios_18_0": 255,
+ "safari_ios_17_0": 254, "safari_ios_16_7": 254, "safari_ios_16_0": 254, "safari_ios_15_6": 254,
+ "safari_ios_15_5": 254, "safari_ios_18_0": 255,
 }
 
 // fixKeyShares: every key share must belong to an offered group (RFC 8446

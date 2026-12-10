@@ -73,24 +73,6 @@ var tcpHelloFixes = map[string]func(*tls.ClientHelloSpec){
 	"chrome_69_android": func(s *tls.ClientHelloSpec) { addBoringPadding(s); s.EmptySessionIDWithoutTicket = true },
 	"chrome_133":        tcpALPN,
 	"chrome_133_PSK":    tcpALPN,
-	// Safari 18 signs with no ecdsa_sha1: the iOS 18.5 and 18.6 Simulator and macOS 15
-	// send safari_ios_18_5's hello, which upstream's safari_ios_18_0 is but for 0x0203
-	"safari_ios_18_0": func(s *tls.ClientHelloSpec) { dropSignatureScheme(s, tls.ECDSAWithSHA1) },
-}
-
-// dropSignatureScheme: the signature_algorithms extension without scheme
-func dropSignatureScheme(s *tls.ClientHelloSpec, scheme tls.SignatureScheme) {
-	for _, e := range s.Extensions {
-		if x, ok := e.(*tls.SignatureAlgorithmsExtension); ok {
-			kept := x.SupportedSignatureAlgorithms[:0:0]
-			for _, a := range x.SupportedSignatureAlgorithms {
-				if a != scheme {
-					kept = append(kept, a)
-				}
-			}
-			x.SupportedSignatureAlgorithms = kept
-		}
-	}
 }
 
 // chromeVariantProfile: the profile of a chromeVariants name, ok false for other names

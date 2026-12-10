@@ -92,9 +92,9 @@ HTTP3_FINGERPRINTS: Final[frozenset[str]] = frozenset({
     "firefox_110", "firefox_117", "firefox_120", "firefox_123", "firefox_132", "firefox_133",
     "firefox_135", "firefox_146_PSK", "firefox_147", "firefox_147_PSK", "firefox_148",
     "firefox_159", "firefox_161", "firefox_162", "opera_89", "opera_90", "opera_91",
-    "safari_ios_16_0", "safari_ios_16_7", "safari_ios_18_0", "safari_ios_18_5", "safari_ios_26_0",
-    "safari_ios_26_7", "safari_ios_27_2", "safari_macos_18_0", "safari_macos_26_0",
-    "safari_macos_26_6", "safari_macos_26_6_on_15", "safari_macos_27_2",
+    "safari_ios_16_0", "safari_ios_16_7", "safari_ios_17_0", "safari_ios_18_0", "safari_ios_18_5",
+    "safari_ios_26_0", "safari_ios_26_7", "safari_ios_27_2", "safari_macos_18_0",
+    "safari_macos_26_0", "safari_macos_26_6", "safari_macos_26_6_on_15", "safari_macos_27_2",
 })
 # --- HTTP3_FINGERPRINTS end ---
 
@@ -536,8 +536,8 @@ SAFARI_ON_OLDER_SYSTEM: Final[frozenset[str]] = frozenset({"safari_macos_26_6_on
 
 
 # Safari 16.4 to 17 sends Fetch Metadata, but no "priority" over HTTP/2 (iPhone 8
-# capture of Safari 16.6, iOS 16.7.8).
-SAFARI_16_FETCH_METADATA: Final[frozenset[str]] = frozenset({"safari_ios_16_7"})
+# capture of Safari 16.6, iOS 16.7.8; Safari 17.0 in the iOS 17.0 Simulator).
+SAFARI_16_FETCH_METADATA: Final[frozenset[str]] = frozenset({"safari_ios_16_7", "safari_ios_17_0"})
 
 
 def _safari_headers(identifier: str, os_name: str) -> dict[str, str]:
@@ -693,10 +693,11 @@ SAFARI_HEADER_ORDER: Final[tuple[str, ...]] = (
     "sec-fetch-dest", "user-agent", "accept", "referer", "sec-fetch-site", "sec-fetch-mode",
     "accept-language", "priority", "accept-encoding", "cookie", "connection")
 
-# Apple's network stack before iOS 17 takes the header order from a hash table: it
+# Apple's network stack before iOS 18 takes the header order from a hash table: it
 # depends on the set of headers (a Referer reorders the rest). The orders of Safari
-# 16.6 over HTTP/2 (iPhone 8 capture, iOS 16.7.8): a navigation typed into the
-# address bar, a request with a Referer, a fetch() POST. A request takes the order
+# 16.6 over HTTP/2 (iPhone 8 capture, iOS 16.7.8), which Safari 17.0 sends too (the
+# iOS 17.0 Simulator): a navigation typed into the address bar, a request with a
+# Referer, a fetch() POST. A request takes the order
 # with exactly its headers, else the shortest one that has them all; over HTTP/3 the
 # profile's fingerprint does the same with the HTTP/3 orders, which have "priority".
 SAFARI_16_HEADER_ORDERS: Final[tuple[tuple[str, ...], ...]] = (
@@ -811,11 +812,12 @@ def header_slots(identifier: str, method: str = "GET", os_name: str | None = Non
     A chrome_* profile with os_name="ios" is Chrome on iOS: WebKit, so Safari's order.
     Chromium profiles place the headers a request adds (names: those of the request),
     see CHROMIUM_SLOTTED.
-    Safari 16 (safari_ios_16_7, and safari_ios_16_0 by inference) orders by the set of
-    headers: names (those of the request) picks the order, see SAFARI_16_HEADER_ORDERS."""
+    Safari 16 and 17 (safari_ios_16_7, safari_ios_17_0, and safari_ios_16_0 by inference)
+    order by the set of headers: names (those of the request) picks the order, see
+    SAFARI_16_HEADER_ORDERS."""
     if identifier.startswith(("firefox_", "tor_")):
         return FIREFOX_HEADER_ORDER
-    if identifier in ("safari_ios_16_7", "safari_ios_16_0"):
+    if identifier in ("safari_ios_16_7", "safari_ios_17_0", "safari_ios_16_0"):
         have = [n.lower() for n in (names if names is not None else _safari_headers(identifier, os_name or "ios"))]
         if method.upper() not in ("GET", "HEAD"):
             have.append("content-length")

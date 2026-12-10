@@ -90,10 +90,13 @@ PROFILE_SOURCES["cfnetwork_ios_27_2"] = ("cfnetwork_ios_27", "captured (URLSessi
 # tamamo's safari_ios_18_5. Safari 18.5 kept TCP, 18.6 completed one HTTP/3 connection.
 PROFILE_SOURCES["safari_ios_18_5"] = ("safari_ios_18.6", "Safari 18.6 in the iOS Simulator (its TCP TLS, HTTP/2 and "
                                                         "headers match 18.5 there)")
-# Safari 18.0: not on the runners' Simulators; the nearest captured Safari 18, whose TCP
-# TLS it sends
-PROFILE_SOURCES["safari_ios_18_0"] = ("safari_ios_18.6", "Safari 18.6 in the iOS Simulator, the nearest captured "
-                                                        "Safari 18 (its TCP TLS matches safari_ios_18_0)")
+# Safari 17.0 and 18.0: the iOS 17.0 and 18.0 Simulators (downloaded on GitHub's
+# macos-26-intel runner), 2026-12-10. Safari 18.0 kept TCP; its system's QUIC is that of
+# URLSession there, which is Safari 17.0's (ClientHello and transport parameters)
+PROFILE_SOURCES["safari_ios_17_0"] = ("safari_ios_17.0", "captured (Safari 17.0 in the iOS 17.0 Simulator)")
+PROFILE_SOURCES["safari_ios_18_0"] = ("safari_ios_18.0", "the QUIC of iOS 18.0 (URLSession in the iOS 18.0 Simulator, "
+                                                        "the same as Safari 17.0's) and the HTTP/3 layer of Safari "
+                                                        "18.6; Safari 18.0 there kept TCP")
 
 # Safari on macOS: the network stack of the macOS (GitHub's runners, apple_capture.sh,
 # 2026-12-10), the same as the iOS of its generation; Safari 18 runs on macOS 15,
@@ -131,6 +134,17 @@ APPLE_CLIENTS: dict[str, tuple[str, dict]] = {
                          {"source": "simulator", "device": "iPhone XS Max (Simulator)",
                           "os": "iOS 18.5, 18.6 Simulator (Xcode 16.4, macOS 15.7.9)", "version": "3826.600.41",
                           "clients": "URLSession (command-line tool)"}),
+    "safari_ios_17.0": (r"iPhone OS 17_0 like Mac OS X\).*Version/17\.0 ",
+                        {"source": "simulator", "device": "iPhone XS Max (Simulator)",
+                         "os": "iOS 17.0 Simulator (Xcode 26.6, macOS 26.7.3)", "version": "17.0",
+                         "clients": "Safari 17.0"}),
+    # URLSession in the iOS 17.0 and 18.0 Simulators: one QUIC stack (the same ClientHello
+    # and transport parameters as Safari 17.0); lends its rotation and, to Safari 18.0
+    # (COMPOSED), its QUIC layer
+    "cfnetwork_sim_17_18": (r"^urlsession-sim .*CFNetwork/(1474|1568)\b",
+                            {"source": "simulator", "device": "iPhone XS Max (Simulator)",
+                             "os": "iOS 17.0, 18.0 Simulator (Xcode 26.6, macOS 26.7.3)", "version": "1568.100.1",
+                             "clients": "URLSession (command-line tool)"}),
     # the other Simulator and macOS clients, and the capture script's own markers
     "_other": (r"^urlsession-|^curl/|\(Macintosh;", {}),
     "safari_ios_26.6": (r"Version/26\.6[ .]|iPhone OS 26_[67]_\d like Mac OS X\).*CriOS/",
@@ -159,18 +173,30 @@ MAC_SAFARI_UA = r"\(Macintosh; .*\) AppleWebKit/[\d.]+ \(KHTML, like Gecko\) Ver
 # It is kept: the Simulator of 26.4 and 26.5 sends what a phone on 26.6 does.
 
 
-# Apple's stack before iOS 17 takes the header order from a hash table: it depends on
+# Apple's stack before iOS 18 takes the header order from a hash table: it depends on
 # the set of headers (adding Referer reorders the rest), so the captured orders are
 # kept, and a request picks the one that has its headers
-HASHED_HEADER_ORDER: frozenset[str] = frozenset({"safari_ios_16.6", "cfnetwork_ios_16"})
+HASHED_HEADER_ORDER: frozenset[str] = frozenset({"safari_ios_16.6", "cfnetwork_ios_16", "safari_ios_17.0"})
 
 # a client on the same QUIC stack (Network.framework of the same iOS) as another,
 # captured less: one connection takes the other's transport parameter rotation when
 # its order is a rotation of the same cycle, and a ClientHello sent to an IP address
 # (no server_name) takes the other's when it is the same apart from that
-SAME_STACK: dict[str, str] = {"cfnetwork_ios_16": "safari_ios_16.6", "safari_ios_18.6": "cfnetwork_sim_18"}
-# captures that only lend to SAME_STACK, not written out
-LENDERS: frozenset[str] = frozenset({"cfnetwork_sim_18"})
+SAME_STACK: dict[str, str] = {"cfnetwork_ios_16": "safari_ios_16.6", "safari_ios_18.6": "cfnetwork_sim_18",
+                              "safari_ios_17.0": "cfnetwork_sim_17_18"}
+# captures that only lend (SAME_STACK, COMPOSED), not written out
+LENDERS: frozenset[str] = frozenset({"cfnetwork_sim_18", "cfnetwork_sim_17_18"})
+# a client whose own HTTP/3 was not captured: the QUIC layer (ClientHello, transport
+# parameters, packets) of its system's stack, and the HTTP/3 layer (SETTINGS, priority,
+# header order) of the nearest release of the same browser; capture name -> (QUIC from,
+# HTTP/3 from, source). Safari 18.0's HTTP/3 SETTINGS are those of Safari 17.0 and 18.6
+# alike; its HTTP/2 header order is Safari 18.6's.
+COMPOSED: dict[str, tuple[str, str, dict]] = {
+    "safari_ios_18.0": ("cfnetwork_sim_17_18", "safari_ios_18.6",
+                        {"source": "simulator", "device": "iPhone XS Max (Simulator)",
+                         "os": "iOS 18.0 Simulator (Xcode 26.6, macOS 26.7.3)", "version": "18.0",
+                         "clients": "URLSession (QUIC); Safari 18.6 (HTTP/3)"}),
+}
 
 
 def _num(name: str) -> int:
@@ -483,6 +509,8 @@ def main() -> None:
     ap.add_argument("captures", nargs="?")
     ap.add_argument("--device", action="append", default=[], help="a device_capture.py log (JSONL)")
     ap.add_argument("--peer", help="with --device: only this client address")
+    ap.add_argument("--only", action="append", default=[],
+                    help="with --device: build only this capture (repeatable); the log's other clients are left out")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "native" / "h3profiles.json"))
     ap.add_argument("--merge", action="store_true",
                     help="add the captures to the existing --out file (same name: replaced) instead of starting anew")
@@ -499,7 +527,8 @@ def main() -> None:
         groups.setdefault(name, []).append(cap)
     captures = {name: build(caps, name) for name, caps in groups.items()}
     if args.device:
-        captures |= {name: build(caps, name, device=True) for name, caps in device_caps(args.device, args.peer).items()}
+        captures |= {name: build(caps, name, device=True) for name, caps in device_caps(args.device, args.peer).items()
+                     if not args.only or name in args.only}
     if args.merge:
         captures = json.loads(Path(args.out).read_text(encoding="utf-8"))["captures"] | captures
     # a client whose Destination Connection ID length varies in any capture picks it
@@ -531,6 +560,12 @@ def main() -> None:
             notes.append("ClientHello with server_name (captured to an IP address)")
         if notes:
             c["note"] = f"{' and '.join(notes)} from {like} (same iOS)"
+    for name, (quic_from, h3_from, source) in COMPOSED.items():
+        q, h = captures.get(quic_from), captures.get(h3_from)
+        if q and h:
+            captures[name] = {"source": source | {"client_version": source["version"]},
+                              "quic": json.loads(json.dumps(q["quic"])), "h3": json.loads(json.dumps(h["h3"])),
+                              "note": f"QUIC of {quic_from}, HTTP/3 of {h3_from}"}
     for name in LENDERS:
         captures.pop(name, None)
     profiles = {}

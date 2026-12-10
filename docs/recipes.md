@@ -236,7 +236,7 @@ with Session(client_identifier="chrome_152", http_version="3") as s:
     print(r.http_version)
 ```
 
-`http_version="2"` requires HTTP/2 and raises `ProtocolError` instead of falling back to HTTP/1.1, and `http_version="1.1"` uses HTTP/1.1 only. Captured HTTP/3 fingerprints are available for 76 profiles: Chrome, Edge, Brave, Opera, Firefox, Safari on iOS and macOS, Chrome on iOS, and URLSession. Through a proxy, HTTP/3 works only with SOCKS5, either as `proxy` or as `udp_proxy`. For more information, see [HTTP/1.1, HTTP/2, and HTTP/3](protocols.md).
+`http_version="2"` requires HTTP/2 and raises `ProtocolError` instead of falling back to HTTP/1.1, and `http_version="1.1"` uses HTTP/1.1 only. Captured HTTP/3 fingerprints are available for 77 profiles: Chrome, Edge, Brave, Opera, Firefox, Safari on iOS and macOS, Chrome on iOS, and URLSession. Through a proxy, HTTP/3 works only with SOCKS5, either as `proxy` or as `udp_proxy`. For more information, see [HTTP/1.1, HTTP/2, and HTTP/3](protocols.md).
 
 ## Check the fingerprint
 

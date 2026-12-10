@@ -264,11 +264,14 @@ def test_an_explicit_header_order_keeps_its_priority_slot(server):
         assert names[names.index("priority") - 1] == before, (options, names)
 
 
-def test_safari_16_takes_the_hashed_header_order_of_its_headers(server):
-    # Safari 16.6 over HTTP/3 (iPhone 8, iOS 16.7.8): the order depends on the set of
-    # headers; a page load with a Referer and a fetch() POST, as captured
-    orders = DATA["captures"]["safari_ios_16.6"]["h3"]["header_orders"]
-    req = _capture(server, "safari_ios_16_7", headers={"Referer": "https://localhost/"})["h3"]["requests"][0]
+@pytest.mark.parametrize("profile, capture", [("safari_ios_16_7", "safari_ios_16.6"),
+                                              ("safari_ios_17_0", "safari_ios_17.0")])
+def test_safari_16_and_17_take_the_hashed_header_order_of_their_headers(server, profile, capture):
+    # Safari 16.6 over HTTP/3 (iPhone 8, iOS 16.7.8) and Safari 17.0 (the iOS 17.0
+    # Simulator): the order depends on the set of headers; a page load with a Referer
+    # and a fetch() POST, as captured
+    orders = DATA["captures"][capture]["h3"]["header_orders"]
+    req = _capture(server, profile, headers={"Referer": "https://localhost/"})["h3"]["requests"][0]
     assert [k for k, _ in req["headers"] if not k.startswith(":")] == orders[0]
     with server.recorder.lock:
         server.recorder.conns.clear()
@@ -277,7 +280,7 @@ def test_safari_16_takes_the_hashed_header_order_of_its_headers(server):
                "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin"}
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        with tamamo.Session(client_identifier="safari_ios_16_7", verify=False, timeout=8, http_version="3") as s:
+        with tamamo.Session(client_identifier=profile, verify=False, timeout=8, http_version="3") as s:
             assert s.post(f"https://localhost:{server.port}/", json={"a": 1}, headers=headers).used_protocol == "HTTP/3.0"
             deadline = time.monotonic() + 3
             while not server.recorder.results() and time.monotonic() < deadline:
