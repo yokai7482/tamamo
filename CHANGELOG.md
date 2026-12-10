@@ -7,6 +7,9 @@ All notable changes to this project are documented in this file. The format foll
 ### Added
 - `safari_macos_26_6_on_15` profile: Safari 26.6 on macOS 15, recorded on macOS 15.7.9 over HTTP/1.1, HTTP/2, and HTTP/3. Safari 26 runs on macOS 15 with the network stack of macOS 15, so the TLS ClientHello, HTTP/2, HTTP/3, and QUIC are those of `safari_macos_18_0`, and the headers are those of Safari 18 and later with a Safari 26.6 User-Agent and no `zstd`.
 
+### Fixed
+- `safari_ios_18_0` sends the TLS ClientHello of Safari 18, as recorded from Safari 18.5 and 18.6 in the iOS Simulator and from Safari on macOS 15, without the `ecdsa_sha1` signature algorithm, and the HTTP/2 HEADERS frame priority of Safari 18: weight 256 on stream 0, not exclusive. Its HTTP/3 and QUIC layers are those of Safari 18.6 in the iOS Simulator, and `http_version="3"` no longer warns. Before, the profile came unchanged from tls-client, with `ecdsa_sha1`, an exclusive HEADERS priority, and the library's default HTTP/3 layer.
+
 ## [0.4.0] — 2026-12-10
 
 ### Added

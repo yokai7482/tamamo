@@ -90,6 +90,10 @@ PROFILE_SOURCES["cfnetwork_ios_27_2"] = ("cfnetwork_ios_27", "captured (URLSessi
 # tamamo's safari_ios_18_5. Safari 18.5 kept TCP, 18.6 completed one HTTP/3 connection.
 PROFILE_SOURCES["safari_ios_18_5"] = ("safari_ios_18.6", "Safari 18.6 in the iOS Simulator (its TCP TLS, HTTP/2 and "
                                                         "headers match 18.5 there)")
+# Safari 18.0: not on the runners' Simulators; the nearest captured Safari 18, whose TCP
+# TLS it sends
+PROFILE_SOURCES["safari_ios_18_0"] = ("safari_ios_18.6", "Safari 18.6 in the iOS Simulator, the nearest captured "
+                                                        "Safari 18 (its TCP TLS matches safari_ios_18_0)")
 
 # Safari on macOS: the network stack of the macOS (GitHub's runners, apple_capture.sh,
 # 2026-12-10), the same as the iOS of its generation; Safari 18 runs on macOS 15,

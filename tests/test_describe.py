@@ -27,6 +27,17 @@ def test_matches_the_recorded_fingerprint(name):
     assert d["user_agent"] == ua if ua else d["user_agent"].startswith("okhttp/")
 
 
+def test_safari_18_0_sends_the_hello_of_safari_18():
+    # no ecdsa_sha1 (0x0203): Safari 18.5 and 18.6 in the iOS Simulator and Safari on
+    # macOS 15 sign without it; the SETTINGS keep tls-client's 8:1, which curl_cffi's
+    # safari18_0_ios has too
+    old, new = tamamo.describe("safari_ios_18_0"), tamamo.describe("safari_ios_18_5")
+    assert old["ja4"] == new["ja4"] == "t13d2014h2_a09f3c656075_e42f34c56612"
+    assert "0203" not in old["ja4_r"].split("_")[-1].split(",")
+    assert old["akamai_fingerprint"] == "2:0;3:100;4:2097152;8:1;9:1|10420225|0|m,s,a,p"
+    assert "safari_ios_18_0" in tamamo.profiles.HTTP3_FINGERPRINTS
+
+
 def test_firefox_159():
     d = tamamo.describe("firefox_159")
     assert d["ja4"] == "t13d1517h2_8daaf6152771_3cbfd9057e0d"

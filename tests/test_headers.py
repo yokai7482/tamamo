@@ -125,13 +125,13 @@ def test_headers_or_operators_ignore_case():
 def test_request_warnings_point_at_the_caller(echo):
     import asyncio
     url, _ = echo
-    with Session(client_identifier="safari_ios_18_0", http_version="3", timeout=5) as s:
+    with Session(client_identifier="safari_ios_15_5", http_version="3", timeout=5) as s:
         with pytest.warns(UserWarning, match="HTTP/3 fingerprint") as caught:
             s.get(url)
     assert caught[0].filename == __file__
 
     async def run():
-        async with tamamo.AsyncSession(client_identifier="safari_ios_18_0", http_version="3", timeout=5) as s:
+        async with tamamo.AsyncSession(client_identifier="safari_ios_15_5", http_version="3", timeout=5) as s:
             with pytest.warns(UserWarning, match="HTTP/3 fingerprint") as caught:
                 await s.get(url)
         return caught

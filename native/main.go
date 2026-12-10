@@ -388,9 +388,9 @@ func resolveProfile(name string) profiles.ClientProfile {
  if appleNoHeaderPriority[name] {
   p = noHeaderPriority(p)
  }
- if safariHeaderPriority[name] {
+ if weight, has := safariHeaderPriority[name]; has {
   p = profiles.NewClientProfile(p.GetClientHelloId(), p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
-   p.GetConnectionFlow(), p.GetPriorities(), &http2.PriorityParam{StreamDep: 0, Exclusive: false, Weight: 254},
+   p.GetConnectionFlow(), p.GetPriorities(), &http2.PriorityParam{StreamDep: 0, Exclusive: false, Weight: weight},
    p.GetStreamID(), p.GetAllowHTTP(), p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(),
    p.GetHttp3PseudoHeaderOrder(), p.GetHttp3SendGreaseFrames())
  }
@@ -427,12 +427,15 @@ var fixedProfiles sync.Map
 // 256. Safari 26.0 (the iOS 26.0.1 Simulator, Xcode 26) sends none, as 26.6 does.
 var appleNoHeaderPriority = map[string]bool{"safari_ios_26_0": true}
 
-// safariHeaderPriority: Safari before iOS 17 sends its HEADERS frames with weight
-// 255, not exclusive, on stream 0 (iPhone 8 capture of Safari 16.6, iOS 16.7.8);
-// tls-client's profiles leave it unset, which is fhttp's exclusive weight 256. The
-// same TLS and HTTP/2 SETTINGS make it likely for Safari 15 too (not captured).
-var safariHeaderPriority = map[string]bool{
- "safari_ios_16_7": true, "safari_ios_16_0": true, "safari_ios_15_6": true, "safari_ios_15_5": true,
+// safariHeaderPriority: the HEADERS frame weight (minus one, as in PriorityParam) of
+// Safari profiles that send it not exclusive, on stream 0; tls-client's profiles leave
+// it unset, which is fhttp's exclusive weight 256. Safari before iOS 17: weight 255
+// (iPhone 8 capture of Safari 16.6, iOS 16.7.8; the same TLS and HTTP/2 SETTINGS make
+// it likely for Safari 15 too, not captured). Safari 18: weight 256, as safari_ios_18_5
+// (the iOS 18.5 and 18.6 Simulator, Safari 26.6 on macOS 15).
+var safariHeaderPriority = map[string]uint8{
+ "safari_ios_16_7": 254, "safari_ios_16_0": 254, "safari_ios_15_6": 254, "safari_ios_15_5": 254,
+ "safari_ios_18_0": 255,
 }
 
 // fixKeyShares: every key share must belong to an offered group (RFC 8446
