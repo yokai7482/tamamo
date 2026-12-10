@@ -101,6 +101,7 @@ PROFILE_SOURCES["safari_macos_26_0"] = ("safari_macos_26", "Safari 26.6 and 27.2
                                                           "(the network stack of macOS 26)")
 PROFILE_SOURCES["safari_macos_26_6"] = ("safari_macos_26", "captured (Safari 26.6 on macOS 26.6.1)")
 PROFILE_SOURCES["safari_macos_27_2"] = ("safari_macos_26", "captured (Safari 27.2 on macOS 26.7.2)")
+PROFILE_SOURCES["safari_macos_26_6_on_15"] = ("safari_macos_15", "captured (Safari 26.6 on macOS 15.7.9)")
 
 # macOS clients, which a user agent does not tell apart (Safari's freezes the macOS
 # version): the client the capture script's last marker request named

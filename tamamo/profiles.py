@@ -21,6 +21,7 @@ ALL_IDENTIFIERS: Final[tuple[str, ...]] = (
     # --- captured releases end ---
     "tor_145",
     "safari_macos_17_0", "safari_macos_18_0", "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2",
+    "safari_macos_26_6_on_15",
     "safari_ios_16_7", "safari_ios_26_7", "safari_ios_27_2",
     "chrome_ios_26_7", "chrome_ios_27_2",
     "cfnetwork_ios_16_7", "cfnetwork_ios_26_7", "cfnetwork_ios_27_2",
@@ -82,17 +83,18 @@ def dalvik_user_agent(identifier: str) -> str:
 HTTP3_FINGERPRINTS: Final[frozenset[str]] = frozenset({
     "brave_146", "brave_146_PSK", "cfnetwork_ios_16_7", "cfnetwork_ios_26_7", "cfnetwork_ios_27_2",
     "chrome_103", "chrome_104", "chrome_105", "chrome_106", "chrome_107", "chrome_108",
-    "chrome_109", "chrome_110", "chrome_111", "chrome_112", "chrome_113", "chrome_116_PSK", "chrome_116_PSK_PQ",
-    "chrome_117", "chrome_120", "chrome_124", "chrome_130_PSK", "chrome_131", "chrome_131_PSK",
-    "chrome_133", "chrome_133_PSK", "chrome_144", "chrome_144_PSK", "chrome_146", "chrome_146_PSK",
-    "chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK", "chrome_160", "chrome_160_PSK",
-    "chrome_ios_26_7", "chrome_ios_27_2", "edge_101", "edge_131", "edge_99", "edge_latest",
-    "firefox_102", "firefox_104", "firefox_105", "firefox_106", "firefox_108", "firefox_110",
-    "firefox_117", "firefox_120", "firefox_123", "firefox_132", "firefox_133", "firefox_135",
-    "firefox_146_PSK", "firefox_147", "firefox_147_PSK", "firefox_148", "firefox_159",
-    "firefox_161", "firefox_162", "opera_89", "opera_90", "opera_91", "safari_ios_16_0",
-    "safari_ios_16_7", "safari_ios_18_5", "safari_ios_26_0", "safari_ios_26_7", "safari_ios_27_2",
-    "safari_macos_18_0", "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2",
+    "chrome_109", "chrome_110", "chrome_111", "chrome_112", "chrome_113", "chrome_116_PSK",
+    "chrome_116_PSK_PQ", "chrome_117", "chrome_120", "chrome_124", "chrome_130_PSK", "chrome_131",
+    "chrome_131_PSK", "chrome_133", "chrome_133_PSK", "chrome_144", "chrome_144_PSK", "chrome_146",
+    "chrome_146_PSK", "chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK", "chrome_160",
+    "chrome_160_PSK", "chrome_ios_26_7", "chrome_ios_27_2", "edge_101", "edge_131", "edge_99",
+    "edge_latest", "firefox_102", "firefox_104", "firefox_105", "firefox_106", "firefox_108",
+    "firefox_110", "firefox_117", "firefox_120", "firefox_123", "firefox_132", "firefox_133",
+    "firefox_135", "firefox_146_PSK", "firefox_147", "firefox_147_PSK", "firefox_148",
+    "firefox_159", "firefox_161", "firefox_162", "opera_89", "opera_90", "opera_91",
+    "safari_ios_16_0", "safari_ios_16_7", "safari_ios_18_5", "safari_ios_26_0", "safari_ios_26_7",
+    "safari_ios_27_2", "safari_macos_18_0", "safari_macos_26_0", "safari_macos_26_6",
+    "safari_macos_26_6_on_15", "safari_macos_27_2",
 })
 # --- HTTP3_FINGERPRINTS end ---
 
@@ -518,14 +520,19 @@ def _safari_release(identifier: str) -> tuple[int, int]:
 SAFARI_FETCH_METADATA: Final[frozenset[str]] = frozenset(
     {"safari_ios_18_0", "safari_ios_18_5", "safari_ios_26_0", "safari_ios_26_7", "safari_ios_27_2",
      "safari_macos_18_0", "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2",
-     "chrome_ios_26_7", "chrome_ios_27_2"})
+     "safari_macos_26_6_on_15", "chrome_ios_26_7", "chrome_ios_27_2"})
 
 # zstd in Accept-Encoding: the system decides, from iOS 26.4 (the iOS Simulator: 26.0.1
 # to 26.2 send "gzip, deflate, br", 26.4 and 26.5 add zstd) and macOS 26 (Safari 26.6
-# goes without on macOS 15.7.9, with it on macOS 26.6.1). Every profile's Safari version
-# here stands for the system it ships with (safari_macos_18_0: macOS 15), so the
-# profile's Safari release is compared: no profile is Safari 26.4+ on an older system.
+# goes without on macOS 15.7.9, with it on macOS 26.6.1). A profile's Safari version
+# stands for the system it ships with (safari_macos_18_0: macOS 15), so the profile's
+# Safari release is compared, except for the profiles of a newer Safari on an older
+# system in SAFARI_ON_OLDER_SYSTEM.
 _SAFARI_ZSTD: Final[tuple[int, int]] = (26, 4)
+
+# Safari 26.6 on macOS 15.7.9 (GitHub's macos-15-intel runner): macOS 15's network stack
+# (the TLS, HTTP/2 and HTTP/3 of safari_macos_18_0) and no zstd, under Safari 26.6's UA.
+SAFARI_ON_OLDER_SYSTEM: Final[frozenset[str]] = frozenset({"safari_macos_26_6_on_15"})
 
 
 # Safari 16.4 to 17 sends Fetch Metadata, but no "priority" over HTTP/2 (iPhone 8
@@ -560,7 +567,7 @@ def _safari_headers(identifier: str, os_name: str) -> dict[str, str]:
     # the same over HTTP/1.1, see SAFARI_HEADER_ORDER); "connection" goes out over
     # HTTP/1.1 only
     ua = _chrome_ios_ua(identifier) if identifier.startswith("chrome_ios_") else _safari_ua(identifier, os_name)
-    zstd = _safari_release(identifier) >= _SAFARI_ZSTD
+    zstd = _safari_release(identifier) >= _SAFARI_ZSTD and identifier not in SAFARI_ON_OLDER_SYSTEM
     return {
         "sec-fetch-dest": "document",
         "user-agent": ua,

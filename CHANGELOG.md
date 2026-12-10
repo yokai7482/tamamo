@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `safari_macos_26_6_on_15` profile: Safari 26.6 on macOS 15, recorded on macOS 15.7.9 over HTTP/1.1, HTTP/2, and HTTP/3. Safari 26 runs on macOS 15 with the network stack of macOS 15, so the TLS ClientHello, HTTP/2, HTTP/3, and QUIC are those of `safari_macos_18_0`, and the headers are those of Safari 18 and later with a Safari 26.6 User-Agent and no `zstd`.
+
 ## [0.4.0] — 2026-12-10
 
 ### Added

@@ -276,13 +276,15 @@ var extraProfiles = map[string]profiles.ClientProfile{
  // that of the iOS of the same generation (GitHub's macOS runners, 2026-12-10:
  // Safari 26.6 on macOS 15.7.9 sends safari_ios_18_5's TLS, SETTINGS and HEADERS
  // priority, Safari 26.6 on macOS 26.6.1 and 27.2 on macOS 26.7.2 safari_ios_26_0's
- // without a HEADERS priority). Safari 18 runs on macOS 15, Safari 26.0 on macOS 26.
+ // without a HEADERS priority). Safari 18 runs on macOS 15, Safari 26.0 on macOS 26;
+ // safari_macos_26_6_on_15 is Safari 26.6 on macOS 15, the stack of safari_macos_18_0.
  // safari_macos_17_0 (macOS 14) is not captured: utls's HelloSafari_16_0.
  "safari_macos_17_0": profileFromH2(tls.HelloSafari_16_0, "safari"),
  "safari_macos_18_0": profiles.Safari_IOS_18_5,
  "safari_macos_26_0": noHeaderPriority(profiles.Safari_IOS_26_0),
  "safari_macos_26_6": noHeaderPriority(profiles.Safari_IOS_26_0),
  "safari_macos_27_2": noHeaderPriority(profiles.Safari_IOS_26_0),
+ "safari_macos_26_6_on_15": profiles.Safari_IOS_18_5,
  // Safari on iOS 26.7 and 27.2: TLS and HTTP/2 come from the system network stack and
  // match safari_ios_26_0 (iPhone captures of 26.6.1, 26.7.3 and 27.2.1); the
  // HTTP/3 layer is per version (h3profiles.json)

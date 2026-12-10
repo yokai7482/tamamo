@@ -7148,6 +7148,10 @@
    "capture": "safari_macos_26",
    "relation": "captured (Safari 26.6 on macOS 26.6.1)"
   },
+  "safari_macos_26_6_on_15": {
+   "capture": "safari_macos_15",
+   "relation": "captured (Safari 26.6 on macOS 15.7.9)"
+  },
   "safari_macos_27_2": {
    "capture": "safari_macos_26",
    "relation": "captured (Safari 27.2 on macOS 26.7.2)"

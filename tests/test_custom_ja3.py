@@ -151,7 +151,7 @@ def test_safari_before_ios_17_sends_weight_255(h2, ident):
     assert headers[1] & 0x20 and headers[3][:5] == b"\x00\x00\x00\x00\xfe"
 
 
-@pytest.mark.parametrize("ident", ["safari_ios_18_5", "safari_macos_18_0"])
+@pytest.mark.parametrize("ident", ["safari_ios_18_5", "safari_macos_18_0", "safari_macos_26_6_on_15"])
 def test_safari_18_sends_weight_256(h2, ident):
     # the iOS 18.5 and 18.6 Simulator, Safari 26.6 on macOS 15.7.9 (macOS 15's stack, which
     # Safari 18 runs on): weight 256, not exclusive, stream 0

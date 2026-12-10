@@ -108,8 +108,8 @@ def native():
 # ---------------------------------------------------------------------------
 
 def test_profiles_are_upstream_v116_profiles():
-    # 83 upstream v1.16.0 profiles + 43 extras implemented in the native adapter
-    assert len(ALL_IDENTIFIERS) == 126
+    # 83 upstream v1.16.0 profiles + 44 extras implemented in the native adapter
+    assert len(ALL_IDENTIFIERS) == 127
     assert Profiles.CHROME_152 == "chrome_152"
     assert find("firefox_1")[-1] == Profiles.LATEST_FIREFOX
     assert find("chrome_15") == ["chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK"]
@@ -152,9 +152,11 @@ def test_ios_device_profiles_headers(native):
 
 def test_macos_safari_profiles_headers(native):
     # GitHub's macOS runners (2026-12-10): Safari's UA keeps "Intel Mac OS X 10_15_7";
-    # zstd from Safari 26.4 on (macOS 26.6.1 with 26.6: yes; Safari 26.0: no)
+    # zstd from Safari 26.4 on (macOS 26.6.1 with 26.6: yes; Safari 26.0: no), but not on
+    # macOS 15 (Safari 26.6 on macOS 15.7.9: no)
     for ident, version, zstd in (("safari_macos_18_0", "18.0", False), ("safari_macos_26_0", "26.0", False),
-                                 ("safari_macos_26_6", "26.6", True), ("safari_macos_27_2", "27.2", True)):
+                                 ("safari_macos_26_6", "26.6", True), ("safari_macos_27_2", "27.2", True),
+                                 ("safari_macos_26_6_on_15", "26.6", False)):
         h = default_headers(ident)
         assert h["user-agent"] == ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
                                    f"(KHTML, like Gecko) Version/{version} Safari/605.1.15")

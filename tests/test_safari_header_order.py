@@ -39,7 +39,7 @@ SAFARI_MACOS_H1_FETCH_POST = ["Host", "Accept", "Content-Type", "Origin", "Sec-F
                               "Priority", "Accept-Encoding", "Cookie", "Connection"]
 
 APPLE = ["safari_ios_26_7", "safari_ios_27_2", "chrome_ios_26_7", "chrome_ios_27_2"]
-MACOS = ["safari_macos_18_0", "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2"]
+MACOS = ["safari_macos_18_0", "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2", "safari_macos_26_6_on_15"]
 
 
 def _wire(identifier, method="GET", **kwargs):
@@ -227,6 +227,7 @@ def test_post_order_follows_the_platform(identifier, client_os, order):
 def test_safari_26_on_ios_freezes_the_os_version():
     from tamamo import default_headers
     for identifier, token in (("safari_macos_26_0", "18_6"), ("safari_macos_26_6", "18_7"),
-                              ("safari_macos_27_2", "18_7"), ("safari_macos_18_0", "18_0")):
+                              ("safari_macos_27_2", "18_7"), ("safari_macos_18_0", "18_0"),
+                              ("safari_macos_26_6_on_15", "18_7")):
         ua = default_headers(identifier, "ios")["User-Agent"]
         assert f"iPhone OS {token} like Mac OS X" in ua, (identifier, ua)
