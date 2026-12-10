@@ -301,14 +301,26 @@ func lookupExtraProfile(name string) (profiles.ClientProfile, bool) {
  return p, ok
 }
 
+// capturedProfileError: why a profile of chrome_hellos.json or firefox_hellos.json cannot
+// be built (a broken embedded file), nil for every other name. resolveProfile would
+// fall back to upstream's default (Chrome) for it.
+func capturedProfileError(name string) error {
+ if _, _, err := firefoxProfileFor(name); err != nil { return fmt.Errorf("profile %s: %w", name, err) }
+ if _, _, err := chromeProfileFor(name); err != nil { return fmt.Errorf("profile %s: %w", name, err) }
+ return nil
+}
+
 // resolveProfile: mapped upstream profile, else extra profile, else upstream's
 // default (Chrome), with spec consistency fixes applied (cached per name).
+// Session creation checks capturedProfileError first.
 func resolveProfile(name string) profiles.ClientProfile {
  if v, ok := fixedProfiles.Load(name); ok { return v.(profiles.ClientProfile) }
  p, ok := profiles.MappedTLSClients[name]
  // Firefox: the TLS layer of a stock build's capture (native/firefox.go); an error
- // means a broken firefox_hellos.json, which TestFirefoxProfilesResolve catches
+ // means a broken firefox_hellos.json (capturedProfileError, TestFirefoxProfilesResolve)
  if fp, isFirefox, _ := firefoxProfileFor(name); isFirefox { p, ok = fp, true }
+ // Chrome milestones after the upstream profiles: a capture too (native/chrome.go)
+ if cp, isChrome, _ := chromeProfileFor(name); isChrome { p, ok = cp, true }
  if !ok {
   if ep, isExtra := lookupExtraProfile(name); isExtra { p = ep } else { p = profiles.DefaultClientProfile }
  }
@@ -1161,6 +1173,10 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  }
  patchedSessions.Unlock()
 
+ // a capture-based profile that cannot be built would otherwise go out as Chrome
+ if err := capturedProfileError(in.TLSClientIdentifier); err != nil {
+  return nil, sessionId, false, src.NewTLSClientError(err)
+ }
  profile := resolveProfile(in.TLSClientIdentifier)
 
  timeoutMs := in.TimeoutMilliseconds

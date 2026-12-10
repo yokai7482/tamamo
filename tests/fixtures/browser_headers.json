@@ -1,7 +1,7 @@
 {
  "format": "tamamo.browser-headers",
  "version": 1,
- "how": "navigation to https://localhost:<port>/ in a fresh profile: Chrome for Testing / Chromium snapshots (99-111 with a window, 112+ --headless=new), Opera and Firefox release builds; HTTP/2 via a Go frame logger, HTTP/1.1 via an ALPN http/1.1-only TLS server (2026-11-20; Firefox 159 and 161: 2026-12-03)",
+ "how": "navigation to https://localhost:<port>/ in a fresh profile: Chrome for Testing / Chromium snapshots (99-111 with a window, 112+ --headless=new), Opera and Firefox release builds; HTTP/2 via a Go frame logger, HTTP/1.1 via an ALPN http/1.1-only TLS server (2026-11-20; Firefox 159 and 161: 2026-12-03); chrome_160: scripts/browser_update.py, 2026-12-10; firefox_162.0: scripts/browser_update.py, 2026-12-10",
  "http2": {
   "chrome_101": [
    [
@@ -2126,6 +2126,106 @@
     "accept-language",
     "en-US,en;q=0.9"
    ]
+  ],
+  "chrome_160": [
+   [
+    "sec-ch-ua",
+    "\"Not)A;Brand\";v=\"99\", \"Chromium\";v=\"160\""
+   ],
+   [
+    "sec-ch-ua-mobile",
+    "?0"
+   ],
+   [
+    "sec-ch-ua-platform",
+    "\"Windows\""
+   ],
+   [
+    "upgrade-insecure-requests",
+    "1"
+   ],
+   [
+    "user-agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/160.0.0.0 Safari/537.36"
+   ],
+   [
+    "accept",
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+   ],
+   [
+    "sec-fetch-site",
+    "none"
+   ],
+   [
+    "sec-fetch-mode",
+    "navigate"
+   ],
+   [
+    "sec-fetch-user",
+    "?1"
+   ],
+   [
+    "sec-fetch-dest",
+    "document"
+   ],
+   [
+    "accept-encoding",
+    "gzip, deflate, br, zstd"
+   ],
+   [
+    "accept-language",
+    "en-US,en;q=0.9"
+   ],
+   [
+    "priority",
+    "u=0, i"
+   ]
+  ],
+  "firefox_162.0": [
+   [
+    "user-agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0"
+   ],
+   [
+    "accept",
+    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+   ],
+   [
+    "accept-language",
+    "en-US,en;q=0.9"
+   ],
+   [
+    "accept-encoding",
+    "gzip, deflate, br, zstd"
+   ],
+   [
+    "upgrade-insecure-requests",
+    "1"
+   ],
+   [
+    "sec-fetch-dest",
+    "document"
+   ],
+   [
+    "sec-fetch-mode",
+    "navigate"
+   ],
+   [
+    "sec-fetch-site",
+    "none"
+   ],
+   [
+    "sec-fetch-user",
+    "?1"
+   ],
+   [
+    "priority",
+    "u=0, i"
+   ],
+   [
+    "te",
+    "trailers"
+   ]
   ]
  },
  "http1": {
@@ -2719,6 +2819,114 @@
    [
     "User-Agent",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:161.0) Gecko/20100101 Firefox/161.0"
+   ],
+   [
+    "Accept",
+    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+   ],
+   [
+    "Accept-Language",
+    "en-US,en;q=0.9"
+   ],
+   [
+    "Accept-Encoding",
+    "gzip, deflate, br, zstd"
+   ],
+   [
+    "Connection",
+    "keep-alive"
+   ],
+   [
+    "Upgrade-Insecure-Requests",
+    "1"
+   ],
+   [
+    "Sec-Fetch-Dest",
+    "document"
+   ],
+   [
+    "Sec-Fetch-Mode",
+    "navigate"
+   ],
+   [
+    "Sec-Fetch-Site",
+    "none"
+   ],
+   [
+    "Sec-Fetch-User",
+    "?1"
+   ],
+   [
+    "Priority",
+    "u=0, i"
+   ]
+  ],
+  "chrome_160": [
+   [
+    "Host",
+    "localhost:54846"
+   ],
+   [
+    "Connection",
+    "keep-alive"
+   ],
+   [
+    "sec-ch-ua",
+    "\"Not)A;Brand\";v=\"99\", \"Chromium\";v=\"160\""
+   ],
+   [
+    "sec-ch-ua-mobile",
+    "?0"
+   ],
+   [
+    "sec-ch-ua-platform",
+    "\"Windows\""
+   ],
+   [
+    "Upgrade-Insecure-Requests",
+    "1"
+   ],
+   [
+    "User-Agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/160.0.0.0 Safari/537.36"
+   ],
+   [
+    "Accept",
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+   ],
+   [
+    "Sec-Fetch-Site",
+    "none"
+   ],
+   [
+    "Sec-Fetch-Mode",
+    "navigate"
+   ],
+   [
+    "Sec-Fetch-User",
+    "?1"
+   ],
+   [
+    "Sec-Fetch-Dest",
+    "document"
+   ],
+   [
+    "Accept-Encoding",
+    "gzip, deflate, br, zstd"
+   ],
+   [
+    "Accept-Language",
+    "en-US,en;q=0.9"
+   ]
+  ],
+  "firefox_162.0": [
+   [
+    "Host",
+    "localhost:60554"
+   ],
+   [
+    "User-Agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0"
    ],
    [
     "Accept",

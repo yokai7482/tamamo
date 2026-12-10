@@ -800,6 +800,15 @@ _H2_PRIORITY_PROFILES = frozenset({
     "chrome_152", "chrome_152_PSK", "brave_146", "brave_146_PSK", "edge_131", "edge_latest", "*chrome"})
 
 
+def _h2Priority(identifier: str) -> bool:
+    """Chromium 124+: the profiles above and every Chrome milestone built from a capture
+    (chrome_153 and later, native/chrome_hellos.json)."""
+    if identifier in _H2_PRIORITY_PROFILES:
+        return True
+    match = re.fullmatch(r"chrome_(\d+)(?:_PSK)?", identifier)
+    return match is not None and int(match.group(1)) > 152
+
+
 def _checkHttp3Client(httpVer: str, client_identifier: str) -> None:
     if httpVer == "3" and client_identifier in NO_HTTP3:
         raise SessionConfigurationError(f"http_version='3' with client_identifier={client_identifier!r}: "
@@ -1411,7 +1420,7 @@ class _Core:
                 payload["getHeaderOrder"] = [*(() if any(k.lower() == "host" for k in getOrder) else ("Host",)), *getOrder]
         h2Extra = []
         if self.header_style != "okhttp":
-            if self._h3Identity() in _H2_PRIORITY_PROFILES and "priority" not in omitted:
+            if _h2Priority(self._h3Identity()) and "priority" not in omitted:
                 h2Extra.append(["priority", "u=0, i"])
             elif self._h3Identity() in APPLE_H2_PRIORITY and "priority" not in omitted:
                 h2Extra.append(["priority", APPLE_H2_PRIORITY[self._h3Identity()]])

@@ -1,0 +1,156 @@
+name: freshness
+# Every Monday: if Chrome or Firefox has a stable release newer than Profiles.LATEST_CHROME
+# or Profiles.LATEST_FIREFOX, capture it and open a pull request with the new profiles
+# (scripts/browser_update.py). See docs/development.md, "Add a new Chrome or Firefox release".
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+    inputs:
+      chrome:
+        description: "Chrome milestone to add, e.g. 160 (empty: the current stable if it is newer)"
+        required: false
+      firefox:
+        description: "Firefox version to add, e.g. 162.0 (empty: the current release if it is newer)"
+        required: false
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+concurrency:
+  group: freshness
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      # no credentials in the checkout: the capture steps run downloaded browsers; only
+      # the check, pull request, and issue steps get the token
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: releases newer than the newest profiles
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_CHROME: ${{ inputs.chrome }}
+          INPUT_FIREFOX: ${{ inputs.firefox }}
+        run: |
+          python scripts/browser_update.py check --github-output "$RUNNER_TEMP/check.txt"
+          cat "$RUNNER_TEMP/check.txt"
+          chrome=$(sed -n 's/^chrome=//p' "$RUNNER_TEMP/check.txt")
+          firefox=$(sed -n 's/^firefox=//p' "$RUNNER_TEMP/check.txt")
+          if [ -n "$INPUT_CHROME$INPUT_FIREFOX" ]; then chrome=$INPUT_CHROME; firefox=$INPUT_FIREFOX; fi
+          if ! [[ "$chrome" =~ ^([0-9]+)?$ && "$firefox" =~ ^([0-9]+(\.[0-9]+){1,2})?$ ]]; then
+            echo "::error::bad version: chrome '$chrome', firefox '$firefox'"; exit 1
+          fi
+          # one pull request at a time: a second one would conflict with it
+          open=$(gh pr list --state open --limit 200 --json headRefName --jq '.[].headRefName | select(startswith("freshness/"))')
+          if [ -n "$open" ]; then
+            echo "::notice::an open pull request comes first: $open"
+            chrome=""; firefox=""
+          fi
+          name=""
+          [ -n "$chrome" ] && name="chrome_$chrome"
+          [ -n "$firefox" ] && name="${name:+$name-}firefox_${firefox%%.*}"
+          { echo "chrome=$chrome"; echo "firefox=$firefox"; echo "name=$name"; } >> "$GITHUB_OUTPUT"
+      - if: steps.check.outputs.name != ''
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.x"
+          cache-dependency-path: native/go.sum
+      - if: steps.check.outputs.name != ''
+        shell: pwsh
+        run: ./scripts/build-native.ps1
+      - if: steps.check.outputs.name != ''
+        run: python -m pip install ".[test]" hpack cryptography
+      - name: capture and update
+        id: update
+        if: steps.check.outputs.name != ''
+        shell: bash
+        env:
+          CHROME: ${{ steps.check.outputs.chrome }}
+          FIREFOX: ${{ steps.check.outputs.firefox }}
+          TAMAMO_BROWSER_CACHE: ${{ runner.temp }}\browsers
+        run: |
+          args=()
+          [ -n "$CHROME" ] && args+=(--chrome "$CHROME")
+          [ -n "$FIREFOX" ] && args+=(--firefox "$FIREFOX")
+          set +e
+          python scripts/browser_update.py update "${args[@]}" --work "$RUNNER_TEMP/browser_update" \
+            --report "$RUNNER_TEMP/report.md" --github-output "$GITHUB_OUTPUT" 2>&1 | tee "$RUNNER_TEMP/update.log"
+          status=${PIPESTATUS[0]}
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          # 0: done; 1 (tests fail) or 2 (a hand edit): a draft pull request; 3: nothing
+          # added, and no report: update stopped halfway; both open an issue
+          [ -f "$RUNNER_TEMP/report.md" ] && [ "$status" != 3 ] || exit 1
+      - if: always() && steps.check.outputs.name != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: captures-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}\browser_update
+            ${{ runner.temp }}\update.log
+            ${{ runner.temp }}\report.md
+          retention-days: 90
+      - name: pull request
+        if: steps.check.outputs.name != '' && steps.update.outcome == 'success'
+        shell: bash
+        env:
+          # a token of a user or app: its push runs test.yml on the pull request;
+          # with GITHUB_TOKEN, this step dispatches test.yml itself
+          GH_TOKEN: ${{ secrets.FRESHNESS_TOKEN || github.token }}
+          OWN_TOKEN: ${{ secrets.FRESHNESS_TOKEN != '' }}
+          ADDED: ${{ steps.update.outputs.added }}
+          STATUS: ${{ steps.update.outputs.status }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          branch="freshness/${ADDED// and /-}"
+          gh auth setup-git
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add -A
+          git commit -q -m "Add $ADDED profiles from captures"
+          # the branch of a closed pull request is replaced
+          git push --force origin "$branch"
+          draft=()
+          [ "$STATUS" = 0 ] || draft=(--draft)
+          if ! gh pr create --base "$BASE" --head "$branch" "${draft[@]}" \
+              --title "Add $ADDED profiles" --body-file "$RUNNER_TEMP/report.md"; then
+            # without a pull request the branch would hold up the next runs
+            git push origin --delete "$branch"
+            exit 1
+          fi
+          # pushes with GITHUB_TOKEN start no workflows, but a dispatch does
+          [ "$OWN_TOKEN" = true ] || gh workflow run test.yml --ref "$branch"
+      - name: issue
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.check.outputs.name }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          what=${NAME//-/ and }
+          title="freshness: ${what:-the release check} needs a hand"
+          if [ -z "$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[].number')" ]; then
+            {
+              echo "scripts/browser_update.py could not add ${what:-the new releases}: $RUN"
+              echo
+              if [ -f "$RUNNER_TEMP/report.md" ]; then
+                cat "$RUNNER_TEMP/report.md"
+              else
+                echo '```'; tail -n 40 "$RUNNER_TEMP/update.log" 2>/dev/null; echo '```'
+              fi
+            } > "$RUNNER_TEMP/issue.md"
+            gh issue create --title "$title" --body-file "$RUNNER_TEMP/issue.md"
+          fi

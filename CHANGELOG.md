@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- `chrome_160` and `chrome_160_PSK` profiles, captured from Chrome 160.0.8195.19: the TLS ClientHello, HTTP/2, HTTP/3 and QUIC, and the default headers are checked against the capture.
+- `firefox_162` profile, captured from Firefox 162.0: the TLS ClientHello, HTTP/2, HTTP/3 and QUIC, and the default headers are checked against the capture.
+
+### Changed
+- `Profiles.LATEST_CHROME` (the default profile) is `"chrome_160"`.
+- `Profiles.LATEST_FIREFOX` is `"firefox_162"`.
+
 ## [0.3.1] — 2026-12-10
 
 ### Added

@@ -8,10 +8,10 @@ You select a profile with the `client_identifier` parameter of `Session` or `Asy
 
 * TLS ClientHello: cipher suites, extensions and their order, groups and key shares, Application-Layer Protocol Negotiation (ALPN), GREASE, and Encrypted Client Hello (ECH).
 * HTTP/2: SETTINGS, WINDOW_UPDATE, priorities, and the pseudo-header order.
-* HTTP/3 and QUIC, for 70 profiles: the ClientHello inside QUIC, transport parameters, the layout of Initial packets, SETTINGS, and QPACK.
+* HTTP/3 and QUIC, for 73 profiles: the ClientHello inside QUIC, transport parameters, the layout of Initial packets, SETTINGS, and QPACK.
 * Default headers and the HTTP layer: browser style or okhttp style.
 
-The default profile is `Profiles.LATEST_CHROME`, which is `"chrome_152"`. An unknown identifier raises `SessionConfigurationError` before any network access, and the message suggests similar names: `unknown client_identifier 'chrome_15'; did you mean: chrome_152, chrome_150, chrome_105`.
+The default profile is `Profiles.LATEST_CHROME`, which is `"chrome_160"`. An unknown identifier raises `SessionConfigurationError` before any network access, and the message suggests similar names: `unknown client_identifier 'chrome_15'; did you mean: chrome_152, chrome_150, chrome_105`.
 
 If no profile matches the client you need, you can describe the ClientHello yourself. For more information, see [Custom TLS fingerprints](custom-tls.md).
 
@@ -21,9 +21,9 @@ Pick the profile that matches the client your traffic should look like.
 
 | You need | Profile |
 | --- | --- |
-| Desktop Chrome | `chrome_152` (default), `chrome_146`, or an older `chrome_*` |
+| Desktop Chrome | `chrome_160` (default), `chrome_152`, or an older `chrome_*` |
 | Edge, Brave, or Opera | `edge_131`, `brave_146`, `opera_91` |
-| Firefox | `firefox_161`, `firefox_159`, or an older `firefox_*` |
+| Firefox | `firefox_162`, `firefox_161`, or an older `firefox_*` |
 | Safari on an iPhone | `safari_ios_27_2`, `safari_ios_26_7`, `safari_ios_16_7`, or an older `safari_ios_*` |
 | Safari on a Mac | `safari_macos_27_2`, `safari_macos_26_6`, `safari_macos_18_0`, or an older `safari_*` |
 | Safari on an iPad | `safari_ipad_15_6` |
@@ -49,7 +49,7 @@ Session(client_identifier="okhttp4_android_13")   # an Android app on okhttp
 ```python
 from tamamo import ALL_IDENTIFIERS, find
 
-print(len(ALL_IDENTIFIERS))   # 105
+print(len(ALL_IDENTIFIERS))   # 108
 print(find("safari_ios"))
 # ['safari_ios_15_5', 'safari_ios_15_6', ..., 'safari_ios_26_7', 'safari_ios_27_2']
 ```
@@ -253,15 +253,15 @@ The okhttp style follows these rules:
 
 ## Profile list
 
-tamamo ships 105 profiles. The table lists every identifier, what it impersonates, the platform it uses when you do not pass `client_os`, and where its HTTP/3 fingerprint comes from.
+tamamo ships 108 profiles. The table lists every identifier, what it impersonates, the platform it uses when you do not pass `client_os`, and where its HTTP/3 fingerprint comes from.
 
 | Family | Identifiers | Default `client_os` | HTTP/3 |
 | --- | --- | --- | --- |
-| Chrome | `chrome_103`, `chrome_104`, `chrome_105`, `chrome_106`, `chrome_107`, `chrome_108`, `chrome_109`, `chrome_110`, `chrome_111`, `chrome_112`, `chrome_116_PSK`, `chrome_116_PSK_PQ`, `chrome_117`, `chrome_120`, `chrome_124`, `chrome_130_PSK`, `chrome_131`, `chrome_131_PSK`, `chrome_133`, `chrome_133_PSK`, `chrome_144`, `chrome_144_PSK`, `chrome_146`, `chrome_146_PSK`, `chrome_150`, `chrome_150_PSK`, `chrome_152`, `chrome_152_PSK` | `windows` | Captured from the browser |
+| Chrome | `chrome_103`, `chrome_104`, `chrome_105`, `chrome_106`, `chrome_107`, `chrome_108`, `chrome_109`, `chrome_110`, `chrome_111`, `chrome_112`, `chrome_116_PSK`, `chrome_116_PSK_PQ`, `chrome_117`, `chrome_120`, `chrome_124`, `chrome_130_PSK`, `chrome_131`, `chrome_131_PSK`, `chrome_133`, `chrome_133_PSK`, `chrome_144`, `chrome_144_PSK`, `chrome_146`, `chrome_146_PSK`, `chrome_150`, `chrome_150_PSK`, `chrome_152`, `chrome_152_PSK`, `chrome_160`, `chrome_160_PSK` | `windows` | Captured from the browser |
 | Edge | `edge_99`, `edge_101`, `edge_131`, `edge_latest` (the same as `edge_131`) | `windows` | Chromium capture of the same major version |
 | Brave | `brave_146`, `brave_146_PSK` | `windows` | Chromium 146 capture |
 | Opera | `opera_89`, `opera_90`, `opera_91` | `windows` | Captured from the browser |
-| Firefox | `firefox_102`, `firefox_104`, `firefox_105`, `firefox_106`, `firefox_108`, `firefox_110`, `firefox_117`, `firefox_120`, `firefox_123`, `firefox_132`, `firefox_133`, `firefox_135`, `firefox_146_PSK`, `firefox_147`, `firefox_147_PSK`, `firefox_148`, `firefox_159`, `firefox_161` | `windows` | Captured from the browser |
+| Firefox | `firefox_102`, `firefox_104`, `firefox_105`, `firefox_106`, `firefox_108`, `firefox_110`, `firefox_117`, `firefox_120`, `firefox_123`, `firefox_132`, `firefox_133`, `firefox_135`, `firefox_146_PSK`, `firefox_147`, `firefox_147_PSK`, `firefox_148`, `firefox_159`, `firefox_161`, `firefox_162` | `windows` | Captured from the browser |
 | Tor Browser | `tor_145` (Firefox ESR 128 TLS) | `windows` | Not supported: Tor Browser does not use HTTP/3 |
 | Safari on macOS | `safari_15_6_1`, `safari_16_0`, `safari_macos_17_0`, `safari_macos_18_0`, `safari_macos_26_0`, `safari_macos_26_6`, `safari_macos_27_2` | `macos` | Captured from a Mac for `safari_macos_18_0` (on macOS 15), `safari_macos_26_0`, `safari_macos_26_6`, and `safari_macos_27_2` (on macOS 26); library defaults for the others |
 | Safari on iOS and iPadOS | `safari_ios_15_5`, `safari_ios_15_6`, `safari_ios_16_0`, `safari_ios_16_7`, `safari_ios_17_0`, `safari_ios_18_0`, `safari_ios_18_5`, `safari_ios_26_0`, `safari_ios_26_7`, `safari_ios_27_2`, `safari_ipad_15_6` | `ios` | Captured from an iPhone for `safari_ios_16_0` and `safari_ios_16_7` (Safari 16.6), `safari_ios_26_0` (Safari 26.6), `safari_ios_26_7`, and `safari_ios_27_2`; from the iOS Simulator for `safari_ios_18_5` (Safari 18.6); library defaults for the others |
@@ -285,7 +285,7 @@ Two suffixes mark variants of a browser version:
 
 ### Profile sources
 
-The upstream tls-client library v1.16.0 provides 83 profiles. tamamo adds 22: `edge_99`, `edge_101`, `edge_131`, `edge_latest`, `firefox_159`, `firefox_161`, `tor_145`, `safari_macos_17_0`, `safari_macos_18_0`, `safari_macos_26_0`, `safari_macos_26_6`, `safari_macos_27_2`, `safari_ios_16_7`, `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_26_7`, `chrome_ios_27_2`, `cfnetwork_ios_16_7`, `cfnetwork_ios_26_7`, `cfnetwork_ios_27_2`, `conscrypt_android_latest`, and `okhttp4_conscrypt`. tamamo also replaces the ClientHello of every upstream `firefox_*` profile with a capture of stock Firefox, see [Notes by family](#notes-by-family).
+The upstream tls-client library v1.16.0 provides 83 profiles. tamamo adds 25: `edge_99`, `edge_101`, `edge_131`, `edge_latest`, `chrome_160`, `chrome_160_PSK`, `firefox_159`, `firefox_161`, `firefox_162`, `tor_145`, `safari_macos_17_0`, `safari_macos_18_0`, `safari_macos_26_0`, `safari_macos_26_6`, `safari_macos_27_2`, `safari_ios_16_7`, `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_26_7`, `chrome_ios_27_2`, `cfnetwork_ios_16_7`, `cfnetwork_ios_26_7`, `cfnetwork_ios_27_2`, `conscrypt_android_latest`, and `okhttp4_conscrypt`. tamamo also replaces the ClientHello of every upstream `firefox_*` profile with a capture of stock Firefox, see [Notes by family](#notes-by-family).
 
 The reference ClientHello of each profile (JA3, JA4, ALPN, extension order, and the Akamai HTTP/2 fingerprint) is stored in `tests/fixtures/profiles.json`, and a test checks every build against it. For more information, see [Developing tamamo](development.md).
 
@@ -294,8 +294,9 @@ The reference ClientHello of each profile (JA3, JA4, ALPN, extension order, and 
 Each family has details that affect what the server sees:
 
 * Chromium (Chrome, Edge, Brave, and Opera): Chromium shuffles the ClientHello extensions on every connection. `random_tls_extension_order=True`, the default, does the same. Other clients send their own fixed order, and the parameter has no effect on them.
+* Chrome newer than 152: these profiles, `chrome_160` and later, come from captures of the Chrome for Testing build, stored in `native/chrome_hellos.json`: the ClientHello, the HTTP/2 preface, the default headers, and HTTP/3. The ClientHello matches the capture except for what Chrome changes on every connection: the extension order, the GREASE values, the key shares, and the GREASE ECH payload. The HTTP/2 layer is that of `chrome_152`, which the captures match. Chrome 155 and later send `image/jxl` in `Accept`. For how new releases are added, see [Add a new Chrome or Firefox release](development.md#add-a-new-chrome-or-firefox-release).
 * Edge: Edge uses the Chromium TLS stack with Edge headers: `Edg/` in the User-Agent and the Edge brand in `sec-ch-ua`. `edge_99` sends the Chrome 100 ClientHello, `edge_101` the Chrome 110 ClientHello, and `edge_131` and `edge_latest` the Chrome 131 ClientHello. HTTP/2 SETTINGS, the `priority` header, and HTTP/3 are those of Chromium of the same version.
-* Firefox: The ClientHello of every `firefox_*` profile is the first ClientHello that stock Firefox of that version sends from a fresh profile, stored in `native/firefox_hellos.json`. Cipher suites, extensions and their order, groups, key share groups, signature algorithms, padding, and the GREASE ECH extension match it byte for byte. Only the values that Firefox also changes on every connection differ: the random, the session ID, the key shares, the server name, and the GREASE ECH payload. As in Firefox, the GREASE ECH AEAD is AES-128-GCM or ChaCha20-Poly1305 at random. Firefox 104 and 105 send GREASE ECH on some first connections only, and their profiles leave it out. `firefox_159` and `firefox_161` use the HTTP/2 layer of `firefox_148`, which their captures match, and an HTTP/3 layer captured from their own builds, without QUIC version 2. For more information, see [Firefox 159 and later do not offer QUIC version 2](limitations.md#firefox-159-and-later-do-not-offer-quic-version-2). To check a profile without a network, see [Read a fingerprint offline](diagnostics.md#read-a-fingerprint-offline).
+* Firefox: The ClientHello of every `firefox_*` profile is the first ClientHello that stock Firefox of that version sends from a fresh profile, stored in `native/firefox_hellos.json`. Cipher suites, extensions and their order, groups, key share groups, signature algorithms, padding, and the GREASE ECH extension match it byte for byte. Only the values that Firefox also changes on every connection differ: the random, the session ID, the key shares, the server name, and the GREASE ECH payload. As in Firefox, the GREASE ECH AEAD is AES-128-GCM or ChaCha20-Poly1305 at random. Firefox 104 and 105 send GREASE ECH on some first connections only, and their profiles leave it out. Profiles of Firefox 159 and later use the HTTP/2 layer of `firefox_148`, which their captures match, and an HTTP/3 layer captured from their own builds, without QUIC version 2. For more information, see [Firefox 159 and later do not offer QUIC version 2](limitations.md#firefox-159-and-later-do-not-offer-quic-version-2). To check a profile without a network, see [Read a fingerprint offline](diagnostics.md#read-a-fingerprint-offline).
 * Safari on macOS: TLS, HTTP/2, and HTTP/3 come from the network stack of macOS, which is the network stack of iOS of the same generation. `safari_macos_18_0` has the TLS and HTTP/2 of `safari_ios_18_5`, with weight 256 in the HEADERS frame priority, and the HTTP/3 recorded from Safari on macOS 15.7.9. `safari_macos_26_0`, `safari_macos_26_6`, and `safari_macos_27_2` have the TLS and HTTP/2 of `safari_ios_26_0`, without a HEADERS frame priority, and the HTTP/3 recorded from Safari 26.6 on macOS 26.6.1 and Safari 27.2 on macOS 26.7.2. The headers of `safari_macos_26_6` and `safari_macos_27_2` are recorded from the same Macs, over HTTP/1.1, HTTP/2, and HTTP/3. `safari_macos_26_0` has a Safari 26.0 User-Agent and no `zstd`, and its headers are not recorded. Safari 27.2 on macOS 26 does not send the HTTP/3 `max_idle_timeout` of Safari on iOS 27. macOS 27 was not available for recording, so `safari_macos_27_2` is Safari 27.2 on macOS 26. `safari_macos_17_0` was not recorded and sends the ClientHello of `safari_16_0`. The headers are those of Safari on an iPhone, except for the order of a `fetch()` with a body, see [Safari and app profiles](#safari-and-app-profiles).
 * Safari on iOS 26.7 and 27.2: `safari_ios_26_7` and `safari_ios_27_2` are recorded from an iPhone on iOS 26.6.1, 26.7.3, and 27.2.1, over HTTP/2 and HTTP/3. TLS and HTTP/2 come from the system network stack: they are the same in all three versions and the same as in `safari_ios_26_0`. HTTP/2 HEADERS frames carry no priority, because Safari announces `SETTINGS_NO_RFC7540_PRIORITIES`. Over HTTP/3, Safari of iOS 27 adds the `max_idle_timeout` transport parameter, 300 seconds, which Safari of iOS 26 does not send. Safari sends the transport parameters in a new order on every connection, puts PADDING after the CRYPTO frames in Initial packets, and uses 1-byte packet numbers in them. The profiles do the same.
 * Safari on iOS 16: `safari_ios_16_7` is recorded from an iPhone 8 on iOS 16.7.8 (Safari 16.6) and 16.7.16 (Safari 16.6.2), over HTTP/2 and HTTP/3. The two updates changed only the User-Agent; the profile sends the newer one. `safari_ios_16_0` sends the same TLS ClientHello and HTTP/2 SETTINGS as the tls-client profile it comes from, so it now uses this recording for the HTTP/2 HEADERS priority, the header order, and HTTP/3 too; its User-Agent stays `iPhone OS 16_0` and `Version/16.0`. Safari 16 differs from Safari 26 in four ways. HTTP/2 HEADERS frames carry a priority, weight 255 on stream 0, not exclusive, and there is no `priority` header over HTTP/2. Over HTTP/3, the HTTP/3 control stream sends `MAX_PUSH_ID` 99 after SETTINGS; the profiles refuse server push streams. The User-Agent has the real iOS version, `iPhone OS 16_7_16`, and `Version/16.6.2`. The header order depends on the set of headers, see [Safari and app profiles](#safari-and-app-profiles). `safari_ios_15_5` and `safari_ios_15_6` have the same TLS ClientHello and HTTP/2 SETTINGS, so they get the same HEADERS frame priority; Safari 15 itself was not recorded.
@@ -365,7 +366,7 @@ These `Session` and `AsyncSession` parameters select and shape the profile.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `client_identifier` | `str` | `"chrome_152"` | The profile to impersonate. Cannot be combined with `ja3_string`. |
+| `client_identifier` | `str` | `"chrome_160"` | The profile to impersonate. Cannot be combined with `ja3_string`. |
 | `client_os` | `str` | `None` (derived from the profile) | The platform in the default headers: `"windows"`, `"macos"`, `"android"`, or `"ios"`. |
 | `header_style` | `str` | `None` (`"okhttp"` for okhttp profiles, `"raw"` otherwise) | `"okhttp"` builds requests like okhttp 4.x. `"raw"` sends headers exactly as passed. |
 | `random_tls_extension_order` | `bool` | `True` | Shuffle the ClientHello extensions on every connection. Applies only to Chromium profiles. |
@@ -377,11 +378,11 @@ The `tamamo.profiles` module holds the profile data and helpers. `Profiles`, `AL
 
 | Name | Type | Description |
 | --- | --- | --- |
-| `Profiles` | Class | One constant per identifier, named in upper case, for example `Profiles.FIREFOX_148`. `Profiles.LATEST_CHROME` is `"chrome_152"`, `Profiles.LATEST_FIREFOX` is `"firefox_161"`, `Profiles.LATEST_SAFARI_IOS` is `"safari_ios_27_2"`, `Profiles.LATEST_SAFARI_MACOS` is `"safari_macos_27_2"`, `Profiles.LATEST_CHROME_IOS` is `"chrome_ios_27_2"`, and `Profiles.LATEST_CFNETWORK_IOS` is `"cfnetwork_ios_27_2"`. |
-| `ALL_IDENTIFIERS` | `tuple[str, ...]` | All 105 identifiers. |
+| `Profiles` | Class | One constant per identifier, named in upper case, for example `Profiles.FIREFOX_148`. `Profiles.LATEST_CHROME` is `"chrome_160"`, `Profiles.LATEST_FIREFOX` is `"firefox_162"`, `Profiles.LATEST_SAFARI_IOS` is `"safari_ios_27_2"`, `Profiles.LATEST_SAFARI_MACOS` is `"safari_macos_27_2"`, `Profiles.LATEST_CHROME_IOS` is `"chrome_ios_27_2"`, and `Profiles.LATEST_CFNETWORK_IOS` is `"cfnetwork_ios_27_2"`. |
+| `ALL_IDENTIFIERS` | `tuple[str, ...]` | All 108 identifiers. |
 | `ALL_CLIENT_OS` | `tuple[str, ...]` | `("windows", "android", "ios", "macos")`. |
 | `ALL_HEADER_STYLES` | `tuple[str, ...]` | `("okhttp", "raw")`. |
-| `HTTP3_FINGERPRINTS` | `frozenset[str]` | The 70 identifiers with a captured HTTP/3 fingerprint. Edge and Brave profiles use the capture of Chromium of the same major version, and Chrome on iOS shares the capture of Safari of the same iOS version: the iPhone sent the same QUIC and HTTP/3 from both. `safari_ios_16_0`, `safari_ios_18_5`, and `safari_ios_26_0` use the captures of Safari 16.6, 18.6, and 26.6, whose TLS and HTTP/2 match theirs, `safari_macos_18_0` the capture of Safari on macOS 15, and `safari_macos_26_0` the capture of Safari on macOS 26. The others use a capture of their own client. |
+| `HTTP3_FINGERPRINTS` | `frozenset[str]` | The 73 identifiers with a captured HTTP/3 fingerprint. Edge and Brave profiles use the capture of Chromium of the same major version, and Chrome on iOS shares the capture of Safari of the same iOS version: the iPhone sent the same QUIC and HTTP/3 from both. `safari_ios_16_0`, `safari_ios_18_5`, and `safari_ios_26_0` use the captures of Safari 16.6, 18.6, and 26.6, whose TLS and HTTP/2 match theirs, `safari_macos_18_0` the capture of Safari on macOS 15, and `safari_macos_26_0` the capture of Safari on macOS 26. The others use a capture of their own client. |
 | `NO_HTTP3` | `dict[str, str]` | Identifiers whose client never sends HTTP/3, with the reason. |
 | `OKHTTP_IDENTIFIERS` | `frozenset[str]` | Identifiers whose default `header_style` is `"okhttp"`. |
 | `FIREFOX_H2_EXTRA` | `tuple[tuple[str, str], ...]` | Headers Firefox adds over HTTP/2: `(("te", "trailers"),)`. |

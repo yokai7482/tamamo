@@ -8,7 +8,7 @@ The ready-made profiles cover most needs: each has a ClientHello, HTTP/2, HTTP/3
 
 A custom fingerprint is for a client that is not in the profile list, for example an app you captured traffic from or a client whose JA3 you found in server logs. You set it with the `ja3_string` parameter and the low-level parameters on this page.
 
-A session has either a profile or a custom fingerprint: `ja3_string` cannot be combined with `client_identifier`. A session with a custom fingerprint has `client_identifier == ""` and `header_style == "raw"`. Its default headers are those of `chrome_152` on Windows unless you set `header_style`.
+A session has either a profile or a custom fingerprint: `ja3_string` cannot be combined with `client_identifier`. A session with a custom fingerprint has `client_identifier == ""` and `header_style == "raw"`. Its default headers are those of `chrome_160` on Windows unless you set `header_style`.
 
 ### What JA3 describes
 
@@ -200,7 +200,7 @@ The HTTP/2 parameters follow these rules:
 
 A custom JA3 describes the TCP ClientHello. The QUIC handshake of browsers is different: it uses TLS 1.3 only, adds transport parameters, and lacks some of the TCP extensions. So the JA3 does not define it.
 
-* With `fill_custom_with_chrome_defaults=True`, `http_version="3"` uses the whole HTTP/3 fingerprint of `chrome_152`: its QUIC ClientHello, transport parameters, SETTINGS, and priorities.
+* With `fill_custom_with_chrome_defaults=True`, `http_version="3"` uses the whole HTTP/3 fingerprint of `chrome_160`: its QUIC ClientHello, transport parameters, SETTINGS, and priorities.
 * With `False`, HTTP/3 uses quic-go defaults, which do not look like any browser. Each request emits a `UserWarning` about it.
 
 A JA3 with `X25519MLKEM768` (4588), as in modern Chrome, works with HTTP/3, because the QUIC ClientHello is not taken from the JA3.
@@ -213,7 +213,7 @@ If you need the HTTP/3 of a specific browser, use its profile. `tamamo.profiles.
 
 | `fill_custom_with_chrome_defaults` | What fills the unset parts |
 | --- | --- |
-| `True` (default) | The values of `Profiles.LATEST_CHROME` (`chrome_152`): signature algorithms, versions, key shares (only for groups from the JA3), ALPN and ALPS, certificate compression, ECH GREASE, `trust_anchors`, HTTP/2 SETTINGS, WINDOW_UPDATE, HEADERS priority, pseudo-header order, the HTTP/3 fingerprint, and the `priority` header. |
+| `True` (default) | The values of `Profiles.LATEST_CHROME` (`chrome_160`): signature algorithms, versions, key shares (only for groups from the JA3), ALPN and ALPS, certificate compression, ECH GREASE, `trust_anchors`, HTTP/2 SETTINGS, WINDOW_UPDATE, HEADERS priority, pseudo-header order, the HTTP/3 fingerprint, and the `priority` header. |
 | `False` | Generic values: versions TLS 1.3 and 1.2, signatures `0403,0804,0805,0806,0401,0501,0601`, ALPN `h2,http/1.1`, HTTP/2 `1:65536;2:0;3:1000;4:6291456;6:262144\|15663105\|0\|m,a,s,p`, and quic-go values for HTTP/3. |
 
 ## ClientHello parameters
@@ -225,7 +225,7 @@ All parameters in this table except `server_name_overwrite`, `disable_session_ti
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `ja3_string` | `str` | `None` | The JA3 string of the ClientHello. Cannot be combined with `client_identifier`. |
-| `fill_custom_with_chrome_defaults` | `bool` | `True` | Fill unset parts from `chrome_152` (`True`) or with generic values (`False`). |
+| `fill_custom_with_chrome_defaults` | `bool` | `True` | Fill unset parts from `chrome_160` (`True`) or with generic values (`False`). |
 | `supported_signature_algorithms` | `list` | `None` | Extension 13 (`signature_algorithms`). Extension 34 (`delegated_credentials`) always lists `0403,0804,0805,0806,0401,0501,0601`. |
 | `supported_versions` | `list` | `None` | Extension 43 (`supported_versions`). |
 | `key_share_curves` | `list` | `None` | The groups that get a key share in extension 51 (`key_share`). |
@@ -257,7 +257,7 @@ For signature algorithms, a string of digits without a leading zero is read as a
 
 ## HTTP/2 parameters
 
-All parameters in this table require `ja3_string`. Unset values come from `chrome_152` with `fill_custom_with_chrome_defaults=True`, or are generic with `False`.
+All parameters in this table require `ja3_string`. Unset values come from `chrome_160` with `fill_custom_with_chrome_defaults=True`, or are generic with `False`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |

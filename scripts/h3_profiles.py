@@ -48,6 +48,18 @@ PROFILE_SOURCES["firefox_146_PSK"] = ("firefox_146.0", "captured (the PSK varian
 PROFILE_SOURCES["firefox_147_PSK"] = ("firefox_147.0", "captured (the PSK variant differs in TCP resumption only)")
 PROFILE_SOURCES["firefox_159"] = ("firefox_159.0", "captured")
 PROFILE_SOURCES["firefox_161"] = ("firefox_161.0.1", "captured")
+# versions added from captures (scripts/browser_hellos.py): every profile in
+# chrome_hellos.json and firefox_hellos.json takes the HTTP/3 capture of its build
+# (h3_browsers.py names it chrome_<milestone>, firefox_<version>)
+_NATIVE = Path(__file__).resolve().parents[1] / "native"
+for _browser in ("chrome", "firefox"):
+    _hellos = json.loads((_NATIVE / f"{_browser}_hellos.json").read_text(encoding="utf-8"))
+    for _name, _entry in _hellos["profiles"].items():
+        if _name in PROFILE_SOURCES:
+            continue
+        _version = _entry["capture"].split(".")[0] if _browser == "chrome" else _entry["capture"]
+        PROFILE_SOURCES[_name] = (f"{_browser}_{_version}", "captured (the PSK variant differs in TCP resumption only)"
+                                  if _entry.get("psk") else "captured")
 # Apple: WebKit (Safari, and Chrome on iOS for page loads) and URLSession apps share
 # the system's QUIC stack, but differ in transport parameters from iOS 27 on and in
 # the HTTP/3 request headers. iPhone 13 Pro captures, 2026-12-09.
@@ -405,9 +417,11 @@ def device_caps(files: list[str], peer: str | None) -> dict[str, list[dict]]:
 
 def known_profiles() -> set[str]:
     """tamamo's client identifiers (tls-client's profile map + native extra profiles
-    + Firefox profiles built from captures)."""
+    + Firefox and Chrome profiles built from captures)."""
     native = Path(__file__).resolve().parents[1] / "native"
-    names: set[str] = set(json.loads((native / "firefox_hellos.json").read_text(encoding="utf-8"))["profiles"])
+    names: set[str] = set()
+    for hellos in ("firefox_hellos.json", "chrome_hellos.json"):
+        names |= set(json.loads((native / hellos).read_text(encoding="utf-8"))["profiles"])
     for src, var in ((native / "third_party" / "tls-client" / "profiles" / "profiles.go", "var MappedTLSClients"),
                      (native / "main.go", "var extraProfiles")):
         text = src.read_text(encoding="utf-8")

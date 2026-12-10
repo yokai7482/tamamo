@@ -50,9 +50,9 @@ def capture(sniffer: Sniffer, identifier: str) -> dict[str, Any]:
     return entry
 
 
-def generate(sniffer: Sniffer, rounds: int = 3) -> dict[str, Any]:
+def generate(sniffer: Sniffer, rounds: int = 3, identifiers: "list[str] | None" = None) -> dict[str, Any]:
     profiles: dict[str, Any] = {}
-    for identifier in tamamo.ALL_IDENTIFIERS:
+    for identifier in identifiers or tamamo.ALL_IDENTIFIERS:
         runs = [capture(sniffer, identifier) for _ in range(rounds)]
         entry = runs[0]
         # randomized extension order (Chrome family): only the set is stable
