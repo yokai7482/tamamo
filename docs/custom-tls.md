@@ -236,7 +236,7 @@ All parameters in this table except `server_name_overwrite`, `tls_resumption`, `
 | `trust_anchors_payload` | `bytes` or `str` (hex) | `None` | Data of extension 51764 (`trust_anchors`, Chrome 146 and later) with a 2-byte length prefix. The JA3 must list 51764. |
 | `ech_config_list` | `bytes` | `None` | A real ECH configuration. See [Use Encrypted Client Hello (ECH)](#use-encrypted-client-hello-ech). |
 | `tls_extension_order` | `list[int]` | `None` | The exact extension order on the wire. Turns off shuffling. |
-| `random_tls_extension_order` | `bool` | `True` | Shuffle the extensions on every connection, like Chrome. For profiles, applies only to Chromium. |
+| `random_tls_extension_order` | `bool` | `True` | Shuffle the extensions on every connection, like Chrome. For profiles, applies only to Chromium 110 and later. |
 | `grease` | `bool` | `None` | `True` adds GREASE the way CFNetwork does. `False` removes all GREASE. |
 | `psk_mode` | `str` | `None` | `"psk"` keeps extension 45 (`psk_key_exchange_modes`) and adds it if the JA3 lacks it. `"no_psk"` removes it and `pre_shared_key`. |
 | `server_name_overwrite` | `str` | `None` | SNI to send instead of the host from the URL. Works with profiles too. |

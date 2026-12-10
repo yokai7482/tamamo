@@ -77,6 +77,8 @@ type h3Profiles struct {
 	Captures map[string]*h3Capture `json:"captures"`
 	Profiles map[string]struct {
 		Capture string `json:"capture"`
+		// ALPSCodepoint: 17613 turns the capture's ALPS (17513) into the new codepoint
+		ALPSCodepoint uint16 `json:"alps_codepoint"`
 	} `json:"profiles"`
 }
 
@@ -193,7 +195,8 @@ func quicHelloExtensions(exts []tls.TLSExtension, shuffle bool, tail int, resuma
 }
 
 // applyH3Capture gives a profile the HTTP/3 layer of a real browser.
-func applyH3Capture(p profiles.ClientProfile, c *h3Capture) (profiles.ClientProfile, error) {
+// fix, if not nil, changes the captured QUIC hello (quicHelloFix).
+func applyH3Capture(p profiles.ClientProfile, c *h3Capture, fix func(*tls.ClientHelloSpec)) (profiles.ClientProfile, error) {
 	hs, err := hex.DecodeString(c.QUIC.ClientHello)
 	if err != nil {
 		return p, fmt.Errorf("h3 profile: client hello: %w", err)
@@ -210,6 +213,9 @@ func applyH3Capture(p profiles.ClientProfile, c *h3Capture) (profiles.ClientProf
 			spec := &tls.ClientHelloSpec{}
 			if err := spec.FromRaw(raw, true); err != nil {
 				return nil, err
+			}
+			if fix != nil {
+				fix(spec)
 			}
 			for i, e := range spec.Extensions {
 				if g, ok := e.(*tls.GREASEEncryptedClientHelloExtension); ok {

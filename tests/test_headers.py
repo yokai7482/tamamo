@@ -96,7 +96,6 @@ def _wireUserAgents(response) -> list[str]:
     return [v for k, v in response.fingerprint["request_headers"] if k.lower() == "user-agent"]
 
 
-@pytest.mark.filterwarnings("ignore:HTTP/2-only selection")
 @pytest.mark.parametrize("identifier", ["chrome_133", "okhttp4_conscrypt"])
 def test_no_go_user_agent_on_http2(native, identifier):
     from test_protocol import H2Server

@@ -35,6 +35,12 @@ for v in (103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 116, 117, 120, 124, 
 for name in ("chrome_116_PSK", "chrome_130_PSK", "chrome_131_PSK", "chrome_133_PSK",
              "chrome_144_PSK", "chrome_146_PSK", "chrome_150_PSK", "chrome_152_PSK"):
     PROFILE_SOURCES[name] = (name.split("_PSK")[0], "captured (the PSK variant differs in TCP resumption only)")
+# Chrome 133 with a field-trial seed sends ALPS under the new codepoint (17613) over TCP
+# and QUIC; the capture (Chrome for Testing, no seed) has the old one (17513). The native
+# side rewrites it; ja4 is the QUIC JA4 then (Chrome 133 on the Android 16 emulator).
+PROFILE_OVERRIDES: dict[str, dict] = {
+    name: {"alps_codepoint": 17613, "ja4": "q13d0311h3_55b375c5d22e_653d80c3fe9d"}
+    for name in ("chrome_133", "chrome_133_PSK")}
 # Chrome 116 with the PostQuantumKyber field trial: X25519Kyber768 over QUIC as well
 PROFILE_SOURCES["chrome_116_PSK_PQ"] = ("chrome_116_pq", "captured with --enable-features=PostQuantumKyber")
 for name, base in (("edge_99", "chrome_99"), ("edge_101", "chrome_101"), ("edge_131", "chrome_131"),
@@ -527,7 +533,7 @@ def main() -> None:
         if profile not in known:
             continue
         if cap in captures:
-            profiles[profile] = {"capture": cap, "relation": relation}
+            profiles[profile] = {"capture": cap, "relation": relation, **PROFILE_OVERRIDES.get(profile, {})}
         else:
             missing.append(profile)
     out = {"format": "tamamo.h3profiles", "version": 1, "captures": captures, "profiles": profiles}

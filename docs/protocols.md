@@ -141,8 +141,6 @@ The session constructor raises `SessionConfigurationError` for these combination
 * `http_version="3"` with a client that has no HTTP/3 (`profiles.NO_HTTP3`), for example `http_version='3' with client_identifier='okhttp4_android_13': OkHttp 4 has no HTTP/3; this client never sends HTTP/3`
 * `http_version="2"` with a client that has no HTTP/2 (`profiles.NO_HTTP2`, the `urlconnection_android_*` profiles), for example `http_version='2' with client_identifier='urlconnection_android_16': HttpURLConnection offers only http/1.1 in ALPN (HttpsHandler); this client never sends HTTP/2`
 
-With `http_version="2"`, every request of a `chrome_133` or `chrome_133_PSK` session emits a `UserWarning`: `HTTP/2-only selection may alter this profile's ALPN fingerprint`. The session is still created.
-
 ## HTTP/2 fingerprint
 
 HTTP/2 parameters come from the profile: the SETTINGS values and their order, the connection WINDOW_UPDATE, PRIORITY frames, the priority in HEADERS, and the pseudo-header order. Together they make the Akamai fingerprint, which is in `r.fingerprint["akamai_fingerprint"]`. For Chrome, it is:

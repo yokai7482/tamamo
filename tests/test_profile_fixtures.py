@@ -27,7 +27,19 @@ _GREASE = lambda v: v & 0x0F0F == 0x0A0A and v >> 8 == v & 0xFF  # noqa: E731
 
 
 def capture(sniffer: Sniffer, identifier: str) -> dict[str, Any]:
-    """One fresh connection with ``identifier`` through the sniffing relay."""
+    """One fresh connection with ``identifier`` through the sniffing relay.
+
+    A BoringSSL hello without a post-quantum key share (chrome_120) gets the padding
+    extension only when its random GREASE ECH payload leaves it under 512 bytes, so a
+    padded hello with GREASE ECH is taken again until one comes without padding."""
+    for _ in range(12):
+        entry, hello = _capture_once(sniffer, identifier)
+        if not (21 in hello["order"] and 0xFE0D in hello["order"]):
+            break
+    return entry
+
+
+def _capture_once(sniffer: Sniffer, identifier: str) -> tuple[dict[str, Any], dict[str, Any]]:
     start = len(sniffer.hellos)
     response, outcome = None, "ok"
     with warnings.catch_warnings():
@@ -47,7 +59,7 @@ def capture(sniffer: Sniffer, identifier: str) -> dict[str, Any]:
         assert fp.get("source") == "wire" and fp.get("ja4") == hello["ja4"], identifier  # report == wire
         entry["akamai_fingerprint"] = fp.get("akamai_fingerprint")
         entry["header_order"] = [name.lower() for name, _ in fp.get("request_headers", [])]
-    return entry
+    return entry, hello
 
 
 def generate(sniffer: Sniffer, rounds: int = 3, identifiers: "list[str] | None" = None) -> dict[str, Any]:

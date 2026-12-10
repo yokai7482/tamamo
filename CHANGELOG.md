@@ -20,12 +20,18 @@ All notable changes to this project are documented in this file. The format foll
 - Chrome, Edge, Brave, Opera, and Firefox profiles resume TLS sessions on repeat connections by default, as the `_PSK` profiles did, and a `_PSK` profile is now the same as the profile without the suffix. To get a full handshake on every connection, set `tls_resumption=False`.
 - `Profiles.LATEST_CHROME` (the default profile) is `"chrome_160"`.
 - `Profiles.LATEST_FIREFOX` is `"firefox_162"`.
+- `chrome_124` with `client_os="android"` sends the ClientHello of Chrome 124 on Android, over TCP and QUIC: no X25519Kyber768 key share, groups GREASE, X25519, P-256, and P-384, and the padding extension on hellos shorter than 512 bytes.
+- `http_version="2"` no longer warns with `chrome_133` and `chrome_133_PSK`: their TCP ClientHello has no `h3` anymore.
 
 ### Fixed
 - `okhttp4_android_7` to `okhttp4_android_13` send their first HTTP/2 request on stream 3, as okhttp does and as `okhttp4_conscrypt` and `conscrypt_android_latest` already did. Before, they started on stream 1. The okhttp profiles were checked against okhttp 4.12.0 on the Android 7.0 to 16 emulators.
 - `okhttp4_android_7` offers only the P-256 group, as okhttp on Android 7.0 does. Before, it offered P-256, P-384, and P-521. Its JA3 is now that of the device.
 - `okhttp4_android_7`, `okhttp4_android_8`, and `okhttp4_android_9` send an empty session ID in the ClientHello unless they resume with a session ticket, as Android 7.0 to 9 do. Before, they sent 32 random bytes.
 - `okhttp4_android_8` does not resume TLS sessions by default: okhttp on Android 8.0 never offered a session.
+- `chrome_133` and `chrome_133_PSK` offer `h2` and `http/1.1` in the ALPN of the TCP ClientHello and ALPS for `h2` only, as Chrome 133 does. Before, they also offered `h3`, which Chrome sends over QUIC only: the TCP JA4 is now `t13d1516h2_8daaf6152771_d8a2da3f94cd`, not `t13d1516h3_…`. Over QUIC, they send ALPS under the new codepoint 17613, like Chrome 133 with a field-trial configuration.
+- `chrome_120` adds the padding extension to a ClientHello shorter than 512 bytes, as BoringSSL does: some connections have 17 extensions, JA4 `t13d1517h2_8daaf6152771_b1ff8ab2d16f`, as Chrome 120 on Android sent.
+- `chrome_103` to `chrome_109`, `opera_89` to `opera_91`, `edge_99`, and `edge_101` send a fixed extension order: Chromium permutes the extensions from version 110 on. Before, `random_tls_extension_order=True` shuffled them.
+- `client_os="android"` on Chromium profiles sends `Upgrade-Insecure-Requests` and `Sec-Fetch-User`, in the order of Windows, as Chrome on Android does on navigation. The User-Agent of Chrome 109 and older names the device (`Linux; Android 13; Pixel 7`, or `Android 12; Pixel 6` for 103 and older), as before the reduced User-Agent.
 
 ## [0.3.1] — 2026-12-10
 

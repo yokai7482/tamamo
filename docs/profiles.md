@@ -57,7 +57,7 @@ print(find("safari_ios"))
 
 ## Select the platform
 
-`client_os` sets the platform in the default headers. It is one of `"windows"`, `"macos"`, `"android"`, or `"ios"`. It does not change TLS: Chrome sends the same ClientHello on Windows and on Android.
+`client_os` sets the platform in the default headers. It is one of `"windows"`, `"macos"`, `"android"`, or `"ios"`. Chrome sends the same ClientHello on Windows and on Android, with one exception: Chrome 124 on Android has no post-quantum key share (see below).
 
 ```python
 from tamamo import Session
@@ -72,12 +72,14 @@ Session(client_identifier="chrome_152", client_os="ios")
 For Chromium profiles, the platform changes these headers:
 
 * On `windows`, `macos`, and `android`: `User-Agent` and `sec-ch-ua-platform`.
-* On `android`: also `sec-ch-ua-mobile: ?1`, and the request has no `Upgrade-Insecure-Requests` or `Sec-Fetch-User`.
+* On `android`: also `sec-ch-ua-mobile: ?1`. The header names and their order are those of Windows: Chrome on Android sends `Upgrade-Insecure-Requests` and `Sec-Fetch-User` on navigation too. The User-Agent platform is `Linux; Android 10; K` from Chrome 110 on, the reduced User-Agent. Older versions send the device: `chrome_103` and older `Linux; Android 12; Pixel 6`, `chrome_104` to `chrome_109` `Linux; Android 13; Pixel 7`.
 * On `ios`: the whole set. Chrome on iOS runs on WebKit, so it sends the headers of Safari with a `CriOS` User-Agent and no client hints, in Safari's order. The TLS handshake and HTTP/2 stay those of desktop Chrome. For the full Chrome on iOS fingerprint, use a `chrome_ios_*` profile.
 
-`client_os` changes only the headers. TLS, HTTP/2, and HTTP/3 stay those of desktop Chrome, which Chrome on iOS does not use. To look like Chrome on an iPhone on every layer, use `chrome_ios_27_2` or `chrome_ios_26_7`.
+On `ios`, `client_os` changes only the headers. TLS, HTTP/2, and HTTP/3 stay those of desktop Chrome, which Chrome on iOS does not use. To look like Chrome on an iPhone on every layer, use `chrome_ios_27_2` or `chrome_ios_26_7`.
 
-Only the desktop variants (Windows) are checked against browser captures.
+On `android`, TLS, HTTP/2, and HTTP/3 are those of desktop Chrome, which Chrome on Android shares: Chrome 109, 113, 120, 124, and 133 on Android emulators sent the ClientHello and HTTP/2 SETTINGS of the desktop build of the same version. The exception is `chrome_124`: Chrome 124 on Android offered no X25519Kyber768 key share, over TCP and QUIC, so with `client_os="android"` the profile leaves it out too. Its groups are then GREASE, X25519, P-256, and P-384, and a hello that comes out shorter than 512 bytes gets the padding extension, as in `chrome_120`.
+
+The desktop variants (Windows) are checked against desktop browser captures, and the Android variants of Chrome 109 to 133 against captures on Android emulators.
 
 If you do not pass `client_os`, the platform comes from the identifier:
 
@@ -343,7 +345,9 @@ The reference ClientHello of each profile (JA3, JA4, ALPN, extension order, and 
 
 Each family has details that affect what the server sees:
 
-* Chromium (Chrome, Edge, Brave, and Opera): Chromium shuffles the ClientHello extensions on every connection. `random_tls_extension_order=True`, the default, does the same. Other clients send their own fixed order, and the parameter has no effect on them.
+* Chromium (Chrome, Edge, Brave, and Opera): from version 110 on, Chromium shuffles the ClientHello extensions on every connection. `random_tls_extension_order=True`, the default, does the same. Chromium 109 and older (`chrome_103` to `chrome_109`, `opera_89` to `opera_91`, `edge_99`, and `edge_101`) and other clients send their own fixed order, and the parameter has no effect on them.
+* Chrome 120 and the Android variant of Chrome 124: BoringSSL pads a ClientHello of 256 to 511 bytes to 512 bytes with the padding extension. Without a post-quantum key share, a Chrome hello lands in that range when the random GREASE ECH payload is one of the shortest, so some connections have 17 extensions instead of 16 (JA4 `t13d1517h2_8daaf6152771_b1ff8ab2d16f` next to `t13d1516h2_8daaf6152771_02713d6af862`), as with Chrome 120 on Android.
+* Chrome 133: over TCP, the ALPN extension offers `h2` and `http/1.1`, and ALPS (codepoint 17613) `h2`. HTTP/3 is offered over QUIC only. Over QUIC, ALPS also uses codepoint 17613, as Chrome 133 with a field-trial configuration does; the very first launch of a fresh install still sends the old codepoint 17513.
 * Chrome newer than 152: these profiles, `chrome_160` and later, come from captures of the Chrome for Testing build, stored in `native/chrome_hellos.json`: the ClientHello, the HTTP/2 preface, the default headers, and HTTP/3. The ClientHello matches the capture except for what Chrome changes on every connection: the extension order, the GREASE values, the key shares, and the GREASE ECH payload. The HTTP/2 layer is that of `chrome_152`, which the captures match. Chrome 155 and later send `image/jxl` in `Accept`. For how new releases are added, see [Add a new Chrome or Firefox release](development.md#add-a-new-chrome-or-firefox-release).
 * Edge: Edge uses the Chromium TLS stack with Edge headers: `Edg/` in the User-Agent and the Edge brand in `sec-ch-ua`. `edge_99` sends the Chrome 100 ClientHello, `edge_101` the Chrome 110 ClientHello, and `edge_131` and `edge_latest` the Chrome 131 ClientHello. HTTP/2 SETTINGS, the `priority` header, and HTTP/3 are those of Chromium of the same version.
 * Firefox: The ClientHello of every `firefox_*` profile is the first ClientHello that stock Firefox of that version sends from a fresh profile, stored in `native/firefox_hellos.json`. Cipher suites, extensions and their order, groups, key share groups, signature algorithms, padding, and the GREASE ECH extension match it byte for byte. Only the values that Firefox also changes on every connection differ: the random, the session ID, the key shares, the server name, and the GREASE ECH payload. As in Firefox, the GREASE ECH AEAD is AES-128-GCM or ChaCha20-Poly1305 at random. Firefox 104 and 105 send GREASE ECH on some first connections only, and their profiles leave it out. Profiles of Firefox 159 and later use the HTTP/2 layer of `firefox_148`, which their captures match, and an HTTP/3 layer captured from their own builds, without QUIC version 2. For more information, see [Firefox 159 and later do not offer QUIC version 2](limitations.md#firefox-159-and-later-do-not-offer-quic-version-2). To check a profile without a network, see [Read a fingerprint offline](diagnostics.md#read-a-fingerprint-offline).
@@ -422,7 +426,7 @@ These `Session` and `AsyncSession` parameters select and shape the profile.
 | `client_identifier` | `str` | `"chrome_160"` | The profile to impersonate. Cannot be combined with `ja3_string`. |
 | `client_os` | `str` | `None` (derived from the profile) | The platform in the default headers: `"windows"`, `"macos"`, `"android"`, or `"ios"`. |
 | `header_style` | `str` | `None` (`"okhttp"` for okhttp profiles, `"urlconnection"` for `urlconnection_android_*`, `"raw"` otherwise) | `"okhttp"` builds requests like okhttp 4.x, and `"urlconnection"` like Android's `HttpURLConnection`. `"raw"` sends headers exactly as passed. |
-| `random_tls_extension_order` | `bool` | `True` | Shuffle the ClientHello extensions on every connection. Applies only to Chromium profiles. |
+| `random_tls_extension_order` | `bool` | `True` | Shuffle the ClientHello extensions on every connection. Applies only to Chromium 110 and later profiles. |
 | `tls_resumption` | `bool` or `None` | `None` (the profile's default) | Resume TLS sessions on repeat connections. On by default for Chrome, Edge, Brave, Opera, Firefox, and Android profiles. See [Resume TLS sessions](sessions.md#resume-tls-sessions). |
 | `disable_session_tickets` | `bool` | `False` | Same as `tls_resumption=False`. |
 

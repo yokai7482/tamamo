@@ -96,7 +96,7 @@ with Session.from_profile(profile, proxy="socks5://127.0.0.1:1080") as s:
 
 Pass the expected and the actual fingerprint to `fingerprint_diff()`. Each argument can be a `Response`, an `export_profile()` document, or a fingerprint dictionary such as `r.fingerprint`. An empty list means the fingerprints match.
 
-Chrome shuffles the ClientHello extensions on every connection, and the Chromium profiles do the same (`random_tls_extension_order=True`). So two requests with the same Chromium profile give `kind="order"` differences in `ja3.extensions` and `tls_extensions`. These differences are expected, and JA4 does not depend on the order. To see only the real differences, filter them out:
+Chrome shuffles the ClientHello extensions on every connection, and the Chromium 110 and later profiles do the same (`random_tls_extension_order=True`). So two requests with the same Chromium profile give `kind="order"` differences in `ja3.extensions` and `tls_extensions`. These differences are expected, and JA4 does not depend on the order. To see only the real differences, filter them out:
 
 ```python
 from tamamo import Session, fingerprint_diff

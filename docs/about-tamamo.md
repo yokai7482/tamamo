@@ -21,7 +21,7 @@ Two common hashes summarize the ClientHello:
 * `JA3`: the TLS version, cipher suites, extensions, supported groups, and point formats, in the order the client sent them
 * `JA4`: a newer format that also covers ALPN and signature algorithms and is not affected by the extension order
 
-Chrome and other Chromium-based browsers shuffle their TLS extensions on every connection, so tamamo does the same for Chrome, Edge, Brave, and Opera profiles. The `random_tls_extension_order` session option controls this behavior.
+Chrome and other Chromium-based browsers shuffle their TLS extensions on every connection from version 110 on, so tamamo does the same for Chrome, Edge, Brave, and Opera profiles of these versions. The `random_tls_extension_order` session option controls this behavior.
 
 ### HTTP/2 settings and priorities
 

@@ -43,7 +43,8 @@ from .cookies import CookieJar
 from .multipart import choose_boundary, encode_multipart
 from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, APPLE_H2_PRIORITY, FIREFOX_H2_EXTRA, HTTP3_FINGERPRINTS, NO_HTTP2, NO_HTTP3,
                        ClientIdentifier, ClientOs, HeaderStyle, Profiles, default_headers, find,
-                       dalvik_user_agent, header_slots, resolve_header_style, resumes_by_default, validate, validate_os)
+                       dalvik_user_agent, header_slots, resolve_header_style, resumes_by_default, validate, validate_os,
+                       _native_identifier)
 
 __all__ = ["Session", "AsyncSession", "Response", "CookieJar", "Headers", "Profiles",
            "ALL_IDENTIFIERS", "ALL_CLIENT_OS", "ALL_HEADER_STYLES", "ClientIdentifier", "ClientOs", "HeaderStyle",
@@ -839,8 +840,6 @@ def _validateTransport(*, http_version: str, force_http1: bool, disable_http3: b
     if racing and client_identifier not in _HTTP3_PROFILES:
         _warn("no captured HTTP/3 fingerprint for this profile: the QUIC handshake and HTTP/3 "
               "settings are the library's defaults, not this client's")
-    if httpVer == "2" and client_identifier.startswith("chrome_133"):
-        _warn("HTTP/2-only selection may alter this profile's ALPN fingerprint")
     return {"forceHttp1": force_http1 or httpVer == "1.1", "disableHttp3": disable_http3 or httpVer == "2",
             "withProtocolRacing": racing}
 
@@ -1435,7 +1434,8 @@ class _Core:
                                 header_order=self.header_order, body=body, byteRequest=byteRequest,
                                 cookies=explicitCookies, flags=flags,
                                 timeouts=timeouts, proxy=requestProxy, allow_redirects=allow_redirects,
-                                host_override=host_override, identifier=self.client_identifier,
+                                host_override=host_override,
+                                identifier=_native_identifier(self.client_identifier, self.client_os),
                                 random_tls_extension_order=self.random_tls_extension_order, verify=self.verify,
                                 disable_session_tickets=self.disable_session_tickets,
                                 tls_resumption=self.tls_resumption,

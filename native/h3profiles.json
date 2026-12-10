@@ -6945,11 +6945,15 @@
    "relation": "captured (the PSK variant differs in TCP resumption only)"
   },
   "chrome_133": {
+   "alps_codepoint": 17613,
    "capture": "chrome_133",
+   "ja4": "q13d0311h3_55b375c5d22e_653d80c3fe9d",
    "relation": "captured"
   },
   "chrome_133_PSK": {
+   "alps_codepoint": 17613,
    "capture": "chrome_133",
+   "ja4": "q13d0311h3_55b375c5d22e_653d80c3fe9d",
    "relation": "captured (the PSK variant differs in TCP resumption only)"
   },
   "chrome_144": {

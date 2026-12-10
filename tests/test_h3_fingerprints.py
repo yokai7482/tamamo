@@ -78,14 +78,23 @@ def _tp_name(tid: int) -> str:
 
 @pytest.mark.parametrize("profile", PROFILES)
 def test_profile_sends_the_captured_browser_handshake(server, profile):
-    entry = DATA["captures"][DATA["profiles"][profile]["capture"]]
+    meta = DATA["profiles"][profile]
+    entry = DATA["captures"][meta["capture"]]
     q, h3 = entry["quic"], entry["h3"]
     conn = _capture(server, profile, decoder=bool(h3["qpack"]))
     expected = h3_capture.parse_client_hello(bytes.fromhex(q["client_hello"]))
     got = conn["tls"]
+    assert expected["ja4"] == q["ja4"]
+    if meta.get("alps_codepoint"):
+        # the profile sends the capture's ALPS under another codepoint, which changes the JA4
+        old = str(next(e for e in expected["extensions"] if e in (17513, 17613)))
+        new = str(meta["alps_codepoint"])
+        expected["extensions"] = [int(new) if str(e) == old else e for e in expected["extensions"]]
+        expected["extension_data"] = {new if k == old else k: v for k, v in expected["extension_data"].items()}
+        expected["ja4"] = meta["ja4"]
 
     # QUIC ClientHello: same JA4, cipher suites, extensions and their contents
-    assert got["ja4"] == expected["ja4"] == q["ja4"]
+    assert got["ja4"] == expected["ja4"]
     for key in ("ciphers", "groups", "signature_algorithms", "versions", "alpn"):
         assert got[key] == expected[key], key
     assert sorted(map(str, got["extensions"])) == sorted(map(str, expected["extensions"]))
@@ -227,6 +236,22 @@ def _check_first_flight(packets: list[dict], chaos: str, length: int) -> None:
     elif chaos == "multi_packet" and len(per_packet) > 1:
         first = per_packet[0]
         assert any(off == 0 for off, _ in first) and any(off + n == length for off, n in first)
+
+
+def test_chrome_124_on_android_has_no_kyber_share(server):
+    # Chrome 124 on the Android 15 emulator: groups GREASE, X25519, P-256, P-384 and an
+    # X25519 key share over QUIC (tamamo-notes/android-captures-analysis.md)
+    desktop = h3_capture.parse_client_hello(bytes.fromhex(DATA["captures"]["chrome_124"]["quic"]["client_hello"]))
+    got = _capture(server, "chrome_124", client_os="android")["tls"]
+    real = lambda groups: [g for g in groups if not _grease(g)]  # noqa: E731
+    assert 0x6399 in desktop["groups"]
+    assert real(got["groups"]) == [g for g in real(desktop["groups"]) if g != 0x6399] == [29, 23, 24]
+    assert real(g for g, _ in got["key_share"]) == [29]
+    assert got["ja4"] == "q13d0311h3_55b375c5d22e_5a1f323ef56d"
+
+
+def _grease(v: int) -> bool:
+    return v & 0x0F0F == 0x0A0A and v >> 8 == v & 0xFF
 
 
 def test_an_explicit_header_order_keeps_its_priority_slot(server):

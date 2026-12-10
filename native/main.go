@@ -373,6 +373,10 @@ func resolveProfile(name string) profiles.ClientProfile {
  if fp, isFirefox, _ := firefoxProfileFor(name); isFirefox { p, ok = fp, true }
  // Chrome milestones after the upstream profiles: a capture too (native/chrome.go)
  if cp, isChrome, _ := chromeProfileFor(name); isChrome { p, ok = cp, true }
+ // Chrome on Android (chrome_124_android) and the TCP hello corrections of
+ // native/chrome_android.go
+ if vp, isVariant := chromeVariantProfile(name); isVariant { p, ok = vp, true }
+ if fix, has := tcpHelloFixes[name]; has { p = withSpecFix(p, fix) }
  if !ok {
   if ep, isExtra := lookupExtraProfile(name); isExtra { p = ep } else { p = profiles.DefaultClientProfile }
  }
@@ -407,8 +411,8 @@ func resolveProfile(name string) profiles.ClientProfile {
    p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(), p.GetHttp3PseudoHeaderOrder(),
    p.GetHttp3SendGreaseFrames())
  }
- if c := h3CaptureFor(name); c != nil {
-  if hp, err := applyH3Capture(p, c); err == nil { p = hp }
+ if c := h3CaptureFor(h3CaptureName(name)); c != nil {
+  if hp, err := applyH3Capture(p, c, quicHelloFix(name)); err == nil { p = hp }
  }
  fixedProfiles.Store(name, p)
  return p
@@ -1278,7 +1282,7 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  captured := sessionDialer != nil
  options = append(options, dialOpts...)
  if udpProxyUrl != "" { options = append(options, tls_client.WithHTTP3ProxyUrl(udpProxyUrl)) }
- shuffle := in.WithRandomTLSExtensionOrder && shufflesExtensions(in.TLSClientIdentifier)
+ shuffle := in.WithRandomTLSExtensionOrder && permutesExtensions(in.TLSClientIdentifier)
  if shuffle {
   options = append(options, tls_client.WithRandomTLSExtensionOrder())
  }

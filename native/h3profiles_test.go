@@ -17,7 +17,7 @@ func TestH3ProfilesApply(t *testing.T) {
 			continue
 		}
 		base := resolveProfile("chrome_133")
-		hp, err := applyH3Capture(base, c)
+		hp, err := applyH3Capture(base, c, nil)
 		if err != nil {
 			t.Errorf("%s: %v", name, err)
 			continue

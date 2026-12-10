@@ -200,12 +200,35 @@ def _major(identifier: str, family: str) -> str:
     return parts[0] if parts else "120"
 
 
+def _android_platform(major: int) -> str:
+    # Chromium's UA reduction froze the Android version and device model at "Android 10; K"
+    # in Chrome 110 (phase 6, shipped through field trials: Chrome 113 on an emulator
+    # without a trial seed still sent "Android 14; sdk_gphone64_x86_64", Chrome 120 and
+    # later reduce it by default). Chrome 101-109 sent the real version and model, with
+    # the minor version already "0.0.0" (emulator capture of Chrome 109).
+    if major >= 110:
+        return "Android 10; K"
+    return "Android 12; Pixel 6" if major <= 104 else "Android 13; Pixel 7"
+
+
+# client_os="android" also changes the TLS layer of these profiles: Chrome 124 on
+# Android offered no X25519Kyber768 key share, over TCP and QUIC (Android 15 emulator),
+# and pads small hellos; the native side builds that hello as "chrome_124_android"
+_ANDROID_TLS: Final[dict[str, str]] = {"chrome_124": "chrome_124_android"}
+
+
+def _native_identifier(identifier: str, client_os: "str | None") -> str:
+    """The profile name the native side builds for ``identifier`` on ``client_os``."""
+    return _ANDROID_TLS.get(identifier, identifier) if client_os == "android" else identifier
+
+
 def _chrome_ua(identifier: str, os_name: str) -> str:
     major = _major(identifier, "chrome" if not identifier.startswith("brave") else "brave")
     if os_name == "ios":
         return f"Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/{major}.0.0.0 Mobile/15E148 Safari/604.1"
     if os_name == "android":
-        return f"Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Mobile Safari/537.36"
+        return (f"Mozilla/5.0 (Linux; {_android_platform(int(major))}) AppleWebKit/537.36 (KHTML, like Gecko) "
+                f"Chrome/{major}.0.0.0 Mobile Safari/537.36")
     if os_name == "macos":
         return f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
     return f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
@@ -301,10 +324,10 @@ def _chrome_headers(identifier: str, os_name: str) -> dict[str, str]:
                 "priority": "u=0, i",
                 "accept-encoding": "gzip, deflate, br",
                 "connection": "keep-alive"}
-    if os_name == "android":
-        headers["sec-ch-ua-mobile"] = "?1"
-        headers.pop("sec-fetch-user", None)
-        headers.pop("upgrade-insecure-requests", None)
+    # Android keeps upgrade-insecure-requests and, for a typed navigation, sec-fetch-user
+    # (real Chrome 99 and 131 on phones, curl-impersonate signatures; the emulator captures
+    # of Chrome 109-133 have upgrade-insecure-requests in the same place, their intent
+    # navigations are cross-site and without a user gesture, so no sec-fetch-user)
     return headers
 
 
