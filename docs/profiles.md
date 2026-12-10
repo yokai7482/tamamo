@@ -30,6 +30,7 @@ Pick the profile that matches the client your traffic should look like.
 | Chrome on an iPhone | `chrome_ios_27_2`, `chrome_ios_26_7` |
 | An iOS app that loads URLs with URLSession | `cfnetwork_ios_27_2`, `cfnetwork_ios_26_7`, `cfnetwork_ios_16_7` |
 | An Android app on okhttp | `conscrypt_android_latest`, `okhttp4_conscrypt`, `okhttp4_android_13` |
+| An Android app or SDK on `HttpURLConnection` | `urlconnection_android_16`, or the `urlconnection_android_*` of an older Android |
 | Tor Browser | `tor_145` |
 
 Pass the identifier as a string or as a `Profiles` constant. Every identifier has a constant with the same name in upper case.
@@ -49,7 +50,7 @@ Session(client_identifier="okhttp4_android_13")   # an Android app on okhttp
 ```python
 from tamamo import ALL_IDENTIFIERS, find
 
-print(len(ALL_IDENTIFIERS))   # 111
+print(len(ALL_IDENTIFIERS))   # 121
 print(find("safari_ios"))
 # ['safari_ios_15_5', 'safari_ios_15_6', ..., 'safari_ios_26_7', 'safari_ios_27_2']
 ```
@@ -251,9 +252,51 @@ The okhttp style follows these rules:
 * Redirects: a 302 after `POST` becomes a `GET` without a body and without `Referer`. A 307 keeps the body.
 * The output is checked byte for byte against real okhttp 4.12.0 on the same local server.
 
+## Send requests like HttpURLConnection
+
+Android apps and SDKs that load URLs with `URL.openConnection()` use `HttpURLConnection`. On Android, it is a fork of okhttp 2.7.5 inside the platform, on top of Conscrypt. The `urlconnection_android_7` to `urlconnection_android_16` profiles reproduce it, one profile per Android release. Their default is `header_style="urlconnection"` (`tamamo.profiles.URLCONNECTION_IDENTIFIERS`), and a session starts with empty headers.
+
+```python
+from tamamo import Session
+
+with Session(client_identifier="urlconnection_android_16") as s:
+    r = s.post("https://httpbin.org/post", json={"user": "me"})
+```
+
+Over HTTP/1.1, this request goes out like this:
+
+```text
+POST /post HTTP/1.1
+Content-Type: application/json
+User-Agent: Dalvik/2.1.0 (Linux; U; Android 16; Pixel 9 Build/BP2A.250605.031.A2)
+Host: httpbin.org
+Connection: Keep-Alive
+Accept-Encoding: gzip
+Content-Length: 13
+```
+
+The app's headers go first, as passed and in order. HttpURLConnection adds its own headers after them, in this order:
+
+1. `Content-Type: application/x-www-form-urlencoded`, if the method can have a body and you did not set `Content-Type`. These methods are `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, and the WebDAV methods.
+1. `User-Agent`, if you did not set your own. It is the Dalvik User-Agent of a Pixel on the profile's Android release, `tamamo.profiles.dalvik_user_agent(identifier)`.
+1. `Host` and `Connection: Keep-Alive`.
+1. `Accept-Encoding: gzip`, if you did not set `Accept-Encoding`.
+1. `Cookie`, if the cookie jar has cookies for the URL.
+1. `Content-Length`, on methods that can have a body. Without a body, it is `Content-Length: 0`.
+
+HttpURLConnection differs from okhttp 4 in these ways:
+
+* It speaks HTTP/1.1 only: the ClientHello offers only `http/1.1` in ALPN. `http_version="2"` and `http_version="3"` raise `SessionConfigurationError` (`tamamo.profiles.NO_HTTP2` and `NO_HTTP3`).
+* `Range` does not turn off `Accept-Encoding: gzip`.
+* The User-Agent names the device. A real phone sends its own model and build, so to match a specific phone, pass its `User-Agent`.
+* Redirects: 307 and 308 are followed only after `GET` and `HEAD`. A redirect between `https://` and `http://` is not followed, and you get the redirect response. Follow-ups carry no `Referer`, and at most 20 redirects are followed.
+* An Android app sends cookies only if it installs a `CookieManager`. The session always uses its cookie jar.
+
+The output is checked against HttpURLConnection on the Android 7.0, 13, and 16 emulators, and the rest of the layer follows the okhttp 2.7.5 sources in Android. To use the HttpURLConnection layer with another profile, pass `header_style="urlconnection"`. The User-Agent then comes from the Android release in the identifier, for example Android 9 for `okhttp4_android_9`, and from Android 16 for other profiles.
+
 ## Profile list
 
-tamamo ships 111 profiles. The table lists every identifier, what it impersonates, the platform it uses when you do not pass `client_os`, and where its HTTP/3 fingerprint comes from.
+tamamo ships 121 profiles. The table lists every identifier, what it impersonates, the platform it uses when you do not pass `client_os`, and where its HTTP/3 fingerprint comes from.
 
 | Family | Identifiers | Default `client_os` | HTTP/3 |
 | --- | --- | --- | --- |
@@ -269,7 +312,8 @@ tamamo ships 111 profiles. The table lists every identifier, what it impersonate
 | iOS apps on URLSession (CFNetwork) | `cfnetwork_ios_16_7`, `cfnetwork_ios_26_7`, `cfnetwork_ios_27_2` | `ios` | Captured from an iPhone |
 | Android apps on okhttp, older Android | `okhttp4_android_7`, `okhttp4_android_8`, `okhttp4_android_9` | `android` | Not supported: okhttp 4 has no HTTP/3 |
 | Android apps on okhttp, current Android | `okhttp4_android_10`, `okhttp4_android_11`, `okhttp4_android_12`, `okhttp4_android_13`, `okhttp4_android_14`, `okhttp4_android_15`, `okhttp4_android_16`, `okhttp4_conscrypt`, `conscrypt_android_latest` | `android` | Not supported: okhttp 4 has no HTTP/3 |
-| Mobile apps | `zalando_android_mobile`, `zalando_ios_mobile`, `nike_android_mobile`, `nike_ios_mobile`, `mms_ios`, `mms_ios_1`, `mms_ios_2`, `mms_ios_3`, `mesh_ios`, `mesh_ios_1`, `mesh_ios_2`, `mesh_android`, `mesh_android_1`, `mesh_android_2`, `confirmed_ios`, `confirmed_android` | From the name: `ios` or `android` | Library defaults |
+| Android apps on HttpURLConnection | `urlconnection_android_7`, `urlconnection_android_8`, `urlconnection_android_9`, `urlconnection_android_10`, `urlconnection_android_11`, `urlconnection_android_12`, `urlconnection_android_13`, `urlconnection_android_14`, `urlconnection_android_15`, `urlconnection_android_16` | `android` | Not supported: HttpURLConnection speaks HTTP/1.1 only |
+| Mobile apps | `zalando_android_mobile`, `zalando_ios_mobile`, `nike_android_mobile`, `nike_ios_mobile`, `mms_ios`, `mms_ios_1`, `mms_ios_2`, `mms_ios_3`, `mesh_ios`, `mesh_ios_1`, `mesh_ios_2`, `mesh_android`, `mesh_android_1`, `mesh_android_2`, `confirmed_ios`, `confirmed_android` | From the name: `ios` or `android` | Library defaults; not supported for `mesh_android_2`, which is HttpURLConnection |
 | Python scripts | `cloudscraper` (TLS 1.2, CBC cipher suites only) | `windows` | Not supported: Python `requests` has no HTTP/3 |
 
 "Library defaults" means that `http_version="3"` works but emits a `UserWarning`: the QUIC handshake and the HTTP/3 settings are the library's defaults, not the client's. "Not supported" means that `http_version="3"` raises `SessionConfigurationError`, because the real client never sends HTTP/3. These clients are listed in `tamamo.profiles.NO_HTTP3`, and the profiles with a captured HTTP/3 fingerprint are listed in `tamamo.profiles.HTTP3_FINGERPRINTS`. For more information, see [HTTP/1.1, HTTP/2, and HTTP/3](protocols.md).
@@ -285,7 +329,7 @@ Two suffixes mark variants of a browser version:
 
 ### Profile sources
 
-The upstream tls-client library v1.16.0 provides 83 profiles. tamamo adds 28: `edge_99`, `edge_101`, `edge_131`, `edge_latest`, `chrome_160`, `chrome_160_PSK`, `firefox_159`, `firefox_161`, `firefox_162`, `tor_145`, `safari_macos_17_0`, `safari_macos_18_0`, `safari_macos_26_0`, `safari_macos_26_6`, `safari_macos_27_2`, `safari_ios_16_7`, `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_26_7`, `chrome_ios_27_2`, `cfnetwork_ios_16_7`, `cfnetwork_ios_26_7`, `cfnetwork_ios_27_2`, `okhttp4_android_14`, `okhttp4_android_15`, `okhttp4_android_16`, `conscrypt_android_latest`, and `okhttp4_conscrypt`. tamamo also replaces the ClientHello of every upstream `firefox_*` profile with a capture of stock Firefox, see [Notes by family](#notes-by-family).
+The upstream tls-client library v1.16.0 provides 83 profiles. tamamo adds 38: `edge_99`, `edge_101`, `edge_131`, `edge_latest`, `chrome_160`, `chrome_160_PSK`, `firefox_159`, `firefox_161`, `firefox_162`, `tor_145`, `safari_macos_17_0`, `safari_macos_18_0`, `safari_macos_26_0`, `safari_macos_26_6`, `safari_macos_27_2`, `safari_ios_16_7`, `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_26_7`, `chrome_ios_27_2`, `cfnetwork_ios_16_7`, `cfnetwork_ios_26_7`, `cfnetwork_ios_27_2`, `okhttp4_android_14`, `okhttp4_android_15`, `okhttp4_android_16`, `conscrypt_android_latest`, `okhttp4_conscrypt`, `urlconnection_android_7`, `urlconnection_android_8`, `urlconnection_android_9`, `urlconnection_android_10`, `urlconnection_android_11`, `urlconnection_android_12`, `urlconnection_android_13`, `urlconnection_android_14`, `urlconnection_android_15`, and `urlconnection_android_16`. tamamo also replaces the ClientHello of every upstream `firefox_*` profile with a capture of stock Firefox, see [Notes by family](#notes-by-family).
 
 The reference ClientHello of each profile (JA3, JA4, ALPN, extension order, and the Akamai HTTP/2 fingerprint) is stored in `tests/fixtures/profiles.json`, and a test checks every build against it. For more information, see [Developing tamamo](development.md).
 
@@ -304,6 +348,8 @@ Each family has details that affect what the server sees:
 * Chrome on iOS: Chrome on iOS loads pages with WebKit through the system network stack, so `chrome_ios_*` profiles have the TLS, HTTP/2, and HTTP/3 of Safari of the same iOS version. The User-Agent is `CriOS` with the real iOS version, and the headers are Safari's. Chrome on iOS also loads some resources, such as the favicon, through its own Chromium network stack, with a Chrome ClientHello and Chrome HTTP/2 settings. The profiles reproduce page loads only.
 * iOS apps on URLSession: `cfnetwork_ios_*` profiles reproduce an app that loads URLs with URLSession, recorded from Shortcuts on an iPhone. TLS and QUIC are Safari's, without the iOS 27 `max_idle_timeout`. HTTP/2 has its own preface: the Akamai fingerprint `2:0;4:524288;3:100;9:1|10485760|0|m,s,p,a`, without a priority in HEADERS frames. Requests carry `priority: u=3` over HTTP/2 and HTTP/3. `cfnetwork_ios_16_7` is URLSession of iOS 16.7.8 (CFNetwork 1410.1): the TLS of Safari 16, the Akamai fingerprint `4:524288;3:100|10485760|0|m,s,p,a`, and no `priority` header over HTTP/2. Its headers are `user-agent`, `accept`, `accept-language`, `accept-encoding` over HTTP/2, and `accept`, `priority`, `user-agent`, `accept-language`, `accept-encoding` over HTTP/3.
 * Android apps on okhttp: `okhttp4_android_7` to `okhttp4_android_9` send the TLS 1.2 ClientHello of old Android. `okhttp4_android_7` offers only the P-256 group, as okhttp does on Android 7.0. Like Android, these three send an empty session ID unless they resume with a session ticket, and `okhttp4_android_8` never resumes, as Android 8.0 does not. `okhttp4_android_10` to `okhttp4_android_16`, `conscrypt_android_latest`, and `okhttp4_conscrypt` send one and the same ClientHello of modern Android: okhttp on top of the system Conscrypt, TLS 1.3, 15 cipher suites without GREASE, 13 extensions with padding to 512 bytes, and X25519 as the only key share. A repeat connection with a session ticket sends a resumption ClientHello with `pre_shared_key`. To turn this off, set `tls_resumption=False`. HTTP/2 is like okhttp, with the Akamai fingerprint `4:16777216|16711681|0|m,p,a,s`, and every `okhttp4_*` profile sends its first request on stream 3, as okhttp does. These profiles were checked against okhttp 4.12.0 on the Android 7.0 to 16 emulators. For an app on current Android, use `conscrypt_android_latest` or `okhttp4_conscrypt`.
+* Android apps on HttpURLConnection: `urlconnection_android_*` profiles are recorded from HttpURLConnection on the Android 7.0 to 16 emulators. The extensions, groups, and signature algorithms are those of okhttp on the same Android release, with the platform's cipher suites and only `http/1.1` in ALPN. Android 7.0 offers 18 cipher suites, including DHE-RSA, and Android 8.0 and 9 offer 14; all three send TLS 1.2 hellos with an empty session ID, like `okhttp4_android_7` to `okhttp4_android_9`. Android 10 to 16 send TLS 1.3 hellos with 17 cipher suites. Up to Android 14, `supported_versions` also lists TLS 1.1 and 1.0, and Android 15 and 16 list only TLS 1.3 and 1.2: JA3 and JA4 do not show this, but the hello is 4 bytes shorter. `urlconnection_android_8` never resumes TLS sessions, as Android 8.0 does not.
+* `mesh_android_2`: its ClientHello is the one of HttpURLConnection on Android 9, with the same JA3 and JA4, so its default is `header_style="urlconnection"` with the User-Agent of Android 9. Unlike Android, it sends a 32-byte session ID on every connection and no padding when it resumes. `urlconnection_android_9` matches Android 9 exactly.
 * cloudscraper: The `cloudscraper` profile sends TLS 1.2 with CBC cipher suites only and `encrypt_then_mac` (RFC 7366). `encrypt_then_mac` is fully implemented and works with OpenSSL servers. The default headers are those of `chrome_131`.
 
 ## Default headers
@@ -322,6 +368,7 @@ The default headers depend on the profile family. `default_headers(identifier)` 
 | Other mobile apps on iOS | A WebView User-Agent, `accept: */*`, `accept-encoding`, `accept-language` | No |
 | Other mobile apps on Android | `user-agent: okhttp/4.12.0`, `accept: */*`, `accept-encoding: gzip` | No |
 | okhttp profiles | None with `header_style="okhttp"`; with `"raw"`, the same set as other Android apps | No |
+| `urlconnection_android_*`, `mesh_android_2` | None with `header_style="urlconnection"`; with `"raw"`, `User-Agent` (Dalvik), `Connection: Keep-Alive`, `Accept-Encoding: gzip` | Yes, over HTTP/1.1, on the Android emulators |
 | `cloudscraper` | The headers of `chrome_131` | Yes, as Chrome 131 |
 
 The browser captures are stored in `tests/fixtures/browser_headers.json`.
@@ -368,7 +415,7 @@ These `Session` and `AsyncSession` parameters select and shape the profile.
 | --- | --- | --- | --- |
 | `client_identifier` | `str` | `"chrome_160"` | The profile to impersonate. Cannot be combined with `ja3_string`. |
 | `client_os` | `str` | `None` (derived from the profile) | The platform in the default headers: `"windows"`, `"macos"`, `"android"`, or `"ios"`. |
-| `header_style` | `str` | `None` (`"okhttp"` for okhttp profiles, `"raw"` otherwise) | `"okhttp"` builds requests like okhttp 4.x. `"raw"` sends headers exactly as passed. |
+| `header_style` | `str` | `None` (`"okhttp"` for okhttp profiles, `"urlconnection"` for `urlconnection_android_*`, `"raw"` otherwise) | `"okhttp"` builds requests like okhttp 4.x, and `"urlconnection"` like Android's `HttpURLConnection`. `"raw"` sends headers exactly as passed. |
 | `random_tls_extension_order` | `bool` | `True` | Shuffle the ClientHello extensions on every connection. Applies only to Chromium profiles. |
 | `tls_resumption` | `bool` or `None` | `None` (the profile's default) | Resume TLS sessions on repeat connections. On by default for Chrome, Edge, Brave, Opera, Firefox, and Android profiles. See [Resume TLS sessions](sessions.md#resume-tls-sessions). |
 | `disable_session_tickets` | `bool` | `False` | Same as `tls_resumption=False`. |
@@ -380,28 +427,31 @@ The `tamamo.profiles` module holds the profile data and helpers. `Profiles`, `AL
 | Name | Type | Description |
 | --- | --- | --- |
 | `Profiles` | Class | One constant per identifier, named in upper case, for example `Profiles.FIREFOX_148`. `Profiles.LATEST_CHROME` is `"chrome_160"`, `Profiles.LATEST_FIREFOX` is `"firefox_162"`, `Profiles.LATEST_SAFARI_IOS` is `"safari_ios_27_2"`, `Profiles.LATEST_SAFARI_MACOS` is `"safari_macos_27_2"`, `Profiles.LATEST_CHROME_IOS` is `"chrome_ios_27_2"`, and `Profiles.LATEST_CFNETWORK_IOS` is `"cfnetwork_ios_27_2"`. |
-| `ALL_IDENTIFIERS` | `tuple[str, ...]` | All 111 identifiers. |
+| `ALL_IDENTIFIERS` | `tuple[str, ...]` | All 121 identifiers. |
 | `ALL_CLIENT_OS` | `tuple[str, ...]` | `("windows", "android", "ios", "macos")`. |
-| `ALL_HEADER_STYLES` | `tuple[str, ...]` | `("okhttp", "raw")`. |
+| `ALL_HEADER_STYLES` | `tuple[str, ...]` | `("okhttp", "urlconnection", "raw")`. |
 | `HTTP3_FINGERPRINTS` | `frozenset[str]` | The 73 identifiers with a captured HTTP/3 fingerprint. Edge and Brave profiles use the capture of Chromium of the same major version, and Chrome on iOS shares the capture of Safari of the same iOS version: the iPhone sent the same QUIC and HTTP/3 from both. `safari_ios_16_0`, `safari_ios_18_5`, and `safari_ios_26_0` use the captures of Safari 16.6, 18.6, and 26.6, whose TLS and HTTP/2 match theirs, `safari_macos_18_0` the capture of Safari on macOS 15, and `safari_macos_26_0` the capture of Safari on macOS 26. The others use a capture of their own client. |
 | `NO_HTTP3` | `dict[str, str]` | Identifiers whose client never sends HTTP/3, with the reason. |
+| `NO_HTTP2` | `dict[str, str]` | Identifiers whose client never sends HTTP/2, with the reason. |
 | `OKHTTP_IDENTIFIERS` | `frozenset[str]` | Identifiers whose default `header_style` is `"okhttp"`. |
+| `URLCONNECTION_IDENTIFIERS` | `frozenset[str]` | Identifiers whose default `header_style` is `"urlconnection"`. |
 | `FIREFOX_H2_EXTRA` | `tuple[tuple[str, str], ...]` | Headers Firefox adds over HTTP/2: `(("te", "trailers"),)`. |
 | `ClientIdentifier`, `ClientOs`, `HeaderStyle` | Type aliases | `Literal` types for type checkers. |
 | `find(value)` | Function | The identifiers that contain `value`, ignoring case, as a `list[str]`. |
 | `default_headers(identifier, os_name=None, header_style=None)` | Function | The default headers of a profile, as `Headers`. |
 | `sec_ch_ua(major, brand="Google Chrome", brand_version=None)` | Function | The `sec-ch-ua` value that Chromium `major` sends, as `str`. |
 | `resumes_by_default(identifier)` | Function | `True` if the profile resumes TLS sessions when `tls_resumption` is not set. |
+| `dalvik_user_agent(identifier)` | Function | The User-Agent that `HttpURLConnection` sends on the Android release of `identifier`, as `str`. |
 
 ### `default_headers()` parameters
 
-`default_headers()` returns a `Headers` mapping: lookups ignore case and keep the spelling of the names. Browser, Safari, `cfnetwork_*`, and `mms_*` profiles spell names as the client does over HTTP/1.1. The other mobile app profiles use lower case.
+`default_headers()` returns a `Headers` mapping: lookups ignore case and keep the spelling of the names. Browser, Safari, `cfnetwork_*`, and `mms_*` profiles spell names as the client does over HTTP/1.1, and so do `urlconnection_android_*` profiles with `header_style="raw"`. The other mobile app profiles use lower case.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `identifier` | `str` | Required | The profile identifier. |
 | `os_name` | `str` | `None` (derived from the profile) | The platform: `"windows"`, `"macos"`, `"android"`, or `"ios"`. |
-| `header_style` | `str` | `None` (the profile's default style) | With `"okhttp"`, the result is empty. |
+| `header_style` | `str` | `None` (the profile's default style) | With `"okhttp"` or `"urlconnection"`, the result is empty. |
 
 ### `sec_ch_ua()` parameters
 

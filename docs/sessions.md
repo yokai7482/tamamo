@@ -225,7 +225,7 @@ These parameters choose the client to impersonate and the headers it sends.
 |---|---|---|---|
 | `client_identifier` | `str` | `"chrome_160"` | Client profile: TLS ClientHello, HTTP/2, HTTP/3, and default headers. For the list, see [Browser and app profiles](profiles.md). |
 | `client_os` | `str` | From the profile | `"windows"`, `"macos"`, `"android"`, or `"ios"`. Changes only the default headers (`User-Agent` and client hints), not TLS. |
-| `header_style` | `str` | From the profile | `"okhttp"`: The okhttp 4.x HTTP layer, the default for `okhttp4_*` and Conscrypt profiles. `"raw"`: Headers exactly as you pass them. |
+| `header_style` | `str` | From the profile | `"okhttp"`: The okhttp 4.x HTTP layer, the default for `okhttp4_*` and Conscrypt profiles. `"urlconnection"`: The HTTP layer of Android's `HttpURLConnection`, the default for `urlconnection_android_*`. `"raw"`: Headers exactly as you pass them. |
 | `headers` | `dict` | `None` | Session headers, merged into the profile's default headers with `update()`. To replace the whole set, assign `s.headers = {...}` after you create the session. |
 | `header_order` | `list[str]` | `None` | Header order on the wire. By default, the insertion order of `s.headers`, except for profiles with an order of their own: Firefox, Tor Browser, Safari 16 on iOS, Safari 18 and later, Chrome on iOS, and URLSession. For more information, see [Making requests](requests.md#header-order). |
 | `cookies` | `dict`, `list[dict]`, or `CookieJar` | `None` | Initial cookies: a `dict`, a list of dicts (a browser export), or anything else `CookieJar` accepts. A `CookieJar` is used as is, so the session shares it. |
@@ -273,7 +273,7 @@ Without `ja3_string`, these parameters raise `SessionConfigurationError`. `fill_
 |---|---|---|
 | `client_identifier` | `str` | The profile. `""` for a `ja3_string` session. |
 | `client_os` | `str` | The OS of the default headers. |
-| `header_style` | `str` | `"okhttp"` or `"raw"`. |
+| `header_style` | `str` | `"okhttp"`, `"urlconnection"`, or `"raw"`. |
 | `headers` | `Headers` | Session headers, a case-insensitive `dict`. |
 | `cookies` | `CookieJar` | The session cookie jar. |
 

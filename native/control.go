@@ -900,7 +900,7 @@ func (c *reqControl) historyPayload(final *http.Response) []map[string]any {
 // installRequestControl: deadlines come from the request context rather than
 // http.Client.Timeout (fixed at session creation, so it would silently ignore a
 // per-request timeout), and the hop hook goes in front of the transport.
-func installRequestControl(client tls_client.HttpClient, plain *plainConfig, okhttp bool) error {
+func installRequestControl(client tls_client.HttpClient, plain *plainConfig, layer httpLayer) error {
 	v := reflect.ValueOf(client)
 	if v.Kind() != reflect.Ptr || v.IsNil() || v.Elem().Kind() != reflect.Struct {
 		return errors.New("unexpected tls-client client type")
@@ -922,7 +922,7 @@ func installRequestControl(client tls_client.HttpClient, plain *plainConfig, okh
 	return swapTransport(client, func(rt http.RoundTripper) http.RoundTripper {
 		h := &hopTransport{inner: rt}
 		if plain != nil {
-			h.plain = newPlainRoutes(client, *plain, okhttp, rt)
+			h.plain = newPlainRoutes(client, *plain, layer, rt)
 		}
 		return h
 	})

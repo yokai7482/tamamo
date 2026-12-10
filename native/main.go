@@ -254,6 +254,17 @@ var extraProfiles = map[string]profiles.ClientProfile{
  "okhttp4_android_14": conscryptOkhttpProfile(),
  "okhttp4_android_15": conscryptOkhttpProfile(),
  "okhttp4_android_16": conscryptOkhttpProfile(),
+ // HttpURLConnection on Android 7.0 to 16 (native/urlconnection.go)
+ "urlconnection_android_7":  urlconnectionProfile(7),
+ "urlconnection_android_8":  urlconnectionProfile(8),
+ "urlconnection_android_9":  urlconnectionProfile(9),
+ "urlconnection_android_10": urlconnectionProfile(10),
+ "urlconnection_android_11": urlconnectionProfile(11),
+ "urlconnection_android_12": urlconnectionProfile(12),
+ "urlconnection_android_13": urlconnectionProfile(13),
+ "urlconnection_android_14": urlconnectionProfile(14),
+ "urlconnection_android_15": urlconnectionProfile(15),
+ "urlconnection_android_16": urlconnectionProfile(16),
  // Edge (Chromium TLS stack): edge_99/edge_101 mirror curl_cffi names, edge_131 is current
  "edge_99":     chromiumProfile(tls.HelloChrome_100, 99),
  "edge_101":    chromiumProfile(tls.HelloChrome_110, 101),
@@ -1004,7 +1015,8 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
   tls_client.WithCookieJar(tls_client.NewCookieJar()),
  }
  var transportOpts *tls_client.TransportOptions
- if extras.okhttp() { transportOpts = okhttpTransportOptions() }
+ if extras.layer().active() { transportOpts = okhttpTransportOptions() }
+ if rp := extras.layer().redirectPolicy(); rp != nil { options = append(options, tls_client.WithCustomRedirectFunc(rp)) }
  if adv != nil && len(adv.echConfigList) > 0 {
   // ech_config_list: real ECH over TCP (utls encrypts the inner ClientHello into the
   // profile's ECH extension)
@@ -1072,7 +1084,7 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
   if in.ServerNameOverwrite != nil { strict.serverName = *in.ServerNameOverwrite }
   if adv != nil { strict.ech = adv.echConfigList }
  }
- if layerErr := applySessionLayer(client, extras.okhttp(), strict, plainConfig{proxyUrl: proxyUrl, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond}); layerErr != nil { return nil, sessionId, false, src.NewTLSClientError(layerErr) }
+ if layerErr := applySessionLayer(client, extras.layer(), strict, plainConfig{proxyUrl: proxyUrl, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond}); layerErr != nil { return nil, sessionId, false, src.NewTLSClientError(layerErr) }
  if captured { helloSinks.Store(client, sink) }
 
  return storePatchedSession(sessionId, client), sessionId, true, nil
@@ -1190,7 +1202,7 @@ func upstreamClient(in src.RequestInput, proxyUrl string) (tls_client.HttpClient
  timeoutMs := in.TimeoutMilliseconds
  if timeoutMs == 0 && in.TimeoutSeconds != 0 { timeoutMs = in.TimeoutSeconds * 1000 }
  if timeoutMs == 0 { timeoutMs = 30000 }
- if err := applySessionLayer(client, false, nil, plainConfig{proxyUrl: proxyUrl, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond}); err != nil {
+ if err := applySessionLayer(client, httpLayer{}, nil, plainConfig{proxyUrl: proxyUrl, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond}); err != nil {
   return nil, sessionId, false, src.NewTLSClientError(err)
  }
  return client, sessionId, withSession, nil
@@ -1249,7 +1261,8 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
   tls_client.WithTimeoutMilliseconds(timeoutMs),
   tls_client.WithCookieJar(tls_client.NewCookieJar()),
  }
- if extras.okhttp() { options = append(options, tls_client.WithTransportOptions(okhttpTransportOptions())) }
+ if extras.layer().active() { options = append(options, tls_client.WithTransportOptions(okhttpTransportOptions())) }
+ if rp := extras.layer().redirectPolicy(); rp != nil { options = append(options, tls_client.WithCustomRedirectFunc(rp)) }
  var localAddr *net.TCPAddr
  if in.LocalAddress != nil {
   la, resolveErr := net.ResolveTCPAddr("", *in.LocalAddress)
@@ -1291,7 +1304,7 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
    cachePolicy: sessionCachePolicyFor(in.TLSClientIdentifier)}
   if in.ServerNameOverwrite != nil { strict.serverName = *in.ServerNameOverwrite }
  }
- if layerErr := applySessionLayer(tlsClient, extras.okhttp(), strict, plainConfig{proxyUrl: proxyUrl, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond}); layerErr != nil { return nil, sessionId, false, src.NewTLSClientError(layerErr) }
+ if layerErr := applySessionLayer(tlsClient, extras.layer(), strict, plainConfig{proxyUrl: proxyUrl, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond}); layerErr != nil { return nil, sessionId, false, src.NewTLSClientError(layerErr) }
  if captured { helloSinks.Store(tlsClient, sink) }
 
  return storePatchedSession(sessionId, tlsClient), sessionId, true, nil

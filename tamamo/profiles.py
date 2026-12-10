@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Final, Literal, TypeAlias
 
 from ._headers import Headers
@@ -22,6 +23,9 @@ ALL_IDENTIFIERS: Final[tuple[str, ...]] = (
     "cfnetwork_ios_16_7", "cfnetwork_ios_26_7", "cfnetwork_ios_27_2",
     "okhttp4_android_14", "okhttp4_android_15", "okhttp4_android_16",
     "conscrypt_android_latest", "okhttp4_conscrypt",
+    "urlconnection_android_7", "urlconnection_android_8", "urlconnection_android_9", "urlconnection_android_10",
+    "urlconnection_android_11", "urlconnection_android_12", "urlconnection_android_13", "urlconnection_android_14",
+    "urlconnection_android_15", "urlconnection_android_16",
 )
 ClientIdentifier: TypeAlias = Literal[tuple(ALL_IDENTIFIERS)]
 
@@ -30,13 +34,42 @@ ALL_CLIENT_OS: Final[tuple[str, ...]] = ("windows", "android", "ios", "macos")
 
 # HTTP layer of a session: "okhttp" = okhttp 4.x BridgeInterceptor semantics
 # (header order/case, Host, Connection: Keep-Alive, Accept-Encoding: gzip, Cookie,
-# User-Agent: okhttp/4.12.0, 5 idle connections x 5 min), "raw" = the headers
-# exactly as given plus whatever the Go transport adds.
-HeaderStyle: TypeAlias = Literal["okhttp", "raw"]
-ALL_HEADER_STYLES: Final[tuple[str, ...]] = ("okhttp", "raw")
+# User-Agent: okhttp/4.12.0, 5 idle connections x 5 min), "urlconnection" = Android's
+# HttpURLConnection (the platform's okhttp 2.7.5 fork: Canonical-Case headers, the
+# Dalvik User-Agent, Host, Connection: Keep-Alive, Accept-Encoding: gzip, Cookie,
+# a form Content-Type for bodies; no 307/308 after POST, no http <-> https redirects),
+# "raw" = the headers exactly as given plus whatever the Go transport adds.
+HeaderStyle: TypeAlias = Literal["okhttp", "urlconnection", "raw"]
+ALL_HEADER_STYLES: Final[tuple[str, ...]] = ("okhttp", "urlconnection", "raw")
 # profiles whose HTTP client is okhttp: header_style defaults to "okhttp"
 OKHTTP_IDENTIFIERS: Final[frozenset[str]] = frozenset(
     {"okhttp4_conscrypt", "conscrypt_android_latest"} | {f"okhttp4_android_{v}" for v in range(7, 17)})
+# Android's HttpURLConnection (URL.openConnection): header_style defaults to "urlconnection"
+# mesh_android_2 (upstream) has the ClientHello of HttpURLConnection on Android 9: the
+# same JA3, extension order and http/1.1-only ALPN as the API 28 emulator
+URLCONNECTION_IDENTIFIERS: Final[frozenset[str]] = frozenset(
+    {f"urlconnection_android_{v}" for v in range(7, 17)} | {"mesh_android_2"})
+# Android release of the HttpURLConnection profiles whose name does not carry it
+_URLCONNECTION_RELEASE: Final[dict[str, int]] = {"mesh_android_2": 9}
+
+# Dalvik User-Agent (System.getProperty("http.agent")) of HttpURLConnection, per Android
+# release: a Pixel of that release on its last security build
+DALVIK_DEVICES: Final[dict[int, str]] = {
+    7: "7.0; Nexus 5X Build/NRD90M", 8: "8.0.0; Pixel Build/OPD1.170816.004",
+    9: "9; Pixel 2 Build/PQ3A.190801.002", 10: "10; Pixel 3 Build/QQ3A.200805.001",
+    11: "11; Pixel 4a Build/RQ3A.211001.001", 12: "12; Pixel 5 Build/SQ3A.220705.003.A1",
+    13: "13; Pixel 6 Build/TQ3A.230901.001", 14: "14; Pixel 7 Build/AP2A.240805.005",
+    15: "15; Pixel 8 Build/BP1A.250505.005", 16: "16; Pixel 9 Build/BP2A.250605.031.A2",
+}
+
+
+def dalvik_user_agent(identifier: str) -> str:
+    """HttpURLConnection's User-Agent for the Android release of ``identifier``
+    (``*_android_<N>``); the newest release for other profiles."""
+    match = re.search(r"_android_(\d+)$", identifier)
+    version = _URLCONNECTION_RELEASE.get(identifier) or (int(match.group(1)) if match else 0)
+    if version not in DALVIK_DEVICES: version = max(DALVIK_DEVICES)
+    return f"Dalvik/2.1.0 (Linux; U; Android {DALVIK_DEVICES[version]})"
 
 
 # HTTP/3: profiles whose QUIC handshake and HTTP/3 layer come from captures of the
@@ -67,7 +100,11 @@ NO_HTTP3: Final[dict[str, str]] = {
     "conscrypt_android_latest": "OkHttp 4 has no HTTP/3",
     "cloudscraper": "cloudscraper (Python requests) has no HTTP/3",
     "tor_145": "Tor Browser turns HTTP/3 off (network.http.http3.enable=false) and Tor carries no UDP",
+    **{name: "HttpURLConnection speaks HTTP/1.1 only" for name in URLCONNECTION_IDENTIFIERS},
 }
+# Clients that never speak HTTP/2: http_version="2" is rejected for them.
+NO_HTTP2: Final[dict[str, str]] = {
+    name: "HttpURLConnection offers only http/1.1 in ALPN (HttpsHandler)" for name in URLCONNECTION_IDENTIFIERS}
 
 
 # TLS session resumption by default (Session(tls_resumption=None)): what the real client does
@@ -85,16 +122,18 @@ def resumes_by_default(identifier: str) -> bool:
     """Whether the profile resumes TLS sessions unless ``tls_resumption=`` says otherwise."""
     if identifier.startswith(("chrome_ios_", "safari_", "cfnetwork_", "tor_", "mms_")) or identifier == "cloudscraper":
         return False
-    # okhttp on Android 8.0 (API 26 emulator) never offered a session, though the server
-    # issued tickets; Android 7.0 and 9 did
-    if identifier == "okhttp4_android_8":
+    # okhttp and HttpURLConnection on Android 8.0 (API 26 emulator) never offered a
+    # session, though the server issued tickets; Android 7.0 and 9 did
+    if identifier in ("okhttp4_android_8", "urlconnection_android_8"):
         return False
     return identifier.startswith(_RESUMING_PREFIXES) or "_android" in identifier
 
 
 def resolve_header_style(identifier: str, header_style: str | None = None) -> HeaderStyle:
-    """None -> "okhttp" for okhttp profiles, "raw" otherwise."""
+    """None -> "okhttp" for okhttp profiles, "urlconnection" for HttpURLConnection
+    profiles, "raw" otherwise."""
     if header_style is None or header_style == "":
+        if identifier in URLCONNECTION_IDENTIFIERS: return "urlconnection"
         return "okhttp" if identifier in OKHTTP_IDENTIFIERS else "raw"
     normalized = str(header_style).lower()
     if normalized in ALL_HEADER_STYLES:
@@ -514,7 +553,6 @@ def _edge_headers(identifier: str, os_name: str) -> dict[str, str]:
     ua = headers["user-agent"]
     # replace Chrome/<v> brand in UA with Edge triplet
     if f" Chrome/" in ua:
-        import re
         ua = re.sub(r"Chrome/\d+\.0\.0\.0", f"Chrome/{edge_major}.0.0.0", ua)
     headers["user-agent"] = ua + f" Edg/{edge_major}.0.0.0"
     return headers
@@ -665,8 +703,9 @@ def default_headers(identifier: str, os_name: str | None = None, header_style: s
     other app profiles use lowercase names.
     header_style="okhttp" (the default for okhttp profiles) starts empty: okhttp
     has no application-level default headers, its bridge adds Accept-Encoding and
-    User-Agent at the network layer, in their own slots."""
-    if resolve_header_style(identifier, header_style) == "okhttp":
+    User-Agent at the network layer, in their own slots. So does
+    header_style="urlconnection" (HttpURLConnection profiles)."""
+    if resolve_header_style(identifier, header_style) in ("okhttp", "urlconnection"):
         return Headers()
     headers = _default_headers(identifier, os_name)
     if identifier.startswith(_BROWSER_PREFIXES + _APPLE_PREFIXES):
@@ -698,6 +737,8 @@ def _default_headers(identifier: str, os_name: str | None) -> dict[str, str]:
         return _tor_headers(identifier, os_name)
     if identifier.startswith(("okhttp4", "conscrypt_android", "okhttp4_conscrypt")):
         return _okhttp_headers(identifier)
+    if identifier in URLCONNECTION_IDENTIFIERS:  # header_style="raw": what the layer would add
+        return {"User-Agent": dalvik_user_agent(identifier), "Connection": "Keep-Alive", "Accept-Encoding": "gzip"}
     return _app_headers(identifier, os_name)
 
 

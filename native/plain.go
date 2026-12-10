@@ -27,7 +27,7 @@ type plainRoutes struct {
 	proxyUrl    string
 	localAddr   *net.TCPAddr
 	dialTimeout time.Duration
-	okhttp      bool
+	layer       httpLayer
 	jar         http.CookieJar
 	h2cOf       func() http.RoundTripper // nil: the session cannot speak h2c
 	// dial: the session's own dialer (proxy, local address); SOCKS proxies go
@@ -48,8 +48,8 @@ type plainConfig struct {
 	dialTimeout time.Duration
 }
 
-func newPlainRoutes(client interface{ GetCookieJar() http.CookieJar }, cfg plainConfig, okhttp bool, inner http.RoundTripper) *plainRoutes {
-	p := &plainRoutes{proxyUrl: cfg.proxyUrl, localAddr: cfg.localAddr, dialTimeout: cfg.dialTimeout, okhttp: okhttp, jar: client.GetCookieJar()}
+func newPlainRoutes(client interface{ GetCookieJar() http.CookieJar }, cfg plainConfig, layer httpLayer, inner http.RoundTripper) *plainRoutes {
+	p := &plainRoutes{proxyUrl: cfg.proxyUrl, localAddr: cfg.localAddr, dialTimeout: cfg.dialTimeout, layer: layer, jar: client.GetCookieJar()}
 	if p.dialTimeout <= 0 {
 		p.dialTimeout = 30 * time.Second
 	}
@@ -82,11 +82,7 @@ func (p *plainRoutes) transport(h2c bool) (http.RoundTripper, error) {
 		if p.h2cOf == nil {
 			return nil, errNoH2C{}
 		}
-		rt := p.h2cOf()
-		if p.okhttp {
-			rt = &okhttpBridge{inner: rt, jar: p.jar}
-		}
-		return rt, nil
+		return p.layer.bridge(p.h2cOf(), p.jar), nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -107,13 +103,10 @@ func (p *plainRoutes) transport(h2c bool) (http.RoundTripper, error) {
 		if strings.HasPrefix(strings.ToLower(p.proxyUrl), "socks") && p.dial != nil {
 			t.Proxy, t.DialContext = nil, p.dial
 		}
-		if p.okhttp {
+		if p.layer.active() {
 			t.IdleConnTimeout, t.MaxIdleConns, t.MaxIdleConnsPerHost = okhttpKeepAlive, okhttpMaxIdle, okhttpMaxIdle
 		}
-		p.t1, p.h1 = t, t
-		if p.okhttp {
-			p.h1 = &okhttpBridge{inner: t, jar: p.jar}
-		}
+		p.t1, p.h1 = t, p.layer.bridge(t, p.jar)
 	}
 	return p.h1, nil
 }

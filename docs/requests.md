@@ -124,7 +124,7 @@ body, content_type = encode_multipart(
 
 ## Change the session headers
 
-From the first request, a session has the profile's default headers, for Chrome: `User-Agent`, `sec-ch-ua`, `Accept`, `Sec-Fetch-*`, `Accept-Encoding`, and `Accept-Language`. These are the headers the browser sends when it navigates to a page, in the browser's order. Profiles with `header_style="okhttp"` start with no headers. For the default headers of each profile, see [Browser and app profiles](profiles.md).
+From the first request, a session has the profile's default headers, for Chrome: `User-Agent`, `sec-ch-ua`, `Accept`, `Sec-Fetch-*`, `Accept-Encoding`, and `Accept-Language`. These are the headers the browser sends when it navigates to a page, in the browser's order. Profiles with `header_style="okhttp"` or `"urlconnection"` start with no headers. For the default headers of each profile, see [Browser and app profiles](profiles.md).
 
 Change `s.headers` to change the headers of all following requests. Assigning a value to an existing header keeps its position, and a new header goes to the end.
 

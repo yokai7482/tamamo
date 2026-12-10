@@ -354,7 +354,7 @@ def update_docs(before: dict, after: dict, report: Report) -> None:
                              lambda m, members=members: m.group(1) + ", ".join(f"`{n}`" for n in members) + m.group(2),
                              rel, report)
             listed = ", ".join(f"`{n}`" for n in extras[:-1]) + f", and `{extras[-1]}`"
-            table = _sub(table, r"tamamo adds \d+: [^.]*?`okhttp4_conscrypt`\.",
+            table = _sub(table, r"tamamo adds \d+: (?:`[^`]+`,? (?:and )?)*`[^`]+`\.",
                          lambda m: f"tamamo adds {len(extras)}: {listed}.", rel, report)
             text = text[:cut] + table
         if text != original:

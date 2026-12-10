@@ -90,7 +90,7 @@ import tamamo
 from tamamo import Profiles, Session
 
 print(len(tamamo.ALL_IDENTIFIERS))
-# 111
+# 121
 print(tamamo.find("firefox_14"))
 # ['firefox_146_PSK', 'firefox_147', 'firefox_147_PSK', 'firefox_148']
 

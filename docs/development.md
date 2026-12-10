@@ -23,6 +23,7 @@ native/                Go c-shared library (tamamo.dll, .so, or .dylib)
   cookiejar.go         per-request RFC 6265 jar (Python snapshot + changes)
   plain.go             http://: HTTP/1.1 and h2c through the session transport
   okhttp.go            okhttp4 HTTP layer (header_style="okhttp")
+  urlconnection.go     Android HttpURLConnection: TLS profiles and HTTP layer (header_style="urlconnection")
   wire.go              ClientHello recording for r.fingerprint, JA3/JA4/Akamai
   firefox.go           firefox_* ClientHellos from firefox_hellos.json
   firefox_hellos.json  ClientHellos captured from stock Firefox builds

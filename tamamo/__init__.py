@@ -41,9 +41,9 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 from ._headers import Headers
 from .cookies import CookieJar
 from .multipart import choose_boundary, encode_multipart
-from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, APPLE_H2_PRIORITY, FIREFOX_H2_EXTRA, HTTP3_FINGERPRINTS, NO_HTTP3,
+from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, APPLE_H2_PRIORITY, FIREFOX_H2_EXTRA, HTTP3_FINGERPRINTS, NO_HTTP2, NO_HTTP3,
                        ClientIdentifier, ClientOs, HeaderStyle, Profiles, default_headers, find,
-                       header_slots, resolve_header_style, resumes_by_default, validate, validate_os)
+                       dalvik_user_agent, header_slots, resolve_header_style, resumes_by_default, validate, validate_os)
 
 __all__ = ["Session", "AsyncSession", "Response", "CookieJar", "Headers", "Profiles",
            "ALL_IDENTIFIERS", "ALL_CLIENT_OS", "ALL_HEADER_STYLES", "ClientIdentifier", "ClientOs", "HeaderStyle",
@@ -810,6 +810,9 @@ def _h2Priority(identifier: str) -> bool:
 
 
 def _checkHttp3Client(httpVer: str, client_identifier: str) -> None:
+    if httpVer == "2" and client_identifier in NO_HTTP2:
+        raise SessionConfigurationError(f"http_version='2' with client_identifier={client_identifier!r}: "
+                                        f"{NO_HTTP2[client_identifier]}; this client never sends HTTP/2")
     if httpVer == "3" and client_identifier in NO_HTTP3:
         raise SessionConfigurationError(f"http_version='3' with client_identifier={client_identifier!r}: "
                                         f"{NO_HTTP3[client_identifier]}; this client never sends HTTP/3")
@@ -837,12 +840,17 @@ _TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")  # RFC 9110 field name
 _BAD_FIELD_VALUE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")  # control characters (HTAB allowed)
 
 
+# header styles whose HTTP layer (header order, defaults, Host) is the native bridge's
+_LAYER_STYLES = frozenset({"okhttp", "urlconnection"})
+
+
 def _encodeBody(*, data: Any, jsonBody: Any, files: Any, headers: dict[str, str],
                 okhttp: bool = False, rawType: bool = True) -> tuple[str | None, bool]:
     """Returns (body, isByteRequest); mutates headers to add a matching Content-Type.
 
-    okhttp style: raw bytes get no implicit Content-Type (an okhttp RequestBody
-    without a MediaType sends none); pass Content-Type to match the app. rawType=False
+    okhttp and urlconnection styles: raw bytes get no implicit Content-Type (an okhttp
+    RequestBody without a MediaType sends none, HttpURLConnection sends its form type);
+    pass Content-Type to match the app. rawType=False
     (Content-Type: None) drops the octet-stream default, which requests never adds."""
     if files is not None:
         bodyBytes, contentType = encode_multipart(data if isinstance(data, (dict, list, tuple)) else None, files)
@@ -880,7 +888,7 @@ def _buildPayload(sessionId: str, *, method: str, url: str, params: Any, headers
     order = list(request_header_order) if request_header_order is not None else (list(header_order) if header_order is not None else list(headers))
     # HTTP/1.1: Host first, as every browser and client sends it (the transport put it
     # last when the order did not name it); HTTP/2 and HTTP/3 carry it as :authority
-    if header_style != "okhttp":
+    if header_style not in _LAYER_STYLES:
         named = [k for k in order if isinstance(k, str) and k.lower() == "host"]
         if not named:
             order.insert(0, "Host")
@@ -904,7 +912,8 @@ def _buildPayload(sessionId: str, *, method: str, url: str, params: Any, headers
         "forceHttp1": flags["forceHttp1"], "disableHttp3": flags["disableHttp3"],
         "withProtocolRacing": flags["withProtocolRacing"], "disableSessionTickets": disable_session_tickets}
     if tls_resumption is not None: payload["tlsResumption"] = tls_resumption
-    if header_style == "okhttp": payload["headerStyle"] = "okhttp"
+    if header_style in _LAYER_STYLES: payload["headerStyle"] = header_style
+    if header_style == "urlconnection": payload["defaultUserAgent"] = dalvik_user_agent(identifier)
     if keep_alpn: payload["keepAlpn"] = True
     if proxy is not None: payload["proxyUrl"] = proxy
     if udp_proxy is not None: payload["udpProxyUrl"] = udp_proxy
@@ -1359,7 +1368,7 @@ class _Core:
         for Firefox-family, Safari 18+ and URLSession profiles the client's own slots
         (profiles.header_slots), else the order the headers were set (None)."""
         if requested is not None or self.header_order is not None: return requested
-        if self.custom is not None or self.header_style == "okhttp": return None
+        if self.custom is not None or self.header_style in _LAYER_STYLES: return None
         slots = header_slots(self.client_identifier, method, self.client_os, list(headers))
         if slots is None: return None
         known = set(slots)
@@ -1398,7 +1407,7 @@ class _Core:
                                           "and values must not contain control characters",
                                           kind="invalid_request", method=method.upper(), url=_safeUrl(url))
         body, byteRequest = _encodeBody(data=data, jsonBody=json, files=files, headers=merged,
-                                        okhttp=self.header_style == "okhttp",
+                                        okhttp=self.header_style in _LAYER_STYLES,
                                         rawType="content-type" not in removed)
         # as in requests, the body still sets its Content-Type, the jar its cookies, and
         # Host / Content-Length are always sent; invalid names are never sent anyway
@@ -1433,7 +1442,7 @@ class _Core:
             if getOrder is not None and list(getOrder) != list(requestOrder or ()):
                 payload["getHeaderOrder"] = [*(() if any(k.lower() == "host" for k in getOrder) else ("Host",)), *getOrder]
         h2Extra = []
-        if self.header_style != "okhttp":
+        if self.header_style not in _LAYER_STYLES:
             if _h2Priority(self._h3Identity()) and "priority" not in omitted:
                 h2Extra.append(["priority", "u=0, i"])
             elif self._h3Identity() in APPLE_H2_PRIORITY and "priority" not in omitted:

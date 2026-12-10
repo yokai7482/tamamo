@@ -12,8 +12,11 @@ All notable changes to this project are documented in this file. The format foll
 - HTTP/3 connections resume QUIC sessions too, with the resumed hello of Chrome 160 and Firefox 162, and Chrome, Edge, Brave, Opera, and Firefox profiles send `GET`, `HEAD`, `OPTIONS`, and `TRACE` requests as early data (0-RTT). When the server rejects the early data, the requests are sent again on the same connection, as the browsers do. `connection_info["tls_early_data"]` reports whether the server accepted it.
 - `connection_info` has the TLS fields (`tls_version`, `tls_cipher`, `tls_resumed`, `alpn_negotiated`) for HTTP/3 too.
 - `okhttp4_android_14`, `okhttp4_android_15`, and `okhttp4_android_16` profiles. okhttp 4.12.0 on the Android 14, 15, and 16 emulators sends the ClientHello and HTTP/2 of Android 13, byte for byte.
+- `urlconnection_android_7` to `urlconnection_android_16` profiles and `header_style="urlconnection"`: Android's `HttpURLConnection` (`URL.openConnection()`), recorded on the Android 7.0 to 16 emulators. The ClientHello offers only `http/1.1`, with the platform's cipher suites, and the HTTP layer adds the Dalvik `User-Agent`, `Host`, `Connection: Keep-Alive`, `Accept-Encoding: gzip`, a form `Content-Type` for bodies, and `Content-Length`, in the platform's order. Redirects follow `HttpURLConnection`: no 307 or 308 after `POST`, and none between `https://` and `http://`. `tamamo.profiles.dalvik_user_agent()` returns the User-Agent.
+- `tamamo.profiles.NO_HTTP2`: `http_version="2"` raises `SessionConfigurationError` for clients that never send HTTP/2.
 
 ### Changed
+- `mesh_android_2` builds requests like `HttpURLConnection` on Android 9 (`header_style="urlconnection"`), because its ClientHello is that of `HttpURLConnection` on Android 9. Before, it sent okhttp headers. `http_version="2"` and `"3"` raise `SessionConfigurationError` for it.
 - Chrome, Edge, Brave, Opera, and Firefox profiles resume TLS sessions on repeat connections by default, as the `_PSK` profiles did, and a `_PSK` profile is now the same as the profile without the suffix. To get a full handshake on every connection, set `tls_resumption=False`.
 - `Profiles.LATEST_CHROME` (the default profile) is `"chrome_160"`.
 - `Profiles.LATEST_FIREFOX` is `"firefox_162"`.

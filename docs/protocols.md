@@ -139,6 +139,7 @@ The session constructor raises `SessionConfigurationError` for these combination
 * An empty `alpn_protocols` list, with any `http_version`: `alpn_protocols must be a non-empty list of protocol names`
 * `http_version="3"` with a proxy that is not `socks5://` or `socks5h://`, unless you also pass a SOCKS5 `udp_proxy`
 * `http_version="3"` with a client that has no HTTP/3 (`profiles.NO_HTTP3`), for example `http_version='3' with client_identifier='okhttp4_android_13': OkHttp 4 has no HTTP/3; this client never sends HTTP/3`
+* `http_version="2"` with a client that has no HTTP/2 (`profiles.NO_HTTP2`, the `urlconnection_android_*` profiles), for example `http_version='2' with client_identifier='urlconnection_android_16': HttpURLConnection offers only http/1.1 in ALPN (HttpsHandler); this client never sends HTTP/2`
 
 With `http_version="2"`, every request of a `chrome_133` or `chrome_133_PSK` session emits a `UserWarning`: `HTTP/2-only selection may alter this profile's ALPN fingerprint`. The session is still created.
 
@@ -194,7 +195,7 @@ For 73 profiles, listed in `profiles.HTTP3_FINGERPRINTS`, QUIC and HTTP/3 reprod
 * HTTP/3: SETTINGS and their order, the GREASE frame, the order and types of QPACK streams, PRIORITY_UPDATE, the `priority` header and its position, and the pseudo-header order.
 * QPACK: A decoder dynamic table, as in browsers. Without it, requests to servers that compress headers through the table fail, google.com for example.
 
-Profiles without a capture, such as `safari_macos_17_0` and the mobile apps that are not built on okhttp, work with `http_version="3"` but emit a warning: their QUIC and HTTP/3 use the library's defaults, not the device's values. The profiles in `profiles.NO_HTTP3` (OkHttp, Conscrypt, cloudscraper, and Tor Browser) raise `SessionConfigurationError` instead, because their client never sends HTTP/3. A custom JA3 with `fill_custom_with_chrome_defaults=True` takes the QUIC and HTTP/3 of `chrome_160`; without it, a custom JA3 gets the library's defaults and the warning. To capture a browser and add the capture, see [Developing tamamo](development.md).
+Profiles without a capture, such as `safari_macos_17_0` and the mobile apps that are not built on okhttp, work with `http_version="3"` but emit a warning: their QUIC and HTTP/3 use the library's defaults, not the device's values. The profiles in `profiles.NO_HTTP3` (OkHttp, Conscrypt, HttpURLConnection, cloudscraper, and Tor Browser) raise `SessionConfigurationError` instead, because their client never sends HTTP/3. A custom JA3 with `fill_custom_with_chrome_defaults=True` takes the QUIC and HTTP/3 of `chrome_160`; without it, a custom JA3 gets the library's defaults and the warning. To capture a browser and add the capture, see [Developing tamamo](development.md).
 
 For responses over HTTP/3, with or without a proxy, `r.fingerprint["source"]` is `"config"`: the QUIC ClientHello is not recorded, and the values are computed from the configuration. A session with `http_version="3"` and a `proxy` but no `udp_proxy` reports `"config"` for its HTTP/2 and HTTP/1.1 responses too: the TCP ClientHello is not recorded either.
 

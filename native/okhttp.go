@@ -59,7 +59,10 @@ const (
 // does not know.
 type sessionExtras struct {
 	HeaderStyle string `json:"headerStyle"`
-	KeepAlpn    bool   `json:"keepAlpn"`
+	// header_style="urlconnection": the User-Agent HttpURLConnection adds
+	// (System.getProperty("http.agent"), the Dalvik User-Agent of the device)
+	DefaultUserAgent string `json:"defaultUserAgent"`
+	KeepAlpn         bool   `json:"keepAlpn"`
 }
 
 func decodeSessionExtras(rawPayload []byte) sessionExtras {
@@ -68,7 +71,38 @@ func decodeSessionExtras(rawPayload []byte) sessionExtras {
 	return e
 }
 
-func (e sessionExtras) okhttp() bool { return e.HeaderStyle == "okhttp" }
+func (e sessionExtras) layer() httpLayer {
+	switch e.HeaderStyle {
+	case "okhttp", "urlconnection":
+		return httpLayer{style: e.HeaderStyle, userAgent: e.DefaultUserAgent}
+	}
+	return httpLayer{}
+}
+
+// httpLayer: the client library whose HTTP layer a session reproduces
+// (header_style). The zero value is "raw": headers as given.
+type httpLayer struct {
+	style     string // "okhttp", "urlconnection" or "" (raw)
+	userAgent string // urlconnection: the default User-Agent
+}
+
+func (l httpLayer) active() bool { return l.style != "" }
+
+// bridge wraps a transport of the session in the layer (raw: unchanged)
+func (l httpLayer) bridge(rt http.RoundTripper, jar http.CookieJar) http.RoundTripper {
+	if !l.active() {
+		return rt
+	}
+	return &okhttpBridge{inner: rt, jar: jar, layer: l}
+}
+
+// redirectPolicy: CheckRedirect of the layer, nil for fhttp's default
+func (l httpLayer) redirectPolicy() func(*http.Request, []*http.Request) error {
+	if l.style == "urlconnection" {
+		return urlconnectionRedirect
+	}
+	return nil
+}
 
 func okhttpTransportOptions() *tls_client.TransportOptions {
 	idle := okhttpKeepAlive
@@ -77,8 +111,7 @@ func okhttpTransportOptions() *tls_client.TransportOptions {
 		WriteBufferSize: 8192}
 }
 
-// sessionStyles: client -> true for header_style="okhttp" sessions (the
-// plain-http path in schemeGuard needs to know)
+// sessionStyles: client -> httpLayer of the session
 var sessionStyles sync.Map
 
 // ---------------------------------------------------------------------------
@@ -88,6 +121,7 @@ var sessionStyles sync.Map
 type okhttpBridge struct {
 	inner http.RoundTripper
 	jar   http.CookieJar // the session jar: tells jar cookies from application ones
+	layer httpLayer      // okhttp 4 or HttpURLConnection (urlconnection.go)
 }
 
 func (b *okhttpBridge) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -104,7 +138,11 @@ func (b *okhttpBridge) RoundTrip(req *http.Request) (*http.Response, error) {
 	if c := controlFrom(req.Context()); c != nil && c.jar != nil {
 		jar = c.jar // the per-request jar hopTransport took the cookies from
 	}
-	okhttpLayout(r, jar)
+	if b.layer.style == "urlconnection" {
+		urlconnectionLayout(r, jar, b.layer.userAgent)
+	} else {
+		okhttpLayout(r, jar)
+	}
 	singleWriteBody(req, r)
 	return b.inner.RoundTrip(r)
 }
@@ -492,10 +530,10 @@ func swapTransport(client tls_client.HttpClient, wrap func(http.RoundTripper) ht
 
 // applySessionLayer installs the strict HTTP/1.1 transport (keep_alpn) and the
 // okhttp bridge on a freshly built client.
-func applySessionLayer(client tls_client.HttpClient, okhttp bool, strict *strictH1Config, plain plainConfig) error {
+func applySessionLayer(client tls_client.HttpClient, layer httpLayer, strict *strictH1Config, plain plainConfig) error {
 	if strict != nil {
 		var opts *tls_client.TransportOptions
-		if okhttp {
+		if layer.active() {
 			opts = okhttpTransportOptions()
 		}
 		t := newStrictH1Transport(strict, opts)
@@ -503,15 +541,15 @@ func applySessionLayer(client tls_client.HttpClient, okhttp bool, strict *strict
 			return err
 		}
 	}
-	if okhttp {
+	if layer.active() {
 		jar := client.GetCookieJar()
-		if err := swapTransport(client, func(rt http.RoundTripper) http.RoundTripper { return &okhttpBridge{inner: rt, jar: jar} }); err != nil {
+		if err := swapTransport(client, func(rt http.RoundTripper) http.RoundTripper { return layer.bridge(rt, jar) }); err != nil {
 			return err
 		}
 	}
-	if err := installRequestControl(client, &plain, okhttp); err != nil {
+	if err := installRequestControl(client, &plain, layer); err != nil {
 		return err
 	}
-	sessionStyles.Store(client, okhttp)
+	sessionStyles.Store(client, layer)
 	return nil
 }

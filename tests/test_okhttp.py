@@ -66,6 +66,10 @@ class H1Server:
             return CRLF.join(l.encode() for l in lines) + CRLF + CRLF + body
         if b" /r302" in line0:
             return resp("HTTP/1.1 302 Found", "Location: /after", "Content-Length: 0")
+        if b" /r307" in line0:
+            return resp("HTTP/1.1 307 Temporary Redirect", "Location: /after", "Content-Length: 0")
+        if b" /rscheme" in line0:  # to plain http on a closed port
+            return resp("HTTP/1.1 302 Found", "Location: http://127.0.0.1:9/after", "Content-Length: 0")
         if line0.startswith(b"HEAD"):
             return resp("HTTP/1.1 200 OK", "Content-Length: 2")
         return resp("HTTP/1.1 200 OK", "Content-Length: 2", "Set-Cookie: sid=abc; Path=/", body=b"{}")
