@@ -103,9 +103,10 @@ APPLE_CLIENTS: dict[str, tuple[str, dict]] = {
 }
 
 
-# transport parameters only the iOS Simulator and macOS send (a phone never does):
-# 0xff080808, one byte (06 on iOS 18, 07 on iOS 26, 04 on macOS 15)
-SIMULATOR_TPS: frozenset[int] = frozenset({0xFF080808})
+# Network.framework from iOS 18 to 26.2 (and macOS 15) ends the transport parameters
+# with 0xff080808 (one byte: 06 on iOS 18, 07 on iOS 26.0 to 26.2, 04 on macOS 15),
+# outside their rotation; iOS 16 and iOS 26.4 on, Simulator or phone, leave it out.
+# It is kept: the Simulator of 26.4 and 26.5 sends what a phone on 26.6 does.
 
 
 # Apple's stack before iOS 17 takes the header order from a hash table: it depends on
@@ -154,12 +155,26 @@ def _shuffled(values: list) -> bool:
     return len({json.dumps(v) for v in values}) > 1
 
 
-def _rotated(orders: list[list]) -> bool:
-    """Every order is the same cycle entered at a different point (Network.framework)."""
+def _is_rotation(order: list, cycle: list) -> bool:
+    return len(order) == len(cycle) and any(order == cycle[i:] + cycle[:i] for i in range(len(cycle)))
+
+
+def _rotation_tail(orders: list[list]) -> int | None:
+    """How many parameters end every order outside the rotation of the rest, when every
+    order is the same cycle entered at a different point (Network.framework); None if not."""
     if not _shuffled(orders):
-        return False
+        return None
     base = orders[0]
-    return all(len(o) == len(base) and any(o == base[i:] + base[:i] for i in range(len(base))) for o in orders)
+    for tail in range(len(base) - 1):
+        cut = len(base) - tail
+        if all(o[cut:] == base[cut:] and _is_rotation(o[:cut], base[:cut]) for o in orders):
+            return tail
+    return None
+
+
+def _pin_tail(params: list[dict], tail: int) -> None:
+    for t in params[len(params) - tail:] if tail else []:
+        t["pinned"] = True
 
 
 def _varint_len(v: int) -> int:
@@ -287,9 +302,11 @@ def build(caps: list[dict], name: str, device: bool = False) -> dict:
             "qpack": qpack,
         },
     }
-    if _rotated(tp_orders):
+    tail = _rotation_tail(tp_orders)
+    if tail is not None:
         entry["quic"]["shuffle_transport_parameters"] = False
         entry["quic"]["rotate_transport_parameters"] = True
+        _pin_tail(params, tail)
     if chaos == "off" and len(packets) > 1:
         # the ClientHello split at a fixed size, the packets padded (Network.framework)
         c0 = [f for f in packets[0]["frames"] if f.startswith("CRYPTO")]
@@ -346,9 +363,6 @@ def device_caps(files: list[str], peer: str | None) -> dict[str, list[dict]]:
             if name is None or name.startswith("_"):
                 continue
             conn = {k: r[k] for k in ("tls", "transport_parameters", "quic", "h3")}
-            if APPLE_CLIENTS[name][1]["source"] == "simulator":
-                conn["transport_parameters"] = [t for t in conn["transport_parameters"]
-                                                if t.get("id") not in SIMULATOR_TPS]
             path = dict(conn["h3"]["requests"][0].get("headers", [])).get(":path", "")
             nav = path in ("/", "/urlsession") or path.startswith(("/auto", "/urlsession?"))
             cap = {"ok": True, "build": APPLE_CLIENTS[name][1], "client": {"version": APPLE_CLIENTS[name][1]["version"]},
@@ -430,10 +444,13 @@ def main() -> None:
         notes = []
         ids = [t.get("id", "grease") for t in c["quic"]["transport_parameters"]]
         cycle = [t.get("id", "grease") for t in sib["quic"]["transport_parameters"]]
+        tail = sum(1 for t in sib["quic"]["transport_parameters"] if t.get("pinned"))
+        cut = len(cycle) - tail
         if sib["quic"].get("rotate_transport_parameters") and not c["quic"].get("rotate_transport_parameters") \
-                and any(ids == cycle[i:] + cycle[:i] for i in range(len(cycle))):
+                and ids[cut:] == cycle[cut:] and _is_rotation(ids[:cut], cycle[:cut]):
             c["quic"]["rotate_transport_parameters"] = True
             c["quic"]["shuffle_transport_parameters"] = False
+            _pin_tail(c["quic"]["transport_parameters"], tail)
             notes.append("transport parameter rotation")
         ja4, sib_ja4 = c["quic"]["ja4"], sib["quic"]["ja4"]
         if ja4[3] == "i" and sib_ja4[3] == "d" and ja4.split("_")[1:] == sib_ja4.split("_")[1:] \

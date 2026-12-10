@@ -116,10 +116,15 @@ def test_profile_sends_the_captured_browser_handshake(server, profile):
             assert "6b3343cf" not in words
 
     if q.get("rotate_transport_parameters"):
-        # the captured order, started at a random parameter (Network.framework)
+        # the captured order, started at a random parameter (Network.framework); the
+        # pinned parameters keep their place
         names = [_tp_name(t["id"]) for t in want]
         got_names = [t["name"] for t in tps]
-        assert any(got_names == names[i:] + names[:i] for i in range(len(names))), got_names
+        pinned = [i for i, t in enumerate(want) if t.get("pinned")]
+        assert [got_names[i] for i in pinned] == [names[i] for i in pinned], got_names
+        cycle = [n for i, n in enumerate(names) if i not in pinned]
+        rest = [n for i, n in enumerate(got_names) if i not in pinned]
+        assert any(rest == cycle[i:] + cycle[:i] for i in range(len(cycle))), got_names
 
     # packets: connection ID lengths, datagram size, first packet number
     quic = conn["quic"]

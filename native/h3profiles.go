@@ -27,6 +27,8 @@ type h3TransportParameter struct {
 	Value  uint64 `json:"value"`
 	Hex    string `json:"hex"`
 	MaxLen int    `json:"max_len"`
+	// Pinned stays at its place while the others rotate
+	Pinned bool `json:"pinned"`
 }
 
 type h3Capture struct {
@@ -202,6 +204,7 @@ func applyH3Capture(p profiles.ClientProfile, c *h3Capture) (profiles.ClientProf
 		if t.ID == 0x20 {
 			fp.Datagrams = true
 		}
+		tp.Pinned = t.Pinned
 		tps = append(tps, tp)
 	}
 	fp.QUIC = &quic.Fingerprint{

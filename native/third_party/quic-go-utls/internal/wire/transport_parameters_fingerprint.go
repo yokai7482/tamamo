@@ -39,6 +39,8 @@ type FingerprintParameter struct {
 	Shuffle bool
 	// Optional leaves a FingerprintVarint out while its Value is 0.
 	Optional bool
+	// Pinned keeps the parameter at its place in the list while the others rotate.
+	Pinned bool
 }
 
 // MarshalFingerprint marshals the client's transport parameters as listed, in
@@ -51,9 +53,22 @@ func (p *TransportParameters) MarshalFingerprint(params []FingerprintParameter, 
 		params = append([]FingerprintParameter(nil), params...)
 		mrand.Shuffle(len(params), func(i, j int) { params[i], params[j] = params[j], params[i] })
 	} else if rotate && len(params) > 1 {
-		// Apple's Network.framework: a fixed cycle entered at a random point (tamamo)
-		start := mrand.IntN(len(params))
-		params = append(append([]FingerprintParameter(nil), params[start:]...), params[:start]...)
+		// Apple's Network.framework: a fixed cycle entered at a random point, the
+		// pinned parameters left in place (tamamo)
+		slots := make([]int, 0, len(params))
+		for i, tp := range params {
+			if !tp.Pinned {
+				slots = append(slots, i)
+			}
+		}
+		if len(slots) > 1 {
+			start := mrand.IntN(len(slots))
+			rotated := append([]FingerprintParameter(nil), params...)
+			for j, i := range slots {
+				rotated[i] = params[slots[(start+j)%len(slots)]]
+			}
+			params = rotated
+		}
 	}
 	b := make([]byte, 0, 256)
 	for _, tp := range params {

@@ -6128,6 +6128,12 @@
       "id": 7,
       "kind": "varint",
       "value": 2097152
+     },
+     {
+      "hex": "06",
+      "id": 4278716424,
+      "kind": "bytes",
+      "pinned": true
      }
     ]
    },
