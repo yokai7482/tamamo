@@ -25,11 +25,19 @@ func TestChromeProfilesResolve(t *testing.T) {
 		if err := capturedProfileError(name); err != nil {
 			t.Errorf("%s: %v", name, err)
 		}
-		// HTTP/2 is the base profile's
+		// HTTP/2 is the base profile's, or the capture's (h2_from_capture) with the base's priorities
 		base := resolveProfile(entry.Base)
 		r := resolveProfile(name)
-		if fmt.Sprint(r.GetSettings(), r.GetSettingsOrder(), r.GetPseudoHeaderOrder(), r.GetConnectionFlow(), r.GetPriorities()) !=
-			fmt.Sprint(base.GetSettings(), base.GetSettingsOrder(), base.GetPseudoHeaderOrder(), base.GetConnectionFlow(), base.GetPriorities()) {
+		want := fmt.Sprint(base.GetSettings(), base.GetSettingsOrder(), base.GetPseudoHeaderOrder(), base.GetConnectionFlow())
+		if entry.H2FromCapture {
+			settings, order, pseudo, flow, err := akamaiH2(data.Captures[entry.Capture].Akamai)
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			want = fmt.Sprint(settings, order, pseudo, flow)
+		}
+		if fmt.Sprint(r.GetSettings(), r.GetSettingsOrder(), r.GetPseudoHeaderOrder(), r.GetConnectionFlow()) != want ||
+			fmt.Sprint(r.GetPriorities()) != fmt.Sprint(base.GetPriorities()) {
 			t.Errorf("%s: HTTP/2 differs from %s", name, entry.Base)
 		}
 		spec, err := p.GetClientHelloSpec()

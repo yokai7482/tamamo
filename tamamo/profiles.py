@@ -11,6 +11,9 @@ ALL_IDENTIFIERS: Final[tuple[str, ...]] = (
     "chrome_103", "chrome_104", "chrome_105", "chrome_106", "chrome_107", "chrome_108", "chrome_109", "chrome_110", "chrome_111", "chrome_112", "chrome_116_PSK", "chrome_116_PSK_PQ", "chrome_117", "chrome_120", "chrome_124", "chrome_130_PSK", "chrome_131", "chrome_131_PSK", "chrome_133", "chrome_133_PSK", "chrome_144", "chrome_144_PSK", "chrome_146", "chrome_146_PSK", "chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK", "brave_146", "brave_146_PSK", "safari_15_6_1", "safari_16_0", "safari_ipad_15_6", "safari_ios_15_5", "safari_ios_15_6", "safari_ios_16_0", "safari_ios_17_0", "safari_ios_18_0", "safari_ios_18_5", "safari_ios_26_0", "firefox_102", "firefox_104", "firefox_105", "firefox_106", "firefox_108", "firefox_110", "firefox_117", "firefox_120", "firefox_123", "firefox_132", "firefox_133", "firefox_135", "firefox_146_PSK", "firefox_147", "firefox_147_PSK", "firefox_148", "opera_89", "opera_90", "opera_91", "zalando_android_mobile", "zalando_ios_mobile", "nike_ios_mobile", "nike_android_mobile", "cloudscraper", "mms_ios", "mms_ios_1", "mms_ios_2", "mms_ios_3", "mesh_ios", "mesh_ios_1", "mesh_ios_2", "mesh_android", "mesh_android_1", "mesh_android_2", "confirmed_ios", "confirmed_android", "okhttp4_android_7", "okhttp4_android_8", "okhttp4_android_9", "okhttp4_android_10", "okhttp4_android_11", "okhttp4_android_12", "okhttp4_android_13",
     # extra profiles implemented in the native adapter (not upstream v1.16.0)
     "edge_99", "edge_101", "edge_131", "edge_latest",
+    # Chrome on Android emulators (native/chrome_hellos.json): Chrome 113, and Chrome 69 to
+    # 91 with the TLS and HTTP/2 of Android
+    "chrome_113", "chrome_69_android", "chrome_74_android", "chrome_83_android", "chrome_91_android",
     # --- captured releases begin --- (scripts/browser_update.py: Chrome and Firefox
     # releases after upstream's newest, from native/chrome_hellos.json and firefox_hellos.json)
     "chrome_160", "chrome_160_PSK",
@@ -79,7 +82,7 @@ def dalvik_user_agent(identifier: str) -> str:
 HTTP3_FINGERPRINTS: Final[frozenset[str]] = frozenset({
     "brave_146", "brave_146_PSK", "cfnetwork_ios_16_7", "cfnetwork_ios_26_7", "cfnetwork_ios_27_2",
     "chrome_103", "chrome_104", "chrome_105", "chrome_106", "chrome_107", "chrome_108",
-    "chrome_109", "chrome_110", "chrome_111", "chrome_112", "chrome_116_PSK", "chrome_116_PSK_PQ",
+    "chrome_109", "chrome_110", "chrome_111", "chrome_112", "chrome_113", "chrome_116_PSK", "chrome_116_PSK_PQ",
     "chrome_117", "chrome_120", "chrome_124", "chrome_130_PSK", "chrome_131", "chrome_131_PSK",
     "chrome_133", "chrome_133_PSK", "chrome_144", "chrome_144_PSK", "chrome_146", "chrome_146_PSK",
     "chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK", "chrome_160", "chrome_160_PSK",
@@ -100,6 +103,7 @@ NO_HTTP3: Final[dict[str, str]] = {
     "conscrypt_android_latest": "OkHttp 4 has no HTTP/3",
     "cloudscraper": "cloudscraper (Python requests) has no HTTP/3",
     "tor_145": "Tor Browser turns HTTP/3 off (network.http.http3.enable=false) and Tor carries no UDP",
+    **{f"chrome_{v}_android": f"Chrome {v} speaks Google QUIC, not HTTP/3" for v in (69, 74, 83)},
     **{name: "HttpURLConnection speaks HTTP/1.1 only" for name in URLCONNECTION_IDENTIFIERS},
 }
 # Clients that never speak HTTP/2: http_version="2" is rejected for them.
@@ -205,10 +209,32 @@ def _android_platform(major: int) -> str:
     # in Chrome 110 (phase 6, shipped through field trials: Chrome 113 on an emulator
     # without a trial seed still sent "Android 14; sdk_gphone64_x86_64", Chrome 120 and
     # later reduce it by default). Chrome 101-109 sent the real version and model, with
-    # the minor version already "0.0.0" (emulator capture of Chrome 109).
+    # the minor version already "0.0.0" (emulator capture of Chrome 109). Older versions:
+    # a phone of their time; up to Chrome 69 the UA also had the build ID (emulator
+    # captures: Chrome 69 "Build/NYC", Chrome 74 none).
     if major >= 110:
         return "Android 10; K"
-    return "Android 12; Pixel 6" if major <= 104 else "Android 13; Pixel 7"
+    if major >= 105:
+        return "Android 13; Pixel 7"
+    if major >= 101:
+        return "Android 12; Pixel 6"
+    if major >= 87:
+        return "Android 11; Pixel 5"
+    if major >= 78:
+        return "Android 10; Pixel 4"
+    if major >= 70:
+        return "Android 9; Pixel 3"
+    return "Android 9; Pixel 2 Build/PPR2.180905.005"
+
+
+# the full version in the UA before Chromium 101 froze it at <major>.0.0.0: the builds
+# of the chrome_*_android captures
+_CHROME_BUILDS: Final[dict[int, str]] = {69: "69.0.3497.100", 74: "74.0.3729.185", 83: "83.0.4103.106",
+                                         91: "91.0.4472.114"}
+
+
+def _chrome_version(major: int) -> str:
+    return _CHROME_BUILDS.get(major, f"{major}.0.0.0")
 
 
 # client_os="android" also changes the TLS layer of these profiles: Chrome 124 on
@@ -228,10 +254,12 @@ def _chrome_ua(identifier: str, os_name: str) -> str:
         return f"Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/{major}.0.0.0 Mobile/15E148 Safari/604.1"
     if os_name == "android":
         return (f"Mozilla/5.0 (Linux; {_android_platform(int(major))}) AppleWebKit/537.36 (KHTML, like Gecko) "
-                f"Chrome/{major}.0.0.0 Mobile Safari/537.36")
+                f"Chrome/{_chrome_version(int(major))} Mobile Safari/537.36")
     if os_name == "macos":
-        return f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
-    return f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+        return (f"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
+                f"Chrome/{_chrome_version(int(major))} Safari/537.36")
+    return (f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+            f"Chrome/{_chrome_version(int(major))} Safari/537.36")
 
 
 # Sec-CH-UA: Chromium's GenerateBrandVersionList (components/embedder_support/
@@ -251,7 +279,10 @@ def sec_ch_ua(major: int, brand: str | None = "Google Chrome", brand_version: st
     version = str(major)
     chromium = ("Chromium", version)
     branded = (brand, brand_version or version) if brand else None
-    if major <= 102:
+    if major == 91:
+        # Chrome 91 on the Android 12 emulator
+        items = [(" Not;A Brand", "99")] + ([branded] if branded else []) + [chromium]
+    elif major <= 102:
         items = [(" Not A;Brand", "99"), chromium] + ([branded] if branded else [])
     else:
         order = _BRAND_ORDERS[major % 6]
@@ -279,10 +310,17 @@ def sec_ch_ua(major: int, brand: str | None = "Google Chrome", brand_version: st
 
 def _chromium_accept(major: int) -> str:
     # signed-exchange q=0.9 until Chromium 109, image/jxl from Chromium 155 (captures:
-    # 154 without, 155, 156 and 160 with)
+    # 154 without, 155, 156 and 160 with). Older (Android emulator captures): Chrome 69
+    # without signed-exchange, 74 with it and no q, 83 with q=0.9 and no image/avif, 91 with it
+    if major < 73:
+        return "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8"
+    if major < 79:
+        return ("text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,"
+                "application/signed-exchange;v=b3")
     q = "0.7" if major >= 110 else "0.9"
     jxl = "image/jxl," if major >= 155 else ""
-    return (f"text/html,application/xhtml+xml,application/xml;q=0.9,{jxl}image/avif,image/webp,image/apng,*/*;q=0.8,"
+    avif = "image/avif," if major >= 85 else ""
+    return (f"text/html,application/xhtml+xml,application/xml;q=0.9,{jxl}{avif}image/webp,image/apng,*/*;q=0.8,"
             f"application/signed-exchange;v=b3;q={q}")
 
 
@@ -324,6 +362,13 @@ def _chrome_headers(identifier: str, os_name: str) -> dict[str, str]:
                 "priority": "u=0, i",
                 "accept-encoding": "gzip, deflate, br",
                 "connection": "keep-alive"}
+    # before Chrome 89 no client hints, before 93 no sec-ch-ua-platform, before 76 no Fetch
+    # Metadata, before 80 no sec-fetch-dest (emulator captures of Chrome 69, 74, 83, 91)
+    m = int(major)
+    drop = (["sec-ch-ua", "sec-ch-ua-mobile"] if m < 89 else []) + (["sec-ch-ua-platform"] if m < 93 else []) + \
+        (["sec-fetch-site", "sec-fetch-mode", "sec-fetch-user"] if m < 76 else []) + (["sec-fetch-dest"] if m < 80 else [])
+    for name in drop:
+        del headers[name]
     # Android keeps upgrade-insecure-requests and, for a typed navigation, sec-fetch-user
     # (real Chrome 99 and 131 on phones, curl-impersonate signatures; the emulator captures
     # of Chrome 109-133 have upgrade-insecure-requests in the same place, their intent

@@ -1,8 +1,9 @@
 """chrome_* profiles built from captures (native/chrome_hellos.json): the ClientHello
 against the first ClientHello of the Chrome for Testing build it was captured from
-(scripts/browser_hellos.py --browser chrome). Chrome draws the extension order, GREASE
-values, key shares and the GREASE ECH payload per connection; everything else must be
-Chrome's.
+(scripts/browser_hellos.py --browser chrome), or of Chrome on an Android emulator
+(chrome_113 and chrome_*_android). Chrome draws the extension order (from Chromium 110
+on), GREASE values, key shares and the GREASE ECH payload per connection; everything
+else must be Chrome's.
 """
 from __future__ import annotations
 
@@ -19,6 +20,9 @@ from test_wire import Sniffer, parse_hello
 
 HELLOS = json.loads((Path(__file__).resolve().parents[1] / "native" / "chrome_hellos.json").read_text("utf-8"))
 PROFILES = sorted(HELLOS["profiles"])
+# captured on Android emulators (GitHub Actions, 2026-12-10)
+ANDROID = {p for p in PROFILES
+           if HELLOS["captures"][HELLOS["profiles"][p]["capture"]]["build"]["source"] == "android-emulator"}
 # server_name, key_share, pre_shared_key, padding (its length follows the SNI), GREASE ECH;
 # supported_groups, signature_algorithms and supported_versions carry a GREASE value
 PER_CONNECTION = {0x0000, 0x0033, 0x0029, 0x0015, 0xFE0D, 0x000A, 0x000D, 0x002B}
@@ -53,7 +57,8 @@ def _hellos(sniffer: Sniffer, name: str, paths: list[str]) -> list[dict]:
 def test_every_new_chrome_profile_has_a_capture():
     # upstream's profiles end at chrome_152; later milestones come from captures
     later = {p for p in ALL_IDENTIFIERS if re.fullmatch(r"chrome_(\d+)(_PSK)?", p) and int(p.split("_")[1]) > 152}
-    assert later == set(PROFILES)
+    assert later == set(PROFILES) - ANDROID
+    assert ANDROID == {"chrome_113", "chrome_69_android", "chrome_74_android", "chrome_83_android", "chrome_91_android"}
 
 
 @pytest.mark.parametrize("name", PROFILES)
@@ -69,9 +74,13 @@ def test_hello_matches_chrome(sniffer, name):
     assert [n for _, n in got["key_share"]] == [n for _, n in want["key_share"]]
     assert {e for e in got["exts"] if not _grease(e)} == {e for e in want["exts"] if not _grease(e)}
     assert sum(map(_grease, got["order"])) == sum(map(_grease, want["order"]))
+    if int(re.search(r"\d+", name).group()) < 110:  # Chromium permutes from 110 on
+        assert _plain(got["order"]) == _plain(want["order"])
     for ext, data in want["exts"].items():
         if ext not in PER_CONNECTION and not _grease(ext):
             assert got["exts"][ext] == data, f"extension {ext:#06x}"
+    if 0xFE0D not in want["exts"]:  # GREASE ECH from Chrome 117 on
+        return
     mine = got["exts"][0xFE0D]
     assert mine[:3] == want["exts"][0xFE0D][:3]  # outer ECH, HKDF-SHA256
     assert int.from_bytes(mine[3:5], "big") in capture["ech_aeads"]
@@ -79,7 +88,7 @@ def test_hello_matches_chrome(sniffer, name):
 
 
 def test_extension_order_is_shuffled(sniffer):
-    orders = {tuple(h["order"]) for h in _hellos(sniffer, PROFILES[0], [f"close{i}" for i in range(4)])}
+    orders = {tuple(h["order"]) for h in _hellos(sniffer, "chrome_160", [f"close{i}" for i in range(4)])}
     assert len(orders) > 1
 
 

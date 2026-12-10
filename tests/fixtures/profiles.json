@@ -3538,6 +3538,212 @@
    ],
    "shuffled": true
   },
+  "chrome_113": {
+   "ja3": "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,18-27-45-23-51-43-5-35-17513-10-0-65281-13-11-16-21,29-23-24,0",
+   "ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1",
+   "ja4_r": "t13d1516h2_002f,0035,009c,009d,1301,1302,1303,c013,c014,c02b,c02c,c02f,c030,cca8,cca9_0005,000a,000b,000d,0012,0015,0017,001b,0023,002b,002d,0033,4469,ff01_0403,0804,0401,0503,0805,0501,0806,0601",
+   "alpn_offered": [
+    "h2",
+    "http/1.1"
+   ],
+   "tls_extensions": [
+    18,
+    27,
+    45,
+    23,
+    51,
+    43,
+    5,
+    35,
+    17513,
+    10,
+    0,
+    65281,
+    13,
+    11,
+    16,
+    21
+   ],
+   "handshake": "ok",
+   "akamai_fingerprint": "1:65536;2:0;3:1000;4:6291456;6:262144|15663105|0|m,a,s,p",
+   "header_order": [
+    "host",
+    "connection",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "sec-ch-ua-platform",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "accept",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-user",
+    "sec-fetch-dest",
+    "accept-encoding",
+    "accept-language"
+   ],
+   "shuffled": true
+  },
+  "chrome_69_android": {
+   "ja3": "771,52393-52392-49195-49199-49196-49200-49171-49172-156-157-47-53-10,65281-0-23-35-13-5-18-16-30032-11-10-27,29-23-24,0",
+   "ja4": "t12d1312h2_8b80da21ef18_b00751acaffa",
+   "ja4_r": "t12d1312h2_000a,002f,0035,009c,009d,c013,c014,c02b,c02c,c02f,c030,cca8,cca9_0005,000a,000b,000d,0012,0017,001b,0023,7550,ff01_0403,0804,0401,0503,0805,0501,0806,0601,0201",
+   "alpn_offered": [
+    "h2",
+    "http/1.1"
+   ],
+   "tls_extensions": [
+    65281,
+    0,
+    23,
+    35,
+    13,
+    5,
+    18,
+    16,
+    30032,
+    11,
+    10,
+    27
+   ],
+   "handshake": "ok",
+   "akamai_fingerprint": "1:65536;3:1000;4:6291456|15663105|0|m,a,s,p",
+   "header_order": [
+    "host",
+    "connection",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "accept",
+    "accept-encoding",
+    "accept-language"
+   ],
+   "shuffled": false
+  },
+  "chrome_74_android": {
+   "ja3": "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53-10,0-23-65281-10-11-35-16-5-13-18-51-45-43-27-21,29-23-24,0",
+   "ja4": "t13d1615h2_46e7e9700bed_45f260be83e2",
+   "ja4_r": "t13d1615h2_000a,002f,0035,009c,009d,1301,1302,1303,c013,c014,c02b,c02c,c02f,c030,cca8,cca9_0005,000a,000b,000d,0012,0015,0017,001b,0023,002b,002d,0033,ff01_0403,0804,0401,0503,0805,0501,0806,0601,0201",
+   "alpn_offered": [
+    "h2",
+    "http/1.1"
+   ],
+   "tls_extensions": [
+    0,
+    23,
+    65281,
+    10,
+    11,
+    35,
+    16,
+    5,
+    13,
+    18,
+    51,
+    45,
+    43,
+    27,
+    21
+   ],
+   "handshake": "ok",
+   "akamai_fingerprint": "1:65536;3:1000;4:6291456|15663105|0|m,a,s,p",
+   "header_order": [
+    "host",
+    "connection",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "accept",
+    "accept-encoding",
+    "accept-language"
+   ],
+   "shuffled": false
+  },
+  "chrome_83_android": {
+   "ja3": "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,0-23-65281-10-11-35-16-5-13-18-51-45-43-27-21,29-23-24,0",
+   "ja4": "t13d1515h2_8daaf6152771_de4a06bb82e3",
+   "ja4_r": "t13d1515h2_002f,0035,009c,009d,1301,1302,1303,c013,c014,c02b,c02c,c02f,c030,cca8,cca9_0005,000a,000b,000d,0012,0015,0017,001b,0023,002b,002d,0033,ff01_0403,0804,0401,0503,0805,0501,0806,0601",
+   "alpn_offered": [
+    "h2",
+    "http/1.1"
+   ],
+   "tls_extensions": [
+    0,
+    23,
+    65281,
+    10,
+    11,
+    35,
+    16,
+    5,
+    13,
+    18,
+    51,
+    45,
+    43,
+    27,
+    21
+   ],
+   "handshake": "ok",
+   "akamai_fingerprint": "1:65536;3:1000;4:6291456;6:262144|15663105|0|m,a,s,p",
+   "header_order": [
+    "host",
+    "connection",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "accept",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-user",
+    "sec-fetch-dest",
+    "accept-encoding",
+    "accept-language"
+   ],
+   "shuffled": false
+  },
+  "chrome_91_android": {
+   "ja3": "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17513-21,29-23-24,0",
+   "ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1",
+   "ja4_r": "t13d1516h2_002f,0035,009c,009d,1301,1302,1303,c013,c014,c02b,c02c,c02f,c030,cca8,cca9_0005,000a,000b,000d,0012,0015,0017,001b,0023,002b,002d,0033,4469,ff01_0403,0804,0401,0503,0805,0501,0806,0601",
+   "alpn_offered": [
+    "h2",
+    "http/1.1"
+   ],
+   "tls_extensions": [
+    0,
+    23,
+    65281,
+    10,
+    11,
+    35,
+    16,
+    5,
+    13,
+    18,
+    51,
+    45,
+    43,
+    27,
+    17513,
+    21
+   ],
+   "handshake": "ok",
+   "akamai_fingerprint": "1:65536;3:1000;4:6291456;6:262144|15663105|0|m,a,s,p",
+   "header_order": [
+    "host",
+    "connection",
+    "sec-ch-ua",
+    "sec-ch-ua-mobile",
+    "upgrade-insecure-requests",
+    "user-agent",
+    "accept",
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-user",
+    "sec-fetch-dest",
+    "accept-encoding",
+    "accept-language"
+   ],
+   "shuffled": false
+  },
   "chrome_160": {
    "ja3": "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,23-0-65037-51-35-17613-16-45-5-13-10-65281-11-43-18-27-51764,4588-29-23-24,0",
    "ja4": "t13d1517h2_8daaf6152771_cb7bf5808d99",

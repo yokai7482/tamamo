@@ -8,7 +8,7 @@ You select a profile with the `client_identifier` parameter of `Session` or `Asy
 
 * TLS ClientHello: cipher suites, extensions and their order, groups and key shares, Application-Layer Protocol Negotiation (ALPN), GREASE, and Encrypted Client Hello (ECH).
 * HTTP/2: SETTINGS, WINDOW_UPDATE, priorities, and the pseudo-header order.
-* HTTP/3 and QUIC, for 73 profiles: the ClientHello inside QUIC, transport parameters, the layout of Initial packets, SETTINGS, and QPACK.
+* HTTP/3 and QUIC, for 74 profiles: the ClientHello inside QUIC, transport parameters, the layout of Initial packets, SETTINGS, and QPACK.
 * Default headers and the HTTP layer: browser style or okhttp style.
 
 The default profile is `Profiles.LATEST_CHROME`, which is `"chrome_160"`. An unknown identifier raises `SessionConfigurationError` before any network access, and the message suggests similar names: `unknown client_identifier 'chrome_15'; did you mean: chrome_152, chrome_150, chrome_105`.
@@ -50,7 +50,7 @@ Session(client_identifier="okhttp4_android_13")   # an Android app on okhttp
 ```python
 from tamamo import ALL_IDENTIFIERS, find
 
-print(len(ALL_IDENTIFIERS))   # 121
+print(len(ALL_IDENTIFIERS))   # 126
 print(find("safari_ios"))
 # ['safari_ios_15_5', 'safari_ios_15_6', ..., 'safari_ios_26_7', 'safari_ios_27_2']
 ```
@@ -72,7 +72,7 @@ Session(client_identifier="chrome_152", client_os="ios")
 For Chromium profiles, the platform changes these headers:
 
 * On `windows`, `macos`, and `android`: `User-Agent` and `sec-ch-ua-platform`.
-* On `android`: also `sec-ch-ua-mobile: ?1`. The header names and their order are those of Windows: Chrome on Android sends `Upgrade-Insecure-Requests` and `Sec-Fetch-User` on navigation too. The User-Agent platform is `Linux; Android 10; K` from Chrome 110 on, the reduced User-Agent. Older versions send the device: `chrome_103` and older `Linux; Android 12; Pixel 6`, `chrome_104` to `chrome_109` `Linux; Android 13; Pixel 7`.
+* On `android`: also `sec-ch-ua-mobile: ?1`. The header names and their order are those of Windows: Chrome on Android sends `Upgrade-Insecure-Requests` and `Sec-Fetch-User` on navigation too. The User-Agent platform is `Linux; Android 10; K` from Chrome 110 on, the reduced User-Agent. Older versions send the device, a phone of their time: `chrome_101` to `chrome_104` `Linux; Android 12; Pixel 6`, `chrome_105` to `chrome_109` `Linux; Android 13; Pixel 7`, and Pixel 2 to 5 for `chrome_69_android` to `chrome_91_android`. Before Chrome 101, the User-Agent has the full version of the captured build, for example `Chrome/91.0.4472.114`.
 * On `ios`: the whole set. Chrome on iOS runs on WebKit, so it sends the headers of Safari with a `CriOS` User-Agent and no client hints, in Safari's order. The TLS handshake and HTTP/2 stay those of desktop Chrome. For the full Chrome on iOS fingerprint, use a `chrome_ios_*` profile.
 
 On `ios`, `client_os` changes only the headers. TLS, HTTP/2, and HTTP/3 stay those of desktop Chrome, which Chrome on iOS does not use. To look like Chrome on an iPhone on every layer, use `chrome_ios_27_2` or `chrome_ios_26_7`.
@@ -80,6 +80,8 @@ On `ios`, `client_os` changes only the headers. TLS, HTTP/2, and HTTP/3 stay tho
 On `android`, TLS, HTTP/2, and HTTP/3 are those of desktop Chrome, which Chrome on Android shares: Chrome 109, 113, 120, 124, and 133 on Android emulators sent the ClientHello and HTTP/2 SETTINGS of the desktop build of the same version. The exception is `chrome_124`: Chrome 124 on Android offered no X25519Kyber768 key share, over TCP and QUIC, so with `client_os="android"` the profile leaves it out too. Its groups are then GREASE, X25519, P-256, and P-384, and a hello that comes out shorter than 512 bytes gets the padding extension, as in `chrome_120`.
 
 The desktop variants (Windows) are checked against desktop browser captures, and the Android variants of Chrome 109 to 133 against captures on Android emulators.
+
+For older Chrome on Android, use `chrome_69_android`, `chrome_74_android`, `chrome_83_android`, or `chrome_91_android`. They reproduce Chrome 69.0.3497.100 (Android 7 to 9), 74.0.3729.185 (Android 10), 83.0.4103.106 (Android 11), and 91.0.4472.114 (Android 12) on Android emulators: the ClientHello in a fixed extension order, the HTTP/2 SETTINGS, and the navigation headers of their time. Chrome 69 offered TLS 1.2 only, with Channel ID. Chrome 69 and 74 send no Fetch Metadata, Chrome 83 no client hints, and Chrome 91 `sec-ch-ua` without `sec-ch-ua-platform`. These versions predate HTTP/3 in Chrome: Chrome 69 to 83 spoke Google QUIC, which tamamo does not implement, so `http_version="3"` raises `SessionConfigurationError`. `chrome_113` is Chrome 113, captured on Android 14: its ClientHello and HTTP/2 are those of `chrome_112`.
 
 If you do not pass `client_os`, the platform comes from the identifier:
 
@@ -304,11 +306,11 @@ The output is checked against HttpURLConnection on the Android 7.0, 13, and 16 e
 
 ## Profile list
 
-tamamo ships 121 profiles. The table lists every identifier, what it impersonates, the platform it uses when you do not pass `client_os`, and where its HTTP/3 fingerprint comes from.
+tamamo ships 126 profiles. The table lists every identifier, what it impersonates, the platform it uses when you do not pass `client_os`, and where its HTTP/3 fingerprint comes from.
 
 | Family | Identifiers | Default `client_os` | HTTP/3 |
 | --- | --- | --- | --- |
-| Chrome | `chrome_103`, `chrome_104`, `chrome_105`, `chrome_106`, `chrome_107`, `chrome_108`, `chrome_109`, `chrome_110`, `chrome_111`, `chrome_112`, `chrome_116_PSK`, `chrome_116_PSK_PQ`, `chrome_117`, `chrome_120`, `chrome_124`, `chrome_130_PSK`, `chrome_131`, `chrome_131_PSK`, `chrome_133`, `chrome_133_PSK`, `chrome_144`, `chrome_144_PSK`, `chrome_146`, `chrome_146_PSK`, `chrome_150`, `chrome_150_PSK`, `chrome_152`, `chrome_152_PSK`, `chrome_160`, `chrome_160_PSK` | `windows` | Captured from the browser |
+| Chrome | `chrome_103`, `chrome_104`, `chrome_105`, `chrome_106`, `chrome_107`, `chrome_108`, `chrome_109`, `chrome_110`, `chrome_111`, `chrome_112`, `chrome_113`, `chrome_116_PSK`, `chrome_116_PSK_PQ`, `chrome_117`, `chrome_120`, `chrome_124`, `chrome_130_PSK`, `chrome_131`, `chrome_131_PSK`, `chrome_133`, `chrome_133_PSK`, `chrome_144`, `chrome_144_PSK`, `chrome_146`, `chrome_146_PSK`, `chrome_150`, `chrome_150_PSK`, `chrome_152`, `chrome_152_PSK`, `chrome_160`, `chrome_160_PSK` | `windows` | Captured from the browser |
 | Edge | `edge_99`, `edge_101`, `edge_131`, `edge_latest` (the same as `edge_131`) | `windows` | Chromium capture of the same major version |
 | Brave | `brave_146`, `brave_146_PSK` | `windows` | Chromium 146 capture |
 | Opera | `opera_89`, `opera_90`, `opera_91` | `windows` | Captured from the browser |
@@ -317,6 +319,7 @@ tamamo ships 121 profiles. The table lists every identifier, what it impersonate
 | Safari on macOS | `safari_15_6_1`, `safari_16_0`, `safari_macos_17_0`, `safari_macos_18_0`, `safari_macos_26_0`, `safari_macos_26_6`, `safari_macos_27_2` | `macos` | Captured from a Mac for `safari_macos_18_0` (on macOS 15), `safari_macos_26_0`, `safari_macos_26_6`, and `safari_macos_27_2` (on macOS 26); library defaults for the others |
 | Safari on iOS and iPadOS | `safari_ios_15_5`, `safari_ios_15_6`, `safari_ios_16_0`, `safari_ios_16_7`, `safari_ios_17_0`, `safari_ios_18_0`, `safari_ios_18_5`, `safari_ios_26_0`, `safari_ios_26_7`, `safari_ios_27_2`, `safari_ipad_15_6` | `ios` | Captured from an iPhone for `safari_ios_16_0` and `safari_ios_16_7` (Safari 16.6), `safari_ios_26_0` (Safari 26.6), `safari_ios_26_7`, and `safari_ios_27_2`; from the iOS Simulator for `safari_ios_18_5` (Safari 18.6); library defaults for the others |
 | Chrome on iOS | `chrome_ios_26_7`, `chrome_ios_27_2` | `ios` | Captured from an iPhone |
+| Chrome on Android, older versions | `chrome_69_android`, `chrome_74_android`, `chrome_83_android`, `chrome_91_android` | `android` | Not supported for Chrome 69-83, which speak Google QUIC; library defaults for `chrome_91_android` |
 | iOS apps on URLSession (CFNetwork) | `cfnetwork_ios_16_7`, `cfnetwork_ios_26_7`, `cfnetwork_ios_27_2` | `ios` | Captured from an iPhone |
 | Android apps on okhttp, older Android | `okhttp4_android_7`, `okhttp4_android_8`, `okhttp4_android_9` | `android` | Not supported: okhttp 4 has no HTTP/3 |
 | Android apps on okhttp, current Android | `okhttp4_android_10`, `okhttp4_android_11`, `okhttp4_android_12`, `okhttp4_android_13`, `okhttp4_android_14`, `okhttp4_android_15`, `okhttp4_android_16`, `okhttp4_conscrypt`, `conscrypt_android_latest` | `android` | Not supported: okhttp 4 has no HTTP/3 |
@@ -337,7 +340,7 @@ Two suffixes mark variants of a browser version:
 
 ### Profile sources
 
-The upstream tls-client library v1.16.0 provides 83 profiles. tamamo adds 38: `edge_99`, `edge_101`, `edge_131`, `edge_latest`, `chrome_160`, `chrome_160_PSK`, `firefox_159`, `firefox_161`, `firefox_162`, `tor_145`, `safari_macos_17_0`, `safari_macos_18_0`, `safari_macos_26_0`, `safari_macos_26_6`, `safari_macos_27_2`, `safari_ios_16_7`, `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_26_7`, `chrome_ios_27_2`, `cfnetwork_ios_16_7`, `cfnetwork_ios_26_7`, `cfnetwork_ios_27_2`, `okhttp4_android_14`, `okhttp4_android_15`, `okhttp4_android_16`, `conscrypt_android_latest`, `okhttp4_conscrypt`, `urlconnection_android_7`, `urlconnection_android_8`, `urlconnection_android_9`, `urlconnection_android_10`, `urlconnection_android_11`, `urlconnection_android_12`, `urlconnection_android_13`, `urlconnection_android_14`, `urlconnection_android_15`, and `urlconnection_android_16`. tamamo also replaces the ClientHello of every upstream `firefox_*` profile with a capture of stock Firefox, see [Notes by family](#notes-by-family).
+The upstream tls-client library v1.16.0 provides 83 profiles. tamamo adds 43: `edge_99`, `edge_101`, `edge_131`, `edge_latest`, `chrome_113`, `chrome_69_android`, `chrome_74_android`, `chrome_83_android`, `chrome_91_android`, `chrome_160`, `chrome_160_PSK`, `firefox_159`, `firefox_161`, `firefox_162`, `tor_145`, `safari_macos_17_0`, `safari_macos_18_0`, `safari_macos_26_0`, `safari_macos_26_6`, `safari_macos_27_2`, `safari_ios_16_7`, `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_26_7`, `chrome_ios_27_2`, `cfnetwork_ios_16_7`, `cfnetwork_ios_26_7`, `cfnetwork_ios_27_2`, `okhttp4_android_14`, `okhttp4_android_15`, `okhttp4_android_16`, `conscrypt_android_latest`, `okhttp4_conscrypt`, `urlconnection_android_7`, `urlconnection_android_8`, `urlconnection_android_9`, `urlconnection_android_10`, `urlconnection_android_11`, `urlconnection_android_12`, `urlconnection_android_13`, `urlconnection_android_14`, `urlconnection_android_15`, and `urlconnection_android_16`. tamamo also replaces the ClientHello of every upstream `firefox_*` profile with a capture of stock Firefox, see [Notes by family](#notes-by-family).
 
 The reference ClientHello of each profile (JA3, JA4, ALPN, extension order, and the Akamai HTTP/2 fingerprint) is stored in `tests/fixtures/profiles.json`, and a test checks every build against it. For more information, see [Developing tamamo](development.md).
 
@@ -437,10 +440,10 @@ The `tamamo.profiles` module holds the profile data and helpers. `Profiles`, `AL
 | Name | Type | Description |
 | --- | --- | --- |
 | `Profiles` | Class | One constant per identifier, named in upper case, for example `Profiles.FIREFOX_148`. `Profiles.LATEST_CHROME` is `"chrome_160"`, `Profiles.LATEST_FIREFOX` is `"firefox_162"`, `Profiles.LATEST_SAFARI_IOS` is `"safari_ios_27_2"`, `Profiles.LATEST_SAFARI_MACOS` is `"safari_macos_27_2"`, `Profiles.LATEST_CHROME_IOS` is `"chrome_ios_27_2"`, and `Profiles.LATEST_CFNETWORK_IOS` is `"cfnetwork_ios_27_2"`. |
-| `ALL_IDENTIFIERS` | `tuple[str, ...]` | All 121 identifiers. |
+| `ALL_IDENTIFIERS` | `tuple[str, ...]` | All 126 identifiers. |
 | `ALL_CLIENT_OS` | `tuple[str, ...]` | `("windows", "android", "ios", "macos")`. |
 | `ALL_HEADER_STYLES` | `tuple[str, ...]` | `("okhttp", "urlconnection", "raw")`. |
-| `HTTP3_FINGERPRINTS` | `frozenset[str]` | The 73 identifiers with a captured HTTP/3 fingerprint. Edge and Brave profiles use the capture of Chromium of the same major version, and Chrome on iOS shares the capture of Safari of the same iOS version: the iPhone sent the same QUIC and HTTP/3 from both. `safari_ios_16_0`, `safari_ios_18_5`, and `safari_ios_26_0` use the captures of Safari 16.6, 18.6, and 26.6, whose TLS and HTTP/2 match theirs, `safari_macos_18_0` the capture of Safari on macOS 15, and `safari_macos_26_0` the capture of Safari on macOS 26. The others use a capture of their own client. |
+| `HTTP3_FINGERPRINTS` | `frozenset[str]` | The 74 identifiers with a captured HTTP/3 fingerprint. Edge and Brave profiles use the capture of Chromium of the same major version, and Chrome on iOS shares the capture of Safari of the same iOS version: the iPhone sent the same QUIC and HTTP/3 from both. `safari_ios_16_0`, `safari_ios_18_5`, and `safari_ios_26_0` use the captures of Safari 16.6, 18.6, and 26.6, whose TLS and HTTP/2 match theirs, `safari_macos_18_0` the capture of Safari on macOS 15, and `safari_macos_26_0` the capture of Safari on macOS 26. The others use a capture of their own client. |
 | `NO_HTTP3` | `dict[str, str]` | Identifiers whose client never sends HTTP/3, with the reason. |
 | `NO_HTTP2` | `dict[str, str]` | Identifiers whose client never sends HTTP/2, with the reason. |
 | `OKHTTP_IDENTIFIERS` | `frozenset[str]` | Identifiers whose default `header_style` is `"okhttp"`. |

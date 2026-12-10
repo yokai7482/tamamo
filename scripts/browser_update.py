@@ -195,8 +195,10 @@ def prepare_release(browser: str, version: str, work: Path, cache: str) -> dict:
     entry = browser_hellos.build_capture(h2caps, full, browser)
     hellos = _load(NATIVE / f"{browser}_hellos.json")
     # the HTTP/2 layer must be the base profile's: the newest earlier captured release's base
+    # (desktop releases: not the captures of Chrome on Android emulators)
     captured = {n: p for n, p in hellos["profiles"].items()
-                if p.get("base") and not n.endswith("_PSK") and _major(n) <= major}
+                if p.get("base") and not n.endswith("_PSK") and _major(n) <= major
+                and hellos["captures"][p["capture"]].get("build", {}).get("source") != "android-emulator"}
     previous = max(captured, key=_key) if captured else None
     base = captured[previous]["base"] if previous else FIRST_BASE[browser]
     reference = hellos["captures"][captured[previous]["capture"]] if previous else None
@@ -343,13 +345,15 @@ def update_docs(before: dict, after: dict, report: Report) -> None:
             text, count = re.subn(pattern, repl, text, flags=re.M)
             hits[pattern] += count
         if rel == "docs/profiles.md":
-            # the "Profile list" table: every identifier of the family, in ALL_IDENTIFIERS order
-            # (the "Choose a profile" table above it names only the newest two)
+            # the "Profile list" table: every identifier of the family by version, in
+            # ALL_IDENTIFIERS order within one (the "Choose a profile" table above it names
+            # only the newest two); Chrome on iOS and on Android have rows of their own
             cut = text.index("\n## Profile list")
             table = text[cut:]
             for family, label in (("chrome", "Chrome"), ("firefox", "Firefox")):
-                members = [n for n in after["identifiers"]
-                           if n.startswith(family + "_") and not n.startswith("chrome_ios_")]
+                members = sorted((n for n in after["identifiers"] if n.startswith(family + "_")
+                                  and not n.startswith("chrome_ios_") and not n.endswith("_android")),
+                                 key=lambda n: int(n.split("_")[1]))
                 table = _sub(table, rf"(\n\| {label} \| )`{family}_[^|]*?`( \| `windows` \|)",
                              lambda m, members=members: m.group(1) + ", ".join(f"`{n}`" for n in members) + m.group(2),
                              rel, report)

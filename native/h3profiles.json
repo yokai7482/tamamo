@@ -6912,6 +6912,10 @@
    "capture": "chrome_112",
    "relation": "captured"
   },
+  "chrome_113": {
+   "capture": "chrome_112",
+   "relation": "Chrome 112: Chrome 113 on the Android 14 emulator sent its QUIC ClientHello and HTTP/3 layer"
+  },
   "chrome_116_PSK": {
    "capture": "chrome_116",
    "relation": "captured (the PSK variant differs in TCP resumption only)"

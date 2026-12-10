@@ -41,6 +41,7 @@ for name in ("chrome_116_PSK", "chrome_130_PSK", "chrome_131_PSK", "chrome_133_P
 PROFILE_OVERRIDES: dict[str, dict] = {
     name: {"alps_codepoint": 17613, "ja4": "q13d0311h3_55b375c5d22e_653d80c3fe9d"}
     for name in ("chrome_133", "chrome_133_PSK")}
+PROFILE_SOURCES["chrome_113"] = ("chrome_112", "Chrome 112: Chrome 113 on the Android 14 emulator sent its QUIC ClientHello and HTTP/3 layer")
 # Chrome 116 with the PostQuantumKyber field trial: X25519Kyber768 over QUIC as well
 PROFILE_SOURCES["chrome_116_PSK_PQ"] = ("chrome_116_pq", "captured with --enable-features=PostQuantumKyber")
 for name, base in (("edge_99", "chrome_99"), ("edge_101", "chrome_101"), ("edge_131", "chrome_131"),
@@ -61,7 +62,8 @@ _NATIVE = Path(__file__).resolve().parents[1] / "native"
 for _browser in ("chrome", "firefox"):
     _hellos = json.loads((_NATIVE / f"{_browser}_hellos.json").read_text(encoding="utf-8"))
     for _name, _entry in _hellos["profiles"].items():
-        if _name in PROFILE_SOURCES:
+        # chrome_*_android: Chrome 69 to 91 on Android emulators, no HTTP/3 capture
+        if _name in PROFILE_SOURCES or _name.endswith("_android"):
             continue
         _version = _entry["capture"].split(".")[0] if _browser == "chrome" else _entry["capture"]
         PROFILE_SOURCES[_name] = (f"{_browser}_{_version}", "captured (the PSK variant differs in TCP resumption only)"

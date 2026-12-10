@@ -11,8 +11,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
+	"strings"
 	"sync"
 
+	http2 "github.com/bogdanfinn/fhttp/http2"
 	"github.com/bogdanfinn/tls-client/profiles"
 	tls "github.com/bogdanfinn/utls"
 	"github.com/bogdanfinn/utls/dicttls"
@@ -26,6 +29,8 @@ type firefoxCapture struct {
 	ClientHello string `json:"client_hello"`
 	// AEADs seen in the GREASE ECH extension (NSS picks one per connection)
 	ECHAEADs []uint16 `json:"ech_aeads"`
+	// the HTTP/2 fingerprint of the capture (Akamai format)
+	Akamai string `json:"akamai"`
 }
 
 type firefoxProfile struct {
@@ -34,6 +39,9 @@ type firefoxProfile struct {
 	Base string `json:"base"`
 	// offer TLS 1.3 resumption with pre_shared_key (the upstream _PSK profiles)
 	PSK bool `json:"psk"`
+	// HTTP/2 SETTINGS, connection window and pseudo-header order from the capture's
+	// Akamai fingerprint instead of the base profile (the priority stays the base's)
+	H2FromCapture bool `json:"h2_from_capture"`
 }
 
 type firefoxHellos struct {
@@ -97,7 +105,9 @@ func firefoxProfileFor(name string) (profiles.ClientProfile, bool, error) {
 		return profiles.ClientProfile{}, false, fmt.Errorf("firefox hellos: %w", err)
 	}
 	return capturedProfile("firefox", "Firefox", data, name,
-		func(raw []byte, c *firefoxCapture, psk bool) (tls.ClientHelloSpec, error) { return firefoxSpec(raw, c.ECHAEADs, psk) })
+		func(raw []byte, c *firefoxCapture, psk bool) (tls.ClientHelloSpec, error) {
+			return firefoxSpec(raw, c.ECHAEADs, psk)
+		})
 }
 
 // capturedProfile builds the profile of a name from a capture file (firefox_hellos.json,
@@ -134,8 +144,49 @@ func capturedProfile(kind, client string, data *firefoxHellos, name string,
 		Client: client, Version: p.Capture,
 		SpecFactory: func() (tls.ClientHelloSpec, error) { return spec(raw, c, psk) },
 	}
-	return profiles.NewClientProfile(id, base.GetSettings(), base.GetSettingsOrder(), base.GetPseudoHeaderOrder(),
-		base.GetConnectionFlow(), base.GetPriorities(), base.GetHeaderPriority(), base.GetStreamID(),
+	settings, order, pseudo, flow := base.GetSettings(), base.GetSettingsOrder(), base.GetPseudoHeaderOrder(), base.GetConnectionFlow()
+	if p.H2FromCapture {
+		if settings, order, pseudo, flow, err = akamaiH2(c.Akamai); err != nil {
+			return profiles.ClientProfile{}, false, fmt.Errorf("%s hellos: %s: %w", kind, name, err)
+		}
+	}
+	return profiles.NewClientProfile(id, settings, order, pseudo,
+		flow, base.GetPriorities(), base.GetHeaderPriority(), base.GetStreamID(),
 		base.GetAllowHTTP(), base.GetHttp3Settings(), base.GetHttp3SettingsOrder(), base.GetHttp3PriorityParam(),
 		base.GetHttp3PseudoHeaderOrder(), base.GetHttp3SendGreaseFrames()), true, nil
+}
+
+// akamaiH2: the SETTINGS (values and order), connection window and pseudo-header order
+// of an Akamai HTTP/2 fingerprint ("1:65536;3:1000|15663105|0|m,a,s,p")
+func akamaiH2(fp string) (map[http2.SettingID]uint32, []http2.SettingID, []string, uint32, error) {
+	parts := strings.Split(fp, "|")
+	if len(parts) != 4 {
+		return nil, nil, nil, 0, fmt.Errorf("akamai fingerprint %q: want 4 fields", fp)
+	}
+	settings := map[http2.SettingID]uint32{}
+	var order []http2.SettingID
+	for _, kv := range strings.Split(parts[0], ";") {
+		k, v, ok := strings.Cut(kv, ":")
+		id, err1 := strconv.ParseUint(k, 10, 16)
+		val, err2 := strconv.ParseUint(v, 10, 32)
+		if !ok || err1 != nil || err2 != nil {
+			return nil, nil, nil, 0, fmt.Errorf("akamai fingerprint %q: setting %q", fp, kv)
+		}
+		settings[http2.SettingID(id)] = uint32(val)
+		order = append(order, http2.SettingID(id))
+	}
+	flow, err := strconv.ParseUint(parts[1], 10, 32)
+	if err != nil {
+		return nil, nil, nil, 0, fmt.Errorf("akamai fingerprint %q: window %q", fp, parts[1])
+	}
+	names := map[string]string{"m": ":method", "a": ":authority", "s": ":scheme", "p": ":path"}
+	var pseudo []string
+	for _, c := range strings.Split(parts[3], ",") {
+		n, ok := names[c]
+		if !ok {
+			return nil, nil, nil, 0, fmt.Errorf("akamai fingerprint %q: pseudo-header %q", fp, c)
+		}
+		pseudo = append(pseudo, n)
+	}
+	return settings, order, pseudo, uint32(flow), nil
 }

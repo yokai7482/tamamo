@@ -161,7 +161,8 @@ def parse_client_hello(hs: bytes) -> dict:
     ja4_r = f"{head}_" + ",".join(f"{c:04x}" for c in cs) + "_" + ext_in
     ja3 = ",".join([str(legacy), "-".join(str(c) for c in ciphers if not _tls_grease(c)),
                     "-".join(str(t) for t in es),
-                    "-".join(str(g) for g in groups if not _tls_grease(g)), ""])
+                    "-".join(str(g) for g in groups if not _tls_grease(g)),
+                    "-".join(str(f) for f in e[11][1:1 + e[11][0]]) if e.get(11) else ""])
     other = {}
     for t, v in exts:
         if t in (10, 13, 16, 43, 51, 57, 0xFFA5, 0, 41, 21):

@@ -66,9 +66,13 @@ var chromeVariants = map[string]chromeVariant{
 
 // tcpHelloFixes: changes to the TCP hello of an upstream profile
 var tcpHelloFixes = map[string]func(*tls.ClientHelloSpec){
-	"chrome_120":     addBoringPadding,
-	"chrome_133":     tcpALPN,
-	"chrome_133_PSK": tcpALPN,
+	"chrome_120": addBoringPadding,
+	// Chrome 69 on Android 7 to 9: a TLS 1.2 hello of 205 bytes with an empty session
+	// ID, padded to 512 bytes and with a 32-byte session ID when it carries a session
+	// ticket (the captured hello is a fresh one, without padding)
+	"chrome_69_android": func(s *tls.ClientHelloSpec) { addBoringPadding(s); s.EmptySessionIDWithoutTicket = true },
+	"chrome_133":        tcpALPN,
+	"chrome_133_PSK":    tcpALPN,
 }
 
 // chromeVariantProfile: the profile of a chromeVariants name, ok false for other names
@@ -127,10 +131,14 @@ func withSpecFix(p profiles.ClientProfile, fix func(*tls.ClientHelloSpec)) profi
 		}
 		return s, err
 	}
-	return profiles.NewClientProfile(id, p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
+	q := profiles.NewClientProfile(id, p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
 		p.GetConnectionFlow(), p.GetPriorities(), p.GetHeaderPriority(), p.GetStreamID(), p.GetAllowHTTP(),
 		p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(), p.GetHttp3PseudoHeaderOrder(),
 		p.GetHttp3SendGreaseFrames())
+	if fp := p.GetHTTP3Fingerprint(); fp != nil {
+		q = q.WithHTTP3Fingerprint(fp)
+	}
+	return q
 }
 
 func withoutProtocol(list []string, proto string) []string {
