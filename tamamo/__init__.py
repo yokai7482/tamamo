@@ -55,7 +55,7 @@ __all__ = ["Session", "AsyncSession", "Response", "CookieJar", "Headers", "Profi
            "StreamClosed", "HTTPStatusError", "ProtocolError", "TooManyRedirects", "fingerprint_diff", "describe",
            "__version__"]
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 
 class TLSClientError(RuntimeError): pass

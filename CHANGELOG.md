@@ -2,12 +2,11 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] — 2026-12-10
 
 ### Added
 - `chrome_160` and `chrome_160_PSK` profiles, captured from Chrome 160.0.8195.19: the TLS ClientHello, HTTP/2, HTTP/3 and QUIC, and the default headers are checked against the capture.
 - `firefox_162` profile, captured from Firefox 162.0: the TLS ClientHello, HTTP/2, HTTP/3 and QUIC, and the default headers are checked against the capture.
-
 - `tls_resumption` session option. Profiles now resume TLS sessions when their client does: Chrome, Edge, Brave, Opera, Firefox, and Android profiles by default; Safari, Chrome on iOS, CFNetwork, Tor, and the other profiles never. The resumed ClientHello and the way tickets are kept follow captures of Chrome 160 and Firefox 162: Firefox profiles drop `session_ticket` and grow the GREASE ECH extension, a TLS 1.3 ticket is used once, and tickets are kept per host and port. `tamamo.profiles.resumes_by_default()` and `describe()["tls_resumption"]` report the default.
 - HTTP/3 connections resume QUIC sessions too, with the resumed hello of Chrome 160 and Firefox 162, and Chrome, Edge, Brave, Opera, and Firefox profiles send `GET`, `HEAD`, `OPTIONS`, and `TRACE` requests as early data (0-RTT). When the server rejects the early data, the requests are sent again on the same connection, as the browsers do. `connection_info["tls_early_data"]` reports whether the server accepted it.
 - `connection_info` has the TLS fields (`tls_version`, `tls_cipher`, `tls_resumed`, `alpn_negotiated`) for HTTP/3 too.
@@ -109,6 +108,8 @@ First release.
 - The JA3, JA4, and Akamai fingerprints of every request on its response.
 - Wheels for Windows x64, Linux x86_64 and aarch64, and macOS (universal2), for Python 3.11 and later.
 
+[0.4.0]: https://github.com/yokai7482/tamamo/releases/tag/v0.4.0
+[0.3.1]: https://github.com/yokai7482/tamamo/releases/tag/v0.3.1
 [0.3.0]: https://github.com/yokai7482/tamamo/releases/tag/v0.3.0
 [0.2.1]: https://github.com/yokai7482/tamamo/releases/tag/v0.2.1
 [0.2.0]: https://github.com/yokai7482/tamamo/releases/tag/v0.2.0
