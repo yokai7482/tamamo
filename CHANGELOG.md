@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] — 2026-12-10
 
 ### Added
 - `safari_ios_26_7`, `safari_ios_27_2`, `chrome_ios_26_7`, `chrome_ios_27_2`, `cfnetwork_ios_26_7`, and `cfnetwork_ios_27_2` profiles, recorded from an iPhone on iOS 26.6.1, 26.7.3, and 27.2.1: Safari, Chrome on iOS, and an app that loads URLs with URLSession. TLS, HTTP/2, HTTP/3 and QUIC, the default headers, and their order match the iPhone. `Profiles.LATEST_SAFARI_IOS`, `Profiles.LATEST_CHROME_IOS`, and `Profiles.LATEST_CFNETWORK_IOS` point to the iOS 27.2 profiles.
@@ -56,7 +56,7 @@ First release.
 - The JA3, JA4, and Akamai fingerprints of every request on its response.
 - Wheels for Windows x64, Linux x86_64 and aarch64, and macOS (universal2), for Python 3.11 and later.
 
-[Unreleased]: https://github.com/yokai7482/tamamo/compare/v0.2.1...HEAD
+[0.3.0]: https://github.com/yokai7482/tamamo/releases/tag/v0.3.0
 [0.2.1]: https://github.com/yokai7482/tamamo/releases/tag/v0.2.1
 [0.2.0]: https://github.com/yokai7482/tamamo/releases/tag/v0.2.0
 [0.1.0]: https://github.com/yokai7482/tamamo/releases/tag/v0.1.0

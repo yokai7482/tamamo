@@ -38,7 +38,7 @@ import tamamo
 
 r = tamamo.get("https://httpbin.org/get")
 print(tamamo.__version__, r.status_code, r.http_version)
-# 0.2.1 200 2
+# 0.3.0 200 2
 ```
 
 tamamo loads the native library on the first request, so an import alone doesn't test it.
