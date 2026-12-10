@@ -28,11 +28,13 @@ package main
 //	                                                  buffered, its length known at the end
 //
 // Redirects (HttpEngine.followUpRequest, HttpHandler): 307 and 308 only after
-// GET and HEAD, never between http:// and https://, at most 20 follow-ups.
+// GET and HEAD, never between http:// and https://, at most 20 follow-ups; 301 to
+// 303 turn a method that permits a body into GET (PROPFIND keeps its method) and
+// drop the body. 300 is not followed (okhttp 2.7.5 follows it, fhttp does not).
 
 import (
-	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -109,20 +111,109 @@ func urlconnectionProfile(version int) profiles.ClientProfile {
 var urlconnectionBodyMethods = map[string]bool{"POST": true, "PUT": true, "PATCH": true, "PROPPATCH": true,
 	"REPORT": true, "OPTIONS": true, "DELETE": true, "PROPFIND": true, "MKCOL": true, "LOCK": true}
 
-// urlconnectionRedirect: CheckRedirect of header_style="urlconnection" sessions.
+// urlconnectionFallbackUserAgent: the User-Agent of urlconnection_android_16
+// (tamamo.profiles.dalvik_user_agent), for a payload without defaultUserAgent
+const urlconnectionFallbackUserAgent = "Dalvik/2.1.0 (Linux; U; Android 16; Pixel 9 Build/BP2A.250605.031.A2)"
+
+// urlconnectionMaxFollowUps: HttpEngine.MAX_FOLLOW_UPS, as fhttp's default policy
+const urlconnectionMaxFollowUps = 20
+
+// urlconnectionRefuses: HttpURLConnection does not follow this redirect of a
+// method request to from (HttpEngine.followUpRequest): 307 and 308 only after GET
+// and HEAD, and never between http:// and https:// (HttpHandler and HttpsHandler
+// set followSslRedirects to false).
+func urlconnectionRefuses(method string, from, to *url.URL, status int) bool {
+	if from != nil && to != nil && !strings.EqualFold(from.Scheme, to.Scheme) {
+		return true
+	}
+	if status == http.StatusTemporaryRedirect || status == http.StatusPermanentRedirect {
+		m := strings.ToUpper(method)
+		return m != "GET" && m != "HEAD"
+	}
+	return false
+}
+
+// urlconnectionSameConnection: HttpEngine.sameConnection, same host, port and scheme
+func urlconnectionSameConnection(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if strings.EqualFold(u.Scheme, "https") {
+			return "443"
+		}
+		return "80"
+	}
+	return strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b) && strings.EqualFold(a.Scheme, b.Scheme)
+}
+
+// urlconnectionRedirect: CheckRedirect of header_style="urlconnection" sessions. req is
+// the follow-up fhttp built (its Response the redirect); it is changed in place into
+// HttpEngine.followUpRequest's:
+//   - a method that permits a body turns into GET and loses the body (fhttp keeps PUT,
+//     DELETE and the like on 301 and 302, with their body), dropping Content-Type,
+//     Content-Length and Transfer-Encoding; PROPFIND keeps its method, and
+//     HttpURLConnectionImpl sends its buffered body again, with the form Content-Type
+//     (the application's was dropped);
+//   - the application headers are those of the first request (fhttp drops Cookie and
+//     Authorization to other domains), Authorization while every hop stays on the same
+//     host, port and scheme (HttpEngine.sameConnection drops it for good).
 func urlconnectionRedirect(req *http.Request, via []*http.Request) error {
-	// HttpURLConnectionImpl.MAX_FOLLOW_UPS: 20, as fhttp's default policy
-	if len(via) > 20 {
-		return errors.New("stopped after 20 redirects")
+	if len(via) > urlconnectionMaxFollowUps {
+		return fmt.Errorf("stopped after %d redirects", urlconnectionMaxFollowUps)
 	}
 	prev := via[len(via)-1]
-	// HttpHandler/HttpsHandler: setFollowSslRedirects(false)
-	if prev.URL != nil && req.URL != nil && !strings.EqualFold(prev.URL.Scheme, req.URL.Scheme) {
+	status := 0
+	if req.Response != nil {
+		status = req.Response.StatusCode
+	}
+	if urlconnectionRefuses(prev.Method, prev.URL, req.URL, status) {
 		return http.ErrUseLastResponse
 	}
-	if resp := req.Response; resp != nil && (resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect) {
-		if m := strings.ToUpper(prev.Method); m != "GET" && m != "HEAD" {
-			return http.ErrUseLastResponse
+	if req.Header == nil {
+		req.Header = http.Header{}
+	}
+	first := via[0]
+	method := strings.ToUpper(prev.Method)
+	if urlconnectionBodyMethods[method] {
+		for _, name := range []string{"transfer-encoding", "content-length", "content-type"} {
+			for _, k := range foldKeys(req.Header, name) {
+				delete(req.Header, k)
+			}
+		}
+		if method == "PROPFIND" {
+			req.Method = method
+			if req.Body == nil && first.GetBody != nil { // fhttp: 303 drops it
+				body, err := first.GetBody()
+				if err != nil {
+					return err
+				}
+				req.Body, req.GetBody, req.ContentLength = body, first.GetBody, first.ContentLength
+			}
+		} else {
+			req.Method = "GET"
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			req.Body, req.GetBody, req.ContentLength = nil, nil, 0
+		}
+	}
+	sameConnection := urlconnectionSameConnection(prev.URL, req.URL)
+	for i := 1; i < len(via) && sameConnection; i++ {
+		sameConnection = urlconnectionSameConnection(via[i-1].URL, via[i].URL)
+	}
+	for _, name := range []string{"cookie", "cookie2", "authorization"} {
+		keep := name != "authorization" || sameConnection
+		for _, k := range foldKeys(req.Header, name) {
+			delete(req.Header, k)
+		}
+		if keep {
+			for _, k := range foldKeys(first.Header, name) {
+				req.Header[k] = append([]string(nil), first.Header[k]...)
+			}
 		}
 	}
 	return nil
@@ -151,7 +242,10 @@ func urlconnectionLayout(r *http.Request, jar http.CookieJar, userAgent string) 
 	if method == "" {
 		method = "GET"
 	}
-	permitsBody := hasBody || urlconnectionBodyMethods[method]
+	// HttpMethod.permitsRequestBody; HttpURLConnection turns a GET with a body into a
+	// POST and refuses a body on HEAD and other methods, tamamo sends them as given
+	// (without the form Content-Type)
+	permitsBody := urlconnectionBodyMethods[method] || (hasBody && method != "GET" && method != "HEAD")
 
 	has := func(name string) bool { return len(foldKeys(h, name)) > 0 }
 	take := func(name string) {
@@ -174,7 +268,9 @@ func urlconnectionLayout(r *http.Request, jar http.CookieJar, userAgent string) 
 	}
 
 	// cookies: one Cookie header from the jar after Accept-Encoding (CookieHandler);
-	// an application Cookie header is merged in front of the jar's cookies
+	// an application Cookie header is merged in front of the jar's cookies (with a
+	// CookieManager, HttpURLConnection keeps the application's header in its place and
+	// adds the jar's as a second Cookie header; fhttp writes one place per name)
 	cookie := ""
 	if jar != nil && r.URL != nil && len(jar.Cookies(r.URL)) > 0 {
 		var parts []string

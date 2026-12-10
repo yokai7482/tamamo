@@ -1532,7 +1532,6 @@ func removePatchedSession(session string, only ...tls_client.HttpClient) bool {
 func releaseClient(client tls_client.HttpClient) {
  closeClient(client, func() {
   helloSinks.Delete(client)
-  sessionStyles.Delete(client)
  })
 }
 

@@ -532,6 +532,9 @@ func controlFrom(ctx context.Context) *reqControl {
 type hopTransport struct {
 	inner http.RoundTripper
 	use   inUse
+	// layer: the session's HTTP layer, whose redirect policy may refuse a redirect
+	// fhttp would follow (the response then stays the final one, body included)
+	layer httpLayer
 	// plain: http:// hops (plain.go); nil sends them to inner
 	plain *plainRoutes
 }
@@ -712,7 +715,7 @@ func (h *hopTransport) roundTrip(req *http.Request) (*http.Response, error) {
 				c.jar.SetCookies(req.URL, rc)
 			}
 		}
-		if c.follow && followsRedirect(req, resp) {
+		if c.follow && followsRedirect(req, resp) && !h.layer.refusesRedirect(req, resp) {
 			c.recordHop(req, resp)
 		}
 	}
@@ -920,7 +923,7 @@ func installRequestControl(client tls_client.HttpClient, plain *plainConfig, lay
 	}
 	jar.Set(reflect.Zero(jar.Type())) // cookies: per-request jar in hopTransport
 	return swapTransport(client, func(rt http.RoundTripper) http.RoundTripper {
-		h := &hopTransport{inner: rt}
+		h := &hopTransport{inner: rt, layer: layer}
 		if plain != nil {
 			h.plain = newPlainRoutes(client, *plain, layer, rt)
 		}

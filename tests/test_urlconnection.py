@@ -181,6 +181,74 @@ def test_redirects(h1):
     assert lines == [b"POST /r307 HTTP/1.1", b"GET /r307 HTTP/1.1", b"GET /after HTTP/1.1", b"GET /rscheme HTTP/1.1"]
 
 
+def test_redirect_not_followed_keeps_its_body(h1):
+    # the redirect HttpURLConnection refuses is the final response, body included
+    u = f"https://localhost:{h1.port}"
+    s = _huc()
+    try:
+        r = s.post(u + "/r307big", data=b"z=1")
+    finally:
+        s.close()
+    assert r.status_code == 307 and len(r.content) == 100000 and not r.history
+
+
+def test_redirect_follow_ups(h1):
+    host = f"localhost:{h1.port}"
+    u = f"https://{host}"
+    ua = "User-Agent: " + dalvik_user_agent("urlconnection_android_13")
+    common = (f"Host: {host}", "Connection: Keep-Alive", "Accept-Encoding: gzip")
+    form = "Content-Type: application/x-www-form-urlencoded"
+    ck = "Cookie: sid=abc"
+    s = _huc()
+    try:
+        # 301 to 303 turn a method that permits a body into GET, without the body
+        assert s.put(u + "/r302", data=b"z=1").status_code == 200
+        # PROPFIND keeps its method and sends its body again, with the form type
+        s.request("PROPFIND", u + "/r303", data=b"<p/>", headers={"Content-Type": "text/xml"})
+        # Authorization: kept on the same host, port and scheme, dropped on another host
+        s.get(u + "/r302", headers={"Authorization": "Bearer t"})
+        s.get(u + "/r302host", headers={"Authorization": "Bearer t"})
+    finally:
+        s.close()
+    port = h1.port
+    assert h1.requests == [
+        _req("PUT /r302 HTTP/1.1", form, ua, *common, "Content-Length: 3", body=b"z=1"),
+        _req("GET /after HTTP/1.1", ua, *common),
+        _req("PROPFIND /r303 HTTP/1.1", "Content-Type: text/xml", ua, *common, ck, "Content-Length: 4",
+             body=b"<p/>"),
+        _req("PROPFIND /after HTTP/1.1", form, ua, *common, ck, "Content-Length: 4", body=b"<p/>"),
+        _req("GET /r302 HTTP/1.1", "Authorization: Bearer t", ua, *common, ck),
+        _req("GET /after HTTP/1.1", "Authorization: Bearer t", ua, *common, ck),
+        _req("GET /r302host HTTP/1.1", "Authorization: Bearer t", ua, *common, ck),
+        _req("GET /after HTTP/1.1", ua, f"Host: 127.0.0.1:{port}", *common[1:]),
+    ]
+
+
+def test_get_with_a_body_has_no_form_type(h1):
+    u = f"https://localhost:{h1.port}"
+    s = _huc()
+    try:
+        s.request("GET", u + "/g", data=b"q")
+    finally:
+        s.close()
+    assert b"Content-Type" not in h1.requests[0] and h1.requests[0].endswith(b"Content-Length: 1\r\n\r\nq")
+
+
+def test_layer_forces_http1_on_an_h2_profile(native):
+    h2 = H1Server(alpn=("h2", "http/1.1"))
+    try:
+        with pytest.raises(SessionConfigurationError, match="HttpURLConnection"):
+            Session(client_identifier="okhttp4_android_9", header_style="urlconnection", http_version="2")
+        t = Session(client_identifier="okhttp4_android_9", header_style="urlconnection", verify=False, timeout=10)
+        try:
+            assert t.get(f"https://localhost:{h2.port}/a").status_code == 200
+        finally:
+            t.close()
+    finally:
+        h2.close()
+    assert h2.connections == ["http/1.1"]
+
+
 def test_user_agent_none_and_another_profile(h1):
     u = f"https://localhost:{h1.port}"
     s = _huc()

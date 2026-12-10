@@ -61,11 +61,22 @@ class H1Server:
             threading.Thread(target=fn, args=(c,), daemon=True).start()
 
     @staticmethod
-    def _reply(line0: bytes) -> bytes:
+    def _reply(head: bytes) -> bytes:
+        line0 = head.split(CRLF, 1)[0]
+
         def resp(*lines, body=b""):
             return CRLF.join(l.encode() for l in lines) + CRLF + CRLF + body
+        if b" /r302host" in line0:  # same port, another host name
+            port = next(l for l in head.split(CRLF) if l.lower().startswith(b"host:")).rsplit(b":", 1)[1]
+            return resp("HTTP/1.1 302 Found", f"Location: https://127.0.0.1:{port.decode()}/after",
+                        "Content-Length: 0")
+        if b" /r303" in line0:
+            return resp("HTTP/1.1 303 See Other", "Location: /after", "Content-Length: 0")
         if b" /r302" in line0:
             return resp("HTTP/1.1 302 Found", "Location: /after", "Content-Length: 0")
+        if b" /r307big" in line0:  # a redirect with a large body
+            return resp("HTTP/1.1 307 Temporary Redirect", "Location: /after", "Content-Length: 100000",
+                        body=b"x" * 100000)
         if b" /r307" in line0:
             return resp("HTTP/1.1 307 Temporary Redirect", "Location: /after", "Content-Length: 0")
         if b" /rscheme" in line0:  # to plain http on a closed port
@@ -97,7 +108,7 @@ class H1Server:
                     body, buf = rest[:cl], rest[cl:]
                     with self._lock:
                         self.requests.append(head + CRLF + CRLF + body)
-                    s.sendall(self._reply(head.split(CRLF, 1)[0]))
+                    s.sendall(self._reply(head))
         except Exception:
             pass
         finally:

@@ -277,20 +277,26 @@ Content-Length: 13
 
 The app's headers go first, as passed and in order. HttpURLConnection adds its own headers after them, in this order:
 
-1. `Content-Type: application/x-www-form-urlencoded`, if the method can have a body and you did not set `Content-Type`. These methods are `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, and the WebDAV methods.
+1. `Content-Type: application/x-www-form-urlencoded`, if the method can have a body and you did not set `Content-Type`. These methods are `POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`, and the WebDAV methods `PROPFIND`, `PROPPATCH`, `REPORT`, `MKCOL`, and `LOCK`. A `GET` with a body gets no `Content-Type`.
 1. `User-Agent`, if you did not set your own. It is the Dalvik User-Agent of a Pixel on the profile's Android release, `tamamo.profiles.dalvik_user_agent(identifier)`.
 1. `Host` and `Connection: Keep-Alive`.
 1. `Accept-Encoding: gzip`, if you did not set `Accept-Encoding`.
 1. `Cookie`, if the cookie jar has cookies for the URL.
-1. `Content-Length`, on methods that can have a body. Without a body, it is `Content-Length: 0`.
+1. `Content-Length`, on methods that can have a body and on any request with a body. Without a body, it is `Content-Length: 0`.
 
 HttpURLConnection differs from okhttp 4 in these ways:
 
-* It speaks HTTP/1.1 only: the ClientHello offers only `http/1.1` in ALPN. `http_version="2"` and `http_version="3"` raise `SessionConfigurationError` (`tamamo.profiles.NO_HTTP2` and `NO_HTTP3`).
+* It speaks HTTP/1.1 only: the ClientHello offers only `http/1.1` in ALPN. `http_version="2"` and `http_version="3"` raise `SessionConfigurationError` (`tamamo.profiles.NO_HTTP2` and `NO_HTTP3`). With `header_style="urlconnection"` on another profile, the session also uses HTTP/1.1 only, offers only `http/1.1` in ALPN, and raises on `http_version="2"` and `"3"`.
 * `Range` does not turn off `Accept-Encoding: gzip`.
 * The User-Agent names the device. A real phone sends its own model and build, so to match a specific phone, pass its `User-Agent`.
-* Redirects: 307 and 308 are followed only after `GET` and `HEAD`. A redirect between `https://` and `http://` is not followed, and you get the redirect response. Follow-ups carry no `Referer`, and at most 20 redirects are followed.
+* Redirects: 307 and 308 are followed only after `GET` and `HEAD`. A redirect between `https://` and `http://` is not followed, and you get the redirect response with its body. 301, 302, and 303 turn a method that can have a body into `GET` and drop the body with its `Content-Type`; `PROPFIND` keeps its method and sends the body again, with the form `Content-Type`. Follow-ups keep your `Cookie` header, and keep `Authorization` while every redirect stays on the same host, port, and scheme. Follow-ups carry no `Referer`, and at most 20 redirects are followed.
 * An Android app sends cookies only if it installs a `CookieManager`. The session always uses its cookie jar.
+
+The layer differs from HttpURLConnection in these cases:
+
+* A 300 response is not followed: you get it. HttpURLConnection follows its `Location`.
+* A `Cookie` header you set is merged with the jar's cookies into one `Cookie` header, after `Accept-Encoding`. With a `CookieManager`, HttpURLConnection keeps your header in its place and adds the jar's cookies as a second `Cookie` header.
+* `urlconnection_android_7` lists the DHE-RSA cipher suites of Android 7.0, but tamamo cannot negotiate them. A server that picks one fails the request with `TLSError` (`tls: server chose an unconfigured cipher suite`). Servers that accept ECDHE, which is nearly all of them, are not affected.
 
 The output is checked against HttpURLConnection on the Android 7.0, 13, and 16 emulators, and the rest of the layer follows the okhttp 2.7.5 sources in Android. To use the HttpURLConnection layer with another profile, pass `header_style="urlconnection"`. The User-Agent then comes from the Android release in the identifier, for example Android 9 for `okhttp4_android_9`, and from Android 16 for other profiles.
 

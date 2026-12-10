@@ -36,7 +36,6 @@ import (
 	"reflect"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 	"unsafe"
 
@@ -73,8 +72,14 @@ func decodeSessionExtras(rawPayload []byte) sessionExtras {
 
 func (e sessionExtras) layer() httpLayer {
 	switch e.HeaderStyle {
-	case "okhttp", "urlconnection":
-		return httpLayer{style: e.HeaderStyle, userAgent: e.DefaultUserAgent}
+	case "okhttp":
+		return httpLayer{style: e.HeaderStyle}
+	case "urlconnection":
+		ua := e.DefaultUserAgent
+		if ua == "" { // the Python side always sends it; never fall back to Go's
+			ua = urlconnectionFallbackUserAgent
+		}
+		return httpLayer{style: e.HeaderStyle, userAgent: ua}
 	}
 	return httpLayer{}
 }
@@ -104,15 +109,26 @@ func (l httpLayer) redirectPolicy() func(*http.Request, []*http.Request) error {
 	return nil
 }
 
+// refusesRedirect: the layer's redirect policy will not follow resp, a redirect
+// fhttp follows (followsRedirect). hopTransport then leaves the response alone: it
+// is the final one, with its body.
+func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool {
+	if l.style != "urlconnection" || req.URL == nil {
+		return false
+	}
+	to, err := req.URL.Parse(resp.Header.Get("Location"))
+	if err != nil {
+		return false // fhttp fails the request
+	}
+	return urlconnectionRefuses(req.Method, req.URL, to, resp.StatusCode)
+}
+
 func okhttpTransportOptions() *tls_client.TransportOptions {
 	idle := okhttpKeepAlive
 	// 8 KiB write buffer = one Okio segment: a request up to 8 KiB leaves in one write
 	return &tls_client.TransportOptions{IdleConnTimeout: &idle, MaxIdleConns: okhttpMaxIdle, MaxIdleConnsPerHost: okhttpMaxIdle,
 		WriteBufferSize: 8192}
 }
-
-// sessionStyles: client -> httpLayer of the session
-var sessionStyles sync.Map
 
 // ---------------------------------------------------------------------------
 // BridgeInterceptor
@@ -547,9 +563,5 @@ func applySessionLayer(client tls_client.HttpClient, layer httpLayer, strict *st
 			return err
 		}
 	}
-	if err := installRequestControl(client, &plain, layer); err != nil {
-		return err
-	}
-	sessionStyles.Store(client, layer)
-	return nil
+	return installRequestControl(client, &plain, layer)
 }

@@ -809,7 +809,12 @@ def _h2Priority(identifier: str) -> bool:
     return match is not None and int(match.group(1)) > 152
 
 
-def _checkHttp3Client(httpVer: str, client_identifier: str) -> None:
+def _checkClientProtocol(httpVer: str, client_identifier: str, header_style: str = "raw") -> None:
+    """The HTTP versions a client never speaks: NO_HTTP2, NO_HTTP3, and the HTTP/1.1-only
+    HttpURLConnection layer (header_style="urlconnection") on any profile."""
+    if httpVer in ("2", "3") and header_style == "urlconnection":
+        raise SessionConfigurationError(f"http_version={httpVer!r} with header_style='urlconnection': "
+                                        "HttpURLConnection speaks HTTP/1.1 only")
     if httpVer == "2" and client_identifier in NO_HTTP2:
         raise SessionConfigurationError(f"http_version='2' with client_identifier={client_identifier!r}: "
                                         f"{NO_HTTP2[client_identifier]}; this client never sends HTTP/2")
@@ -820,12 +825,17 @@ def _checkHttp3Client(httpVer: str, client_identifier: str) -> None:
 
 def _validateTransport(*, http_version: str, force_http1: bool, disable_http3: bool,
                        proxy: str | None, client_identifier: str, keep_alpn: bool = False,
-                       udp_proxy: str | None = None, alpn: Sequence[str] | None = None) -> dict[str, bool]:
+                       udp_proxy: str | None = None, alpn: Sequence[str] | None = None,
+                       header_style: str = "raw") -> dict[str, bool]:
     httpVer = _version(http_version)
     _checkProtocol(http_version=httpVer, force_http1=force_http1, disable_http3=disable_http3, keep_alpn=keep_alpn,
                    udp_proxy=udp_proxy, proxy=proxy, alpn=alpn)
     racing = httpVer == "3"
-    _checkHttp3Client(httpVer, client_identifier)
+    _checkClientProtocol(httpVer, client_identifier, header_style)
+    if header_style == "urlconnection":
+        # an HTTP/1.1 layer: also on a profile whose ALPN offers h2 (which it then
+        # leaves out, unless keep_alpn), as HttpURLConnection does
+        force_http1 = disable_http3 = True
     if racing and client_identifier not in _HTTP3_PROFILES:
         _warn("no captured HTTP/3 fingerprint for this profile: the QUIC handshake and HTTP/3 "
               "settings are the library's defaults, not this client's")
@@ -845,10 +855,10 @@ _LAYER_STYLES = frozenset({"okhttp", "urlconnection"})
 
 
 def _encodeBody(*, data: Any, jsonBody: Any, files: Any, headers: dict[str, str],
-                okhttp: bool = False, rawType: bool = True) -> tuple[str | None, bool]:
+                layer: bool = False, rawType: bool = True) -> tuple[str | None, bool]:
     """Returns (body, isByteRequest); mutates headers to add a matching Content-Type.
 
-    okhttp and urlconnection styles: raw bytes get no implicit Content-Type (an okhttp
+    layer (okhttp and urlconnection styles): raw bytes get no implicit Content-Type (an okhttp
     RequestBody without a MediaType sends none, HttpURLConnection sends its form type);
     pass Content-Type to match the app. rawType=False
     (Content-Type: None) drops the octet-stream default, which requests never adds."""
@@ -861,7 +871,7 @@ def _encodeBody(*, data: Any, jsonBody: Any, files: Any, headers: dict[str, str]
         return json.dumps(jsonBody, separators=(",", ":")), False
     if data is not None:
         if isinstance(data, bytes):
-            if not okhttp and rawType: headers.setdefault("Content-Type", "application/octet-stream")
+            if not layer and rawType: headers.setdefault("Content-Type", "application/octet-stream")
             return base64.b64encode(data).decode(), True
         if isinstance(data, (dict, list, tuple)):
             headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
@@ -1212,7 +1222,7 @@ class _Core:
         _checkProtocol(http_version=_version(http_version), force_http1=force_http1, disable_http3=disable_http3,
                        keep_alpn=self.keep_alpn, udp_proxy=udp_proxy, proxy=proxy,
                        alpn=list(alpn_protocols) if alpn_protocols is not None else None)
-        if ja3_string is None: _checkHttp3Client(_version(http_version), self.client_identifier)
+        _checkClientProtocol(_version(http_version), self.client_identifier if ja3_string is None else "", self.header_style)
         self.random_tls_extension_order = random_tls_extension_order
         self.http_version = _version(http_version)
         self.proxy, self.verify = proxy, verify
@@ -1407,7 +1417,7 @@ class _Core:
                                           "and values must not contain control characters",
                                           kind="invalid_request", method=method.upper(), url=_safeUrl(url))
         body, byteRequest = _encodeBody(data=data, jsonBody=json, files=files, headers=merged,
-                                        okhttp=self.header_style in _LAYER_STYLES,
+                                        layer=self.header_style in _LAYER_STYLES,
                                         rawType="content-type" not in removed)
         # as in requests, the body still sets its Content-Type, the jar its cookies, and
         # Host / Content-Length are always sent; invalid names are never sent anyway
@@ -1496,7 +1506,8 @@ class _Core:
         return _validateTransport(http_version=self.http_version, force_http1=self.force_http1,
                                   disable_http3=self.disable_http3, proxy=self.proxy if proxy is None else _proxyUrl(proxy),
                                   client_identifier=self._h3Identity(), keep_alpn=self.keep_alpn,
-                                  udp_proxy=self.udp_proxy, alpn=(self.custom or {}).get("alpnProtocols"))
+                                  udp_proxy=self.udp_proxy, alpn=(self.custom or {}).get("alpnProtocols"),
+                                  header_style=self.header_style)
 
     def _h3Identity(self) -> str:
         if self.custom is None: return self.client_identifier
