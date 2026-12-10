@@ -225,6 +225,10 @@ dist/
 *.dll
 *.so
 *.dylib
+# go build on Windows moves a library in use aside as <name>~
+*.dll~
+*.so~
+*.dylib~
 *.h
 .pytest_cache/
 
