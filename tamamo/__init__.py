@@ -42,7 +42,7 @@ from ._headers import Headers
 from .cookies import CookieJar
 from .multipart import choose_boundary, encode_multipart
 from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, APPLE_H2_PRIORITY, FIREFOX_H2_EXTRA, HTTP3_FINGERPRINTS, NO_HTTP2, NO_HTTP3,
-                       ClientIdentifier, ClientOs, HeaderStyle, Profiles, default_headers, find,
+                       ClientIdentifier, ClientOs, HeaderStyle, Profiles, chromium_major, default_headers, find,
                        dalvik_user_agent, header_slots, resolve_header_style, resumes_by_default, validate, validate_os,
                        _native_identifier)
 
@@ -1374,15 +1374,16 @@ class _Core:
     # -- one request, blocking --------------------------------------------
     def _headerOrder(self, requested: Sequence[str] | None, headers: Headers, method: str = "GET") -> Sequence[str] | None:
         """Wire order of one request: ``header_order=`` of the request or the session, else
-        for Firefox-family, Safari 18+ and URLSession profiles the client's own slots
-        (profiles.header_slots), else the order the headers were set (None)."""
+        for Firefox-family, Safari 18+, URLSession and Chromium profiles the client's own
+        slots (profiles.header_slots), else the order the headers were set (None)."""
         if requested is not None or self.header_order is not None: return requested
         if self.custom is not None or self.header_style in _LAYER_STYLES: return None
         slots = header_slots(self.client_identifier, method, self.client_os, list(headers))
         if slots is None: return None
         known = set(slots)
         rest = [name for name in headers if name.lower() not in known]
-        if "connection" in known and not self.client_identifier.startswith(("firefox_", "tor_")):
+        if "connection" in known and not self.client_identifier.startswith(("firefox_", "tor_")) \
+                and chromium_major(self.client_identifier) is None:
             # Safari and URLSession end an HTTP/1.1 request with Connection, after any header
             return [*(n for n in slots if n != "connection"), *rest, "connection"]
         return [*slots, *rest]

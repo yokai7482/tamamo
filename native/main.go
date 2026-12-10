@@ -374,7 +374,7 @@ func resolveProfile(name string) profiles.ClientProfile {
  // Chrome milestones after the upstream profiles: a capture too (native/chrome.go)
  if cp, isChrome, _ := chromeProfileFor(name); isChrome { p, ok = cp, true }
  // Chrome on Android (chrome_124_android) and the TCP hello corrections of
- // native/chrome_android.go
+ // native/chromefixes.go
  if vp, isVariant := chromeVariantProfile(name); isVariant { p, ok = vp, true }
  if fix, has := tcpHelloFixes[name]; has { p = withSpecFix(p, fix) }
  if !ok {

@@ -194,6 +194,9 @@ def prepare_release(browser: str, version: str, work: Path, cache: str) -> dict:
     name = f"{browser}_{major}"
     entry = browser_hellos.build_capture(h2caps, full, browser)
     hellos = _load(NATIVE / f"{browser}_hellos.json")
+    held = hellos["profiles"].get(name, {}).get("capture")
+    if held and hellos["captures"][held].get("build", {}).get("source") == "android-emulator":
+        raise ReleaseError(f"`{name}` is a capture of Chrome on an Android emulator; it is not replaced by a desktop build")
     # the HTTP/2 layer must be the base profile's: the newest earlier captured release's base
     # (desktop releases: not the captures of Chrome on Android emulators)
     captured = {n: p for n, p in hellos["profiles"].items()

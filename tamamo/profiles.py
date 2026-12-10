@@ -104,6 +104,7 @@ NO_HTTP3: Final[dict[str, str]] = {
     "cloudscraper": "cloudscraper (Python requests) has no HTTP/3",
     "tor_145": "Tor Browser turns HTTP/3 off (network.http.http3.enable=false) and Tor carries no UDP",
     **{f"chrome_{v}_android": f"Chrome {v} speaks Google QUIC, not HTTP/3" for v in (69, 74, 83)},
+    "chrome_91_android": "Chrome 91 speaks draft HTTP/3 (h3-29) and Google QUIC, not HTTP/3 (RFC 9114)",
     **{name: "HttpURLConnection speaks HTTP/1.1 only" for name in URLCONNECTION_IDENTIFIERS},
 }
 # Clients that never speak HTTP/2: http_version="2" is rejected for them.
@@ -182,6 +183,11 @@ def validate(value: str | None) -> str:
     raise ValueError(f"unknown client_identifier {value!r}; did you mean: {', '.join(matches)}")
 
 
+def _android_only(identifier: str) -> bool:
+    """chrome_*_android: Chrome versions captured on Android emulators only."""
+    return identifier.startswith("chrome_") and identifier.endswith("_android")
+
+
 def validate_os(value: str | ClientOs | None, identifier: str) -> ClientOs:
     """Resolve client OS; None derives a sensible default from the identifier family."""
     if value is None or value == "":
@@ -193,6 +199,9 @@ def validate_os(value: str | ClientOs | None, identifier: str) -> ClientOs:
             return "macos"
         return "windows"
     normalized = str(value).lower()
+    if normalized in ALL_CLIENT_OS and normalized != "android" and _android_only(identifier):
+        raise ValueError(f"client_os={value!r} with {identifier!r}: its ClientHello is that of Chrome on "
+                         "Android, captured on Android only; use client_os='android' or a desktop chrome_* profile")
     if normalized in ALL_CLIENT_OS:
         return normalized  # type: ignore[return-value]
     raise ValueError(f"unknown client_os {value!r}; expected one of: {', '.join(ALL_CLIENT_OS)}")
@@ -266,6 +275,8 @@ def _chrome_ua(identifier: str, os_name: str) -> str:
 # user_agent_utils.cc). The GREASE brand, its version and the order of the three
 # brands are fixed per major version (the seed). Checked against captures of
 # Chromium 99-152 and Opera 89-91 (2026-11-20) and real Chrome 157:
+#   91: ' Not;A Brand' v99, the browser, Chromium (Chrome 91 on an Android emulator);
+#   89-90 and 92-95 are not captured and follow the 96-102 rule below;
 #   <= 102: constant ' Not A;Brand' v99 first, then Chromium, then the browser
 #   103: '<c>Not<c>A<c>Brand' v99; 104: the older permuted ' Not A;Brand' (as Chrome 104
 #   and Opera 90 = Chromium 104 shipped); 105+: 'Not<c>A<c>Brand' with v 8/99/24.
@@ -402,7 +413,8 @@ def _opera_headers(identifier: str, os_name: str) -> dict[str, str]:
     headers = _chrome_headers(f"chrome_{chromium_major}", os_name)
     if "sec-ch-ua" in headers:
         headers["sec-ch-ua"] = brands or sec_ch_ua(int(chromium_major), "Opera", major)
-    ua = _chrome_ua(f"chrome_{chromium_major}", os_name).replace(f"Chrome/{chromium_major}.0.0.0", f"Chrome/{chromium}")
+    ua = _chrome_ua(f"chrome_{chromium_major}", os_name).replace(f"Chrome/{_chrome_version(int(chromium_major))}",
+                                                                 f"Chrome/{chromium}")
     headers["user-agent"] = ua + f" OPR/{opera}"
     return headers
 
@@ -728,12 +740,70 @@ SAFARI_MACOS_BODY_HEADER_ORDER: Final[tuple[str, ...]] = (
     "sec-fetch-dest", "content-length", "accept-language", "priority", "accept-encoding", "cookie", "connection")
 
 
+# Where Chromium puts the headers a request adds between its default headers (the
+# rest keep their order). Measured on form POSTs and navigations with a Referer and
+# cookies: Chrome 69-113 on Android emulators, Chrome for Testing 120-152 and Chrome
+# 158 on Windows (2026-12-10), over HTTP/1.1 and HTTP/2. Content-Length and the
+# Cache-Control of a form POST follow Host and Connection; Referer goes before
+# Accept-Encoding; Cookie goes last (then HTTP/2's priority). Origin and Content-Type
+# moved twice: before Chrome 83 Origin went before Upgrade-Insecure-Requests and
+# Content-Type before User-Agent; Chrome 83-128 sent both before User-Agent; Chrome
+# 129-147 before Upgrade-Insecure-Requests; Chrome 148 and later Content-Type before
+# User-Agent and Origin after it.
+CHROMIUM_SLOTTED: Final[tuple[str, ...]] = (
+    "host", "connection", "content-length", "cache-control", "origin", "content-type", "referer", "cookie")
+
+
+def chromium_major(identifier: str) -> int | None:
+    """The Chromium major version of a Chromium-family profile (Chrome, Brave, Edge,
+    Opera), None for other profiles and for Chrome on iOS (WebKit)."""
+    if identifier.startswith("chrome_ios_"):
+        return None
+    if identifier.startswith(("chrome_", "brave_")):
+        return int(_major(identifier, identifier.split("_")[0]))
+    if identifier.startswith("edge_"):
+        return 131 if identifier == "edge_latest" else int(_major(identifier, "edge"))
+    if identifier.startswith("opera_"):
+        major = _major(identifier, "opera")
+        return int(_OPERA_BUILDS.get(major, (f"{int(major) + 14}.0.0.0",))[0].split(".")[0])
+    return None
+
+
+def chromium_header_order(major: int, names: list[str]) -> list[str]:
+    """The wire order of a Chromium request with the headers ``names`` (in the order
+    they were set): see CHROMIUM_SLOTTED."""
+    out = [n.lower() for n in names if n.lower() not in CHROMIUM_SLOTTED]
+
+    def put(new: list[str], anchor: str, after: bool = False, fallback: str | None = None) -> None:
+        for a in (anchor, fallback):
+            if a in out:
+                i = out.index(a) + (1 if after else 0)
+                out[i:i] = new
+                return
+        out.extend(new)
+
+    if major < 83:
+        put(["origin"], "upgrade-insecure-requests", fallback="user-agent")
+        put(["content-type"], "user-agent")
+    elif major < 129:
+        put(["origin", "content-type"], "user-agent")
+    elif major < 148:
+        put(["origin", "content-type"], "upgrade-insecure-requests", fallback="user-agent")
+    else:
+        put(["content-type"], "user-agent")
+        put(["origin"], "user-agent", after=True)
+    put(["referer"], "accept-encoding")
+    return ["host", "connection", "content-length", "cache-control", *out, "cookie"]
+
+
 def header_slots(identifier: str, method: str = "GET", os_name: str | None = None,
                  names: list[str] | None = None) -> tuple[str, ...] | None:
     """The browser's own header order of a profile (its default headers and the ones
     pages and the network stack add), None where the order the headers were set is kept.
     Safari orders a request with a method other than GET and HEAD like its fetch() POST.
     A chrome_* profile with os_name="ios" is Chrome on iOS: WebKit, so Safari's order.
+    Chromium profiles place the headers a request adds (names: those of the request),
+    see CHROMIUM_SLOTTED.
     Safari 16 (safari_ios_16_7, and safari_ios_16_0 by inference) orders by the set of
     headers: names (those of the request) picks the order, see SAFARI_16_HEADER_ORDERS."""
     if identifier.startswith(("firefox_", "tor_")):
@@ -752,6 +822,9 @@ def header_slots(identifier: str, method: str = "GET", os_name: str | None = Non
         return SAFARI_MACOS_BODY_HEADER_ORDER if macos else SAFARI_BODY_HEADER_ORDER
     if identifier.startswith("cfnetwork_"):
         return CFNETWORK_HEADER_ORDER
+    major = chromium_major(identifier)
+    if major is not None and names is not None:
+        return tuple(chromium_header_order(major, names))
     return None
 
 

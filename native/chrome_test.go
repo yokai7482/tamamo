@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"testing"
 
+	http2 "github.com/bogdanfinn/fhttp/http2"
 	tls "github.com/bogdanfinn/utls"
 )
 
@@ -65,6 +66,26 @@ func TestCapturedProfileErrorIsNilForOtherProfiles(t *testing.T) {
 	for _, name := range []string{"chrome_152", "safari_ios_26_7", "okhttp4_android_13", "no_such_profile"} {
 		if err := capturedProfileError(name); err != nil {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestAkamaiH2(t *testing.T) {
+	settings, order, pseudo, flow, err := akamaiH2("1:65536;3:1000;4:6291456;6:262144|15663105|0|m,a,s,p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprint(map[http2.SettingID]uint32{http2.SettingHeaderTableSize: 65536, http2.SettingMaxConcurrentStreams: 1000,
+		http2.SettingInitialWindowSize: 6291456, http2.SettingMaxHeaderListSize: 262144},
+		[]http2.SettingID{http2.SettingHeaderTableSize, http2.SettingMaxConcurrentStreams, http2.SettingInitialWindowSize,
+			http2.SettingMaxHeaderListSize}, []string{":method", ":authority", ":scheme", ":path"}, uint32(15663105))
+	if got := fmt.Sprint(settings, order, pseudo, flow); got != want {
+		t.Errorf("got %s, want %s", got, want)
+	}
+	for _, bad := range []string{"1:65536|15663105|0", "1:65536;1:4096|15663105|0|m,a,s,p", "1:x|15663105|0|m,a,s,p",
+		"1:65536|-1|0|m,a,s,p", "1:65536|15663105|3:0:0:201|m,a,s,p", "1:65536|15663105|0|m,a,x,p"} {
+		if _, _, _, _, err := akamaiH2(bad); err == nil {
+			t.Errorf("%s: no error", bad)
 		}
 	}
 }

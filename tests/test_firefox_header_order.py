@@ -58,6 +58,13 @@ def test_an_explicit_order_wins():
     assert names[:4] == ["Host", "Cookie", "Referer", "User-Agent"]
 
 
-def test_other_browsers_keep_the_order_headers_were_set():
+def test_chromium_has_its_own_slots():
+    # Chromium: Referer before Accept-Encoding, cookies last before priority (tests/test_chrome_android.py)
     names = _wire("GET", "2", identifier="chrome_150", headers={"Referer": "https://localhost/"})
-    assert names.index("referer") > names.index("accept-language")
+    assert names.index("sec-fetch-dest") < names.index("referer") < names.index("accept-encoding")
+    assert names[-3:] == ["cookie", "cookie", "priority"]
+
+
+def test_other_clients_keep_the_order_headers_were_set():
+    names = _wire("GET", "2", identifier="zalando_android_mobile", headers={"Referer": "https://localhost/"})
+    assert names.index("referer") > names.index("accept-encoding")

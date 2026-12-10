@@ -157,11 +157,15 @@ func capturedProfile(kind, client string, data *firefoxHellos, name string,
 }
 
 // akamaiH2: the SETTINGS (values and order), connection window and pseudo-header order
-// of an Akamai HTTP/2 fingerprint ("1:65536;3:1000|15663105|0|m,a,s,p")
+// of an Akamai HTTP/2 fingerprint ("1:65536;3:1000|15663105|0|m,a,s,p"); one without
+// PRIORITY frames (third field "0"), which the profile cannot take from it
 func akamaiH2(fp string) (map[http2.SettingID]uint32, []http2.SettingID, []string, uint32, error) {
 	parts := strings.Split(fp, "|")
 	if len(parts) != 4 {
 		return nil, nil, nil, 0, fmt.Errorf("akamai fingerprint %q: want 4 fields", fp)
+	}
+	if parts[2] != "0" {
+		return nil, nil, nil, 0, fmt.Errorf("akamai fingerprint %q: PRIORITY frames are not supported", fp)
 	}
 	settings := map[http2.SettingID]uint32{}
 	var order []http2.SettingID
@@ -169,7 +173,7 @@ func akamaiH2(fp string) (map[http2.SettingID]uint32, []http2.SettingID, []strin
 		k, v, ok := strings.Cut(kv, ":")
 		id, err1 := strconv.ParseUint(k, 10, 16)
 		val, err2 := strconv.ParseUint(v, 10, 32)
-		if !ok || err1 != nil || err2 != nil {
+		if _, dup := settings[http2.SettingID(id)]; !ok || err1 != nil || err2 != nil || dup {
 			return nil, nil, nil, 0, fmt.Errorf("akamai fingerprint %q: setting %q", fp, kv)
 		}
 		settings[http2.SettingID(id)] = uint32(val)
@@ -183,7 +187,7 @@ func akamaiH2(fp string) (map[http2.SettingID]uint32, []http2.SettingID, []strin
 	var pseudo []string
 	for _, c := range strings.Split(parts[3], ",") {
 		n, ok := names[c]
-		if !ok {
+		if !ok || len(pseudo) == 4 {
 			return nil, nil, nil, 0, fmt.Errorf("akamai fingerprint %q: pseudo-header %q", fp, c)
 		}
 		pseudo = append(pseudo, n)

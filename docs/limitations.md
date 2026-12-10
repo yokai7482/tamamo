@@ -18,6 +18,10 @@ Tools such as p0f can still tell your client from the browser by its TTL, TCP wi
 
 tamamo sends exactly the requests you make. It does not run JavaScript, load subresources, imitate request timing and order, run Service Workers, or keep an HTTP cache. If a site checks for this behavior, you need to reproduce it in your own code or use a real browser.
 
+### Chrome 69 offers Channel ID without supporting it
+
+`chrome_69_android` sends the Channel ID extension, as Chrome 69 did, but tamamo cannot complete a Channel ID handshake. Almost no server enables Channel ID; one that does answers with the extension and waits for a Channel ID message that tamamo never sends, so the handshake fails. Use a newer Chrome profile for such a server.
+
 ### Client certificates are not supported
 
 You cannot authenticate with a client certificate (mutual TLS). There is no workaround in tamamo.

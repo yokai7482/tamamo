@@ -89,6 +89,7 @@ def test_chrome_124_on_android_has_no_kyber_share(sniffer):
 @pytest.mark.parametrize("identifier,permuted", [
     ("chrome_103", False), ("chrome_109", False), ("opera_91", False), ("edge_99", False), ("edge_101", False),
     ("chrome_110", True), ("chrome_120", True), ("edge_latest", True),
+    ("chrome_91_android", False), ("chrome_113", True),
 ])
 def test_permutation_starts_with_chromium_110(sniffer, identifier, permuted):
     # the emulator captures: Chrome 91 and 109 send a fixed order, 113 and later a permuted one
@@ -223,8 +224,89 @@ def _hellos_one_session(sniffer, identifier: str, n: int) -> list[dict]:
 
 
 def test_old_chrome_has_no_http3():
-    for name in ("chrome_69_android", "chrome_74_android", "chrome_83_android"):
+    # Chrome 69 to 83: Google QUIC; Chrome 91: draft HTTP/3 (h3-29) too, not RFC 9114
+    for name in ("chrome_69_android", "chrome_74_android", "chrome_83_android", "chrome_91_android"):
         with pytest.raises(tamamo.SessionConfigurationError, match="Google QUIC"):
             Session(client_identifier=name, http_version="3")
     assert tamamo.profiles.validate_os(None, "chrome_91_android") == "android"
     assert "chrome_113" in tamamo.HTTP3_FINGERPRINTS
+
+
+@pytest.mark.parametrize("name", ["chrome_69_android", "chrome_91_android"])
+@pytest.mark.parametrize("client_os", ["windows", "macos", "ios"])
+def test_old_chrome_is_android_only(name, client_os):
+    # the ClientHello of Chrome on Android: no desktop or iPhone headers on top of it
+    with pytest.raises(tamamo.SessionConfigurationError, match="captured on Android only"):
+        Session(client_identifier=name, client_os=client_os)
+    with Session(client_identifier=name, client_os="android") as s:
+        assert s.client_os == "android"
+
+
+# the HTTP/1.1 navigations of the captures (a link: Referer and Cookie, no Sec-Fetch-User)
+CAPTURED_HTTP1 = {
+    "chrome_69_android": ["Host", "Connection", "Upgrade-Insecure-Requests", "User-Agent", "Accept", "Referer",
+                          "Accept-Encoding", "Accept-Language", "Cookie"],
+    "chrome_74_android": ["Host", "Connection", "Upgrade-Insecure-Requests", "User-Agent", "Accept", "Referer",
+                          "Accept-Encoding", "Accept-Language", "Cookie"],
+    "chrome_83_android": ["Host", "Connection", "Upgrade-Insecure-Requests", "User-Agent", "Accept", "Sec-Fetch-Site",
+                          "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Referer", "Accept-Encoding", "Accept-Language", "Cookie"],
+    "chrome_91_android": ["Host", "Connection", "sec-ch-ua", "sec-ch-ua-mobile", "Upgrade-Insecure-Requests", "User-Agent",
+                          "Accept", "Sec-Fetch-Site", "Sec-Fetch-Mode", "Sec-Fetch-Dest", "Referer", "Accept-Encoding",
+                          "Accept-Language", "Cookie"],
+    "chrome_113": ["Host", "Connection", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
+                   "Upgrade-Insecure-Requests", "User-Agent", "Accept", "Sec-Fetch-Site", "Sec-Fetch-Mode",
+                   "Sec-Fetch-Dest", "Referer", "Accept-Encoding", "Accept-Language", "Cookie"],
+}
+
+
+@pytest.mark.parametrize("name", sorted(CAPTURED_HTTP1))
+def test_old_chrome_on_android_http1(name):
+    from test_okhttp import H1Server
+    srv = H1Server()
+    try:
+        with Session(client_identifier=name, client_os="android", verify=False, timeout=10) as s:
+            s.cookies.set("a", "1", domain="127.0.0.1")
+            s.get(f"https://127.0.0.1:{srv.port}/", headers={"Referer": "https://127.0.0.1/"})
+    finally:
+        srv.close()
+    lines = srv.requests[0].split(b"\r\n\r\n")[0].decode().split("\r\n")[1:]
+    names = [line.split(": ", 1)[0] for line in lines if not line.startswith("Sec-Fetch-User")]
+    assert names == CAPTURED_HTTP1[name]
+
+
+# form POSTs with a Referer and a cookie (captures: Chrome 69-113 on Android emulators,
+# Chrome for Testing 120-152 and Chrome 158 on Windows), without the default headers
+# that do not move
+CAPTURED_POST = {
+    "chrome_69_android": ["content-length", "cache-control", "origin", "upgrade-insecure-requests", "content-type",
+                          "user-agent", "accept", "referer", "accept-encoding", "accept-language", "cookie"],
+    "chrome_113": ["content-length", "cache-control", "upgrade-insecure-requests", "origin", "content-type", "user-agent",
+                   "accept", "referer", "accept-encoding", "accept-language", "cookie"],
+    "chrome_133": ["content-length", "cache-control", "origin", "content-type", "upgrade-insecure-requests", "user-agent",
+                   "accept", "referer", "accept-encoding", "accept-language", "cookie", "priority"],
+    "chrome_160": ["content-length", "cache-control", "upgrade-insecure-requests", "content-type", "user-agent", "origin",
+                   "accept", "referer", "accept-encoding", "accept-language", "cookie", "priority"],
+}
+
+
+@pytest.mark.parametrize("name", sorted(CAPTURED_POST))
+def test_chromium_form_post_order(name):
+    from test_protocol import H2Server
+    srv = H2Server()
+    try:
+        with Session(client_identifier=name, client_os="android" if name.endswith("_android") else None,
+                     verify=False, timeout=10) as s:
+            s.cookies.set("a", "1", domain="127.0.0.1")
+            r = s.post(f"https://127.0.0.1:{srv.port}/", data={"a": "1"},
+                       headers={"Referer": "https://127.0.0.1/", "Origin": "https://127.0.0.1", "Cache-Control": "max-age=0"})
+    finally:
+        srv.close()
+    names = [k for k, _ in r.fingerprint["request_headers"] if not k.startswith((":", "sec-"))]
+    assert names == CAPTURED_POST[name]
+
+
+def test_chromium_custom_header_order_is_kept():
+    from tamamo.profiles import chromium_header_order
+    order = chromium_header_order(160, ["sec-ch-ua", "user-agent", "accept", "accept-encoding", "x-b", "Referer", "x-a"])
+    assert order == ["host", "connection", "content-length", "cache-control", "sec-ch-ua", "content-type", "user-agent",
+                     "origin", "accept", "referer", "accept-encoding", "x-b", "x-a", "cookie"]
