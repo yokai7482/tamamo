@@ -280,7 +280,7 @@ Some identifiers are aliases with the same fingerprint: `mms_ios` and `mms_ios_1
 
 Two suffixes mark variants of a browser version:
 
-* `_PSK`: The ClientHello carries the `pre_shared_key` extension. Repeat connections to a server that issued a session ticket resume the TLS 1.3 session, like a browser on a repeat visit. Without `_PSK`, every connection is a full handshake.
+* `_PSK`: The ClientHello carries the `pre_shared_key` extension when the session has a ticket for the server. Every Chrome, Edge, Brave, Opera, and Firefox profile now resumes TLS sessions on its own, so a `_PSK` profile is the same as the profile without the suffix. The suffix is kept for compatibility. To turn resumption off, set `tls_resumption=False`. See [Resume TLS sessions](sessions.md#resume-tls-sessions).
 * `_PQ`: The ClientHello uses post-quantum key exchange. `chrome_116_PSK_PQ` sends X25519Kyber768, like Chrome 116 with PostQuantumKyber turned on.
 
 ### Profile sources
@@ -303,7 +303,7 @@ Each family has details that affect what the server sees:
 * Safari versions: Safari on iOS is updated with iOS, but its version is not the version of iOS. iOS 26.7 ships Safari 26.6.3, because Apple released no Safari 26.7, and iOS 27.2.1 ships Safari 27.2. The User-Agent of Safari 26 and later also freezes the OS version: `18_6` on iOS 26.0, and `18_7` from iOS 26.0.1. `safari_ios_26_7` sends `Version/26.6.3`, and `safari_ios_27_2` sends `Version/27.2`.
 * Chrome on iOS: Chrome on iOS loads pages with WebKit through the system network stack, so `chrome_ios_*` profiles have the TLS, HTTP/2, and HTTP/3 of Safari of the same iOS version. The User-Agent is `CriOS` with the real iOS version, and the headers are Safari's. Chrome on iOS also loads some resources, such as the favicon, through its own Chromium network stack, with a Chrome ClientHello and Chrome HTTP/2 settings. The profiles reproduce page loads only.
 * iOS apps on URLSession: `cfnetwork_ios_*` profiles reproduce an app that loads URLs with URLSession, recorded from Shortcuts on an iPhone. TLS and QUIC are Safari's, without the iOS 27 `max_idle_timeout`. HTTP/2 has its own preface: the Akamai fingerprint `2:0;4:524288;3:100;9:1|10485760|0|m,s,p,a`, without a priority in HEADERS frames. Requests carry `priority: u=3` over HTTP/2 and HTTP/3. `cfnetwork_ios_16_7` is URLSession of iOS 16.7.8 (CFNetwork 1410.1): the TLS of Safari 16, the Akamai fingerprint `4:524288;3:100|10485760|0|m,s,p,a`, and no `priority` header over HTTP/2. Its headers are `user-agent`, `accept`, `accept-language`, `accept-encoding` over HTTP/2, and `accept`, `priority`, `user-agent`, `accept-language`, `accept-encoding` over HTTP/3.
-* Android apps on okhttp: `okhttp4_android_7` to `okhttp4_android_9` send the TLS 1.2 ClientHello of old Android. `okhttp4_android_10` to `okhttp4_android_13`, `conscrypt_android_latest`, and `okhttp4_conscrypt` send one and the same ClientHello of modern Android: okhttp on top of the system Conscrypt, TLS 1.3, 15 cipher suites without GREASE, 13 extensions with padding to 512 bytes, and X25519 as the only key share. A repeat connection with a session ticket sends a resumption ClientHello with `pre_shared_key`. To turn this off, set `disable_session_tickets=True`. HTTP/2 is like okhttp, with the Akamai fingerprint `4:16777216|16711681|0|m,p,a,s`. For an app on current Android, use `conscrypt_android_latest` or `okhttp4_conscrypt`.
+* Android apps on okhttp: `okhttp4_android_7` to `okhttp4_android_9` send the TLS 1.2 ClientHello of old Android. `okhttp4_android_10` to `okhttp4_android_13`, `conscrypt_android_latest`, and `okhttp4_conscrypt` send one and the same ClientHello of modern Android: okhttp on top of the system Conscrypt, TLS 1.3, 15 cipher suites without GREASE, 13 extensions with padding to 512 bytes, and X25519 as the only key share. A repeat connection with a session ticket sends a resumption ClientHello with `pre_shared_key`. To turn this off, set `tls_resumption=False`. HTTP/2 is like okhttp, with the Akamai fingerprint `4:16777216|16711681|0|m,p,a,s`. For an app on current Android, use `conscrypt_android_latest` or `okhttp4_conscrypt`.
 * cloudscraper: The `cloudscraper` profile sends TLS 1.2 with CBC cipher suites only and `encrypt_then_mac` (RFC 7366). `encrypt_then_mac` is fully implemented and works with OpenSSL servers. The default headers are those of `chrome_131`.
 
 ## Default headers
@@ -370,7 +370,8 @@ These `Session` and `AsyncSession` parameters select and shape the profile.
 | `client_os` | `str` | `None` (derived from the profile) | The platform in the default headers: `"windows"`, `"macos"`, `"android"`, or `"ios"`. |
 | `header_style` | `str` | `None` (`"okhttp"` for okhttp profiles, `"raw"` otherwise) | `"okhttp"` builds requests like okhttp 4.x. `"raw"` sends headers exactly as passed. |
 | `random_tls_extension_order` | `bool` | `True` | Shuffle the ClientHello extensions on every connection. Applies only to Chromium profiles. |
-| `disable_session_tickets` | `bool` | `False` | Do not resume TLS sessions. |
+| `tls_resumption` | `bool` or `None` | `None` (the profile's default) | Resume TLS sessions on repeat connections. On by default for Chrome, Edge, Brave, Opera, Firefox, and Android profiles. See [Resume TLS sessions](sessions.md#resume-tls-sessions). |
+| `disable_session_tickets` | `bool` | `False` | Same as `tls_resumption=False`. |
 
 ## `tamamo.profiles` reference
 
@@ -390,6 +391,7 @@ The `tamamo.profiles` module holds the profile data and helpers. `Profiles`, `AL
 | `find(value)` | Function | The identifiers that contain `value`, ignoring case, as a `list[str]`. |
 | `default_headers(identifier, os_name=None, header_style=None)` | Function | The default headers of a profile, as `Headers`. |
 | `sec_ch_ua(major, brand="Google Chrome", brand_version=None)` | Function | The `sec-ch-ua` value that Chromium `major` sends, as `str`. |
+| `resumes_by_default(identifier)` | Function | `True` if the profile resumes TLS sessions when `tls_resumption` is not set. |
 
 ### `default_headers()` parameters
 

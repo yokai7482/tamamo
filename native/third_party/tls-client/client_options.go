@@ -95,6 +95,7 @@ type httpClientConfig struct {
 	forceHttp1                  bool
 	disableHttp3                bool
 	disableSessionTickets       bool
+	sessionCachePolicy          SessionCachePolicy // tamamo
 	enableProtocolRacing        bool
 
 	// Establish a connection to origin server via ipv4 only
@@ -306,6 +307,14 @@ func WithDisableHttp3() HttpClientOption {
 func WithDisableSessionTickets() HttpClientOption {
 	return func(config *httpClientConfig) {
 		config.disableSessionTickets = true
+	}
+}
+
+// WithSessionCachePolicy sets how the TLS session cache keeps and hands out sessions
+// (tamamo, session_cache.go). Without it the cache is crypto/tls's: one session per key, reused.
+func WithSessionCachePolicy(policy SessionCachePolicy) HttpClientOption {
+	return func(config *httpClientConfig) {
+		config.sessionCachePolicy = policy
 	}
 }
 

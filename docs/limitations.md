@@ -40,7 +40,12 @@ Firefox 159 and later list QUIC version 2 among the available versions in the `v
 
 ### QUIC session resumption and 0-RTT are not emulated
 
-Every QUIC connection does a full handshake. A browser that has a ticket from the server sends `pre_shared_key` and early data instead. There is no workaround for QUIC. For TLS over TCP, resumption works with the `_PSK` profiles and with the okhttp profiles of modern Android (`okhttp4_android_10` to `okhttp4_android_13`, `conscrypt_android_latest`, and `okhttp4_conscrypt`).
+Every QUIC connection does a full handshake. Chrome and Firefox resume a QUIC session when they have a ticket from the server, and send `GET` requests as early data (0-RTT) before the handshake completes. There is no workaround for QUIC.
+
+Over TCP, profiles resume TLS sessions like their browser (see [Resume TLS sessions](sessions.md#resume-tls-sessions)), with two differences:
+
+* Firefox sends `GET` requests as early data over TCP when the server's ticket allows it. tamamo never sends early data, so a Firefox profile resumes without it.
+* Chrome resumes a TLS 1.2 session by its session ID when the server issues no tickets. tamamo resumes TLS 1.2 only with a ticket.
 
 ### QUIC through SOCKS5 resolves DNS locally
 

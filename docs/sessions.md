@@ -150,6 +150,27 @@ with Session() as s:
 
 In an `AsyncSession`, use `await a.reset_connection()`. This is useful after a network change, or when a connection stops responding without a reset (RST). For more information, see [Known limitations](limitations.md).
 
+`reset_connection()` also forgets the session tickets, so the next handshake is a full one.
+
+## Resume TLS sessions
+
+A browser that has connected to a server before keeps the session ticket the server sent and resumes the TLS session on the next connection: the ClientHello carries the ticket in the `pre_shared_key` extension, and the handshake is shorter. A session does the same when its profile's client does. Chrome, Edge, Brave, Opera, Firefox, and the Android profiles resume. Safari, Chrome on iOS, and apps on CFNetwork never offer a session, and neither do Tor Browser and Python `requests` (`cloudscraper`), so their profiles always do a full handshake. To change this, set `tls_resumption`:
+
+```python
+from tamamo import Session
+
+s = Session(client_identifier="chrome_160", tls_resumption=False)      # a full handshake every time
+s = Session(client_identifier="safari_ios_27_2", tls_resumption=True)  # resume, although Safari does not
+```
+
+`Response.fingerprint["tls_resumed"]` is `True` when the response came over a connection that resumed a session. A session reuses its open connections, so only a new connection to a server resumes. A resumed ClientHello is the one the browser sends, checked against captures of Chrome 160 and Firefox 162:
+
+* `pre_shared_key` is the last extension. In Chrome profiles it follows the trailing GREASE extension, and `session_ticket` stays in the hello, empty. Firefox profiles leave `session_ticket` out, and their GREASE ECH extension grows with the ticket, as in Firefox. The okhttp profiles of modern Android drop the padding.
+* A TLS 1.3 ticket is used once, and tickets are kept separately for each host and port. Chrome profiles use the newest ticket and keep reusing a TLS 1.2 ticket. Firefox profiles use the oldest ticket first and use a TLS 1.2 ticket once too.
+* Tickets live as long as the session. `reset_connection()` and a new session start without them.
+
+Resumption covers TLS over TCP. HTTP/3 connections always do a full handshake, and no profile sends early data (0-RTT). For more information, see [Known limitations](limitations.md#quic-session-resumption-and-0-rtt-are-not-emulated).
+
 ## Change the size of the AsyncSession thread pool
 
 `AsyncSession` runs native calls in a shared pool of 64 threads. Up to 64 requests from all `AsyncSession` objects in the process can be in flight at once, and the rest wait in a queue. To change the size, call `configure_executor()` before the first request.
@@ -214,7 +235,8 @@ These parameters control which HTTP versions the session uses. For more informat
 | `force_http1` | `bool` | `False` | Same as `http_version="1.1"`. |
 | `keep_alpn` | `bool` | `False` | With `http_version="1.1"`, keep the profile's Application-Layer Protocol Negotiation (ALPN) list (`h2,http/1.1`) in the ClientHello. If the server picks `h2`, the request raises `ProtocolError` before any HTTP data is sent. Many servers do, for example `www.google.com`. |
 | `disable_http3` | `bool` | `False` | Remove `h3` from the ALPN and ALPS lists of the TCP ClientHello when the profile has it. Cannot be combined with `http_version="3"`. |
-| `disable_session_tickets` | `bool` | `False` | Do not resume TLS sessions, so every connection does a full handshake. |
+| `tls_resumption` | `bool` or `None` | `None` | Resume TLS sessions on repeat connections, like the client of the profile. `None` uses the profile's default: on for Chrome, Edge, Brave, Opera, Firefox, and Android profiles, off for Safari, Chrome on iOS, CFNetwork, Tor, and the other profiles. See [Resume TLS sessions](#resume-tls-sessions). |
+| `disable_session_tickets` | `bool` | `False` | Same as `tls_resumption=False`. Cannot be combined with `tls_resumption=True`. |
 
 ### Network parameters
 

@@ -401,6 +401,16 @@ func (t *Transport) dial(ctx context.Context, hostname string) (*quic.Conn, clie
 	}
 	// Replace existing ALPNs by H3
 	tlsConf.NextProtos = []string{NextProtoH3}
+	// tamamo: QUIC sessions apart from TCP ones, per port (tls-client's SessionCache)
+	if s, ok := tlsConf.ClientSessionCache.(interface {
+		Scope(string) tls.ClientSessionCache
+	}); ok {
+		port := "443"
+		if _, p, err := net.SplitHostPort(hostname); err == nil && p != "" {
+			port = p
+		}
+		tlsConf.ClientSessionCache = s.Scope("quic/" + port)
+	}
 
 	dial := t.Dial
 	if dial == nil {

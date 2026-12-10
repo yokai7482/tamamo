@@ -261,7 +261,7 @@ Every field of `r.connection_info` refers to the last request, after redirects.
 | `alpn_negotiated` | `str` | The Application-Layer Protocol Negotiation (ALPN) value the server chose. `""` means no ALPN was sent. |
 | `tls_version` | `str` | The TLS version. |
 | `tls_cipher` | `str` | The TLS cipher suite. |
-| `tls_resumed` | `bool` | `True` if the TLS session was resumed. |
+| `tls_resumed` | `bool` | `True` if the TLS session was resumed. See [Resume TLS sessions](sessions.md#resume-tls-sessions). |
 | `http_protocol` | `str` | The protocol of the response. |
 | `remote_address` | `str` | The server address. Through a proxy, the address of the proxy. |
 | `local_address` | `str` | The local address of the connection. |

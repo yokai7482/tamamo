@@ -218,7 +218,7 @@ If you need the HTTP/3 of a specific browser, use its profile. `tamamo.profiles.
 
 ## ClientHello parameters
 
-All parameters in this table except `server_name_overwrite`, `disable_session_tickets`, and `random_tls_extension_order` work only with `ja3_string`. Without it, `fill_custom_with_chrome_defaults` is ignored, and the other parameters raise `SessionConfigurationError` with a message such as `psk_mode requires ja3_string`.
+All parameters in this table except `server_name_overwrite`, `tls_resumption`, `disable_session_tickets`, and `random_tls_extension_order` work only with `ja3_string`. Without it, `fill_custom_with_chrome_defaults` is ignored, and the other parameters raise `SessionConfigurationError` with a message such as `psk_mode requires ja3_string`.
 
 `ja3_string` itself is checked when you create the session. A malformed string raises `SessionConfigurationError` with a message such as `ja3_string field 2 (Ciphers): 'abc' is not a decimal number`.
 
@@ -240,7 +240,8 @@ All parameters in this table except `server_name_overwrite`, `disable_session_ti
 | `grease` | `bool` | `None` | `True` adds GREASE the way CFNetwork does. `False` removes all GREASE. |
 | `psk_mode` | `str` | `None` | `"psk"` keeps extension 45 (`psk_key_exchange_modes`) and adds it if the JA3 lacks it. `"no_psk"` removes it and `pre_shared_key`. |
 | `server_name_overwrite` | `str` | `None` | SNI to send instead of the host from the URL. Works with profiles too. |
-| `disable_session_tickets` | `bool` | `False` | Do not resume TLS sessions. Works with profiles too. |
+| `tls_resumption` | `bool` or `None` | `None` | `True` adds `pre_shared_key` as the last extension and resumes TLS sessions, `False` removes it. `None` keeps the JA3 as it is: the session resumes when the JA3 lists extension 41. Works with profiles too, see [Resume TLS sessions](sessions.md#resume-tls-sessions). |
+| `disable_session_tickets` | `bool` | `False` | Same as `tls_resumption=False`. Works with profiles too. |
 
 ### List values
 

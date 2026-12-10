@@ -25,7 +25,7 @@ TRACE_VERSION = 1
 # (environment, secrets or limits, not identity)
 _IDENTITY_OPTIONS = (
     "client_identifier", "client_os", "header_style", "http_version", "random_tls_extension_order",
-    "header_order", "force_http1", "disable_http3", "disable_session_tickets", "server_name_overwrite",
+    "header_order", "force_http1", "disable_http3", "disable_session_tickets", "tls_resumption", "server_name_overwrite",
     "keep_alpn", "ja3_string", "supported_signature_algorithms", "key_share_curves", "supported_versions",
     "alpn_protocols", "alps_protocols", "cert_compression_algos", "h2_settings", "h2_settings_order",
     "connection_flow", "pseudo_header_order", "priority_frames", "header_priority",
@@ -208,7 +208,7 @@ def describe(profile: Any = None, /, **options: Any) -> dict[str, Any]:
                for name, value in fp.get("request_headers") or []]
     out: dict[str, Any] = {"client_identifier": core.client_identifier or None,
                            "user_agent": next((v for k, v in headers if k.lower() == "user-agent"), None),
-                           "http_version": response.http_version}
+                           "http_version": response.http_version, "tls_resumption": core.tls_resumption}
     out.update({key: fp.get(key) for key in _DESCRIBE_KEYS})
     if response.http_version != "2":
         out["akamai_fingerprint"] = out["akamai_hash_sha256_96"] = None

@@ -43,7 +43,7 @@ from .cookies import CookieJar
 from .multipart import choose_boundary, encode_multipart
 from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, APPLE_H2_PRIORITY, FIREFOX_H2_EXTRA, HTTP3_FINGERPRINTS, NO_HTTP3,
                        ClientIdentifier, ClientOs, HeaderStyle, Profiles, default_headers, find,
-                       header_slots, resolve_header_style, validate, validate_os)
+                       header_slots, resolve_header_style, resumes_by_default, validate, validate_os)
 
 __all__ = ["Session", "AsyncSession", "Response", "CookieJar", "Headers", "Profiles",
            "ALL_IDENTIFIERS", "ALL_CLIENT_OS", "ALL_HEADER_STYLES", "ClientIdentifier", "ClientOs", "HeaderStyle",
@@ -868,6 +868,7 @@ def _buildPayload(sessionId: str, *, method: str, url: str, params: Any, headers
                   proxy: str | None, allow_redirects: bool, host_override: str | None,
                   identifier: str, random_tls_extension_order: bool, verify: bool,
                   disable_session_tickets: bool, server_name_overwrite: str | None,
+                  tls_resumption: bool | None,
                   local_address: str | None, custom: dict[str, Any] | None,
                   request_header_order: Sequence[str] | None, udp_proxy: str | None = None,
                   want_fingerprint: bool = False, header_style: str = "raw",
@@ -902,6 +903,7 @@ def _buildPayload(sessionId: str, *, method: str, url: str, params: Any, headers
         "withCustomCookieJar": True, "withRandomTLSExtensionOrder": random_tls_extension_order,
         "forceHttp1": flags["forceHttp1"], "disableHttp3": flags["disableHttp3"],
         "withProtocolRacing": flags["withProtocolRacing"], "disableSessionTickets": disable_session_tickets}
+    if tls_resumption is not None: payload["tlsResumption"] = tls_resumption
     if header_style == "okhttp": payload["headerStyle"] = "okhttp"
     if keep_alpn: payload["keepAlpn"] = True
     if proxy is not None: payload["proxyUrl"] = proxy
@@ -1163,7 +1165,7 @@ class _Core:
                  proxy: str | None = None, timeout: float = 30, header_order: Sequence[str] | None = None,
                  headers: Mapping[str, str] | None = None, cookies: Any = None, verify: bool = True,
                  force_http1: bool = False, disable_http3: bool = False, disable_session_tickets: bool = False,
-                 server_name_overwrite: str | None = None, local_address: str | None = None,
+                 tls_resumption: bool | None = None, server_name_overwrite: str | None = None, local_address: str | None = None,
                  ja3_string: str | None = None, supported_signature_algorithms: Sequence[str] | None = None,
                  key_share_curves: Sequence[str] | None = None, supported_versions: Sequence[str] | None = None,
                  alpn_protocols: Sequence[str] | None = None, alps_protocols: Sequence[str] | None = None,
@@ -1211,6 +1213,11 @@ class _Core:
         self.max_content_size = max_content_size
         self.retries = _retryPolicy(retries)
         self.force_http1, self.disable_http3, self.disable_session_tickets = force_http1, disable_http3, disable_session_tickets
+        if tls_resumption is not None and not isinstance(tls_resumption, bool):
+            raise SessionConfigurationError("tls_resumption must be True, False or None (the profile's default)")
+        if tls_resumption and disable_session_tickets:
+            raise SessionConfigurationError("tls_resumption=True cannot be combined with disable_session_tickets=True")
+        self._tls_resumption_option = tls_resumption
         self.server_name_overwrite, self.local_address = server_name_overwrite, local_address
         # advanced ClientHello controls (iOS CFNetwork-class fingerprints)
         if tls_extension_order is not None:
@@ -1289,6 +1296,12 @@ class _Core:
         elif customData:  # connection_flow included: without ja3_string it would be silently ignored
             raise SessionConfigurationError(f"{', '.join(_CUSTOM_OPTION_NAMES.get(k, k) for k in customData)} "
                                             "require ja3_string")
+        # resumption: the profile's default unless given; a ja3_string session follows its
+        # JA3 (pre_shared_key, 41, in the extension list) unless given
+        option = self._tls_resumption_option
+        self.tls_resumption: bool | None = (False if disable_session_tickets else option if option is not None
+                                            else None if self.custom is not None
+                                            else resumes_by_default(self.client_identifier))
         self._sessionId = str(uuid.uuid4())
         self._closed = False
         self._configMark = self._transportMark()
@@ -1304,7 +1317,7 @@ class _Core:
     # -- transport identity -------------------------------------------------
     def _transportMark(self) -> tuple[Any, ...]:
         return (self.client_identifier, self.random_tls_extension_order, self.http_version, self.proxy,
-                self.verify, self.force_http1, self.disable_http3, self.disable_session_tickets,
+                self.verify, self.force_http1, self.disable_http3, self.disable_session_tickets, self.tls_resumption,
                 self.server_name_overwrite, self.local_address, self.grease, self.psk_mode,
                 tuple(self.tls_extension_order or ()), self.ech_config_list, self.udp_proxy,
                 self.header_style, self.keep_alpn, json.dumps(self.custom, sort_keys=True))
@@ -1406,6 +1419,7 @@ class _Core:
                                 host_override=host_override, identifier=self.client_identifier,
                                 random_tls_extension_order=self.random_tls_extension_order, verify=self.verify,
                                 disable_session_tickets=self.disable_session_tickets,
+                                tls_resumption=self.tls_resumption,
                                 server_name_overwrite=self.server_name_overwrite, local_address=self.local_address,
                                 custom=self.custom, request_header_order=requestOrder,
                                 udp_proxy=self.udp_proxy, want_fingerprint=True,

@@ -60,12 +60,15 @@ func firefoxSpec(raw []byte, aeads []uint16, psk bool) (tls.ClientHelloSpec, err
 	if err := spec.FromRaw(raw); err != nil {
 		return spec, err
 	}
-	for _, e := range spec.Extensions {
+	for i, e := range spec.Extensions {
 		switch x := e.(type) {
 		case *tls.UtlsPaddingExtension:
 			// NSS pads a hello of 256-511 bytes to 512 (the F5 workaround), which is
 			// BoringSSL's rule too; FromRaw would pad to the captured length instead
 			x.GetPaddingLen = tls.BoringPaddingStyle
+		case *tls.SessionTicketExtension:
+			// left out when the hello resumes a TLS 1.3 session (Firefox 162 captures)
+			spec.Extensions[i] = &tls.NSSSessionTicketExtension{}
 		case *tls.GREASEEncryptedClientHelloExtension:
 			if len(aeads) > 0 {
 				suites := make([]tls.HPKESymmetricCipherSuite, 0, len(aeads))
@@ -74,6 +77,8 @@ func firefoxSpec(raw []byte, aeads []uint16, psk bool) (tls.ClientHelloSpec, err
 				}
 				x.CandidateCipherSuites = suites
 			}
+			// the payload grows with the ticket, as NSS's does
+			spec.Extensions[i] = &tls.NSSGREASEEncryptedClientHelloExtension{GREASEEncryptedClientHelloExtension: x}
 		}
 	}
 	if psk {

@@ -35,9 +35,9 @@ def _capture(name: str) -> dict:
     return HELLOS["captures"][HELLOS["profiles"][name]["capture"]]
 
 
-def _hellos(sniffer: Sniffer, name: str, paths: list[str]) -> list[dict]:
+def _hellos(sniffer: Sniffer, name: str, paths: list[str], **kw: object) -> list[dict]:
     start = len(sniffer.hellos)
-    with Session(client_identifier=name, verify=False, timeout=10) as s:
+    with Session(client_identifier=name, verify=False, timeout=10, **kw) as s:
         for path in paths:
             assert s.get(f"https://localhost:{sniffer.port}/{path}").status_code == 200
     return [parse_hello(h) for h in sniffer.hellos[start:]]
@@ -71,13 +71,15 @@ def test_ech_aead_varies_like_nss(sniffer):
     assert seen == {0x0001, 0x0003}
 
 
-@pytest.mark.parametrize("name", ["firefox_146_PSK", "firefox_147_PSK"])
-def test_psk_profile_resumes_with_pre_shared_key_last(sniffer, name):
+@pytest.mark.parametrize("name", ["firefox_146_PSK", "firefox_147_PSK", "firefox_147", "firefox_159"])
+def test_profile_resumes_with_pre_shared_key_last(sniffer, name):
+    # every firefox_* profile resumes, as Firefox does (tls_resumption=False turns it
+    # off); the resumed hello drops session_ticket (Firefox 162 captures) and padding
     first, resumed = _hellos(sniffer, name, ["close0", "close1"])
     assert 0x0029 not in first["exts"]
-    assert resumed["order"] == [e for e in first["order"] if e != 0x0015] + [0x0029]
+    assert resumed["order"] == [e for e in first["order"] if e not in (0x0015, 0x0023)] + [0x0029]
 
 
-@pytest.mark.parametrize("name", ["firefox_147", "firefox_159"])
-def test_plain_profile_does_not_offer_pre_shared_key(sniffer, name):
-    assert all(0x0029 not in h["exts"] for h in _hellos(sniffer, name, ["close0", "close1"]))
+def test_tls_resumption_off_does_not_offer_pre_shared_key(sniffer):
+    hellos = _hellos(sniffer, "firefox_147_PSK", ["close0", "close1"], tls_resumption=False)
+    assert all(0x0029 not in h["exts"] for h in hellos)

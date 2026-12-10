@@ -69,6 +69,24 @@ NO_HTTP3: Final[dict[str, str]] = {
 }
 
 
+# TLS session resumption by default (Session(tls_resumption=None)): what the real client does
+# on its second connection to a host. Chrome, Edge, Brave, Opera and Firefox resume TLS 1.3
+# sessions (pre_shared_key, captured on Chrome 160 and Firefox 162); so do Android's Conscrypt
+# and OkHttp on it (Android 16 emulator, Chrome 133 and Conscrypt). Safari, WKWebView and
+# CFNetwork offered no session in any capture (iPhone on iOS 16.7, 26.7 and 27.2, macOS 26,
+# the iOS Simulator): Chrome on iOS and the iOS apps go through them. Tor Browser turns
+# resumption off (security.ssl.disable_session_identifiers), and Python requests (cloudscraper)
+# never hands a session back to OpenSSL.
+_RESUMING_PREFIXES = ("chrome_", "brave_", "opera_", "edge_", "firefox_", "okhttp4_", "conscrypt_")
+
+
+def resumes_by_default(identifier: str) -> bool:
+    """Whether the profile resumes TLS sessions unless ``tls_resumption=`` says otherwise."""
+    if identifier.startswith(("chrome_ios_", "safari_", "cfnetwork_", "tor_", "mms_")) or identifier == "cloudscraper":
+        return False
+    return identifier.startswith(_RESUMING_PREFIXES) or "_android" in identifier
+
+
 def resolve_header_style(identifier: str, header_style: str | None = None) -> HeaderStyle:
     """None -> "okhttp" for okhttp profiles, "raw" otherwise."""
     if header_style is None or header_style == "":

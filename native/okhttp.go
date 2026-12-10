@@ -404,30 +404,15 @@ type strictH1Config struct {
 	insecure     bool
 	serverName   string
 	noTickets    bool
+	cachePolicy  tls_client.SessionCachePolicy
 	ech          []byte // ECHConfigList (custom JA3 ech_config_list)
 }
 
-// helloResumes mirrors tls-client: a session cache only for specs that carry
-// pre_shared_key (TLS 1.3 resumption)
-func helloResumes(id tls.ClientHelloID) bool {
-	spec, err := id.ToSpec()
-	if err != nil {
-		if spec, err = tls.UTLSIdToSpec(id); err != nil {
-			return false
-		}
-	}
-	for _, e := range spec.Extensions {
-		if _, ok := e.(*tls.UtlsPreSharedKeyExtension); ok {
-			return true
-		}
-	}
-	return false
-}
-
 func newStrictH1Transport(cfg *strictH1Config, opts *tls_client.TransportOptions) *http.Transport {
+	// as tls-client: a session cache only for specs that carry pre_shared_key (resumption.go)
 	var cache tls.ClientSessionCache
-	if !cfg.noTickets && helloResumes(cfg.helloID) {
-		cache = tls.NewLRUClientSessionCache(32)
+	if !cfg.noTickets && specHasPreSharedKey(cfg.helloID) {
+		cache = tls_client.NewSessionCache(64, cfg.cachePolicy)
 	}
 	dialTLS := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		raw, err := cfg.dialer.DialContext(ctx, network, addr)
@@ -445,7 +430,7 @@ func newStrictH1Transport(cfg *strictH1Config, opts *tls_client.TransportOptions
 		tlsCfg := &tls.Config{
 			ServerName:         host,
 			InsecureSkipVerify: cfg.insecure,
-			ClientSessionCache: cache,
+			ClientSessionCache: tls_client.ScopedSessionCache(cache, "tcp", addr),
 			OmitEmptyPsk:       true,
 			// BoringSSL (Conscrypt) fills records up to 16 KiB; Go's adaptive
 			// sizing would cut a request head over ~1.2 KiB into several records

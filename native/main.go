@@ -940,6 +940,8 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
 
  profile, _, adv, perr := customJa3Profile(in, rawPayload)
  if perr != nil { return nil, sessionId, false, src.NewTLSClientError(perr) }
+ // tls_resumption= given: pre_shared_key added or dropped; otherwise the JA3 decides (41)
+ if on := tlsResumptionFrom(rawPayload); on != nil { profile = withResumption(profile, *on) }
 
  timeoutMs := in.TimeoutMilliseconds
  if timeoutMs == 0 && in.TimeoutSeconds != 0 { timeoutMs = in.TimeoutSeconds * 1000 }
@@ -970,6 +972,7 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
  // keep_alpn: the hello keeps its ALPN list, HTTP/1.1 is enforced by the strict transport
  if in.ForceHttp1 && !keepAlpn { options = append(options, tls_client.WithForceHttp1()) }
  if wantsNoSessionTickets(rawPayload) { options = append(options, tls_client.WithDisableSessionTickets()) }
+ options = append(options, tls_client.WithSessionCachePolicy(sessionCachePolicyFor("")))
  if in.DisableHttp3 { options = append(options, tls_client.WithDisableHttp3()) }
  if in.WithProtocolRacing {
   // the QUIC hello is the inherited browser capture (fill) or quic-go's own; neither
@@ -1015,7 +1018,8 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
  if keepAlpn {
   if sessionDialer == nil { return nil, sessionId, false, src.NewTLSClientError(fmt.Errorf("keep_alpn: no dialer for this proxy configuration")) }
   strict = &strictH1Config{dialer: sessionDialer, helloID: profile.GetClientHelloId(), shuffle: shuffle, disableHttp3: in.DisableHttp3,
-   insecure: in.InsecureSkipVerify, noTickets: wantsNoSessionTickets(rawPayload)}
+   insecure: in.InsecureSkipVerify, noTickets: wantsNoSessionTickets(rawPayload),
+   cachePolicy: sessionCachePolicyFor("")}
   if in.ServerNameOverwrite != nil { strict.serverName = *in.ServerNameOverwrite }
   if adv != nil { strict.ech = adv.echConfigList }
  }
@@ -1178,6 +1182,8 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
   return nil, sessionId, false, src.NewTLSClientError(err)
  }
  profile := resolveProfile(in.TLSClientIdentifier)
+ // tls_resumption: the profile's default or the user's choice (tamamo/profiles.py)
+ if on := tlsResumptionFrom(rawPayload); on != nil { profile = withResumption(profile, *on) }
 
  timeoutMs := in.TimeoutMilliseconds
  if timeoutMs == 0 && in.TimeoutSeconds != 0 { timeoutMs = in.TimeoutSeconds * 1000 }
@@ -1217,6 +1223,7 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  // keep_alpn: the hello keeps its ALPN list, HTTP/1.1 is enforced by the strict transport
  if in.ForceHttp1 && !keepAlpn { options = append(options, tls_client.WithForceHttp1()) }
  if wantsNoSessionTickets(rawPayload) { options = append(options, tls_client.WithDisableSessionTickets()) }
+ options = append(options, tls_client.WithSessionCachePolicy(sessionCachePolicyFor(in.TLSClientIdentifier)))
  if in.DisableHttp3 { options = append(options, tls_client.WithDisableHttp3()) }
  if in.WithProtocolRacing { options = append(options, tls_client.WithProtocolRacing()) }
  if !in.FollowRedirects { options = append(options, tls_client.WithNotFollowRedirects()) }
@@ -1231,7 +1238,8 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  if keepAlpn {
   if sessionDialer == nil { return nil, sessionId, false, src.NewTLSClientError(fmt.Errorf("keep_alpn: no dialer for this proxy configuration")) }
   strict = &strictH1Config{dialer: sessionDialer, helloID: profile.GetClientHelloId(), shuffle: shuffle, disableHttp3: in.DisableHttp3,
-   insecure: in.InsecureSkipVerify, noTickets: wantsNoSessionTickets(rawPayload)}
+   insecure: in.InsecureSkipVerify, noTickets: wantsNoSessionTickets(rawPayload),
+   cachePolicy: sessionCachePolicyFor(in.TLSClientIdentifier)}
   if in.ServerNameOverwrite != nil { strict.serverName = *in.ServerNameOverwrite }
  }
  if layerErr := applySessionLayer(tlsClient, extras.okhttp(), strict, plainConfig{proxyUrl: proxyUrl, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond}); layerErr != nil { return nil, sessionId, false, src.NewTLSClientError(layerErr) }

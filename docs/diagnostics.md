@@ -292,6 +292,7 @@ The result is a dictionary with these keys.
 | `alpn_offered`, `tls_extensions`, `tls_version` | The ALPN protocols and extension types of the ClientHello, and the negotiated TLS version. |
 | `request_headers` | The request headers as `[name, value]` pairs, in the order they were sent. Over HTTP/2, the pseudo-headers come first. |
 | `header_order` | The header names in the order they were sent, without pseudo-headers. |
+| `tls_resumption` | Whether the session resumes TLS sessions on repeat connections: the profile's default or the `tls_resumption` option. `None` for a `ja3_string` session without the option. The described request itself is a first connection, so `tls_extensions` never includes `pre_shared_key`. |
 
 You can pass the result to `fingerprint_diff()` as either argument.
 
