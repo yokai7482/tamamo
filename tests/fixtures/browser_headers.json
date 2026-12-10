@@ -2864,7 +2864,7 @@
   "chrome_160": [
    [
     "Host",
-    "localhost:54846"
+    "localhost:56331"
    ],
    [
     "Connection",
@@ -2922,7 +2922,7 @@
   "firefox_162.0": [
    [
     "Host",
-    "localhost:60554"
+    "localhost:65158"
    ],
    [
     "User-Agent",
