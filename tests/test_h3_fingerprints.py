@@ -311,3 +311,13 @@ def test_quic_through_socks5_keeps_the_fingerprint(server, profile):
         assert ("udp", "127.0.0.1", server.port) in socks.log
     finally:
         socks.close()
+
+
+@pytest.mark.parametrize("profile", ["safari_ios_16_7", "safari_ios_17_0", "safari_ios_27_2"])
+def test_safari_priority_follows_the_destination_over_http3(server, profile):
+    # Safari 16.6 (iPhone 8), 17.0 (the iOS 17.0 Simulator) and 27.2 (iPhone 13 Pro)
+    # over HTTP/3: u=1 for scripts, u=3 for fetch(), u=5 for images; Safari 16 and 17
+    # send no priority header over HTTP/1.1 and HTTP/2 (test_safari_header_order.py)
+    for dest, want in (("script", "u=1, i"), ("empty", "u=3, i"), ("image", "u=5, i")):
+        reqs = _capture(server, profile, headers={"Sec-Fetch-Dest": dest})["h3"]["requests"]
+        assert [dict(r["headers"]).get("priority") for r in reqs[:2]] == [want, want], (dest, reqs)

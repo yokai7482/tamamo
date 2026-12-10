@@ -301,6 +301,20 @@ Safari on a Mac sends the same User-Agent on macOS 15 and 26, `Intel Mac OS X 10
 
 A URLSession command-line tool is not an app: it offers TLS 1.0 and 1.1 and other HTTP/2 settings, so its captures only lend their transport parameter rotation (`LENDERS` in `h3_profiles.py`).
 
+### Change an Apple profile
+
+The Safari, Chrome on iOS, and URLSession profiles are checked against recordings, not against what someone remembers about them. Every layer of every Apple profile has a row in `tests/fixtures/apple_provenance.toml`: the TLS ClientHello, the HTTP/2 preface, the headers over HTTP/2, the headers over HTTP/1.1, the User-Agent, QUIC, and HTTP/3. Each row says whether the layer is recorded from this client and version, from another client on the same network stack, from another version, or not recorded, and names the captures. `tests/fixtures/apple_captures.json` holds what those captures contain: the ClientHello, the HTTP/2 frames, and every request with its headers in wire order, taken from the logs of `device_capture.py`.
+
+`tests/test_apple_captures.py` sends each profile's requests through the same capture server and compares them with the captures that its rows name. A difference fails the test unless the row lists it under `differences`, with a `why`. So a change to a profile that contradicts a recorded request fails the test, and so does a new recording that contradicts a profile. Requests that were never recorded are not checked: list them under `guesses` in the row. `other_captures` names recordings of another version that the row is compared with too, for the requests that this version was not recorded with.
+
+To change an Apple profile:
+
+1. Record the client first, with `device_capture.py` or `apple_capture.sh`.
+2. Add the client to `CAPTURES` in `scripts/apple_reference.py`: a name, the device, the OS and client versions, the log files, and the User-Agent that picks its requests out of them. Run `python scripts/apple_reference.py --logs <directory of the logs>` to rewrite `apple_captures.json`, and name the capture in the rows of the profile. The logs stay out of the repository; the fixture keeps the SHA-256 of each log it read.
+3. Change the profile until `tests/test_apple_captures.py` passes. Do not add a `differences` entry to make a test pass unless the difference is known and its `why` says where it comes from.
+4. A layer that cannot be recorded can be taken from another version or another client, with status `other-version` or `same-stack` and a `note` that says from where. Do not mark it `recorded`.
+5. Run `python scripts/apple_reference.py --docs` to rebuild `docs/provenance.md` from the two files, and commit it with them. `tests/test_apple_captures.py` fails when the page is out of date.
+
 ## Build wheels
 
 A wheel contains the current native library and is tagged `py3-none-<platform>`, because the library is loaded through `ctypes` and does not link against libpython.
@@ -350,6 +364,7 @@ The `scripts/` directory holds these tools.
 | `h3_profiles.py` | Builds `native/h3profiles.json` and `HTTP3_FINGERPRINTS` from captures. |
 | `device_capture.py` | Capture server for a phone in the local network: TLS, HTTP/2, HTTP/3, and headers. Needs aioquic, h2, hpack, and cryptography. |
 | `apple_capture.sh` | Records Safari and URLSession in the iOS Simulator and on macOS with `device_capture.py`. macOS only. |
+| `apple_reference.py` | Takes the requests of each recorded Apple client out of `device_capture.py` logs into `tests/fixtures/apple_captures.json` (`--logs DIR`), and builds `docs/provenance.md` from it and `tests/fixtures/apple_provenance.toml` (`--docs`). |
 
 ## Environment variables
 

@@ -389,6 +389,50 @@ diff --git a/http2/transport.go b/http2/transport.go
  		if !didUA {
  			f("user-agent", defaultUserAgent)
  		}
+diff --git a/request.go b/request.go
+--- a/request.go
++++ b/request.go
+@@ -14,6 +14,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"maps"
+ 	"mime"
+ 	"mime/multipart"
+ 	"net"
+@@ -544,6 +545,16 @@
+ // the Request.
+ var errMissingHost = errors.New("http: Request.Write on Request with no Host or URL set")
+ 
++// h1HeaderOrderKey: see WithH1HeaderOrder (tamamo).
++type h1HeaderOrderKey struct{}
++
++// WithH1HeaderOrder returns a context whose requests written over HTTP/1.1 take this
++// header order (lowercase names) in place of the one under HeaderOrderKey; HTTP/2 and
++// HTTP/3 keep that one. A nil order cancels an outer one. (tamamo)
++func WithH1HeaderOrder(ctx context.Context, order []string) context.Context {
++	return context.WithValue(ctx, h1HeaderOrderKey{}, order)
++}
++
+ // extraHeaders may be nil
+ // waitForContinue may be nil
+ // always closes body
+@@ -643,7 +654,14 @@
+ 		return err
+ 	}
+ 
+-	err = r.Header.write(w, trace)
++	// tamamo: the HTTP/1.1 order of the request (WithH1HeaderOrder), on a copy of the map
++	hdr := r.Header
++	if order, _ := r.Context().Value(h1HeaderOrderKey{}).([]string); len(order) > 0 {
++		hdr = make(Header, len(r.Header))
++		maps.Copy(hdr, r.Header)
++		hdr[HeaderOrderKey] = order
++	}
++	err = hdr.write(w, trace)
+ 	if err != nil {
+ 		return err
+ 	}
 diff --git a/transport.go b/transport.go
 --- a/transport.go
 +++ b/transport.go

@@ -92,6 +92,16 @@ func ownHeaderOrder(ctx context.Context) bool {
 	return own
 }
 
+// priorityKey: see WithPriority (tamamo).
+type priorityKey struct{}
+
+// WithPriority returns a context whose requests without a "priority" header send
+// this value where the fingerprint would send its own (Safari 16 and 17 set it by
+// the request's destination, over HTTP/3 only). tamamo.
+func WithPriority(ctx context.Context, value string) context.Context {
+	return context.WithValue(ctx, priorityKey{}, value)
+}
+
 func (w *requestWriter) writeHeaders(wr io.Writer, req *http.Request, gzip bool, streamID quic.StreamID, qlogger qlogwriter.Recorder) error {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
@@ -221,11 +231,18 @@ func (w *requestWriter) encodeHeaders(req *http.Request, addGzipHeader bool, tra
 		if _, ok := headers["accept-encoding"]; !ok && addGzipHeader {
 			headers["accept-encoding"] = []string{"gzip"}
 		}
+		ownPriority, _ := req.Context().Value(priorityKey{}).(string)
 		if _, ok := headers["priority"]; !ok && w.priorityValue != "" {
 			headers["priority"] = []string{w.priorityValue}
+			if ownPriority != "" {
+				headers["priority"] = []string{ownPriority}
+			}
 		} else if _, ok := headers["priority"]; !ok && w.priorityParam > 0 {
 			// Send standard Chrome priority format if priorityParam is set (RFC 9218).
 			headers["priority"] = []string{"u=0, i"}
+			if ownPriority != "" {
+				headers["priority"] = []string{ownPriority}
+			}
 		}
 		if _, ok := headers["trailer"]; !ok && trailers != "" {
 			headers["trailer"] = []string{trailers}

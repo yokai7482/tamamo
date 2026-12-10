@@ -43,7 +43,8 @@ from .cookies import CookieJar
 from .multipart import choose_boundary, encode_multipart
 from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, APPLE_H2_PRIORITY, FIREFOX_H2_EXTRA, HTTP3_FINGERPRINTS, NO_HTTP2, NO_HTTP3,
                        ClientIdentifier, ClientOs, HeaderStyle, Profiles, chromium_major, default_headers, find,
-                       dalvik_user_agent, header_slots, resolve_header_style, resumes_by_default, validate, validate_os,
+                       dalvik_user_agent, h1_header_slots, header_slots, resolve_header_style, resumes_by_default, validate, validate_os,
+                       orders_by_header_set, webkit_priority,
                        _native_identifier)
 
 __all__ = ["Session", "AsyncSession", "Response", "CookieJar", "Headers", "Profiles",
@@ -879,6 +880,15 @@ def _encodeBody(*, data: Any, jsonBody: Any, files: Any, headers: dict[str, str]
     return None, False
 
 
+
+def _hostFirst(order: Sequence[str]) -> list[str]:
+    """A header order with Host first, as the HTTP/1.1 request line's next field."""
+    return [*(() if any(k.lower() == "host" for k in order) else ("Host",)), *order]
+
+# the headers a redirect that makes a request GET drops (native fhttp client.go)
+_REDIRECT_DROPPED = frozenset({"content-type", "content-encoding", "content-language", "content-location",
+                               "content-length", "transfer-encoding", "origin"})
+
 def _buildPayload(sessionId: str, *, method: str, url: str, params: Any, headers: dict[str, str],
                   header_order: Sequence[str] | None, body: str | None, byteRequest: bool,
                   cookies: dict[str, str], flags: dict[str, bool], timeouts: TimeoutConfig,
@@ -1372,13 +1382,17 @@ class _Core:
         if self._closed: raise SessionConfigurationError("session is closed")
 
     # -- one request, blocking --------------------------------------------
-    def _headerOrder(self, requested: Sequence[str] | None, headers: Headers, method: str = "GET") -> Sequence[str] | None:
+    def _headerOrder(self, requested: Sequence[str] | None, headers: Headers, method: str = "GET",
+                     added: Sequence[str] = ()) -> Sequence[str] | None:
         """Wire order of one request: ``header_order=`` of the request or the session, else
         for Firefox-family, Safari 18+, URLSession and Chromium profiles the client's own
-        slots (profiles.header_slots), else the order the headers were set (None)."""
+        slots (profiles.header_slots), else the order the headers were set (None). ``added``:
+        headers the transport adds (a Cookie), for the profiles whose order depends on the
+        set of headers."""
         if requested is not None or self.header_order is not None: return requested
         if self.custom is not None or self.header_style in _LAYER_STYLES: return None
-        slots = header_slots(self.client_identifier, method, self.client_os, list(headers))
+        dest = next((v for k, v in headers.items() if k.lower() == "sec-fetch-dest" and isinstance(v, str)), None)
+        slots = header_slots(self.client_identifier, method, self.client_os, [*headers, *added], dest)
         if slots is None: return None
         known = set(slots)
         rest = [name for name in headers if name.lower() not in known]
@@ -1387,6 +1401,17 @@ class _Core:
             # Safari and URLSession end an HTTP/1.1 request with Connection, after any header
             return [*(n for n in slots if n != "connection"), *rest, "connection"]
         return [*slots, *rest]
+
+    def _h1HeaderOrder(self, requested: Sequence[str] | None, headers: Headers, method: str = "GET",
+                       added: Sequence[str] = ()) -> list[str] | None:
+        """Wire order of one request over HTTP/1.1 where the client's differs from its
+        _headerOrder() with Host first (profiles.h1_header_slots), else None."""
+        if requested is not None or self.header_order is not None: return None
+        if self.custom is not None or self.header_style in _LAYER_STYLES: return None
+        slots = h1_header_slots(self.client_identifier, method, self.client_os, [*headers, *added])
+        if slots is None: return None
+        known = set(slots)
+        return [*slots, *(name for name in headers if name.lower() not in known)]
 
     def _request(self, method: str, url: str, *, params: Any = None, data: Any = None, json: Any = None,
                  files: Any = None, headers: Mapping[str, str] | None = None, cookies: Any = None,
@@ -1409,6 +1434,16 @@ class _Core:
         # None removes a header (requests semantics), also one the transport would add
         removed = [key.lower() for key, value in merged.items() if value is None]
         for key in removed: del merged[key]
+        # Safari 18+ and Chrome on iOS: the priority of the destination (Sec-Fetch-Dest),
+        # unless the request sets one or the session changed the profile's
+        priority = webkit_priority(self.client_identifier, self.client_os, merged) \
+            if self.custom is None and self.header_style not in _LAYER_STYLES else None
+        if priority is not None and "priority" not in removed \
+                and not (headers and any(str(k).lower() == "priority" for k in headers)) \
+                and merged.get("priority", "u=0, i") == "u=0, i":
+            if "priority" in merged: merged["priority"] = priority
+        else:
+            priority = None
         for key, value in merged.items():
             # rejected here rather than by the transport: a failed request would cost the
             # session its connections and send a replayable request out again
@@ -1431,6 +1466,11 @@ class _Core:
             else: explicitCookies = {c["name"]: c["value"] for c in cookies}
         flags = _flags if _flags is not None else self._flags(requestProxy)
         requestOrder = self._headerOrder(header_order, merged, method)
+        # Safari 16 and 17 order by the set of headers, a Cookie included: the orders of
+        # a hop that carries one (from the jar, cookies=, or a redirect's Set-Cookie),
+        # which the native side picks per hop
+        cookieOrders: dict[str, list[str]] = {}
+        withCookie = ("cookie",) if orders_by_header_set(self.client_identifier) and "cookie" not in merged else None
         payload = _buildPayload(self._sessionIdFor(requestProxy), method=method, url=url, params=params, headers=merged,
                                 header_order=self.header_order, body=body, byteRequest=byteRequest,
                                 cookies=explicitCookies, flags=flags,
@@ -1449,18 +1489,39 @@ class _Core:
         if header_order is not None or self.header_order is not None: payload["ownHeaderOrder"] = True
         if allow_redirects and method.upper() not in ("GET", "HEAD"):
             # a 301, 302 or 303 turns the request into a GET: that hop takes the GET order
-            getOrder = self._headerOrder(header_order, merged, "GET")
+            # (whose headers lack the ones the redirect drops: native fhttp client.go)
+            getHeaders = Headers((k, v) for k, v in merged.items() if k.lower() not in _REDIRECT_DROPPED)
+            getOrder = self._headerOrder(header_order, getHeaders, "GET")
             if getOrder is not None and list(getOrder) != list(requestOrder or ()):
-                payload["getHeaderOrder"] = [*(() if any(k.lower() == "host" for k in getOrder) else ("Host",)), *getOrder]
+                payload["getHeaderOrder"] = _hostFirst(getOrder)
+            getH1Order = self._h1HeaderOrder(header_order, getHeaders, "GET")
+            if getH1Order is not None: payload["getH1HeaderOrder"] = getH1Order
+            if withCookie:
+                order = self._headerOrder(header_order, getHeaders, "GET", withCookie)
+                if order is not None: cookieOrders["getHeaderOrder"] = _hostFirst(order)
+                order = self._h1HeaderOrder(header_order, getHeaders, "GET", withCookie)
+                if order is not None: cookieOrders["getH1HeaderOrder"] = order
+        h1Order = self._h1HeaderOrder(header_order, merged, method)
+        if h1Order is not None: payload["h1HeaderOrder"] = h1Order
+        if withCookie:
+            order = self._headerOrder(header_order, merged, method, withCookie)
+            if order is not None: cookieOrders["headerOrder"] = _hostFirst(order)
+            order = self._h1HeaderOrder(header_order, merged, method, withCookie)
+            if order is not None: cookieOrders["h1HeaderOrder"] = order
+        if cookieOrders: payload["cookieOrders"] = cookieOrders
+        # Safari 16 and 17: the destination's priority over HTTP/3 only (no header over
+        # HTTP/1.1 and HTTP/2); later Safari sends it as a header on every protocol
+        if priority is not None and "priority" not in merged and "priority" not in omitted:
+            payload["h3Priority"] = priority
         h2Extra = []
         if self.header_style not in _LAYER_STYLES:
             if _h2Priority(self._h3Identity()) and "priority" not in omitted:
                 h2Extra.append(["priority", "u=0, i"])
             elif self._h3Identity() in APPLE_H2_PRIORITY and "priority" not in omitted:
-                h2Extra.append(["priority", APPLE_H2_PRIORITY[self._h3Identity()]])
+                h2Extra.append(["priority", priority or APPLE_H2_PRIORITY[self._h3Identity()]])
             elif self.client_os == "ios" and self.client_identifier.startswith("chrome_") \
                     and self.custom is None and "priority" not in omitted:
-                h2Extra.append(["priority", "u=0, i"])  # Chrome on iOS: WebKit's priority
+                h2Extra.append(["priority", priority or "u=0, i"])  # Chrome on iOS: WebKit's priority
             if self.client_identifier.startswith("firefox_") and self.custom is None:
                 h2Extra += [[k, v] for k, v in FIREFOX_H2_EXTRA if k not in omitted and k not in merged]
         if h2Extra: payload["h2Headers"] = h2Extra

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from typing import Final, Literal, TypeAlias
 
 from ._headers import Headers
@@ -693,13 +694,45 @@ SAFARI_HEADER_ORDER: Final[tuple[str, ...]] = (
     "sec-fetch-dest", "user-agent", "accept", "referer", "sec-fetch-site", "sec-fetch-mode",
     "accept-language", "priority", "accept-encoding", "cookie", "connection")
 
+# A reload (Cache-Control: max-age=0) orders the headers otherwise: Safari 18.5-26.5 in
+# the iOS Simulator over HTTP/1.1, HTTP/2 and HTTP/3. Safari 18.0 in the iOS 18.0
+# Simulator and Safari 26.6 and 27.2 on macOS 15 and 26 put Sec-Fetch-Site first.
+SAFARI_RELOAD_HEADER_ORDER: Final[tuple[str, ...]] = (
+    "accept", "sec-fetch-site", "sec-fetch-mode", "user-agent", "referer", "sec-fetch-dest", "cache-control",
+    "accept-language", "priority", "accept-encoding", "cookie", "connection")
+SAFARI_MACOS_RELOAD_HEADER_ORDER: Final[tuple[str, ...]] = (
+    "sec-fetch-site", "accept", "sec-fetch-mode", "user-agent", "referer", "sec-fetch-dest", "cache-control",
+    "accept-language", "priority", "accept-encoding", "cookie", "connection")
+_SAFARI_RELOAD_SITE_FIRST: Final[frozenset[str]] = frozenset({"safari_ios_18_0"})
+
+# The "priority" Safari 18+ gives a request by its destination (Sec-Fetch-Dest), the
+# same over HTTP/1.1, HTTP/2 and HTTP/3: Safari 18.0-27.2 in the iOS Simulator, on
+# iPhones (26.6.1-27.2.1) and on macOS 15 and 26. A favicon goes out at "u=3, i"
+# (Sec-Fetch-Dest: image); other destinations are not recorded and keep "u=0, i".
+SAFARI_PRIORITY_BY_DEST: Final[dict[str, str]] = {
+    "document": "u=0, i", "style": "u=1, i", "script": "u=1, i", "empty": "u=3, i", "image": "u=5, i"}
+
+
+def webkit_priority(identifier: str, os_name: str | None, headers: Mapping[str, str]) -> str | None:
+    """The "priority" of a Safari 16+ or Chrome on iOS request with these headers, by
+    its Sec-Fetch-Dest (SAFARI_PRIORITY_BY_DEST); None for other profiles and
+    destinations. Safari 16 and 17 send it over HTTP/3 only (iPhone 8, iOS 16.7.8;
+    the iOS 17.0 Simulator)."""
+    if identifier not in SAFARI_FETCH_METADATA and identifier not in _SAFARI_16 \
+            and not (os_name == "ios" and identifier.startswith("chrome_")):
+        return None
+    dest = next((v for k, v in headers.items() if k.lower() == "sec-fetch-dest"), None)
+    return SAFARI_PRIORITY_BY_DEST.get(dest.strip().lower()) if isinstance(dest, str) else None
+
 # Apple's network stack before iOS 18 takes the header order from a hash table: it
 # depends on the set of headers (a Referer reorders the rest). The orders of Safari
 # 16.6 over HTTP/2 (iPhone 8 capture, iOS 16.7.8), which Safari 17.0 sends too (the
 # iOS 17.0 Simulator): a navigation typed into the address bar, a request with a
-# Referer, a fetch() POST. A request takes the order
-# with exactly its headers, else the shortest one that has them all; over HTTP/3 the
-# profile's fingerprint does the same with the HTTP/3 orders, which have "priority".
+# Referer, a fetch() POST; and of Safari 17.0 with cookies: a request with a Referer,
+# a POST, a reload. A request takes the order with exactly its headers, else the
+# shortest one that has them all (an order not recorded: their order in it); over
+# HTTP/3 the profile's fingerprint does the same with the HTTP/3 orders, which have
+# "priority".
 SAFARI_16_HEADER_ORDERS: Final[tuple[tuple[str, ...], ...]] = (
     ("accept", "sec-fetch-site", "accept-encoding", "sec-fetch-mode", "user-agent", "accept-language",
      "sec-fetch-dest"),
@@ -707,7 +740,32 @@ SAFARI_16_HEADER_ORDERS: Final[tuple[tuple[str, ...], ...]] = (
      "accept-encoding"),
     ("content-type", "accept", "sec-fetch-site", "accept-language", "accept-encoding", "sec-fetch-mode", "origin",
      "user-agent", "referer", "content-length", "sec-fetch-dest"),
+    ("accept", "sec-fetch-site", "cookie", "sec-fetch-dest", "accept-language", "sec-fetch-mode", "user-agent",
+     "referer", "accept-encoding"),
+    ("content-type", "accept", "sec-fetch-site", "accept-language", "accept-encoding", "sec-fetch-mode", "origin",
+     "user-agent", "referer", "content-length", "sec-fetch-dest", "cookie"),
+    ("accept", "sec-fetch-site", "accept-language", "accept-encoding", "sec-fetch-mode", "cache-control",
+     "user-agent", "referer", "cookie", "sec-fetch-dest"),
 )
+
+# Over HTTP/1.1 the set takes in Host and Connection, and the orders change: Safari
+# 17.0 in the iOS 17.0 Simulator (with cookies): a request with a Referer, a POST, a
+# reload. Safari 16.6 is not recorded over HTTP/1.1; its HTTP/2 orders are 17.0's.
+SAFARI_16_H1_HEADER_ORDERS: Final[tuple[tuple[str, ...], ...]] = (
+    ("host", "sec-fetch-site", "accept-encoding", "cookie", "connection", "sec-fetch-mode", "accept", "user-agent",
+     "referer", "sec-fetch-dest", "accept-language"),
+    ("host", "accept", "sec-fetch-site", "accept-language", "accept-encoding", "sec-fetch-mode", "content-type",
+     "origin", "user-agent", "referer", "content-length", "connection", "sec-fetch-dest", "cookie"),
+    ("host", "sec-fetch-site", "accept-language", "accept-encoding", "sec-fetch-mode", "cache-control", "accept",
+     "user-agent", "connection", "referer", "cookie", "sec-fetch-dest"),
+)
+_SAFARI_16: Final[frozenset[str]] = frozenset({"safari_ios_16_7", "safari_ios_17_0", "safari_ios_16_0"})
+
+
+def orders_by_header_set(identifier: str) -> bool:
+    """Whether the profile's header order depends on the set of headers (Safari 16 and 17,
+    SAFARI_16_HEADER_ORDERS), a Cookie from the jar included."""
+    return identifier in _SAFARI_16
 
 # URLSession (CFNetwork) on iOS 16.7.8 over HTTP/2 (Shortcuts).
 CFNETWORK_16_HEADER_ORDER: Final[tuple[str, ...]] = ("user-agent", "accept", "accept-language", "accept-encoding")
@@ -805,7 +863,7 @@ def chromium_header_order(major: int, names: list[str]) -> list[str]:
 
 
 def header_slots(identifier: str, method: str = "GET", os_name: str | None = None,
-                 names: list[str] | None = None) -> tuple[str, ...] | None:
+                 names: list[str] | None = None, dest: str | None = None) -> tuple[str, ...] | None:
     """The browser's own header order of a profile (its default headers and the ones
     pages and the network stack add), None where the order the headers were set is kept.
     Safari orders a request with a method other than GET and HEAD like its fetch() POST.
@@ -817,7 +875,7 @@ def header_slots(identifier: str, method: str = "GET", os_name: str | None = Non
     SAFARI_16_HEADER_ORDERS."""
     if identifier.startswith(("firefox_", "tor_")):
         return FIREFOX_HEADER_ORDER
-    if identifier in ("safari_ios_16_7", "safari_ios_17_0", "safari_ios_16_0"):
+    if identifier in _SAFARI_16:
         have = [n.lower() for n in (names if names is not None else _safari_headers(identifier, os_name or "ios"))]
         if method.upper() not in ("GET", "HEAD"):
             have.append("content-length")
@@ -825,9 +883,15 @@ def header_slots(identifier: str, method: str = "GET", os_name: str | None = Non
     if identifier == "cfnetwork_ios_16_7":
         return CFNETWORK_16_HEADER_ORDER
     if identifier in SAFARI_FETCH_METADATA or (os_name == "ios" and identifier.startswith("chrome_")):
-        if method.upper() in ("GET", "HEAD"):
-            return SAFARI_HEADER_ORDER
         macos = identifier.startswith("safari_") and validate_os(os_name, identifier) == "macos"
+        if method.upper() in ("GET", "HEAD"):
+            # a reload: a page (dest: its Sec-Fetch-Dest) with Cache-Control; only page
+            # reloads (max-age=0) were recorded
+            if names is not None and "cache-control" in (n.lower() for n in names) \
+                    and (dest is None or dest.strip().lower() == "document"):
+                site_first = macos or identifier in _SAFARI_RELOAD_SITE_FIRST
+                return SAFARI_MACOS_RELOAD_HEADER_ORDER if site_first else SAFARI_RELOAD_HEADER_ORDER
+            return SAFARI_HEADER_ORDER
         return SAFARI_MACOS_BODY_HEADER_ORDER if macos else SAFARI_BODY_HEADER_ORDER
     if identifier.startswith("cfnetwork_"):
         return CFNETWORK_HEADER_ORDER
@@ -835,6 +899,18 @@ def header_slots(identifier: str, method: str = "GET", os_name: str | None = Non
     if major is not None and names is not None:
         return tuple(chromium_header_order(major, names))
     return None
+
+
+def h1_header_slots(identifier: str, method: str = "GET", os_name: str | None = None,
+                    names: list[str] | None = None) -> tuple[str, ...] | None:
+    """The header order over HTTP/1.1 (with "host" and "connection") of a profile whose
+    order there is not its header_slots() one with Host first: Safari 16 and 17, see
+    SAFARI_16_H1_HEADER_ORDERS. None for the other profiles."""
+    if identifier not in _SAFARI_16:
+        return None
+    have = [n.lower() for n in (names if names is not None else _safari_headers(identifier, os_name or "ios"))]
+    have += ["host", "connection"] + ([] if method.upper() in ("GET", "HEAD") else ["content-length"])
+    return pick_header_order(SAFARI_16_H1_HEADER_ORDERS, have)
 
 
 # The "priority" header (RFC 9218) a request carries over HTTP/2 when its headers have

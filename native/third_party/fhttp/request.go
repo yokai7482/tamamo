@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net"
@@ -544,6 +545,16 @@ func (r *Request) WriteProxy(w io.Writer) error {
 // the Request.
 var errMissingHost = errors.New("http: Request.Write on Request with no Host or URL set")
 
+// h1HeaderOrderKey: see WithH1HeaderOrder (tamamo).
+type h1HeaderOrderKey struct{}
+
+// WithH1HeaderOrder returns a context whose requests written over HTTP/1.1 take this
+// header order (lowercase names) in place of the one under HeaderOrderKey; HTTP/2 and
+// HTTP/3 keep that one. A nil order cancels an outer one. (tamamo)
+func WithH1HeaderOrder(ctx context.Context, order []string) context.Context {
+	return context.WithValue(ctx, h1HeaderOrderKey{}, order)
+}
+
 // extraHeaders may be nil
 // waitForContinue may be nil
 // always closes body
@@ -643,7 +654,14 @@ func (r *Request) write(w io.Writer, usingProxy bool, extraHeaders Header, waitF
 		return err
 	}
 
-	err = r.Header.write(w, trace)
+	// tamamo: the HTTP/1.1 order of the request (WithH1HeaderOrder), on a copy of the map
+	hdr := r.Header
+	if order, _ := r.Context().Value(h1HeaderOrderKey{}).([]string); len(order) > 0 {
+		hdr = make(Header, len(r.Header))
+		maps.Copy(hdr, r.Header)
+		hdr[HeaderOrderKey] = order
+	}
+	err = hdr.write(w, trace)
 	if err != nil {
 		return err
 	}

@@ -27,6 +27,7 @@ These pages cover everyday tasks in detail.
 These pages explain how to choose and control what tamamo sends on the wire.
 
 * [Browser and app profiles](profiles.md): the available profiles, operating systems, and default headers.
+* [Where the Apple profiles come from](provenance.md): which layer of each Safari and URLSession profile was recorded, from which device, and which is taken from another version.
 * [HTTP/1.1, HTTP/2, and HTTP/3](protocols.md): protocol selection, ALPN, h2c, and QUIC.
 * [Custom TLS fingerprints](custom-tls.md): build a ClientHello from a JA3 string and low-level TLS and HTTP/2 options.
 * [Diagnostics and fingerprint checks](diagnostics.md): read the JA3, JA4, and Akamai fingerprints, compare them, and trace requests.

@@ -116,7 +116,9 @@ def test_ios_16_and_17_send_no_priority_header_over_http2(identifier):
     # (the HEADERS frame priority: test_custom_ja3.py)
     with Session(client_identifier=identifier, verify=False, http_version="2") as s:
         r = s._core._request("GET", "https://localhost/", _describe=True)
-    assert "priority" not in dict(r.fingerprint["request_headers"])
+        assert "priority" not in dict(r.fingerprint["request_headers"])
+        r = s._core._request("GET", "https://localhost/", _describe=True, headers={"Sec-Fetch-Dest": "image"})
+        assert "priority" not in dict(r.fingerprint["request_headers"])
 
 
 def test_an_explicit_order_wins():
@@ -134,6 +136,7 @@ def test_chrome_on_ios_takes_webkit_order():
 
 class _Recorder(BaseHTTPRequestHandler):
     seen: list[tuple[str, list[str]]] = []
+    set_cookie: str | None = None  # sent with the 303
 
     def log_message(self, *args) -> None:
         pass
@@ -143,6 +146,8 @@ class _Recorder(BaseHTTPRequestHandler):
         self.send_response(status)
         if location:
             self.send_header("Location", location)
+            if self.set_cookie:
+                self.send_header("Set-Cookie", self.set_cookie)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -157,6 +162,7 @@ class _Recorder(BaseHTTPRequestHandler):
 @pytest.fixture()
 def recorder():
     _Recorder.seen = []
+    _Recorder.set_cookie = None
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{httpd.server_port}"
@@ -231,3 +237,80 @@ def test_safari_26_on_ios_freezes_the_os_version():
                               ("safari_macos_26_6_on_15", "18_7")):
         ua = default_headers(identifier, "ios")["User-Agent"]
         assert f"iPhone OS {token} like Mac OS X" in ua, (identifier, ua)
+
+
+@pytest.mark.parametrize("identifier", ["safari_ios_18_5", "safari_ios_27_2", "safari_macos_26_6", "chrome_ios_27_2"])
+def test_priority_follows_the_destination(identifier):
+    # Safari 18+ (and WebKit in Chrome on iOS): u=1 for styles and scripts, u=3 for
+    # fetch() and XHR, u=5 for images; a priority the request sets wins
+    for dest, want in (("document", "u=0, i"), ("style", "u=1, i"), ("script", "u=1, i"), ("empty", "u=3, i"),
+                       ("image", "u=5, i"), ("font", "u=0, i")):
+        assert dict(_wire(identifier, headers={"Sec-Fetch-Dest": dest}))["priority"] == want, dest
+    assert dict(_wire(identifier, headers={"Sec-Fetch-Dest": "image", "Priority": "u=3, i"}))["priority"] == "u=3, i"
+    with Session(client_identifier=identifier, verify=False, http_version="2") as s:
+        s.headers["Priority"] = "u=2"
+        r = s._core._request("GET", "https://localhost/", _describe=True, headers={"Sec-Fetch-Dest": "image"})
+    assert dict(r.fingerprint["request_headers"])["priority"] == "u=2"
+
+
+def test_priority_by_destination_for_chrome_with_ios():
+    with Session(client_identifier="chrome_152", client_os="ios", verify=False, http_version="2") as s:
+        r = s._core._request("GET", "https://localhost/", _describe=True, headers={"Sec-Fetch-Dest": "script"})
+    assert dict(r.fingerprint["request_headers"])["priority"] == "u=1, i"
+
+
+@pytest.mark.parametrize("identifier, first", [("safari_ios_27_2", "accept"), ("safari_ios_18_0", "sec-fetch-site"),
+                                                ("safari_macos_27_2", "sec-fetch-site")])
+def test_a_reload_takes_the_reload_order(identifier, first):
+    # only a page: an image or a fetch() with Cache-Control keeps the usual order
+    for dest in ("image", "empty"):
+        names = [name for name, _ in _wire(identifier, headers={"Cache-Control": "no-cache", "Sec-Fetch-Dest": dest})]
+        assert names.index("sec-fetch-dest") == 4 and names[-1] == "cache-control", (dest, names)
+    wire = _wire(identifier, headers={"Referer": "https://localhost/2", "Cache-Control": "max-age=0"})
+    names = [name for name, _ in wire if not name.startswith(":")]
+    second = "sec-fetch-site" if first == "accept" else "accept"
+    assert names == [first, second, "sec-fetch-mode", "user-agent", "referer", "sec-fetch-dest", "cache-control",
+                     "accept-language", "priority", "accept-encoding"]
+
+
+SAFARI_17_H1_GET = ["Host", "Sec-Fetch-Site", "Accept-Encoding", "Cookie", "Connection", "Sec-Fetch-Mode", "Accept",
+                    "User-Agent", "Referer", "Sec-Fetch-Dest", "Accept-Language"]
+SAFARI_17_H1_POST = ["Host", "Accept", "Sec-Fetch-Site", "Accept-Language", "Accept-Encoding", "Sec-Fetch-Mode",
+                     "Content-Type", "Origin", "User-Agent", "Referer", "Content-Length", "Connection",
+                     "Sec-Fetch-Dest", "Cookie"]
+
+
+@pytest.mark.parametrize("identifier", ["safari_ios_17_0", "safari_ios_16_7"])
+def test_safari_17_orders_http1_by_its_own_set(recorder, identifier):
+    # over HTTP/1.1 Host and Connection join the hash table: other orders than over HTTP/2
+    # (Safari 17.0 in the iOS 17.0 Simulator); a POST answered with 303 goes on as a GET
+    # in the GET order of HTTP/1.1
+    with Session(client_identifier=identifier, timeout=5) as s:
+        s.cookies.set("a", "1", domain="127.0.0.1")
+        s.get(recorder + "/", headers={"Referer": recorder + "/2"})
+        r = s.post(recorder + "/form", data=b"x=1", headers={"Origin": recorder, "Referer": recorder + "/",
+                                                             "Content-Type": "application/x-www-form-urlencoded"})
+    assert [h.status_code for h in r.history] == [303]
+    (_, get), (_, post), (_, after) = _Recorder.seen
+    assert get == SAFARI_17_H1_GET
+    assert post == SAFARI_17_H1_POST
+    assert after == SAFARI_17_H1_GET
+
+
+@pytest.mark.parametrize("identifier", ["safari_ios_17_0", "safari_ios_16_7"])
+def test_safari_17_orders_a_hop_by_its_own_cookies(recorder, identifier):
+    # a POST without cookies answered with 303 and Set-Cookie: the GET after it
+    # carries the cookie, so it takes the order of a set with Cookie
+    _Recorder.set_cookie = "a=1; Path=/"
+    with Session(client_identifier=identifier, timeout=5) as s:
+        r = s.post(recorder + "/form", data=b"x=1", headers={"Origin": recorder, "Referer": recorder + "/",
+                                                             "Content-Type": "application/x-www-form-urlencoded"})
+    assert [h.status_code for h in r.history] == [303]
+    (_, post), (_, after) = _Recorder.seen
+    assert "Cookie" not in post and after == SAFARI_17_H1_GET
+
+
+def test_safari_17_http2_order_is_unchanged_by_the_http1_one():
+    names = [name for name, _ in _wire("safari_ios_17_0", headers={"Referer": "https://localhost/2"})]
+    assert names[4:] == ["accept", "sec-fetch-site", "sec-fetch-dest", "accept-language", "sec-fetch-mode",
+                         "user-agent", "referer", "accept-encoding"]

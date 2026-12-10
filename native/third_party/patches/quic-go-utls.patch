@@ -1698,7 +1698,7 @@ diff --git a/http3/request_writer.go b/http3/request_writer.go
  }
  
  func newRequestWriter() *requestWriter {
-@@ -71,6 +75,21 @@
+@@ -71,6 +75,31 @@
  	trace := httptrace.ContextClientTrace(req.Context())
  	traceWroteHeaders(trace)
  	return nil
@@ -1717,21 +1717,40 @@ diff --git a/http3/request_writer.go b/http3/request_writer.go
 +func ownHeaderOrder(ctx context.Context) bool {
 +	own, _ := ctx.Value(ownHeaderOrderKey{}).(bool)
 +	return own
++}
++
++// priorityKey: see WithPriority (tamamo).
++type priorityKey struct{}
++
++// WithPriority returns a context whose requests without a "priority" header send
++// this value where the fingerprint would send its own (Safari 16 and 17 set it by
++// the request's destination, over HTTP/3 only). tamamo.
++func WithPriority(ctx context.Context, value string) context.Context {
++	return context.WithValue(ctx, priorityKey{}, value)
  }
  
  func (w *requestWriter) writeHeaders(wr io.Writer, req *http.Request, gzip bool, streamID quic.StreamID, qlogger qlogwriter.Recorder) error {
-@@ -202,7 +221,9 @@
+@@ -202,9 +231,18 @@
  		if _, ok := headers["accept-encoding"]; !ok && addGzipHeader {
  			headers["accept-encoding"] = []string{"gzip"}
  		}
 -		if _, ok := headers["priority"]; !ok && w.priorityParam > 0 {
++		ownPriority, _ := req.Context().Value(priorityKey{}).(string)
 +		if _, ok := headers["priority"]; !ok && w.priorityValue != "" {
 +			headers["priority"] = []string{w.priorityValue}
++			if ownPriority != "" {
++				headers["priority"] = []string{ownPriority}
++			}
 +		} else if _, ok := headers["priority"]; !ok && w.priorityParam > 0 {
  			// Send standard Chrome priority format if priorityParam is set (RFC 9218).
  			headers["priority"] = []string{"u=0, i"}
++			if ownPriority != "" {
++				headers["priority"] = []string{ownPriority}
++			}
  		}
-@@ -228,6 +249,32 @@
+ 		if _, ok := headers["trailer"]; !ok && trailers != "" {
+ 			headers["trailer"] = []string{trailers}
+@@ -228,6 +266,32 @@
  			order = make(map[string]int, len(headerOrder))
  			for i, name := range headerOrder {
  				order[strings.ToLower(name)] = i

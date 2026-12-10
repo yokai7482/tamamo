@@ -71,9 +71,29 @@ type requestOptions struct {
 	// GetHeaderOrder: the header order of a hop that a redirect turned into GET or
 	// HEAD (Safari orders a navigation unlike its fetch() POST); lower case
 	GetHeaderOrder []string `json:"getHeaderOrder"`
+	// H1HeaderOrder: the header order over HTTP/1.1 where it differs from the one over
+	// HTTP/2 and HTTP/3 (Safari 17 orders by the set of headers, Host and Connection
+	// included); GetH1HeaderOrder that of a hop a redirect made GET or HEAD; lower case
+	H1HeaderOrder    []string `json:"h1HeaderOrder"`
+	GetH1HeaderOrder []string `json:"getH1HeaderOrder"`
+	// CookieOrders: the same orders for a hop that carries a Cookie (Safari 16 and 17
+	// order by the set of headers, so a cookie from the jar, or one a redirect set,
+	// moves the others); picked per hop, after the jar's cookies are added
+	CookieOrders *hopOrders `json:"cookieOrders"`
+	// H3Priority: the "priority" an HTTP/3 request without one sends instead of the
+	// fingerprint's (Safari 16 and 17: by destination, over HTTP/3 only)
+	H3Priority string `json:"h3Priority"`
 	// OwnHeaderOrder: the header order comes from the caller (header_order=), so the
 	// HTTP/3 fingerprint keeps a "priority" it names in place
 	OwnHeaderOrder bool `json:"ownHeaderOrder"`
+}
+
+// hopOrders: requestOptions.CookieOrders; lower case
+type hopOrders struct {
+	HeaderOrder      []string `json:"headerOrder"`
+	H1HeaderOrder    []string `json:"h1HeaderOrder"`
+	GetHeaderOrder   []string `json:"getHeaderOrder"`
+	GetH1HeaderOrder []string `json:"getH1HeaderOrder"`
 }
 
 func decodeRequestOptions(raw []byte) requestOptions {
@@ -87,8 +107,18 @@ func decodeRequestOptions(raw []byte) requestOptions {
 		}
 	}
 	o.H2Headers = valid
-	for i, name := range o.GetHeaderOrder {
-		o.GetHeaderOrder[i] = strings.ToLower(name)
+	if !httpguts.ValidHeaderFieldValue(o.H3Priority) {
+		o.H3Priority = ""
+	}
+	orders := [][]string{o.GetHeaderOrder, o.H1HeaderOrder, o.GetH1HeaderOrder}
+	if o.CookieOrders != nil {
+		co := o.CookieOrders
+		orders = append(orders, co.HeaderOrder, co.H1HeaderOrder, co.GetHeaderOrder, co.GetH1HeaderOrder)
+	}
+	for _, order := range orders {
+		for i, name := range order {
+			order[i] = strings.ToLower(name)
+		}
 	}
 	return o
 }
@@ -176,7 +206,14 @@ type reqControl struct {
 	omit   []string // requestOptions.OmitHeaders
 	// getOrder: requestOptions.GetHeaderOrder, for the hops a redirect made GET or HEAD
 	getOrder []string
-	history  []hopRecord
+	// getH1Order: requestOptions.GetH1HeaderOrder, for the same hops over HTTP/1.1
+	getH1Order []string
+	// cookieOrders: requestOptions.CookieOrders, for the hops that carry a Cookie
+	cookieOrders *hopOrders
+	// bodyMethod: the request's method is not GET or HEAD, so a GET or HEAD hop is
+	// one a redirect made (301, 302, 303)
+	bodyMethod bool
+	history    []hopRecord
 
 	mu         sync.Mutex
 	timer      *time.Timer
@@ -197,8 +234,8 @@ type reqControl struct {
 func newReqControl(id string, opts requestOptions, follow bool) *reqControl {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	c := &reqControl{id: id, ctx: ctx, cancel: cancel, requireProto: opts.RequireProtocol, follow: follow, omit: opts.OmitHeaders,
-		getOrder: opts.GetHeaderOrder,
-		connect:  msDuration(opts.ConnectMs), write: msDuration(opts.WriteMs),
+		getOrder: opts.GetHeaderOrder, getH1Order: opts.GetH1HeaderOrder, cookieOrders: opts.CookieOrders,
+		connect: msDuration(opts.ConnectMs), write: msDuration(opts.WriteMs),
 		read: msDuration(opts.ReadMs), total: msDuration(opts.TotalMs),
 		stage: "connect", start: time.Now()}
 	if c.total > 0 {
@@ -661,13 +698,31 @@ func (h *hopTransport) roundTrip(req *http.Request) (*http.Response, error) {
 			}
 		}
 	}
-	// the request was a POST (or another method) and a 301, 302 or 303 made this hop
-	// a GET: the order of the client's GET, not of its request with a body
-	if c != nil && c.getOrder != nil && (req.Method == http.MethodGet || req.Method == http.MethodHead) {
-		if !cloned {
-			req, cloned = req.Clone(req.Context()), true
+	if c != nil {
+		// the request was a POST (or another method) and a 301, 302 or 303 made this
+		// hop a GET: the order of the client's GET, not of its request with a body
+		toGet := c.bodyMethod && (req.Method == http.MethodGet || req.Method == http.MethodHead)
+		order, h1Order := []string(nil), []string(nil)
+		if toGet {
+			order, h1Order = c.getOrder, c.getH1Order
 		}
-		req.Header[http.HeaderOrderKey] = c.getOrder
+		if co := c.cookieOrders; co != nil && len(req.Header.Values("Cookie")) > 0 {
+			if toGet {
+				order, h1Order = co.GetHeaderOrder, co.GetH1HeaderOrder
+			} else {
+				order, h1Order = co.HeaderOrder, co.H1HeaderOrder
+			}
+		}
+		if order != nil {
+			if !cloned {
+				req, cloned = req.Clone(req.Context()), true
+			}
+			req.Header[http.HeaderOrderKey] = order
+		}
+		// the HTTP/1.1 order of this hop; nil on a GET hop: none, not the request's
+		if h1Order != nil || toGet {
+			req = req.WithContext(http.WithH1HeaderOrder(req.Context(), h1Order))
+		}
 	}
 	// a key without values: no field on HTTP/1.1 and HTTP/2, and the HTTP/2 extra
 	// headers (fhttp.patch) and HTTP/3 transport do not add their own either

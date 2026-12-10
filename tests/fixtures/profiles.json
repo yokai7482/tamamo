@@ -1595,11 +1595,11 @@
    "akamai_fingerprint": "4:2097152;3:100|10485760|0|m,s,p,a",
    "header_order": [
     "host",
-    "accept",
     "accept-encoding",
+    "connection",
+    "accept",
     "user-agent",
-    "accept-language",
-    "connection"
+    "accept-language"
    ],
    "shuffled": false
   },
@@ -1631,14 +1631,14 @@
    "akamai_fingerprint": "2:0;4:2097152;3:100|10485760|0|m,s,p,a",
    "header_order": [
     "host",
-    "accept",
     "sec-fetch-site",
     "accept-encoding",
+    "connection",
     "sec-fetch-mode",
+    "accept",
     "user-agent",
-    "accept-language",
     "sec-fetch-dest",
-    "connection"
+    "accept-language"
    ],
    "shuffled": false
   },
@@ -4280,14 +4280,14 @@
    "akamai_fingerprint": "4:2097152;3:100|10485760|0|m,s,p,a",
    "header_order": [
     "host",
-    "accept",
     "sec-fetch-site",
     "accept-encoding",
+    "connection",
     "sec-fetch-mode",
+    "accept",
     "user-agent",
-    "accept-language",
     "sec-fetch-dest",
-    "connection"
+    "accept-language"
    ],
    "shuffled": false
   },

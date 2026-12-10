@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -88,6 +89,7 @@ func runCall(rawInput []byte) map[string]any {
 		in.ProxyUrl, in.InsecureSkipVerify, opts.Stream = nil, true, false
 	}
 	ctl := newReqControl(opts.RequestId, opts, in.FollowRedirects)
+	ctl.bodyMethod = !strings.EqualFold(in.RequestMethod, http.MethodGet) && !strings.EqualFold(in.RequestMethod, http.MethodHead)
 	if !registerRequest(ctl) { // cancelled before the call started
 		ctl.cancel(errCancelled)
 		out := errorPayload(errCancelled, ctl)
@@ -143,6 +145,12 @@ func runCall(rawInput []byte) map[string]any {
 	}
 	if opts.OwnHeaderOrder {
 		ctx = http3.WithOwnHeaderOrder(ctx)
+	}
+	if opts.H3Priority != "" {
+		ctx = http3.WithPriority(ctx, opts.H3Priority)
+	}
+	if len(opts.H1HeaderOrder) > 0 {
+		ctx = http.WithH1HeaderOrder(ctx, opts.H1HeaderOrder)
 	}
 	req = req.WithContext(withControl(ctx, ctl))
 	resp, err := wrapClient(client, sessionProxy).Do(req)

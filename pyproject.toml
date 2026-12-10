@@ -39,7 +39,7 @@ Issues = "https://github.com/yokai7482/tamamo/issues"
 Source = "https://github.com/yokai7482/tamamo"
 
 [project.optional-dependencies]
-test = ["pytest>=8", "pytest-asyncio>=0.24", "aioquic>=1.2"]
+test = ["pytest>=8", "pytest-asyncio>=0.24", "aioquic>=1.2", "h2>=4"]
 
 [tool.setuptools]
 packages = ["tamamo"]
