@@ -123,6 +123,9 @@ APPLE_CLIENTS: dict[str, tuple[str, dict]] = {
     "cfnetwork_ios_27": (r"CFNetwork/3896\.", {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 27.2.1",
                                                "version": "3896.200.61", "clients": "Shortcuts (URLSession)"}),
 }
+ALL_CLIENTS: dict[str, tuple[str, dict]] = {**MARKER_CLIENTS, **APPLE_CLIENTS}
+# Safari's own user agent on a Mac (MARKER_CLIENTS count only these connections)
+MAC_SAFARI_UA = r"\(Macintosh; .*\) AppleWebKit/[\d.]+ \(KHTML, like Gecko\) Version/[\d.]+ Safari/[\d.]+$"
 
 
 # Network.framework from iOS 18 to 26.2 (and macOS 15) ends the transport parameters
@@ -384,16 +387,15 @@ def device_caps(files: list[str], peer: str | None) -> dict[str, list[dict]]:
             if peer and not str(r.get("peer", "")).startswith(peer + ":"):
                 continue
             ua = next((v for q in r["h3"]["requests"] for k, v in q.get("headers", []) if k == "user-agent"), "")
-            clients = {**MARKER_CLIENTS, **APPLE_CLIENTS}
             name = next((n for n, (pattern, _) in MARKER_CLIENTS.items()
-                         if re.search(pattern, marker) and "(Macintosh;" in ua), None)
+                         if re.search(pattern, marker) and re.search(MAC_SAFARI_UA, ua)), None)
             name = name or next((n for n, (pattern, _) in APPLE_CLIENTS.items() if re.search(pattern, ua)), None)
             if name is None or name.startswith("_"):
                 continue
             conn = {k: r[k] for k in ("tls", "transport_parameters", "quic", "h3")}
             path = dict(conn["h3"]["requests"][0].get("headers", [])).get(":path", "")
             nav = path in ("/", "/urlsession") or path.startswith(("/auto", "/urlsession?"))
-            cap = {"ok": True, "build": clients[name][1], "client": {"version": clients[name][1]["version"]},
+            cap = {"ok": True, "build": ALL_CLIENTS[name][1], "client": {"version": ALL_CLIENTS[name][1]["version"]},
                    "connections": [conn], "_nav": nav}
             groups.setdefault(name, []).append(cap)
     for caps in groups.values():

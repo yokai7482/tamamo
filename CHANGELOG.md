@@ -10,12 +10,15 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Changed
 - `safari_macos_18_0` sends the TLS ClientHello and HTTP/2 of macOS 15, which are those of `safari_ios_18_5`, and `safari_macos_26_0` those of macOS 26, which are those of Safari 26 on iOS. Before, both sent the ClientHello of Safari 16.
-- Safari profiles capitalize header names over HTTP/1.1, as Safari does, and send `Connection: keep-alive` last. Safari 18 and later send `Priority: u=0, i` over HTTP/1.1 too. `cfnetwork_*` and `mms_*` profiles capitalize names as well. `default_headers()` returns these spellings.
+- Safari and Chrome on iOS profiles capitalize header names over HTTP/1.1, as Safari does, and send `Connection: keep-alive` last, after any header you add. Safari 18 and later and Chrome on iOS send `Priority: u=0, i` over HTTP/1.1 too. `cfnetwork_*` and `mms_*` profiles capitalize names as well, and `mms_*` profiles send `Connection: keep-alive`. `default_headers()` returns these spellings, so the keys of `dict(default_headers(...))` change case for these profiles.
+- A `chrome_*` profile with `client_os="ios"` sends `Priority: u=0, i` and, over HTTP/1.1, `Connection: keep-alive`, as Chrome on iOS does.
+- A Safari 18 and later profile with `client_os="macos"` orders a request with a body like Safari on a Mac, and a `safari_macos_*` profile with `client_os="ios"` like Safari on an iPhone.
 - Safari 18 and later profiles put `Cookie` after `Accept-Encoding`, where Safari puts it.
 - A `safari_macos_*` request with a method other than GET and HEAD puts `Origin` before `Sec-Fetch-Site`, as Safari on a Mac does.
 
 ### Fixed
 - `safari_ios_26_0` sends HTTP/2 HEADERS frames without a priority, like Safari 26.
+- `safari_macos_26_0`, `safari_macos_26_6`, and `safari_macos_27_2` with `client_os="ios"` send the iOS version that Safari 26 and later freeze in the User-Agent, `18_6` or `18_7`, not the Safari version.
 - Safari sends `zstd` in `Accept-Encoding` from iOS and macOS 26.4, not from Safari 26.0: `safari_ios_26_0` and `safari_macos_26_0` no longer send it.
 
 ## [0.3.0] — 2026-12-10

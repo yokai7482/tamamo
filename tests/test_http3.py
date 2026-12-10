@@ -192,6 +192,13 @@ def test_none_removes_the_http3_priority_header(h3):
     assert not {"priority", "accept-encoding"} & set(dict(h3.requests[0]))
 
 
+@pytest.mark.parametrize("identifier", ["safari_macos_27_2", "safari_ios_27_2", "cfnetwork_ios_27_2"])
+def test_apple_profiles_send_one_priority_header(h3, identifier):
+    # the default headers carry Priority, and HTTP/3 would add it from the capture: once
+    _, _, ordered = _get(h3, client_identifier=identifier)
+    assert [k for k, _ in ordered].count("priority") == 1
+
+
 @pytest.mark.parametrize("identifier", ["chrome_144", "firefox_147"])
 def test_responses_using_the_qpack_dynamic_table(h3, identifier):
     # The profiles announce the browsers' SETTINGS_QPACK_MAX_TABLE_CAPACITY, so a

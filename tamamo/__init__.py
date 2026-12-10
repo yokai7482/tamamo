@@ -1341,7 +1341,11 @@ class _Core:
         slots = header_slots(self.client_identifier, method, self.client_os, list(headers))
         if slots is None: return None
         known = set(slots)
-        return [*slots, *(name for name in headers if name.lower() not in known)]
+        rest = [name for name in headers if name.lower() not in known]
+        if "connection" in known and not self.client_identifier.startswith(("firefox_", "tor_")):
+            # Safari and URLSession end an HTTP/1.1 request with Connection, after any header
+            return [*(n for n in slots if n != "connection"), *rest, "connection"]
+        return [*slots, *rest]
 
     def _request(self, method: str, url: str, *, params: Any = None, data: Any = None, json: Any = None,
                  files: Any = None, headers: Mapping[str, str] | None = None, cookies: Any = None,
@@ -1411,6 +1415,9 @@ class _Core:
                 h2Extra.append(["priority", "u=0, i"])
             elif self._h3Identity() in APPLE_H2_PRIORITY and "priority" not in omitted:
                 h2Extra.append(["priority", APPLE_H2_PRIORITY[self._h3Identity()]])
+            elif self.client_os == "ios" and self.client_identifier.startswith("chrome_") \
+                    and self.custom is None and "priority" not in omitted:
+                h2Extra.append(["priority", "u=0, i"])  # Chrome on iOS: WebKit's priority
             if self.client_identifier.startswith("firefox_") and self.custom is None:
                 h2Extra += [[k, v] for k, v in FIREFOX_H2_EXTRA if k not in omitted and k not in merged]
         if h2Extra: payload["h2Headers"] = h2Extra

@@ -221,14 +221,16 @@ def _chrome_headers(identifier: str, os_name: str) -> dict[str, str]:
     if os_name == "ios":
         # Chrome on iOS is WebKit-based: no client hints, CriOS UA, WebKit's Fetch
         # Metadata and order (iPhone captures of CriOS 159; chrome_ios_* also match
-        # its TLS, HTTP/2 and HTTP/3)
+        # its TLS, HTTP/2 and HTTP/3); "connection" goes out over HTTP/1.1 only
         return {"sec-fetch-dest": "document",
                 "user-agent": _chrome_ua(identifier, os_name),
                 "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "sec-fetch-site": "none",
                 "sec-fetch-mode": "navigate",
                 "accept-language": "en-US,en;q=0.9",
-                "accept-encoding": "gzip, deflate, br"}
+                "priority": "u=0, i",
+                "accept-encoding": "gzip, deflate, br",
+                "connection": "keep-alive"}
     if os_name == "android":
         headers["sec-ch-ua-mobile"] = "?1"
         headers.pop("sec-fetch-user", None)
@@ -340,6 +342,10 @@ def _safari_ua(identifier: str, os_name: str) -> str:
     ua_token, pretty = _safari_version(identifier)
     if os_name == "ios" or "_ios" in identifier or "ipad" in identifier:
         device = "iPad" if "ipad" in identifier else "iPhone"
+        release = _safari_release(identifier)
+        if identifier not in _SAFARI_IOS_UA and release >= (26, 0):
+            # Safari 26 and later on iOS: the frozen OS version, as in _SAFARI_IOS_UA
+            ua_token = "18_6" if release == (26, 0) else "18_7"
         return f"Mozilla/5.0 ({device}; CPU {'iPad' if device == 'iPad' else 'iPhone'} OS {ua_token} like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{pretty} Mobile/15E148 Safari/604.1"
     if os_name == "windows":
         return f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{pretty} Safari/605.1.15"
@@ -364,9 +370,11 @@ SAFARI_FETCH_METADATA: Final[frozenset[str]] = frozenset(
      "safari_macos_18_0", "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2",
      "chrome_ios_26_7", "chrome_ios_27_2"})
 
-# zstd in Accept-Encoding: from Safari 26.4 on (the iOS Simulator: 26.0.1 to 26.2 send
-# "gzip, deflate, br", 26.4 and 26.5 add zstd; macOS: Safari 26.6 on macOS 15 goes
-# without, on macOS 26.6.1 with it, so the system's decoder decides: macOS 26.4+).
+# zstd in Accept-Encoding: the system decides, from iOS 26.4 (the iOS Simulator: 26.0.1
+# to 26.2 send "gzip, deflate, br", 26.4 and 26.5 add zstd) and macOS 26 (Safari 26.6
+# goes without on macOS 15.7.9, with it on macOS 26.6.1). Every profile's Safari version
+# here stands for the system it ships with (safari_macos_18_0: macOS 15), so the
+# profile's Safari release is compared: no profile is Safari 26.4+ on an older system.
 _SAFARI_ZSTD: Final[tuple[int, int]] = (26, 4)
 
 
@@ -398,8 +406,9 @@ def _safari_headers(identifier: str, os_name: str) -> dict[str, str]:
             "connection": "keep-alive",
         }
     # a navigation typed into the address bar; WebKit's order (iPhone captures of
-    # iOS 26.6.1-27.2.1, the same on HTTP/1.1, HTTP/2 and HTTP/3, see
-    # SAFARI_HEADER_ORDER); "connection" goes out over HTTP/1.1 only
+    # iOS 26.6.1-27.2.1 over HTTP/2 and HTTP/3; the iOS Simulator and macOS captures
+    # the same over HTTP/1.1, see SAFARI_HEADER_ORDER); "connection" goes out over
+    # HTTP/1.1 only
     ua = _chrome_ios_ua(identifier) if identifier.startswith("chrome_ios_") else _safari_ua(identifier, os_name)
     zstd = _safari_release(identifier) >= _SAFARI_ZSTD
     return {
@@ -602,7 +611,7 @@ def header_slots(identifier: str, method: str = "GET", os_name: str | None = Non
     if identifier in SAFARI_FETCH_METADATA or (os_name == "ios" and identifier.startswith("chrome_")):
         if method.upper() in ("GET", "HEAD"):
             return SAFARI_HEADER_ORDER
-        macos = identifier.startswith("safari_macos_") and (os_name or "macos") == "macos"
+        macos = identifier.startswith("safari_") and validate_os(os_name, identifier) == "macos"
         return SAFARI_MACOS_BODY_HEADER_ORDER if macos else SAFARI_BODY_HEADER_ORDER
     if identifier.startswith("cfnetwork_"):
         return CFNETWORK_HEADER_ORDER

@@ -190,3 +190,43 @@ def test_http1_spelling_and_order(recorder, identifier):
     assert get == SAFARI_H1_GET
     post_order = SAFARI_MACOS_H1_FETCH_POST if identifier.startswith("safari_macos_") else SAFARI_H1_FETCH_POST
     assert post == [name for name in post_order if name in post] and len(post) == len(post_order) - 1  # no Referer
+
+
+def test_chrome_with_ios_sends_webkit_priority_and_connection(recorder):
+    # client_os="ios" on any chrome_* profile: WebKit's Priority, over HTTP/1.1 and HTTP/2,
+    # and Connection last over HTTP/1.1, as chrome_ios_*
+    for identifier in ("chrome_120", "chrome_152"):
+        with Session(client_identifier=identifier, client_os="ios", verify=False, http_version="2") as s:
+            r = s._core._request("GET", "https://localhost/", _describe=True)
+        assert [v for k, v in r.fingerprint["request_headers"] if k == "priority"] == ["u=0, i"], identifier
+    with Session(client_identifier="chrome_120", client_os="ios", timeout=5) as s:
+        s.get(recorder + "/", headers={"Referer": recorder + "/2"})
+    (_, get), = _Recorder.seen
+    assert get == [name for name in SAFARI_H1_GET if name != "Cookie"]
+
+
+def test_custom_headers_go_before_connection(recorder):
+    with Session(client_identifier="safari_macos_27_2", timeout=5) as s:
+        s.get(recorder + "/", headers={"X-Custom": "1"})
+    (_, get), = _Recorder.seen
+    assert get[-2:] == ["X-Custom", "Connection"]
+
+
+@pytest.mark.parametrize("identifier, client_os, order", [
+    ("safari_ios_27_2", "macos", SAFARI_MACOS_FETCH_POST),
+    ("safari_macos_27_2", "ios", SAFARI_FETCH_POST),
+])
+def test_post_order_follows_the_platform(identifier, client_os, order):
+    headers = {"Origin": "https://localhost", "Referer": "https://localhost/", "Accept": "*/*",
+               "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin"}
+    with Session(client_identifier=identifier, client_os=client_os, verify=False, http_version="2") as s:
+        r = s._core._request("POST", "https://localhost/", _describe=True, json={"a": 1}, headers=headers)
+    assert [name for name, _ in r.fingerprint["request_headers"]] == order
+
+
+def test_safari_26_on_ios_freezes_the_os_version():
+    from tamamo import default_headers
+    for identifier, token in (("safari_macos_26_0", "18_6"), ("safari_macos_26_6", "18_7"),
+                              ("safari_macos_27_2", "18_7"), ("safari_macos_18_0", "18_0")):
+        ua = default_headers(identifier, "ios")["User-Agent"]
+        assert f"iPhone OS {token} like Mac OS X" in ua, (identifier, ua)
