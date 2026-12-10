@@ -35,7 +35,7 @@ type stateTrackingStream struct {
 var _ datagramStream = &stateTrackingStream{}
 
 type streamClearer interface {
-	clearStream(quic.StreamID)
+	clearStream(*stateTrackingStream)
 }
 
 func newStateTrackingStream(s *quic.Stream, clearer streamClearer, sendDatagram func([]byte) error) *stateTrackingStream {
@@ -61,7 +61,7 @@ func (s *stateTrackingStream) closeSend(e error) {
 	// and receive are finished
 	if s.sendErr == nil {
 		if s.recvErr != nil {
-			s.clearer.clearStream(s.StreamID())
+			s.clearer.clearStream(s)
 		}
 		s.sendErr = e
 	}
@@ -75,7 +75,7 @@ func (s *stateTrackingStream) closeReceive(e error) {
 	// and receive are finished
 	if s.recvErr == nil {
 		if s.sendErr != nil {
-			s.clearer.clearStream(s.StreamID())
+			s.clearer.clearStream(s)
 		}
 		s.recvErr = e
 		s.signalHasDatagram()

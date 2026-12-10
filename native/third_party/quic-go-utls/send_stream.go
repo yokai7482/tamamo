@@ -646,6 +646,9 @@ func (s *SendStream) closeForShutdown(err error) {
 		s.shutdownErr = err
 		s.returnFramesToPool()
 	}
+	if err == Err0RTTRejected {
+		s.queuedResetStreamFrame = nil
+	}
 	s.mutex.Unlock()
 	s.signalWrite()
 }

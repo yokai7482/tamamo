@@ -130,11 +130,15 @@ func (c *Conn) onIdleTimer() {
 	c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "idle timeout")
 }
 
-func (c *Conn) clearStream(id quic.StreamID) {
+func (c *Conn) clearStream(str *stateTrackingStream) {
 	c.streamMx.Lock()
 	defer c.streamMx.Unlock()
 
-	delete(c.streams, id)
+	// tamamo: a stream of rejected 0-RTT data leaves the new stream with its ID alone
+	if c.streams[str.StreamID()] != str {
+		return
+	}
+	delete(c.streams, str.StreamID())
 	if c.idleTimeout > 0 && len(c.streams) == 0 {
 		c.idleTimer.Reset(c.idleTimeout)
 	}

@@ -398,6 +398,10 @@ func (s *ReceiveStream) SetReadDeadline(t time.Time) error {
 func (s *ReceiveStream) closeForShutdown(err error) {
 	s.mutex.Lock()
 	s.closeForShutdownErr = err
+	if err == Err0RTTRejected {
+		// tamamo: its ID belongs to a new stream (see SendStream.closeForShutdown)
+		s.queuedStopSending, s.queuedMaxStreamData = false, false
+	}
 	s.mutex.Unlock()
 	s.signalRead()
 }

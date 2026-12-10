@@ -108,6 +108,10 @@ type ClientConn struct {
 	// redone: for a connection created during its handshake, closed once the fate of
 	// its 0-RTT data is known: accepted, or rejected and the streams open again (tamamo)
 	redone chan struct{}
+	// earlyMu: a request that goes early opens its stream under the read lock, and
+	// afterEarlyData opens the streams again under the write lock, so that no early
+	// request gets a stream of the new numbering before the control stream (tamamo)
+	earlyMu sync.RWMutex
 }
 
 var _ http.RoundTripper = &ClientConn{}
@@ -155,16 +159,22 @@ func (c *ClientConn) afterEarlyData(
 	if c.conn.ConnectionState().Used0RTT {
 		return setupErr
 	}
+	c.earlyMu.Lock()
+	defer c.earlyMu.Unlock()
 	if _, err := c.conn.conn.NextConnection(c.conn.Context()); err != nil {
 		return err
 	}
 	c.conn.forgetEarlyStreams()
-	// the stream accept loops ended with the rejection
+	c.decoder.ForgetCancelled()
+	err := c.setupConn()
+	// the stream accept loops ended with the rejection. They start again once the
+	// control and QPACK streams are open: the server's SETTINGS make the QPACK encoder
+	// stream send its instructions.
 	if streamHijacker != nil {
 		go c.handleBidirectionalStreams(streamHijacker)
 	}
 	go c.conn.handleUnidirectionalStreams(uniStreamHijacker)
-	return c.setupConn()
+	return err
 }
 
 func newClientConn(
@@ -259,6 +269,9 @@ func newClientConn(
 	// tamamo: a connection still in its handshake sends early data
 	select {
 	case <-conn.HandshakeComplete():
+		// a connection dialed with DialEarly may have had its 0-RTT rejected before:
+		// no stream was opened in it, and the new stream numbering starts now
+		conn.NextConnection(conn.Context())
 	default:
 		c.redone = make(chan struct{})
 	}
@@ -459,7 +472,8 @@ func (c *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
 func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 	early := false
 	rsp, err := c.roundTripEarly(req, &early)
-	if err != nil && early && req.Context().Err() == nil && c.earlyDataRejected(req.Context()) {
+	if err != nil && early && errors.Is(err, quic.Err0RTTRejected) && req.Context().Err() == nil &&
+		c.earlyDataRejected(req.Context()) {
 		// tamamo: the server dropped the request with the rest of the 0-RTT data; it
 		// goes again on this connection, after its control stream (afterEarlyData)
 		if req, err = rewindRequest(err, req); err != nil {
@@ -471,8 +485,15 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (c *ClientConn) roundTripEarly(req *http.Request, earlyOut *bool) (*http.Response, error) {
-	early := false
+	early, earlyLocked := false, false
 	defer func() { *earlyOut = early }()
+	unlockEarly := func() {
+		if earlyLocked {
+			earlyLocked = false
+			c.earlyMu.RUnlock()
+		}
+	}
+	defer unlockEarly()
 	// Immediately send out this request, if this is a 0-RTT request.
 	switch req.Method {
 	case MethodGet0RTT:
@@ -486,11 +507,16 @@ func (c *ClientConn) roundTripEarly(req *http.Request, earlyOut *bool) (*http.Re
 		req = &reqCopy
 		req.Method = http.MethodHead
 	default:
-		// tamamo: a resumed connection carries safe requests as early data
-		select {
-		case <-c.conn.HandshakeComplete():
-		default:
-			early = c.earlyData && safeForEarlyData(req)
+		// tamamo: a resumed connection carries safe requests as early data, until its
+		// stream is open under earlyMu
+		if c.redone != nil && c.earlyData && safeForEarlyData(req) {
+			c.earlyMu.RLock()
+			select {
+			case <-c.conn.HandshakeComplete():
+				c.earlyMu.RUnlock()
+			default:
+				early, earlyLocked = true, true
+			}
 		}
 		if early {
 			break
@@ -563,6 +589,16 @@ func (c *ClientConn) roundTripEarly(req *http.Request, earlyOut *bool) (*http.Re
 		case <-reqDone:
 		}
 	}()
+
+	if fp := c.fingerprint; fp != nil && fp.PriorityUpdates {
+		value := req.Header.Get("Priority")
+		if value == "" {
+			value = fp.DefaultPriority
+		}
+		c.sendPriorityUpdate(req.Context(), str.StreamID(), value)
+	}
+	// the stream and its PRIORITY_UPDATE belong to the 0-RTT data now (tamamo)
+	unlockEarly()
 
 	rsp, err := c.doRequest(req, str)
 	if err != nil { // if any error occurred
@@ -638,13 +674,6 @@ func (c *ClientConn) sendRequestBody(str *RequestStream, body io.ReadCloser, con
 func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Response, error) {
 	trace := httptrace.ContextClientTrace(req.Context())
 	str.ctx = req.Context()
-	if fp := c.fingerprint; fp != nil && fp.PriorityUpdates {
-		value := req.Header.Get("Priority")
-		if value == "" {
-			value = fp.DefaultPriority
-		}
-		c.sendPriorityUpdate(req.Context(), str.StreamID(), value)
-	}
 	var sendingReqFailed bool
 	if err := str.sendRequestHeader(req); err != nil {
 		traceWroteRequest(trace, err)

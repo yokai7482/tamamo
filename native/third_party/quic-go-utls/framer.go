@@ -280,6 +280,9 @@ func (f *framer) Handle0RTTRejection() {
 	for id := range f.activeStreams {
 		delete(f.activeStreams, id)
 	}
+	// tamamo: the RESET_STREAM, STOP_SENDING and MAX_STREAM_DATA of the dropped streams
+	// would go out for the new streams with their IDs
+	clear(f.streamsWithControlFrames)
 	var j int
 	for i, frame := range f.controlFrames {
 		switch frame.(type) {

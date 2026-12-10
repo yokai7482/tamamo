@@ -554,6 +554,17 @@ func (d *Decoder) CancelStream(streamID int64) {
 	d.send(appendInstruction(nil, 0x40, 6, uint64(streamID)))
 }
 
+// ForgetCancelled forgets the streams cancelled so far: after a 0-RTT rejection the
+// streams are numbered from 0 again, and a new stream must be cancellable (tamamo).
+func (d *Decoder) ForgetCancelled() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.cancelled = nil
+	d.mu.Unlock()
+}
+
 func appendInstruction(b []byte, pattern byte, n uint8, v uint64) []byte {
 	start := len(b)
 	b = appendVarInt(b, n, v)
