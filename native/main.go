@@ -220,11 +220,17 @@ var extraProfiles = map[string]profiles.ClientProfile{
  "edge_latest": chromiumProfile(tls.HelloChrome_131, 131),
  // Tor Browser 14+ (Firefox ESR 128 TLS stack, stable since FF110)
  "tor_145": firefoxESR128Profile(tls.HelloFirefox_120),
- // macOS Safari desktop: Apple keeps the TLS ClientHello stable across 16/17/18/26;
- // utls HelloSafari_16_0 is the real, current Apple TLS stack
+ // Safari on macOS: TLS and HTTP/2 come from the system network stack, which is
+ // that of the iOS of the same generation (GitHub's macOS runners, 2026-12-10:
+ // Safari 26.6 on macOS 15.7.9 sends safari_ios_18_5's TLS, SETTINGS and HEADERS
+ // priority, Safari 26.6 on macOS 26.6.1 and 27.2 on macOS 26.7.2 safari_ios_26_0's
+ // without a HEADERS priority). Safari 18 runs on macOS 15, Safari 26.0 on macOS 26.
+ // safari_macos_17_0 (macOS 14) is not captured: utls's HelloSafari_16_0.
  "safari_macos_17_0": profileFromH2(tls.HelloSafari_16_0, "safari"),
- "safari_macos_18_0": profileFromH2(tls.HelloSafari_16_0, "safari"),
- "safari_macos_26_0": profileFromH2(tls.HelloSafari_16_0, "safari"),
+ "safari_macos_18_0": profiles.Safari_IOS_18_5,
+ "safari_macos_26_0": noHeaderPriority(profiles.Safari_IOS_26_0),
+ "safari_macos_26_6": noHeaderPriority(profiles.Safari_IOS_26_0),
+ "safari_macos_27_2": noHeaderPriority(profiles.Safari_IOS_26_0),
  // Safari on iOS 26.7 and 27.2: TLS and HTTP/2 come from the system network stack and
  // match safari_ios_26_0 (iPhone captures of 26.6.1, 26.7.3 and 27.2.1); the
  // HTTP/3 layer is per version (h3profiles.json)
@@ -242,8 +248,8 @@ var extraProfiles = map[string]profiles.ClientProfile{
  "cfnetwork_ios_27_2": cfnetworkProfile(true),
 }
 
-// noHeaderPriority: Safari 26.6-27.2 and URLSession send their HEADERS frames without
-// a priority (iPhone captures; SETTINGS_NO_RFC7540_PRIORITIES). A zero PriorityParam
+// noHeaderPriority: Safari 26 and later and URLSession send their HEADERS frames without
+// a priority (iPhone, Simulator and macOS captures; SETTINGS_NO_RFC7540_PRIORITIES). A zero PriorityParam
 // leaves the PRIORITY flag off, nil would be fhttp's exclusive weight 256.
 func noHeaderPriority(p profiles.ClientProfile) profiles.ClientProfile {
  q := profiles.NewClientProfile(p.GetClientHelloId(), p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
@@ -306,6 +312,9 @@ func resolveProfile(name string) profiles.ClientProfile {
  if !ok {
   if ep, isExtra := lookupExtraProfile(name); isExtra { p = ep } else { p = profiles.DefaultClientProfile }
  }
+ if appleNoHeaderPriority[name] {
+  p = noHeaderPriority(p)
+ }
  if safariHeaderPriority[name] {
   p = profiles.NewClientProfile(p.GetClientHelloId(), p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
    p.GetConnectionFlow(), p.GetPriorities(), &http2.PriorityParam{StreamDep: 0, Exclusive: false, Weight: 254},
@@ -339,6 +348,11 @@ func resolveProfile(name string) profiles.ClientProfile {
 }
 
 var fixedProfiles sync.Map
+
+// appleNoHeaderPriority: tls-client profiles whose HEADERS frames carry no priority
+// on the real client; tls-client leaves it unset, which is fhttp's exclusive weight
+// 256. Safari 26.0 (the iOS 26.0.1 Simulator, Xcode 26) sends none, as 26.6 does.
+var appleNoHeaderPriority = map[string]bool{"safari_ios_26_0": true}
 
 // safariHeaderPriority: Safari before iOS 17 sends its HEADERS frames with weight
 // 255, not exclusive, on stream 0 (iPhone 8 capture of Safari 16.6, iOS 16.7.8);

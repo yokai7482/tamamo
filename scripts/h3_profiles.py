@@ -71,6 +71,28 @@ PROFILE_SOURCES["cfnetwork_ios_27_2"] = ("cfnetwork_ios_27", "captured (URLSessi
 PROFILE_SOURCES["safari_ios_18_5"] = ("safari_ios_18.6", "Safari 18.6 in the iOS Simulator (its TCP TLS, HTTP/2 and "
                                                         "headers match 18.5 there)")
 
+# Safari on macOS: the network stack of the macOS (GitHub's runners, apple_capture.sh,
+# 2026-12-10), the same as the iOS of its generation; Safari 18 runs on macOS 15,
+# Safari 26.0 on macOS 26. macOS 27 is not on the runners: Safari 27.2 there is not
+# captured (on iOS 27 Safari adds max_idle_timeout to its transport parameters).
+_MAC15 = "the network stack of macOS 15, which Safari 18 runs on"
+PROFILE_SOURCES["safari_macos_18_0"] = ("safari_macos_15", f"Safari 26.6 on macOS 15.7.9 ({_MAC15})")
+PROFILE_SOURCES["safari_macos_26_0"] = ("safari_macos_26", "Safari 26.6 and 27.2 on macOS 26.6.1 and 26.7.2 "
+                                                          "(the network stack of macOS 26)")
+PROFILE_SOURCES["safari_macos_26_6"] = ("safari_macos_26", "captured (Safari 26.6 on macOS 26.6.1)")
+PROFILE_SOURCES["safari_macos_27_2"] = ("safari_macos_26", "captured (Safari 27.2 on macOS 26.7.2)")
+
+# macOS clients, which a user agent does not tell apart (Safari's freezes the macOS
+# version): the client the capture script's last marker request named
+# (/api/marker?client=...), and what it was
+MARKER_CLIENTS: dict[str, tuple[str, dict]] = {
+    "safari_macos_15": (r"^macos-safari-15\.", {"source": "macos", "device": "GitHub macos-15-intel runner",
+                                                "os": "macOS 15.7.9", "version": "26.6", "clients": "Safari 26.6"}),
+    "safari_macos_26": (r"^macos-safari-26\.", {"source": "macos", "device": "GitHub macos-26 runners",
+                                                "os": "macOS 26.6.1 (x86_64), 26.7.2 (arm64)", "version": "26.6",
+                                                "clients": "Safari 26.6, 27.2"}),
+}
+
 # device capture name -> the user agents of its requests, and what it was; the first
 # match wins, a name starting with _ is not a client to build
 APPLE_CLIENTS: dict[str, tuple[str, dict]] = {
@@ -352,20 +374,26 @@ def device_caps(files: list[str], peer: str | None) -> dict[str, list[dict]]:
     the Apple client their requests name; a connection with a navigation first."""
     groups: dict[str, list[dict]] = {}
     for f in files:
+        marker = ""
         for line in Path(f).read_text(encoding="utf-8").splitlines():
             r = json.loads(line)
+            if r.get("kind") == "request" and "/api/marker?client=" in r.get("path", ""):
+                marker = r["path"].split("client=", 1)[1]
             if r.get("kind") != "quic" or not r["h3"]["requests"] or not r.get("tls"):
                 continue
             if peer and not str(r.get("peer", "")).startswith(peer + ":"):
                 continue
             ua = next((v for q in r["h3"]["requests"] for k, v in q.get("headers", []) if k == "user-agent"), "")
-            name = next((n for n, (pattern, _) in APPLE_CLIENTS.items() if re.search(pattern, ua)), None)
+            clients = {**MARKER_CLIENTS, **APPLE_CLIENTS}
+            name = next((n for n, (pattern, _) in MARKER_CLIENTS.items()
+                         if re.search(pattern, marker) and "(Macintosh;" in ua), None)
+            name = name or next((n for n, (pattern, _) in APPLE_CLIENTS.items() if re.search(pattern, ua)), None)
             if name is None or name.startswith("_"):
                 continue
             conn = {k: r[k] for k in ("tls", "transport_parameters", "quic", "h3")}
             path = dict(conn["h3"]["requests"][0].get("headers", [])).get(":path", "")
             nav = path in ("/", "/urlsession") or path.startswith(("/auto", "/urlsession?"))
-            cap = {"ok": True, "build": APPLE_CLIENTS[name][1], "client": {"version": APPLE_CLIENTS[name][1]["version"]},
+            cap = {"ok": True, "build": clients[name][1], "client": {"version": clients[name][1]["version"]},
                    "connections": [conn], "_nav": nav}
             groups.setdefault(name, []).append(cap)
     for caps in groups.values():

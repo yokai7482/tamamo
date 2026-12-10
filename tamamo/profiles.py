@@ -12,7 +12,7 @@ ALL_IDENTIFIERS: Final[tuple[str, ...]] = (
     "edge_99", "edge_101", "edge_131", "edge_latest",
     "firefox_159", "firefox_161",
     "tor_145",
-    "safari_macos_17_0", "safari_macos_18_0", "safari_macos_26_0",
+    "safari_macos_17_0", "safari_macos_18_0", "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2",
     "safari_ios_16_7", "safari_ios_26_7", "safari_ios_27_2",
     "chrome_ios_26_7", "chrome_ios_27_2",
     "cfnetwork_ios_16_7", "cfnetwork_ios_26_7", "cfnetwork_ios_27_2",
@@ -50,7 +50,8 @@ HTTP3_FINGERPRINTS: Final[frozenset[str]] = frozenset({
     "firefox_120", "firefox_123", "firefox_132", "firefox_133", "firefox_135", "firefox_146_PSK",
     "firefox_147", "firefox_147_PSK", "firefox_148", "firefox_159", "firefox_161", "opera_89",
     "opera_90", "opera_91", "safari_ios_16_0", "safari_ios_16_7", "safari_ios_18_5",
-    "safari_ios_26_0", "safari_ios_26_7", "safari_ios_27_2",
+    "safari_ios_26_0", "safari_ios_26_7", "safari_ios_27_2", "safari_macos_18_0",
+    "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2",
 })
 # --- HTTP3_FINGERPRINTS end ---
 
@@ -83,6 +84,7 @@ class Profiles:
     FIREFOX_161 = "firefox_161"
     FIREFOX_159 = "firefox_159"
     FIREFOX_148 = "firefox_148"
+    LATEST_SAFARI_MACOS = "safari_macos_27_2"
     LATEST_SAFARI_IOS = "safari_ios_27_2"
     SAFARI_IOS_27_2 = "safari_ios_27_2"
     SAFARI_IOS_26_7 = "safari_ios_26_7"
@@ -345,15 +347,27 @@ def _safari_ua(identifier: str, os_name: str) -> str:
 
 
 def _safari_major(identifier: str) -> int:
-    pretty = _safari_version(identifier)[1]
-    return int(pretty.split(".")[0])
+    return _safari_release(identifier)[0]
 
 
-# Safari 18 and later send Fetch Metadata and "priority" (HTTP/2 and HTTP/3 only),
-# and zstd from Safari 26 on.
+def _safari_release(identifier: str) -> tuple[int, int]:
+    """(major, minor) of the Safari a profile is, e.g. (26, 6); Chrome on iOS: its WebKit's."""
+    pretty = _safari_version(_CHROME_IOS_SAFARI.get(identifier, identifier))[1]
+    parts = [int(p) for p in pretty.split(".")[:2]]
+    return parts[0], parts[1] if len(parts) > 1 else 0
+
+
+# Safari 18 and later send Fetch Metadata and "priority" (over HTTP/1.1 too: the iOS
+# Simulator and macOS captures of Safari 18.5 to 27.2).
 SAFARI_FETCH_METADATA: Final[frozenset[str]] = frozenset(
     {"safari_ios_18_0", "safari_ios_18_5", "safari_ios_26_0", "safari_ios_26_7", "safari_ios_27_2",
-     "safari_macos_18_0", "safari_macos_26_0", "chrome_ios_26_7", "chrome_ios_27_2"})
+     "safari_macos_18_0", "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2",
+     "chrome_ios_26_7", "chrome_ios_27_2"})
+
+# zstd in Accept-Encoding: from Safari 26.4 on (the iOS Simulator: 26.0.1 to 26.2 send
+# "gzip, deflate, br", 26.4 and 26.5 add zstd; macOS: Safari 26.6 on macOS 15 goes
+# without, on macOS 26.6.1 with it, so the system's decoder decides: macOS 26.4+).
+_SAFARI_ZSTD: Final[tuple[int, int]] = (26, 4)
 
 
 # Safari 16.4 to 17 sends Fetch Metadata, but no "priority" over HTTP/2 (iPhone 8
@@ -373,6 +387,7 @@ def _safari_headers(identifier: str, os_name: str) -> dict[str, str]:
             "user-agent": _safari_ua(identifier, os_name),
             "accept-language": "en-US,en;q=0.9",
             "sec-fetch-dest": "document",
+            "connection": "keep-alive",
         }
     if identifier not in SAFARI_FETCH_METADATA:
         return {
@@ -380,12 +395,13 @@ def _safari_headers(identifier: str, os_name: str) -> dict[str, str]:
             "accept": accept,
             "accept-language": "en-US,en;q=0.9",
             "accept-encoding": "gzip, deflate, br",
+            "connection": "keep-alive",
         }
     # a navigation typed into the address bar; WebKit's order (iPhone captures of
-    # iOS 26.6.1-27.2.1, the same on HTTP/2 and HTTP/3; "priority: u=0, i" goes in
-    # before accept-encoding on HTTP/2 and HTTP/3 only, see SAFARI_HEADER_ORDER)
+    # iOS 26.6.1-27.2.1, the same on HTTP/1.1, HTTP/2 and HTTP/3, see
+    # SAFARI_HEADER_ORDER); "connection" goes out over HTTP/1.1 only
     ua = _chrome_ios_ua(identifier) if identifier.startswith("chrome_ios_") else _safari_ua(identifier, os_name)
-    major = _safari_major(_CHROME_IOS_SAFARI.get(identifier, identifier))
+    zstd = _safari_release(identifier) >= _SAFARI_ZSTD
     return {
         "sec-fetch-dest": "document",
         "user-agent": ua,
@@ -393,7 +409,9 @@ def _safari_headers(identifier: str, os_name: str) -> dict[str, str]:
         "sec-fetch-site": "none",
         "sec-fetch-mode": "navigate",
         "accept-language": "en-US,en;q=0.9",
-        "accept-encoding": "gzip, deflate, br, zstd" if major >= 26 else "gzip, deflate, br",
+        "priority": "u=0, i",
+        "accept-encoding": "gzip, deflate, br, zstd" if zstd else "gzip, deflate, br",
+        "connection": "keep-alive",
     }
 
 
@@ -480,6 +498,10 @@ def _wire_name(name: str) -> str:
 
 
 _BROWSER_PREFIXES = ("chrome_", "brave_", "opera_", "edge_", "firefox_", "tor_", "cloudscraper")
+# WebKit and CFNetwork write Canonical-Case names over HTTP/1.1 (the iOS Simulator and
+# macOS captures of Safari 18.5-27.2; URLSession, not captured over HTTP/1.1, takes
+# the names Apple's API spells so)
+_APPLE_PREFIXES = ("safari_", "cfnetwork_", "mms_")
 
 # Firefox sends "te: trailers" last, over HTTP/2 only (captures of Firefox 102-148);
 # Tor Browser's baseline goes without it.
@@ -498,12 +520,13 @@ FIREFOX_HEADER_ORDER: Final[tuple[str, ...]] = (
 
 
 # Where Safari 18+ (and Chrome on iOS, which loads pages with WebKit) puts each
-# header of a navigation: iPhone captures of iOS 26.6.1-27.2.1, the same over HTTP/2
-# and HTTP/3. "priority" is sent over HTTP/2 and HTTP/3 only. Headers not listed
-# follow, in the order they were set.
+# header of a navigation: iPhone captures of iOS 26.6.1-27.2.1 over HTTP/2 and
+# HTTP/3, the iOS Simulator (18.5-26.5) and macOS (Safari 26.6, 27.2) over HTTP/1.1
+# too, where Host comes first and Connection last. Headers not listed follow, in the
+# order they were set.
 SAFARI_HEADER_ORDER: Final[tuple[str, ...]] = (
     "sec-fetch-dest", "user-agent", "accept", "referer", "sec-fetch-site", "sec-fetch-mode",
-    "accept-language", "priority", "accept-encoding")
+    "accept-language", "priority", "accept-encoding", "cookie", "connection")
 
 # Apple's network stack before iOS 17 takes the header order from a hash table: it
 # depends on the set of headers (a Referer reorders the rest). The orders of Safari
@@ -550,7 +573,13 @@ CFNETWORK_HEADER_ORDER: Final[tuple[str, ...]] = (
 # 26.6.1-27.2.1): another order than a navigation, content-length after sec-fetch-dest.
 SAFARI_BODY_HEADER_ORDER: Final[tuple[str, ...]] = (
     "accept", "content-type", "sec-fetch-site", "origin", "sec-fetch-mode", "user-agent", "referer",
-    "sec-fetch-dest", "content-length", "accept-language", "priority", "accept-encoding")
+    "sec-fetch-dest", "content-length", "accept-language", "priority", "accept-encoding", "cookie", "connection")
+
+# Safari on macOS puts Origin before Sec-Fetch-Site (Safari 26.6 on macOS 15.7.9 and
+# 26.6.1, 27.2 on macOS 26.7.2; HTTP/1.1, HTTP/2 and HTTP/3); its navigation order is iOS's.
+SAFARI_MACOS_BODY_HEADER_ORDER: Final[tuple[str, ...]] = (
+    "accept", "content-type", "origin", "sec-fetch-site", "sec-fetch-mode", "user-agent", "referer",
+    "sec-fetch-dest", "content-length", "accept-language", "priority", "accept-encoding", "cookie", "connection")
 
 
 def header_slots(identifier: str, method: str = "GET", os_name: str | None = None,
@@ -571,14 +600,18 @@ def header_slots(identifier: str, method: str = "GET", os_name: str | None = Non
     if identifier == "cfnetwork_ios_16_7":
         return CFNETWORK_16_HEADER_ORDER
     if identifier in SAFARI_FETCH_METADATA or (os_name == "ios" and identifier.startswith("chrome_")):
-        return SAFARI_HEADER_ORDER if method.upper() in ("GET", "HEAD") else SAFARI_BODY_HEADER_ORDER
+        if method.upper() in ("GET", "HEAD"):
+            return SAFARI_HEADER_ORDER
+        macos = identifier.startswith("safari_macos_") and (os_name or "macos") == "macos"
+        return SAFARI_MACOS_BODY_HEADER_ORDER if macos else SAFARI_BODY_HEADER_ORDER
     if identifier.startswith("cfnetwork_"):
         return CFNETWORK_HEADER_ORDER
     return None
 
 
-# The "priority" header (RFC 9218) a navigation carries over HTTP/2 (HTTP/3 adds it
-# from the profile's captured fingerprint): Safari 18+ and URLSession on iOS 26+.
+# The "priority" header (RFC 9218) a request carries over HTTP/2 when its headers have
+# none (HTTP/3 adds it from the profile's captured fingerprint): Safari 18+ (whose
+# default headers have it, for HTTP/1.1 too) and URLSession on iOS 26+.
 APPLE_H2_PRIORITY: Final[dict[str, str]] = {
     **{name: "u=0, i" for name in SAFARI_FETCH_METADATA}, "cfnetwork_ios_26_7": "u=3", "cfnetwork_ios_27_2": "u=3"}
 
@@ -587,17 +620,18 @@ def default_headers(identifier: str, os_name: str | None = None, header_style: s
     """Browser-plausible baseline headers for a profile; any key can be overridden.
 
     Always a Headers mapping (every operation ignores case and keeps the spelling).
-    Browser profiles spell the names as the browser does over HTTP/1.1; Safari and app
-    profiles use lowercase names (their captures are HTTP/2 and HTTP/3 only).
+    Browser and Apple profiles (Safari, Chrome on iOS, URLSession) spell the names as
+    the client does over HTTP/1.1 (Canonical-Case; HTTP/2 and HTTP/3 lowercase them);
+    other app profiles use lowercase names.
     header_style="okhttp" (the default for okhttp profiles) starts empty: okhttp
     has no application-level default headers, its bridge adds Accept-Encoding and
     User-Agent at the network layer, in their own slots."""
     if resolve_header_style(identifier, header_style) == "okhttp":
         return Headers()
     headers = _default_headers(identifier, os_name)
-    if identifier.startswith(_BROWSER_PREFIXES) and not identifier.startswith("chrome_ios_"):
+    if identifier.startswith(_BROWSER_PREFIXES + _APPLE_PREFIXES):
         return Headers((_wire_name(k), v) for k, v in headers.items())
-    return Headers(headers)  # Safari and apps: no HTTP/1.1 capture, names as the library writes them
+    return Headers(headers)  # apps: names as the library writes them
 
 
 def _default_headers(identifier: str, os_name: str | None) -> dict[str, str]:

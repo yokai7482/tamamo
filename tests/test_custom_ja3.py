@@ -151,10 +151,22 @@ def test_safari_before_ios_17_sends_weight_255(h2, ident):
     assert headers[1] & 0x20 and headers[3][:5] == b"\x00\x00\x00\x00\xfe"
 
 
-@pytest.mark.parametrize("ident", ["safari_ios_27_2", "chrome_ios_26_7", "cfnetwork_ios_26_7", "cfnetwork_ios_16_7"])
+@pytest.mark.parametrize("ident", ["safari_ios_18_5", "safari_macos_18_0"])
+def test_safari_18_sends_weight_256(h2, ident):
+    # the iOS 18.5 and 18.6 Simulator, Safari 26.6 on macOS 15.7.9 (macOS 15's stack, which
+    # Safari 18 runs on): weight 256, not exclusive, stream 0
+    with Session(client_identifier=ident, verify=False, timeout=5, http_version="2") as s:
+        s.get(f"https://127.0.0.1:{h2.port}/a")
+    headers = next(f for f in h2.frames if f[0] == 1)
+    assert headers[1] & 0x20 and headers[3][:5] == b"\x00\x00\x00\x00\xff"
+
+
+@pytest.mark.parametrize("ident", ["safari_ios_26_0", "safari_ios_27_2", "chrome_ios_26_7", "cfnetwork_ios_26_7",
+                                   "cfnetwork_ios_16_7", "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2"])
 def test_apple_stack_sends_headers_without_priority(h2, ident):
-    # iPhone captures (iOS 26.6.1-27.2.1): Safari, Chrome (WebKit) and URLSession leave
-    # the HEADERS PRIORITY flag off (they announce SETTINGS_NO_RFC7540_PRIORITIES)
+    # iPhone captures (iOS 26.6.1-27.2.1), the iOS 26.0.1 Simulator and macOS 26: Safari,
+    # Chrome (WebKit) and URLSession leave the HEADERS PRIORITY flag off (they announce
+    # SETTINGS_NO_RFC7540_PRIORITIES)
     with Session(client_identifier=ident, verify=False, timeout=5, http_version="2") as s:
         s.get(f"https://127.0.0.1:{h2.port}/a")
     headers = next(f for f in h2.frames if f[0] == 1)

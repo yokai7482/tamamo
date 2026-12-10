@@ -108,8 +108,8 @@ def native():
 # ---------------------------------------------------------------------------
 
 def test_profiles_are_upstream_v116_profiles():
-    # 83 upstream v1.16.0 profiles + 20 extras implemented in the native adapter
-    assert len(ALL_IDENTIFIERS) == 103
+    # 83 upstream v1.16.0 profiles + 22 extras implemented in the native adapter
+    assert len(ALL_IDENTIFIERS) == 105
     assert Profiles.CHROME_152 == "chrome_152"
     assert find("firefox_1")[-2:] == ["firefox_159", "firefox_161"]
     assert find("chrome_15") == ["chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK"]
@@ -135,12 +135,12 @@ def test_ios_device_profiles_headers(native):
     for ident, version in (("safari_ios_26_7", "Version/26.6.3"), ("safari_ios_27_2", "Version/27.2")):
         h = default_headers(ident)
         assert "iPhone OS 18_7 like Mac OS X" in h["user-agent"] and version in h["user-agent"]
-        assert list(h)[:3] == ["sec-fetch-dest", "user-agent", "accept"]
+        assert list(h)[:3] == ["Sec-Fetch-Dest", "User-Agent", "Accept"]  # HTTP/1.1 spelling
         assert h["accept-encoding"] == "gzip, deflate, br, zstd"
     assert "iPhone OS 27_2_1" in default_headers("chrome_ios_27_2")["user-agent"]
     assert "CriOS/" in default_headers("chrome_ios_26_7")["user-agent"]
     app = default_headers("cfnetwork_ios_27_2")
-    assert list(app) == ["accept", "user-agent", "accept-language", "accept-encoding"]
+    assert list(app) == ["Accept", "User-Agent", "Accept-Language", "Accept-Encoding"]
     assert app["accept"] == "*/*" and "CFNetwork/3896.200.61 Darwin/27.2.0" in app["user-agent"]
     for ident in ("safari_ios_27_2", "chrome_ios_26_7", "cfnetwork_ios_26_7"):
         assert validate_os(None, ident) == "ios"
@@ -148,6 +148,21 @@ def test_ios_device_profiles_headers(native):
     old = default_headers("safari_ios_16_7")
     assert "iPhone OS 16_7_16 like Mac OS X" in old["user-agent"] and "Version/16.6.2 " in old["user-agent"]
     assert old["accept-encoding"] == "gzip, deflate, br" and old["sec-fetch-site"] == "none"
+
+
+def test_macos_safari_profiles_headers(native):
+    # GitHub's macOS runners (2026-12-10): Safari's UA keeps "Intel Mac OS X 10_15_7";
+    # zstd from Safari 26.4 on (macOS 26.6.1 with 26.6: yes; Safari 26.0: no)
+    for ident, version, zstd in (("safari_macos_18_0", "18.0", False), ("safari_macos_26_0", "26.0", False),
+                                 ("safari_macos_26_6", "26.6", True), ("safari_macos_27_2", "27.2", True)):
+        h = default_headers(ident)
+        assert h["user-agent"] == ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+                                   f"(KHTML, like Gecko) Version/{version} Safari/605.1.15")
+        assert h["accept-encoding"] == "gzip, deflate, br" + (", zstd" if zstd else "")
+        assert h["priority"] == "u=0, i" and h["sec-fetch-mode"] == "navigate"
+        assert list(h)[-1] == "Connection" and validate_os(None, ident) == "macos"
+    # Safari 26.0 (the iOS 26.0.1 Simulator) goes without zstd too
+    assert default_headers("safari_ios_26_0")["accept-encoding"] == "gzip, deflate, br"
     assert "CFNetwork/1410.1 Darwin/22.6.0" in default_headers("cfnetwork_ios_16_7")["user-agent"]
 
 

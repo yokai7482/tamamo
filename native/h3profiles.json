@@ -6332,6 +6332,193 @@
     "source": "device",
     "version": "27.2"
    }
+  },
+  "safari_macos_15": {
+   "h3": {
+    "grease_frame": false,
+    "grease_frame_max_len": 0,
+    "priority": "u=0, i",
+    "priority_after": "accept-language",
+    "priority_header": true,
+    "priority_updates": false,
+    "pseudo_header_order": [
+     ":method",
+     ":scheme",
+     ":authority",
+     ":path"
+    ],
+    "qpack": null,
+    "settings": [
+     [
+      1,
+      16383
+     ],
+     [
+      7,
+      100
+     ],
+     [
+      "GREASE"
+     ]
+    ]
+   },
+   "quic": {
+    "chaos": "off",
+    "client_hello": "0100010a0303af90553f30d253a9c6fa501ae1663295855b51db06e722ff52e9609848e17c22000008dada130113021303010000d99a9a000000000018001600001374616d616d6f2d636170747572652e74657374000a000c000aeaea001d001700180019001000050003026833000500050100000000000d001600140403080404010503080508050501080606010201001200000033002b0029eaea000100001d00208926c96a08b5b8c2d2dba7141e9399254dc51e8c70586435ec28e5d6369e7b15002d00020101002b0005041a1a03040039002b0f000404810000000504802000000604802000000704802000000901080e024040c0000000ff0808080104001b0003020001eaea000100",
+    "dcid_len": 8,
+    "ech_grease_payload_lens": [],
+    "first_packet_number": 0,
+    "initial_packet_number_len": 1,
+    "initial_packet_size": 1200,
+    "initial_padding_last": true,
+    "ja4": "q13d0311h3_55b375c5d22e_f2a83c8e78ae",
+    "pad_with_zeros": false,
+    "rotate_transport_parameters": true,
+    "scid_len": 0,
+    "shuffle_extensions": false,
+    "shuffle_transport_parameters": false,
+    "transport_parameters": [
+     {
+      "id": 15,
+      "kind": "scid"
+     },
+     {
+      "id": 4,
+      "kind": "varint",
+      "value": 16777216
+     },
+     {
+      "id": 5,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 6,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 7,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 9,
+      "kind": "varint",
+      "value": 8
+     },
+     {
+      "id": 14,
+      "kind": "varint",
+      "value": 64
+     },
+     {
+      "hex": "04",
+      "id": 4278716424,
+      "kind": "bytes",
+      "pinned": true
+     }
+    ]
+   },
+   "source": {
+    "client_version": "26.6",
+    "clients": "Safari 26.6",
+    "device": "GitHub macos-15-intel runner",
+    "os": "macOS 15.7.9",
+    "source": "macos",
+    "version": "26.6"
+   }
+  },
+  "safari_macos_26": {
+   "h3": {
+    "grease_frame": false,
+    "grease_frame_max_len": 0,
+    "priority": "u=0, i",
+    "priority_after": "accept-language",
+    "priority_header": true,
+    "priority_updates": false,
+    "pseudo_header_order": [
+     ":method",
+     ":scheme",
+     ":authority",
+     ":path"
+    ],
+    "qpack": null,
+    "settings": [
+     [
+      1,
+      16383
+     ],
+     [
+      7,
+      100
+     ],
+     [
+      "GREASE"
+     ]
+    ]
+   },
+   "quic": {
+    "chaos": "off",
+    "client_hello": "010005c60303c16bc7bfad58a825f69725083a28e885fca09a3083ed6baeacff211a59adfa10000008fafa130213031301010005954a4a000000000018001600001374616d616d6f2d636170747572652e74657374000a000e000ccaca11ec001d001700180019001000050003026833000500050100000000000d00160014040308040401050308050805050108060601020100120000003304ef04edcaca00010011ec04c03c646bd422542e23701a16be5583411fe93083c80994611d9020023b8a7f05b741c1e4bc76f27774375703b678cc27b4d3d6777e34b63332aa46fc6e4c06bcedc57927f682c2c3559f1182cfb5ab0484be863416b8dbbe827a246970a938bc1ec2eab2d7178c5088b323d38b5da0802df23d6b3742f8d8963bd0974470a8612c269293acc172972ab2689482a068a7328ef93cc3f63af8002428d2c984a6604071a6e18aa2c714940f7358d8f6beab67929c529d2e7c958b67208ca6b00607775739cd9a6514afdc24d9dc74824a62fb2a8ace50b22e98aaf13918d513b69a307663b6c7560a574d50163cda21bad1c743413c6587c030016b2974542b595378acc694233a99f90a226321c3514759f64284139f3f87caf662554bc812d40b171b7b118fe0a632e0a623c45345281a84c38172e908a1d6ab36d05a4f077f44e6c5a4f6522082739a419810541d7a7b24e08b2ad04801024b2d276a7157b3c5bda48bfb775bea21bea969ce09c123ee254480299306d43bda44312dd03e52eb95fa315f95294925465d58168d42f48de85b89bd2340474b3dbeac8a461307e33470fb486c91b634f9d06362c4b477dc23eb79656be280300843c8168fcc3958aba586598c3d40e774ec2a7921eb14b5866c46372c157b604d078e0f93ac18db764ce7be5727bc051b4df8d2416dbccec2294263e863efabc16a239e5d2373acf26a1c44532564a4523401b2238b3089b05132c4783ac6f6d5625d35a7ba45920b790dac452caff0032cd231fc522431fc54e7900db1f55fd686a518359a0908704c359e4433c82b3355eb5a5b0b250d98ea7c7eb2a2a6661d19d43714798f3f71a6292ba1da7783f256aa7927b947774634f440a32226963c8bf329a430b71156d784ba66710bcb6449f5bd55ca7a236580ba689b0bf2369e7c94e5f65c473427b1b4725cbc83ca8a59074cca121145a5f1172f936601c97e02b3b253507d1acb78673ab6a233059e4676380501be4070f595111a71cc3cdb82d2021648b98291d7a6266c3983566f308babe696543a8ca3a6167043c1b8e3b91ad4d51374aacf5a8678eb27471bb7054cb485dcc17fb1bbbcef37c8b739470594826b162201eccfa79a1e006ac49859828478075368314537b1f334435381cef66217f056b4ef30b0ee4c81fa6ccc62f1244fe625f88a87dafbaa7752347beb2042a62cce9019a3228713511ab3160e64845b3bd26a12306c547cb493d09ac38b30a2721038d03ef5db7977dba609122478e8c5ad8222fac34095846d17a49e10853b62660f6fca34ad06b91fbc31368436ae7b4f66fb270b2438c7c42c0c9a91169073e142636c2ca919dcb7774169076330d30b58eac86f5586a4e5a8a8d2904bee25064f5a969c093202900ec890cd00bc42195046fef0b62dd4b7b3958658b8cd6a1c121e46c619ab325d26075f464c5ef402823520549bb096749f89438ab27821aa993b05026e9815c44a5bbd31315d8cfc634d821eaee35a9c5799fbf597a0e018b7a456be4340dd3c25fe018fb61c7ac4360f8a747e3a5680b707bc957140bc5929f906933f143bfd595c2be62c380a7efb9c0c811081f386a73df5ae36e43b5d9c2cd56f2b12ae416706843a1cb514d97da9bb45779f1511ecaf84dc2c5cec660ad88a864b58dc03855de6af97d6393bee84063a21928f2f72e0b7ef1eb351040d6d001d002003b6a8996a94ef4f2c703ace44d44d228f6060ca3c35d20dc57ae37f2edf9454002d00020101002b0005047a7a0304003900210704802000000901080e0240400f00040481000000050480200000060480200000001b00030200016a6a000100",
+    "dcid_len": 8,
+    "ech_grease_payload_lens": [],
+    "first_packet_number": 0,
+    "initial_packet_number_len": 1,
+    "initial_packet_size": 1200,
+    "initial_padding_last": true,
+    "ja4": "q13d0311h3_55b375c5d22e_f2a83c8e78ae",
+    "max_initial_crypto_data": 999,
+    "pad_with_zeros": false,
+    "rotate_transport_parameters": true,
+    "scid_len": 0,
+    "shuffle_extensions": false,
+    "shuffle_transport_parameters": false,
+    "transport_parameters": [
+     {
+      "id": 7,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 9,
+      "kind": "varint",
+      "value": 8
+     },
+     {
+      "id": 14,
+      "kind": "varint",
+      "value": 64
+     },
+     {
+      "id": 15,
+      "kind": "scid"
+     },
+     {
+      "id": 4,
+      "kind": "varint",
+      "value": 16777216
+     },
+     {
+      "id": 5,
+      "kind": "varint",
+      "value": 2097152
+     },
+     {
+      "id": 6,
+      "kind": "varint",
+      "value": 2097152
+     }
+    ]
+   },
+   "source": {
+    "client_version": "26.6",
+    "clients": "Safari 26.6, 27.2",
+    "device": "GitHub macos-26 runners",
+    "os": "macOS 26.6.1 (x86_64), 26.7.2 (arm64)",
+    "source": "macos",
+    "version": "26.6"
+   }
   }
  },
  "format": "tamamo.h3profiles",
@@ -6599,6 +6786,22 @@
   "safari_ios_27_2": {
    "capture": "safari_ios_27.2",
    "relation": "captured (Safari and Chrome iOS page loads (WebKit) on the iPhone)"
+  },
+  "safari_macos_18_0": {
+   "capture": "safari_macos_15",
+   "relation": "Safari 26.6 on macOS 15.7.9 (the network stack of macOS 15, which Safari 18 runs on)"
+  },
+  "safari_macos_26_0": {
+   "capture": "safari_macos_26",
+   "relation": "Safari 26.6 and 27.2 on macOS 26.6.1 and 26.7.2 (the network stack of macOS 26)"
+  },
+  "safari_macos_26_6": {
+   "capture": "safari_macos_26",
+   "relation": "captured (Safari 26.6 on macOS 26.6.1)"
+  },
+  "safari_macos_27_2": {
+   "capture": "safari_macos_26",
+   "relation": "captured (Safari 27.2 on macOS 26.7.2)"
   }
  },
  "version": 1

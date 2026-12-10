@@ -4,7 +4,9 @@ iPhone sends them over HTTP/2.
 Expected orders: Safari 26.6.1, 26.6.3 and 27.2, Chrome on iOS 159 and Shortcuts
 (URLSession) on an iPhone 13 Pro with iOS 26.6.1, 26.7.3 and 27.2.1, and Safari 16.6 and
 Shortcuts on an iPhone 8 with iOS 16.7.8 and 16.7.16, recorded with scripts/device_capture.py: page
-and subresource loads, a fetch() POST with a JSON body and a "Get Contents of URL" action.
+and subresource loads, a fetch() POST with a JSON body and a "Get Contents of URL" action. Safari on macOS (26.6 on macOS 15.7.9 and 26.6.1,
+27.2 on macOS 26.7.2) and over HTTP/1.1 (the same and the iOS Simulator, Safari 18.5 to
+26.5): scripts/apple_capture.sh on GitHub's macOS runners.
 """
 from __future__ import annotations
 
@@ -23,7 +25,21 @@ SAFARI_FETCH_POST = [":method", ":scheme", ":authority", ":path", "accept", "con
 URLSESSION_GET = [":method", ":scheme", ":path", ":authority", "accept", "user-agent", "priority",
                   "accept-language", "accept-encoding"]
 
+SAFARI_MACOS_FETCH_POST = [":method", ":scheme", ":authority", ":path", "accept", "content-type", "origin",
+                           "sec-fetch-site", "sec-fetch-mode", "user-agent", "referer", "sec-fetch-dest",
+                           "content-length", "accept-language", "priority", "accept-encoding"]
+# HTTP/1.1: Canonical-Case, Host first, "priority" too, Connection last
+SAFARI_H1_GET = ["Host", "Sec-Fetch-Dest", "User-Agent", "Accept", "Referer", "Sec-Fetch-Site", "Sec-Fetch-Mode",
+                 "Accept-Language", "Priority", "Accept-Encoding", "Cookie", "Connection"]
+SAFARI_H1_FETCH_POST = ["Host", "Accept", "Content-Type", "Sec-Fetch-Site", "Origin", "Sec-Fetch-Mode", "User-Agent",
+                        "Referer", "Sec-Fetch-Dest", "Content-Length", "Accept-Language", "Priority",
+                        "Accept-Encoding", "Cookie", "Connection"]
+SAFARI_MACOS_H1_FETCH_POST = ["Host", "Accept", "Content-Type", "Origin", "Sec-Fetch-Site", "Sec-Fetch-Mode",
+                              "User-Agent", "Referer", "Sec-Fetch-Dest", "Content-Length", "Accept-Language",
+                              "Priority", "Accept-Encoding", "Cookie", "Connection"]
+
 APPLE = ["safari_ios_26_7", "safari_ios_27_2", "chrome_ios_26_7", "chrome_ios_27_2"]
+MACOS = ["safari_macos_18_0", "safari_macos_26_0", "safari_macos_26_6", "safari_macos_27_2"]
 
 
 def _wire(identifier, method="GET", **kwargs):
@@ -32,7 +48,7 @@ def _wire(identifier, method="GET", **kwargs):
     return r.fingerprint["request_headers"]
 
 
-@pytest.mark.parametrize("identifier", APPLE)
+@pytest.mark.parametrize("identifier", APPLE + MACOS)
 def test_navigation(identifier):
     wire = _wire(identifier, headers={"Referer": "https://localhost/2"})
     assert [name for name, _ in wire] == SAFARI_GET
@@ -45,6 +61,17 @@ def test_fetch_post(identifier):
                "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin"}
     wire = _wire(identifier, "POST", json={"a": 1}, headers=headers)
     assert [name for name, _ in wire] == SAFARI_FETCH_POST
+
+
+@pytest.mark.parametrize("identifier", MACOS)
+def test_macos_fetch_post(identifier):
+    # Safari on macOS: Origin before Sec-Fetch-Site; client_os="ios" is iOS Safari
+    headers = {"Origin": "https://localhost", "Referer": "https://localhost/", "Accept": "*/*",
+               "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin"}
+    assert [name for name, _ in _wire(identifier, "POST", json={"a": 1}, headers=headers)] == SAFARI_MACOS_FETCH_POST
+    with Session(client_identifier=identifier, client_os="ios", verify=False, http_version="2") as s:
+        r = s._core._request("POST", "https://localhost/", _describe=True, json={"a": 1}, headers=headers)
+    assert [name for name, _ in r.fingerprint["request_headers"]] == SAFARI_FETCH_POST
 
 
 @pytest.mark.parametrize("identifier", ["cfnetwork_ios_26_7", "cfnetwork_ios_27_2"])
@@ -112,7 +139,7 @@ class _Recorder(BaseHTTPRequestHandler):
         pass
 
     def _reply(self, status: int, location: str | None = None) -> None:
-        self.seen.append((self.command, [k.lower() for k in self.headers.keys()]))
+        self.seen.append((self.command, list(self.headers.keys())))
         self.send_response(status)
         if location:
             self.send_header("Location", location)
@@ -139,13 +166,27 @@ def recorder():
 @pytest.mark.parametrize("identifier", ["safari_ios_27_2", "chrome_ios_27_2"])
 def test_a_redirect_to_get_takes_the_get_order(recorder, identifier):
     # a POST answered with 303: the POST goes in fetch() order, the GET after it in
-    # the navigation order (HTTP/1.1 here: no "priority", see APPLE_H2_PRIORITY)
+    # the navigation order (HTTP/1.1 here)
     with Session(client_identifier=identifier, timeout=5) as s:
         r = s.post(recorder + "/form", data=b"x=1", headers={"Origin": "http://127.0.0.1"})
     assert r.status_code == 200 and [h.status_code for h in r.history] == [303]
     (post_method, post), (get_method, get) = _Recorder.seen
     assert (post_method, get_method) == ("POST", "GET")
-    sent = [name for name in post if name != "host"]
-    assert sent == [name for name in SAFARI_FETCH_POST if name in sent]
-    assert get[0] == "host" and "origin" not in get and "content-length" not in get
-    assert get[1:] == [name for name in SAFARI_GET if name in get]
+    assert post == [name for name in SAFARI_H1_FETCH_POST if name in post]
+    assert "Origin" not in get and "Content-Length" not in get
+    assert get == [name for name in SAFARI_H1_GET if name in get]
+
+
+@pytest.mark.parametrize("identifier", ["safari_ios_18_5", "safari_ios_27_2", "chrome_ios_27_2", *MACOS])
+def test_http1_spelling_and_order(recorder, identifier):
+    # Safari over HTTP/1.1 (the iOS Simulator and macOS): Canonical-Case names,
+    # "Priority" as over HTTP/2, "Connection: keep-alive" last, after the cookies
+    with Session(client_identifier=identifier, timeout=5) as s:
+        s.cookies.set("a", "1", domain="127.0.0.1")
+        s.get(recorder + "/", headers={"Referer": recorder + "/2"})
+        s.post(recorder + "/form", json={"a": 1}, headers={"Origin": recorder, "Sec-Fetch-Mode": "cors"},
+               allow_redirects=False)
+    (_, get), (_, post) = _Recorder.seen
+    assert get == SAFARI_H1_GET
+    post_order = SAFARI_MACOS_H1_FETCH_POST if identifier.startswith("safari_macos_") else SAFARI_H1_FETCH_POST
+    assert post == [name for name in post_order if name in post] and len(post) == len(post_order) - 1  # no Referer
