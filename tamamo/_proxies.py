@@ -70,6 +70,14 @@ class NoProxy:
     def __bool__(self) -> bool:
         return self.everything or bool(self.rules)
 
+    def payload(self) -> dict[str, object]:
+        """The rules for the native side, which routes redirect hops (native/route.go)."""
+        def net(value: Any) -> str:  # without a zone: matches() ignores it, Go cannot parse it
+            return f"{str(value.network_address).split('%', 1)[0]}/{value.prefixlen}"
+        rules = [{"net": net(value)} if kind == "net" else {"domain": str(value)} for kind, value, _ in self.rules]
+        for rule, (_, _, port) in zip(rules, self.rules): rule["port"] = port or 0
+        return {"everything": self.everything, "rules": rules}
+
     @staticmethod
     def _parse(entry: str) -> tuple[str, object, int | None]:
         host, port = entry, None

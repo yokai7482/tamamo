@@ -161,6 +161,8 @@ def _proxyUrl(value: Any, option: str = "proxy") -> str | None:
     try: port = parts.port
     except ValueError: raise SessionConfigurationError(f"{option} {shown!r}: invalid port") from None
     if not parts.hostname: raise SessionConfigurationError(f"{option} {shown!r}: no host")
+    if re.search(r"%(?![0-9A-Fa-f]{2})", value):  # the native URL parser would refuse it, quoting it whole
+        raise SessionConfigurationError(f"{option} {shown!r}: invalid percent-escape; write % as %25")
     if port is None and scheme.startswith("socks"):
         raise SessionConfigurationError(f"{option} {shown!r}: a SOCKS proxy needs a port (usually 1080)")
     return value
@@ -490,7 +492,7 @@ def _cancelNative(requestId: str) -> None:
     _native().tamamo_cancel(requestId.encode())
 
 
-def _debugStats() -> dict[str, int]:
+def _debugStats() -> dict[str, Any]:
     """Native bookkeeping (in-flight requests, open streams, goroutines) - for leak tests."""
     lib = _native()
     lib.tamamo_debug_stats.restype = ctypes.c_void_p
@@ -1464,6 +1466,37 @@ class _Core:
         if chosen and self._noProxy and isinstance(url, str) and self._noProxy.matches(url): return None, None
         return chosen or None, source
 
+    def _redirectRoutes(self) -> dict[str, Any] | None:
+        """The rules of _route() for the native side, which routes every redirect hop by
+        its URL, as requests, httpx and curl do (native/route.go): the proxies, no_proxy,
+        and the session of each route the rules can choose, with the reason a route
+        cannot carry the request. None when every URL takes the same route."""
+        if self._noProxy.everything: return None  # no_proxy="*": every URL goes direct
+        sources: dict[str, list[str]] = {}
+        if self.proxy is not None:
+            proxies = {"all": self.proxy}
+        else:
+            proxies = {scheme: url for scheme, (url, _) in self._envProxies.items() if url}
+            for url, name in self._envProxies.values():
+                if url and name not in sources.setdefault(url, []): sources[url].append(name)
+        if not proxies: return None
+        routes: set[str | None] = set(proxies.values())
+        if self._noProxy or ("all" not in proxies and not {"http", "https"} <= proxies.keys()):
+            routes.add(None)
+        if len(routes) == 1: return None
+        table: dict[str, Any] = {}
+        for route in routes:
+            entry: dict[str, str] = {"sessionId": self._sessionIdFor(route)}
+            try:
+                _checkProtocol(http_version=self.http_version, force_http1=self.force_http1,
+                               disable_http3=self.disable_http3, keep_alpn=self.keep_alpn,
+                               udp_proxy=self.udp_proxy, proxy=route, alpn=None)
+            except SessionConfigurationError as exc:
+                source = " and ".join(sources.get(route or "", []))
+                entry["error"] = f"{exc} (the proxy comes from {source}; trust_env=False ignores it)" if source else str(exc)
+            table[route or ""] = entry
+        return {"proxies": proxies, "noProxy": self._noProxy.payload(), "routes": table}
+
     def _sessionIdFor(self, proxy: str | None) -> str:
         # a Go session keeps the proxy it was built with: a per-request proxy override gets its
         # own native session instead of silently reusing the session's proxy (or direct route)
@@ -1583,7 +1616,11 @@ class _Core:
                                 custom=self.custom, request_header_order=requestOrder,
                                 udp_proxy=self.udp_proxy, want_fingerprint=True,
                                 header_style=self.header_style, keep_alpn=self.keep_alpn)
-        if requestProxy and requestProxy.lower().startswith(("http://", "https://")):
+        routes = self._redirectRoutes() if proxy is None and allow_redirects else None
+        if routes is not None: payload["redirectRoutes"] = routes
+        if any(route.lower().startswith(("http://", "https://"))
+               for route in ([requestProxy] if requestProxy else []) + list(routes["routes"] if routes else [])):
+            # the routes of the redirect hops too: the native side builds their sessions
             payload["proxyAuth"] = self.proxy_auth
             payload["proxyVerify"] = bool(self.verify) if self._proxyVerify is None else self._proxyVerify
             if self._proxyCaFile is not None: payload["proxyCaFile"] = self._proxyCaFile
@@ -1642,6 +1679,12 @@ class _Core:
             with self._state:
                 self._inflight.pop(handle.id, None)
                 self._state.notify_all()
+                # a session the call built for an id that reset_connection() or close()
+                # retired while it ran: the retirement closed nothing yet, so close it now
+                # (the native side closes it once a stream on it ends)
+                ids = {payload["sessionId"], *(e["sessionId"] for e in (routes or {}).get("routes", {}).values())}
+                live = set() if self._closed else {self._sessionId, *self._proxySessions}
+            for staleId in ids - live: _closeNative(staleId)
         streamId = result.get("streamId")
         nativeStream = _NativeStream(streamId, handle.id) if streamId else None
         if not handle.complete():

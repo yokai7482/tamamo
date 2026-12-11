@@ -13,6 +13,7 @@ import ssl
 import struct
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, urlsplit
 
@@ -55,8 +56,12 @@ class Echo(BaseHTTPRequestHandler):
     def log_message(self, *args): pass
 
     def do_GET(self):
-        if self.path.startswith("/redirect?to="):
+        if self.path.startswith(("/redirect?to=", "/cookie-redirect?to=", "/slow-redirect?to=")):
+            if self.path.startswith("/slow-redirect"):
+                time.sleep(1)
             self.send_response(302)
+            if self.path.startswith("/cookie-redirect"):
+                self.send_header("Set-Cookie", "hop=1; Path=/")
             self.send_header("Location", self.path.split("=", 1)[1])
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -492,14 +497,132 @@ def test_a_bad_proxy_variable_names_itself(monkeypatch):
         Session()
 
 
-def test_redirects_keep_the_route_of_the_first_request(native, proxies, target):
-    # docs/limitations.md: no_proxy is not checked again for a redirect hop
+def test_a_redirect_takes_the_route_of_its_url(native, proxies, target):
+    # no_proxy is checked again for every hop, as requests, httpx and curl do
     p = proxies(None)
     port = urlsplit(target).port
+    direct, proxied = f"http://localhost:{port}", f"http://127.0.0.1:{port}"
     with Session(proxy=f"http://{p.address}", no_proxy="localhost", timeout=10) as s:
+        r = s.get(f"{direct}/redirect?to={proxied}/get")  # direct, then through the proxy
+        assert r.status_code == 200 and r.json()["path"] == "/get" and len(r.history) == 1
+        assert [(m, uri) for m, uri, *_ in p.log] == [("GET", f"{proxied}/get")]
+        p.log.clear()
+        r = s.get(f"{proxied}/redirect?to={direct}/redirect?to={proxied}/get")  # proxy, direct, proxy
+        assert r.status_code == 200 and len(r.history) == 2
+        assert [uri for _, uri, *_ in p.log] == [f"{proxied}/redirect?to={direct}/redirect?to={proxied}/get",
+                                                 f"{proxied}/get"]
+        p.log.clear()
+        # the cookie a hop sets goes to the next one on the other route (cookies do not
+        # depend on the port), and into the jar
+        other = _serve(None)
+        try:
+            otherUrl = f"http://127.0.0.1:{other.server_address[1]}"
+            with Session(proxy=f"http://{p.address}", no_proxy=f"127.0.0.1:{port}", timeout=10) as s2:
+                r = s2.get(f"{proxied}/cookie-redirect?to={otherUrl}/get")
+                assert r.json()["headers"].get("cookie") == "hop=1" and s2.cookies.get("hop") == "1"
+            assert [uri for _, uri, *_ in p.log] == [f"{otherUrl}/get"]
+        finally:
+            other.shutdown()
+        p.log.clear()
+        # a request with its own proxy= keeps it for every hop
+        s.get(f"{proxied}/redirect?to={direct}/get", proxy=f"http://{p.address}")
+        assert [uri for _, uri, *_ in p.log] == [f"{proxied}/redirect?to={direct}/get", f"{direct}/get"]
+        p.log.clear()
+        s.get(f"{direct}/redirect?to={proxied}/get", allow_redirects=False)
+        assert p.log == []
+        routes = s._core._redirectRoutes()
+        assert routes is not None and set(routes["routes"]) == {"", f"http://{p.address}"}
+        assert all(entry["sessionId"] in s._core._nativeIds() for entry in routes["routes"].values())
+
+
+@pytest.mark.parametrize("scheme", ["digest", "ntlm"])
+def test_a_redirect_to_the_proxy_answers_its_challenge(native, proxies, target, scheme):
+    # the first hop goes direct, so the proxy options reach the session of the second
+    p = proxies(scheme)
+    if scheme == "ntlm": p.user = "CORP\\user"
+    port = urlsplit(target).port
+    with Session(proxy=p.url(), proxy_auth=scheme, no_proxy="localhost", timeout=10) as s:
         r = s.get(f"http://localhost:{port}/redirect?to=http://127.0.0.1:{port}/get")
-    assert r.status_code == 200 and r.json()["path"] == "/get" and len(r.history) == 1
+    assert r.status_code == 200 and r.json()["path"] == "/get"
+    assert p.log and p.log[-1][2].lower() == scheme
+
+
+def test_a_redirect_to_another_scheme_takes_its_proxy(native, proxies, monkeypatch, target, tls_target):
+    plain, secure = proxies(None), proxies(None)
+    monkeypatch.setenv("HTTP_PROXY", f"http://{plain.address}")
+    monkeypatch.setenv("HTTPS_PROXY", f"http://{secure.address}")
+    with Session(verify=False, timeout=10) as s:
+        r = s.get(f"{target}/redirect?to={tls_target}/get")
+        assert r.status_code == 200 and len(r.history) == 1
+        assert _sent(plain.log) == [("GET", "")] and _sent(secure.log) == [("CONNECT", "")]
+        # with HTTPS_PROXY only, http:// goes direct
+        monkeypatch.delenv("HTTP_PROXY")
+        plain.log.clear(); secure.log.clear()
+    with Session(verify=False, timeout=10) as s:
+        r = s.get(f"{tls_target}/redirect?to={target}/get")
+        assert r.status_code == 200 and r.json()["path"] == "/get"
+        assert _sent(secure.log) == [("CONNECT", "")] and plain.log == []
+
+
+def test_a_redirect_to_a_route_that_cannot_carry_the_request(native, proxies, monkeypatch, target):
+    # HTTP/3 needs UDP, which an HTTP proxy does not tunnel: the hop fails as the same
+    # request to that URL fails, before anything is sent
+    p = proxies(None)
+    port = urlsplit(target).port
+    monkeypatch.setenv("HTTP_PROXY", f"http://{p.address}")
+    monkeypatch.setenv("NO_PROXY", "localhost")
+    with Session(http_version="3", timeout=10) as s:
+        with pytest.raises(InvalidRequestError, match=r"redirect to http://127\.0\.0\.1:\d+/get: HTTP/3 with a http:// proxy.*comes from HTTP_PROXY"):
+            s.get(f"http://localhost:{port}/redirect?to=http://127.0.0.1:{port}/get")
     assert p.log == []
+
+
+    # the same URL in HTTP_PROXY and HTTPS_PROXY: the hint names both
+    monkeypatch.setenv("HTTPS_PROXY", f"http://{p.address}")
+    with Session(http_version="3", timeout=10) as s:
+        with pytest.raises(InvalidRequestError, match="comes from HTTP_PROXY and HTTPS_PROXY;"):
+            s.get(f"http://localhost:{port}/redirect?to=http://127.0.0.1:{port}/get")
+
+
+def test_a_redirect_to_another_route_drops_the_callers_proxy_authorization(native, proxies, target):
+    # the header is meant for the proxy of the first hop (CVE-2023-32681 in requests)
+    p = proxies(None)
+    port = urlsplit(target).port
+    secret = {"Proxy-Authorization": "Basic dXNlcjpzZWNyZXQ="}
+    with Session(proxy=f"http://{p.address}", no_proxy="localhost", headers=secret, timeout=10) as s:
+        r = s.get(f"http://127.0.0.1:{port}/redirect?to=http://localhost:{port}/get")  # proxy, then direct
+        assert r.json()["path"] == "/get" and "proxy-authorization" not in r.json()["headers"]
+        assert len(p.log) == 1
+
+
+def test_a_redirect_session_built_after_reset_connection_is_closed(native, proxies, target, monkeypatch):
+    # the first hop is slow; reset_connection() retires the redirect route's session id
+    # before the redirect builds that session, so the request closes it when it ends
+    p = proxies(None)
+    port = urlsplit(target).port
+    monkeypatch.setenv("HTTP_PROXY", f"http://{p.address}")
+    monkeypatch.setenv("NO_PROXY", "localhost")
+    with Session(timeout=10) as s:
+        routeId = s._core._sessionIdFor(f"http://{p.address}")
+        reset = threading.Timer(0.3, s.reset_connection)
+        reset.start()
+        r = s.get(f"http://localhost:{port}/slow-redirect?to=http://127.0.0.1:{port}/get")
+        reset.join()
+        assert r.status_code == 200 and len(p.log) == 1  # the redirect took the proxy
+        assert routeId not in s._core._nativeIds()
+        assert routeId not in tamamo._debugStats()["sessions"]
+
+
+def test_redirect_route_details():
+    # no_proxy="*": every URL goes direct, so no redirect needs another route
+    with Session(proxy="http://127.0.0.1:9", no_proxy="*") as s:
+        assert s._core._redirectRoutes() is None
+    # a zone id is left out: matches() ignores it, and the native side cannot parse it
+    assert NoProxy("fe80::1%eth0 example.com:8080").payload() == {
+        "everything": False, "rules": [{"net": "fe80::1/128", "port": 0}, {"domain": "example.com", "port": 8080}]}
+    with pytest.raises(SessionConfigurationError, match="invalid percent-escape") as caught:
+        Session(proxy="http://user:p%zz@127.0.0.1:3128")
+    assert "p%zz" not in str(caught.value)
 
 
 def test_a_malformed_url_with_an_environment_proxy(monkeypatch):

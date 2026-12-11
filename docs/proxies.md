@@ -87,7 +87,7 @@ These rules also apply:
 * A value without a scheme, such as `proxy.example.com:3128`, is an HTTP proxy.
 * `HTTP_PROXY` in uppercase is ignored when `REQUEST_METHOD` is set, as in requests and urllib: in a CGI program, a request's `Proxy:` header arrives as `HTTP_PROXY` ([httpoxy](https://httpoxy.org/)).
 * A session with `proxy=` does not read the environment, and `NO_PROXY` does not apply to its proxy. `Session(proxy="")` means direct connections, without the environment.
-* Redirects keep the route of the first request. If `https://intranet.example/` is in `NO_PROXY` and redirects to an external site, the external site is also requested directly. To route each hop on its own, pass `allow_redirects=False` and send the next request yourself.
+* Each redirect takes the route of its own URL. If `https://intranet.example/` is in `NO_PROXY` and redirects to an external site, the external site is requested through the proxy. A redirect from `http://` to `https://` goes through the proxy in `HTTPS_PROXY`.
 * An invalid variable raises `SessionConfigurationError` when you create the session. The message names the variable, for example `HTTPS_PROXY 'ftp://proxy:21': unsupported scheme 'ftp'; ... (an environment variable; trust_env=False ignores it)`.
 
 ```python
@@ -113,7 +113,7 @@ with Session(proxy="http://PROXY-HOST:3128", no_proxy=["localhost", "10.0.0.0/8"
     s.get("https://git.corp.example/")  # direct
 ```
 
-A request with its own `proxy=` ignores `no_proxy`. The redirects of a request keep the route of its first URL. For more information, see [Redirects keep the proxy of the first request](limitations.md#redirects-keep-the-proxy-of-the-first-request).
+A request with its own `proxy=` ignores `no_proxy`, and its redirects go through the same proxy. The redirects of other requests are checked against `no_proxy` one by one: a redirect from a bypassed host to another host goes through the proxy, and a redirect to a bypassed host goes direct. Each route has its own connection pool. The cookies of the request carry over from hop to hop. A `Proxy-Authorization` header you set is meant for the proxy of the first hop, so it is dropped from a hop that takes another route. A redirect to a route that cannot carry the request, such as `http_version="3"` through an HTTP proxy, raises `InvalidRequestError` before anything is sent on that route.
 
 ## Verify the certificate of an HTTPS proxy
 

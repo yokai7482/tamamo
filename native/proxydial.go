@@ -98,6 +98,11 @@ func newSessionProxy(proxyUrl string, opts proxyOptions) (*sessionProxy, error) 
 // sessionProxyFrom: the session's http:// or https:// proxy with the payload's
 // proxy_auth and proxy_verify; nil for no proxy and for SOCKS proxies.
 func sessionProxyFrom(rawPayload []byte, proxyUrl string) (*sessionProxy, error) {
+	if lower := strings.ToLower(proxyUrl); !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		// a direct or SOCKS session reads no proxy options: the payload of a request
+		// whose redirects may take an HTTP proxy carries them for every session
+		return nil, nil
+	}
 	opts, err := proxyOptionsFrom(rawPayload)
 	if err != nil {
 		return nil, err

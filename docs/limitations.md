@@ -102,10 +102,6 @@ HTTP proxy authentication supports Basic, Digest, and NTLMv2. Negotiate (Kerbero
 
 With `socks4://`, the host name is resolved by your local DNS. SOCKS4 passes only an IPv4 address to the proxy, so IPv6 targets cannot be reached. Use `socks4a://` or `socks5://` instead.
 
-### Redirects keep the proxy of the first request
-
-A request and the redirects it follows use one route: the proxy, or the direct connection, chosen for the first URL. `no_proxy`, `NO_PROXY`, and the scheme of a redirect target do not change it. To route each hop on its own, pass `allow_redirects=False` and follow the `Location` header yourself.
-
 ### Proxy environment variables are read once
 
 The proxy variables are read when you create a session. Changing `HTTPS_PROXY` later does not affect an existing session. Proxy settings in the Windows registry and macOS system settings are not read.

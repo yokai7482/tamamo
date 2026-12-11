@@ -120,6 +120,9 @@ func runCall(rawInput []byte) map[string]any {
 	if clientErr != nil {
 		return failure("configuration", "client creation failed: "+clientErr.Error(), ctl)
 	}
+	if opts.RedirectRoutes != nil && in.FollowRedirects && !opts.Describe {
+		ctl.router = newHopRouter(opts.RedirectRoutes, in, rawInput, sessionProxy, ctl)
+	}
 	req, clientErr := src.BuildRequest(in)
 	if clientErr != nil {
 		return failure("invalid_request", clientErr.Error(), ctl)
@@ -154,6 +157,9 @@ func runCall(rawInput []byte) map[string]any {
 	}
 	req = req.WithContext(withControl(ctx, ctl))
 	resp, err := wrapClient(client, sessionProxy).Do(req)
+	// a redirect may end on the session of another route: its failure breaks that
+	// session, and its connection carries the fingerprint
+	hopSession, hopClient := ctl.router.lastHop(session, client)
 	if err != nil {
 		out := errorPayload(err, ctl)
 		// a broken session is rebuilt on the next call; a cancelled or timed-out
@@ -162,9 +168,9 @@ func runCall(rawInput []byte) map[string]any {
 		// for the server (the session remembers that and uses TCP)
 		var headerErr *http2.RequestHeaderError
 		var h3Broken *tls_client.HTTP3BrokenError
-		if withSession && !isControlCause(ctl) && !errors.As(err, &headerErr) && !errors.As(err, &h3Broken) {
-			if !removePatchedSession(session, client) {
-				src.RemoveSession(session) // an upstream-built session
+		if withSession && !isControlCause(ctl) && !errors.As(err, &headerErr) && !errors.As(err, &h3Broken) && !isRouteError(err) {
+			if !removePatchedSession(hopSession, hopClient) {
+				src.RemoveSession(hopSession) // an upstream-built session
 			}
 		}
 		return out
@@ -190,7 +196,7 @@ func runCall(rawInput []byte) map[string]any {
 	}
 
 	if opts.Stream {
-		finishPayload(payload, in, rawInput, client, resp, trace, ctl, true)
+		finishPayload(payload, in, rawInput, hopClient, resp, trace, ctl, true)
 		id := openStream(ctl, body, resp.Body)
 		payload["streamId"] = id
 		streamed = true
@@ -202,8 +208,8 @@ func runCall(rawInput []byte) map[string]any {
 	if readErr != nil {
 		out := errorPayload(readErr, ctl)
 		if withSession && !isControlCause(ctl) {
-			if !removePatchedSession(session, client) {
-				src.RemoveSession(session) // an upstream-built session
+			if !removePatchedSession(hopSession, hopClient) {
+				src.RemoveSession(hopSession) // an upstream-built session
 			}
 		}
 		return out
@@ -214,7 +220,7 @@ func runCall(rawInput []byte) map[string]any {
 	}
 	ctl.mu.Unlock()
 	payload["body"] = base64.StdEncoding.EncodeToString(data)
-	finishPayload(payload, in, rawInput, client, resp, trace, ctl, false)
+	finishPayload(payload, in, rawInput, hopClient, resp, trace, ctl, false)
 	return payload
 }
 

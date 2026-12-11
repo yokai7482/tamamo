@@ -86,6 +86,9 @@ type requestOptions struct {
 	// OwnHeaderOrder: the header order comes from the caller (header_order=), so the
 	// HTTP/3 fingerprint keeps a "priority" it names in place
 	OwnHeaderOrder bool `json:"ownHeaderOrder"`
+	// RedirectRoutes: the routes of the redirect hops (route.go); nil when every hop
+	// takes the route of the first
+	RedirectRoutes *redirectRoutes `json:"redirectRoutes"`
 }
 
 // hopOrders: requestOptions.CookieOrders; lower case
@@ -189,8 +192,11 @@ type reqControl struct {
 	id     string
 	ctx    context.Context
 	cancel context.CancelCauseFunc
-	// release ends the request's use of its session (see holdSession), once
+	// release ends the request's use of its session (see holdSession), and of the
+	// sessions its redirects went through (route.go), once
 	release func()
+	// router: the sessions of the redirect hops (route.go); nil = the first's
+	router *hopRouter
 
 	// stage limits; HTTP/3 reports the same trace events as HTTP/1.1 and HTTP/2
 	// (quic-go's http3: GotConn after the QUIC handshake, WroteRequest,
@@ -315,6 +321,23 @@ func (c *reqControl) finish() {
 	if release != nil {
 		release()
 	}
+}
+
+// addRelease adds fn to the release of the request, or runs it when the request
+// has finished.
+func (c *reqControl) addRelease(fn func()) {
+	c.mu.Lock()
+	if c.finished {
+		c.mu.Unlock()
+		fn()
+		return
+	}
+	if prev := c.release; prev != nil {
+		c.release = func() { prev(); fn() }
+	} else {
+		c.release = fn
+	}
+	c.mu.Unlock()
 }
 
 func (c *reqControl) trace() *httptrace.ClientTrace {
@@ -539,8 +562,14 @@ func tamamo_debug_stats() *C.char {
 	streams.Lock()
 	open := len(streams.m)
 	streams.Unlock()
+	patchedSessions.Lock()
+	sessions := make([]string, 0, len(patchedSessions.m))
+	for id := range patchedSessions.m {
+		sessions = append(sessions, id)
+	}
+	patchedSessions.Unlock()
 	return jsonOut(map[string]any{"inflight": active, "tombstones": tombstones, "streams": open,
-		"goroutines": runtime.NumGoroutine()})
+		"goroutines": runtime.NumGoroutine(), "sessions": sessions})
 }
 
 //export tamamo_cancel
@@ -672,6 +701,9 @@ func (h *hopTransport) Close() {
 }
 
 func (h *hopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if resp, routed, err := h.routeHop(req); routed {
+		return resp, err
+	}
 	h.use.begin()
 	resp, err := h.roundTrip(req)
 	if err != nil || resp == nil || resp.Body == nil {
@@ -1172,6 +1204,10 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	var headerErr *http2.RequestHeaderError
 	if errors.As(err, &headerErr) {
 		return "invalid_request", "request"
+	}
+	var routeErr *routeError
+	if errors.As(err, &routeErr) {
+		return routeErr.kind, "request"
 	}
 	// fhttp's default redirect policy: "stopped after 20 redirects"
 	if msg := err.Error(); strings.Contains(msg, "stopped after ") && strings.HasSuffix(msg, " redirects") {
