@@ -198,7 +198,7 @@ The document has this structure:
 
 `transport` holds the profile, the platform, the header style, `http_version`, and the explicitly set fingerprint parameters: `ja3_string`, the ClientHello lists, `h2_settings`, `pseudo_header_order`, `random_tls_extension_order`, `force_http1`, `disable_http3`, `keep_alpn`, `trust_anchors_payload`, and others. Values equal to the defaults are not written. Byte fields are encoded as text: `ech_config_list` and `key_share_data` in base64, `trust_anchors_payload` in hex.
 
-The export leaves out the proxy, `udp_proxy`, timeouts, `retries`, cookies, `verify`, `local_address`, and `max_content_size`. These settings describe the environment, secrets, or limits, not the fingerprint. Pass them as keyword arguments to `from_profile()`.
+The export leaves out the proxy settings (`proxy`, `udp_proxy`, `proxy_auth`, `proxy_verify`, `trust_env`, and `no_proxy`), timeouts, `retries`, cookies, `verify`, `local_address`, and `max_content_size`. These settings describe the environment, secrets, or limits, not the fingerprint. Pass them as keyword arguments to `from_profile()`.
 
 Headers with credentials are not exported: `Authorization`, `Cookie`, and headers whose name contains `token`, `secret`, `session`, `auth`, `key`, `cookie`, `passw`, `signature`, or `credential`. Their names are listed in `omitted_headers`.
 
@@ -273,7 +273,7 @@ fingerprint = describe(profile=None, **options)
 | `profile` | `str`, `Session`, `AsyncSession`, `dict`, or `None` | `None` | A profile name, a session whose configuration to use, or an `export_profile()` document. `None` uses the default profile. |
 | `options` | Keyword arguments | None | Session options, such as `http_version=`, `client_os=`, `headers=`, or `ja3_string=`. They take precedence over the configuration from `profile`. |
 
-One `GET` request goes to a TLS server that tamamo starts on 127.0.0.1 for the call and stops after it. Certificate verification is off for this request, and a proxy from a session is ignored.
+One `GET` request goes to a TLS server that tamamo starts on 127.0.0.1 for the call and stops after it. Certificate verification is off for this request, and a proxy from a session or from the environment is ignored.
 
 These options raise `SessionConfigurationError`, because they would send the request elsewhere or over UDP:
 

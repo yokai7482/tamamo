@@ -141,10 +141,11 @@ func sinkFor(client tls_client.HttpClient) *helloSink {
 // transportDialOptions returns the proxy/dial options for a session with the
 // ClientHello capture installed. The capture wraps the dialer the session would
 // use anyway:
-//   - https:// proxy  -> insecureDialer (TLS to proxy, CONNECT, no proxy-leg verify)
-//   - http:// proxy   -> insecureDialer as well (CONNECT bounded by the request
+//   - https:// proxy  -> proxyConnectDialer (TLS to the proxy, CONNECT, proxy_auth)
+//   - http:// proxy   -> proxyConnectDialer as well (CONNECT bounded by the request
 //     context; upstream's dialer held a silent proxy for the whole session limit)
-//   - socks proxy     -> upstream's own dialer, obtained from a probe client
+//   - socks4/4a proxy -> socks4Dialer
+//   - socks5 proxy    -> upstream's own dialer, obtained from a probe client
 //   - direct           -> net.Dialer with the session timeout/local address
 // keepUpstreamProxy=true (HTTP/3 racing or a udp proxy through a plain proxy URL)
 // leaves upstream WithProxyUrl in charge, because the h3 transport reads the
@@ -153,7 +154,9 @@ func sinkFor(client tls_client.HttpClient) *helloSink {
 //
 // The returned ContextDialer is the capturing dialer itself (nil when upstream
 // keeps the proxy URL): the strict HTTP/1.1 transport (keep_alpn) dials through it.
-func transportDialOptions(proxyUrl string, timeoutMs int, localAddr *net.TCPAddr, keepUpstreamProxy bool, sink *helloSink) ([]tls_client.HttpClientOption, proxy.ContextDialer, error) {
+//
+// sp: the session's http:// or https:// proxy (newSessionProxy), nil otherwise.
+func transportDialOptions(proxyUrl string, sp *sessionProxy, timeoutMs int, localAddr *net.TCPAddr, keepUpstreamProxy bool, sink *helloSink) ([]tls_client.HttpClientOption, proxy.ContextDialer, error) {
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 	var cd *captureDialer
 	factory := func(inner proxy.ContextDialer) tls_client.HttpClientOption {
@@ -163,18 +166,23 @@ func transportDialOptions(proxyUrl string, timeoutMs int, localAddr *net.TCPAddr
 		})
 	}
 	lower := strings.ToLower(proxyUrl)
-	switch {
-	case strings.HasPrefix(lower, "https://"):
-		dialer, err := newInsecureHttpsConnectDialer(proxyUrl, timeout, true, localAddr)
-		if err != nil {
+	if sp == nil {
+		var err error
+		if sp, err = newSessionProxy(proxyUrl, proxyOptions{auth: proxyAuthBasic, verify: true}); err != nil {
 			return nil, nil, err
 		}
-		opt := factory(dialer)
+	}
+	switch {
+	case strings.HasPrefix(lower, "https://"):
+		opt := factory(&proxyConnectDialer{proxy: sp, timeout: timeout, localAddr: localAddr})
 		return []tls_client.HttpClientOption{opt}, cd, nil
 	case proxyUrl != "" && keepUpstreamProxy:
 		return []tls_client.HttpClientOption{tls_client.WithProxyUrl(proxyUrl)}, nil, nil
 	case strings.HasPrefix(lower, "http://"):
-		dialer, err := newInsecureHttpsConnectDialer(proxyUrl, timeout, true, localAddr)
+		opt := factory(&proxyConnectDialer{proxy: sp, timeout: timeout, localAddr: localAddr})
+		return []tls_client.HttpClientOption{opt}, cd, nil
+	case strings.HasPrefix(lower, "socks4"):
+		dialer, err := newSocks4Dialer(proxyUrl, timeout, localAddr)
 		if err != nil {
 			return nil, nil, err
 		}

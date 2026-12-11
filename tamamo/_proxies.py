@@ -1,0 +1,130 @@
+"""Proxy settings from the environment and ``no_proxy`` rules.
+
+``environ_proxies`` reads the variables as curl and urllib do: ``http_proxy``,
+``https_proxy``, ``all_proxy`` and ``no_proxy``, lowercase names first, then the
+uppercase ones; ``HTTP_PROXY`` (uppercase) is skipped when ``REQUEST_METHOD`` is set,
+since in a CGI program it can come from a request header (httpoxy).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+from typing import Mapping, Sequence
+from urllib.parse import urlsplit
+
+_DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
+
+
+def environ_proxies(environ: Mapping[str, str] | None = None) -> dict[str, tuple[str, str]]:
+    """``{"http" | "https" | "all" | "no": (value, variable name)}`` from the environment."""
+    env = os.environ if environ is None else environ
+    found: dict[str, tuple[str, str]] = {}
+    for name, value in env.items():
+        if value and name.lower().endswith("_proxy"):
+            found[name.lower()[:-6]] = (value, name)
+    if "REQUEST_METHOD" in env:
+        found.pop("http", None)
+    for name, value in env.items():
+        if name.endswith("_proxy") and name == name.lower():  # lowercase names win
+            if value:
+                found[name[:-6]] = (value, name)
+            else:
+                found.pop(name[:-6], None)
+    return {key: found[key] for key in ("http", "https", "all", "no") if key in found}
+
+
+def with_scheme(value: str) -> str:
+    """A proxy variable without a scheme names an HTTP proxy, as curl reads it."""
+    return value if "://" in value else "http://" + value
+
+
+class NoProxy:
+    """Hosts that bypass the proxy: a comma- or space-separated string or a list.
+
+    ``*`` matches every host; ``example.com`` (also ``.example.com`` and
+    ``*.example.com``) the domain and its subdomains; an IP address or a CIDR block
+    (``10.0.0.0/8``, ``::1``, ``[fe80::]/10``) addresses inside it; ``:port`` after an
+    entry limits it to that port.
+    """
+
+    def __init__(self, rules: str | Sequence[str] | None) -> None:
+        if rules is None:
+            entries: list[str] = []
+        elif isinstance(rules, str):
+            entries = rules.replace(",", " ").split()
+        else:
+            entries = []
+            for rule in rules:
+                if not isinstance(rule, str):
+                    raise ValueError(f"no_proxy entries must be strings, got {type(rule).__name__}")
+                entries += rule.replace(",", " ").split()
+        self.everything = False
+        self.rules: list[tuple[str, object, int | None]] = []  # (kind, value, port)
+        for entry in entries:
+            if entry == "*":
+                self.everything = True
+                continue
+            self.rules.append(self._parse(entry))
+
+    def __bool__(self) -> bool:
+        return self.everything or bool(self.rules)
+
+    @staticmethod
+    def _parse(entry: str) -> tuple[str, object, int | None]:
+        host, port = entry, None
+        if host.startswith("["):  # [::1] or [::1]:8080 or [fe80::]/10
+            end = host.find("]")
+            if end < 0:
+                raise ValueError(f"no_proxy entry {entry!r}: missing ]")
+            rest = host[end + 1:]
+            host = host[1:end] + (rest if rest.startswith("/") else "")
+            if rest.startswith(":"):
+                port = _port(entry, rest[1:])
+        elif host.count(":") == 1:  # host:port (one colon: not an IPv6 address)
+            host, _, portText = host.partition(":")
+            port = _port(entry, portText)
+        try:
+            return "net", ipaddress.ip_network(host, strict=False), port
+        except ValueError:
+            pass
+        domain = host.lower().lstrip("*").lstrip(".").rstrip(".")
+        if not domain:
+            raise ValueError(f"no_proxy entry {entry!r}: no host")
+        return "domain", domain, port
+
+    def matches(self, url: str) -> bool:
+        if self.everything:
+            return True
+        if not self.rules:
+            return False
+        try:
+            parts = urlsplit(url)
+            host = (parts.hostname or "").rstrip(".")
+        except ValueError:  # not a URL: the request itself fails
+            return False
+        try:
+            port = parts.port or _DEFAULT_PORTS.get(parts.scheme.lower())
+        except ValueError:
+            port = None
+        try:
+            address = ipaddress.ip_address(host.split("%", 1)[0])
+        except ValueError:
+            address = None
+        for kind, value, rulePort in self.rules:
+            if rulePort is not None and rulePort != port:
+                continue
+            if kind == "net":
+                if address is not None and address.version == value.version and address in value:  # type: ignore[attr-defined]
+                    return True
+            elif address is None and (host == value or host.endswith("." + str(value))):
+                return True
+        return False
+
+
+def _port(entry: str, text: str) -> int | None:
+    if not text:  # "localhost:" as curl reads it: any port
+        return None
+    if not text.isdigit() or not 0 < int(text) < 65536:
+        raise ValueError(f"no_proxy entry {entry!r}: invalid port")
+    return int(text)

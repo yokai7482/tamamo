@@ -577,8 +577,8 @@ def test_per_request_proxy_override_and_direct(server):
 
 
 def test_plain_http_through_an_https_proxy_with_a_self_signed_certificate(server):
-    """The TLS leg to an https:// proxy is not verified for http:// requests either: a
-    self-signed proxy certificate works for them as it does for https:// requests."""
+    """proxy_verify=False covers http:// requests too: a self-signed proxy certificate
+    works for them as it does for https:// requests (absolute-form, over TLS)."""
     import os
     import socket
     import ssl
@@ -610,7 +610,8 @@ def test_plain_http_through_an_https_proxy_with_a_self_signed_certificate(server
 
     threading.Thread(target=serve, daemon=True).start()
     try:
-        r = tamamo.get(f"{server}/get", proxy=f"https://127.0.0.1:{listener.getsockname()[1]}", timeout=5)
+        r = tamamo.get(f"{server}/get", proxy=f"https://127.0.0.1:{listener.getsockname()[1]}",
+                       proxy_verify=False, timeout=5)
         assert r.status_code == 200
         assert seen == [f"GET {server}/get HTTP/1.1"]
     finally:

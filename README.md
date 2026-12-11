@@ -14,7 +14,7 @@ Many servers and CDNs identify a client by how it connects, not only by its `Use
 * Sync and asyncio sessions. Cancelling an asyncio task cancels the request on the wire, and Ctrl+C interrupts a sync request.
 * Typed errors, automatic retries, streaming downloads, and separate timeouts for connecting, reading, writing, and the whole request.
 * An RFC 6265 cookie jar with the public suffix list, plus import and export in browser-extension JSON and Netscape `cookies.txt` formats.
-* HTTP, HTTPS, SOCKS4, SOCKS4a, SOCKS5, and SOCKS5h proxies, including HTTP/3 through SOCKS5.
+* HTTP, HTTPS, SOCKS4, SOCKS4a, SOCKS5, and SOCKS5h proxies, including HTTP/3 through SOCKS5, Basic, Digest, and NTLM proxy authentication, and `HTTPS_PROXY` and `NO_PROXY` from the environment.
 * Custom TLS fingerprints from a JA3 string, and low-level TLS, HTTP/2, and ECH options.
 * Built-in fingerprint checks: every response reports the JA3, JA4, and Akamai fingerprints of what tamamo sent.
 * Prebuilt wheels with no Python dependencies.

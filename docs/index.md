@@ -20,7 +20,7 @@ These pages cover everyday tasks in detail.
 * [Working with responses](responses.md): status, headers, body, streaming, history, and connection details.
 * [Cookies](cookies.md): the cookie jar, per-request cookies, and importing and exporting cookies.
 * [Timeouts, retries, and errors](timeouts-and-errors.md): timeout settings, automatic retries, and the exception hierarchy.
-* [Using proxies](proxies.md): HTTP, HTTPS, and SOCKS proxies, including HTTP/3 through SOCKS5.
+* [Using proxies](proxies.md): HTTP, HTTPS, and SOCKS proxies, including HTTP/3 through SOCKS5, Digest and NTLM authentication, and proxies from the environment.
 
 ## Fingerprints
 

@@ -250,7 +250,11 @@ These parameters control proxies, timeouts, certificates, and limits.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `proxy` | `str` | `None` | Proxy URL: `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, or `socks4a://`, optionally with `user:pass@`. See [Using proxies](proxies.md). |
+| `proxy` | `str` | `None` | Proxy URL: `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, or `socks4a://`, optionally with `user:pass@`. `None` uses the proxy from the environment, `""` connects directly. See [Using proxies](proxies.md). |
+| `proxy_auth` | `str` | `"basic"` | Authentication with an HTTP proxy: `"basic"`, `"digest"`, `"ntlm"`, or `"auto"`. See [Authenticate with Digest or NTLM](proxies.md#authenticate-with-digest-or-ntlm). |
+| `proxy_verify` | `bool`, `str`, path, or `None` | `None` | Check of an HTTPS proxy's certificate: `True`, `False`, or a PEM file of CA certificates. `None` follows `verify`. |
+| `trust_env` | `bool` | `True` | Use the proxy from `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` when `proxy` is not given. |
+| `no_proxy` | `str`, list, or `None` | `None` | Hosts that bypass the proxy, such as `"localhost,10.0.0.0/8"`. Replaces `NO_PROXY`. |
 | `udp_proxy` | `str` | `None` | A separate proxy for QUIC: `socks5://` or `socks5h://`. |
 | `timeout` | `float`, `tuple`, `TimeoutConfig`, or `None` | `30` | A number limits the whole exchange. A `(connect, read)` tuple or a `TimeoutConfig` sets limits per stage. `None` sets no limits. |
 | `verify` | `bool` | `True` | Verify the server certificate. |

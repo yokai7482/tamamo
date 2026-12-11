@@ -21,8 +21,8 @@ TRACE_FORMAT = "tamamo.trace"
 TRACE_VERSION = 1
 
 # constructor options that shape the ClientHello / HTTP layer. Not part of a profile:
-# proxy, udp_proxy, timeout, cookies, verify, local_address, max_content_size
-# (environment, secrets or limits, not identity)
+# proxy, udp_proxy, proxy_auth, proxy_verify, trust_env, no_proxy, timeout, cookies,
+# verify, local_address, max_content_size (environment, secrets or limits, not identity)
 _IDENTITY_OPTIONS = (
     "client_identifier", "client_os", "header_style", "http_version", "random_tls_extension_order",
     "header_order", "force_http1", "disable_http3", "disable_session_tickets", "tls_resumption", "server_name_overwrite",
@@ -187,6 +187,7 @@ def describe(profile: Any = None, /, **options: Any) -> dict[str, Any]:
         if options.get(name) is not None:
             raise SessionConfigurationError(f"describe() connects to a local server only; remove {name}=")
     options["verify"] = False  # the local server's certificate is self-signed
+    options["trust_env"] = False  # no proxy from the environment either
     if isinstance(profile, (Session, AsyncSession)):
         profile = export_profile(profile, include_fingerprint=False, include_secrets=True)
     if isinstance(profile, Mapping):

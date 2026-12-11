@@ -1,0 +1,586 @@
+"""Proxies: authentication (Basic, Digest, NTLM), proxy settings from the environment,
+no_proxy, the certificate of an https:// proxy, SOCKS4."""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import socket
+import ssl
+import struct
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote, urlsplit
+
+import pytest
+
+import tamamo
+from tamamo import InvalidRequestError, ProxyError, Session, SessionConfigurationError
+from tamamo._proxies import NoProxy, environ_proxies, with_scheme
+from test_wire import _PEM
+
+
+@pytest.fixture(scope="module")
+def native():
+    try:
+        Session(timeout=10).close()
+    except tamamo.TLSClientError as exc:
+        pytest.skip(f"native library unavailable: {exc}")
+
+
+@pytest.fixture(scope="module")
+def pem():
+    fd, path = tempfile.mkstemp(suffix=".pem")
+    os.write(fd, _PEM.encode() if isinstance(_PEM, str) else _PEM)
+    os.close(fd)
+    yield path
+    os.unlink(path)
+
+
+def _tlsContext(pem: str) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(pem)
+    return ctx
+
+
+# ---------------------------------------------------------------------------
+# targets: http:// and https:// servers that echo the request
+# ---------------------------------------------------------------------------
+
+class Echo(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+
+    def do_GET(self):
+        if self.path.startswith("/redirect?to="):
+            self.send_response(302)
+            self.send_header("Location", self.path.split("=", 1)[1])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = json.dumps({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def _serve(ctx: ssl.SSLContext | None):
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Echo)
+    if ctx is not None:
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+@pytest.fixture(scope="module")
+def target():
+    httpd = _serve(None)
+    yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    httpd.shutdown()
+
+
+@pytest.fixture(scope="module")
+def tls_target(pem):
+    httpd = _serve(_tlsContext(pem))
+    yield f"https://127.0.0.1:{httpd.server_address[1]}"
+    httpd.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# a proxy that asks for credentials: CONNECT and absolute-form requests
+# ---------------------------------------------------------------------------
+
+NT_HASH = bytes.fromhex("a4f49c406510bdcab6824ee7c30fd852")  # MD4(UTF-16LE("Password"))
+_PARAM = re.compile(r'(\w+)=(?:"((?:[^"\\]|\\.)*)"|([^\s,]+))')
+
+
+def _md5(text: str) -> str:
+    return hashlib.md5(text.encode()).hexdigest()
+
+
+def _utf16(text: str) -> bytes:
+    return text.encode("utf-16-le")
+
+
+def _field(msg: bytes, i: int) -> bytes:
+    length, _, offset = struct.unpack_from("<HHI", msg, 12 + 8 * i)
+    return msg[offset:offset + length]
+
+
+def _ntlmChallenge(server_challenge: bytes) -> bytes:
+    flags = 0x1 | 0x200 | 0x80000 | 0x800000  # Unicode, NTLM, extended security, target info
+    info = b"\0\0\0\0"  # MsvAvEOL
+    return (b"NTLMSSP\0" + struct.pack("<I", 2) + struct.pack("<HHI", 0, 0, 48) + struct.pack("<I", flags)
+            + server_challenge + b"\0" * 8 + struct.pack("<HHI", len(info), len(info), 48) + info)
+
+
+def _relay(a: socket.socket, b: socket.socket) -> None:
+    def pump(src, dst):
+        try:
+            while data := src.recv(65536):
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s in (src, dst):
+                try: s.close()
+                except OSError: pass
+    threading.Thread(target=pump, args=(b, a), daemon=True).start()
+    pump(a, b)
+
+
+class AuthProxy:
+    """scheme: "basic", "digest", "ntlm", "ntlm+basic" or None (no authentication).
+    log: (method, target, scheme of Proxy-Authorization, connection number)."""
+
+    def __init__(self, scheme: str | None = "basic", user: str = "user", password: str = "Password",
+                 ctx: ssl.SSLContext | None = None):
+        self.scheme, self.user, self.password, self.ctx = scheme, user, password, ctx
+        self.log: list[tuple[str, str, str, int]] = []
+        self.conns = 0
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(32)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    @property
+    def address(self) -> str:
+        return f"127.0.0.1:{self.listener.getsockname()[1]}"
+
+    def url(self, user: str | None = None, password: str | None = None) -> str:
+        user = self.user if user is None else user
+        password = self.password if password is None else password
+        scheme = "https" if self.ctx else "http"
+        return f"{scheme}://{quote(user, safe='')}:{quote(password, safe='')}@{self.address}"
+
+    def close(self) -> None:
+        self.listener.close()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            self.conns += 1
+            threading.Thread(target=self._serve, args=(conn, self.conns), daemon=True).start()
+
+    def _challenge(self) -> list[str]:
+        if self.scheme == "basic": return ['Basic realm="proxy"']
+        if self.scheme == "digest": return ['Digest realm="proxy", qop="auth", nonce="abc123", opaque="o"']
+        if self.scheme == "ntlm": return ["Negotiate", "NTLM"]
+        if self.scheme == "ntlm+basic": return ["Negotiate", "NTLM", 'Basic realm="proxy"']
+        return []
+
+    def _reply407(self, conn, challenges: list[str]) -> None:
+        head = "HTTP/1.1 407 Proxy Authentication Required\r\n"
+        head += "".join(f"Proxy-Authenticate: {c}\r\n" for c in challenges)
+        conn.sendall((head + "Content-Length: 4\r\n\r\n").encode() + b"deny")
+
+    def _check(self, method: str, uri: str, auth: str, server_challenge: bytes) -> bool | str:
+        kind, _, value = auth.partition(" ")
+        kind = kind.lower()
+        if kind == "basic" and "basic" in (self.scheme or ""):
+            return value == base64.b64encode(f"{self.user}:{self.password}".encode()).decode()
+        if kind == "digest" and self.scheme == "digest":
+            p = {m[0]: m[1] if m[1] or not m[2] else m[2] for m in _PARAM.findall(value)}
+            ha1 = _md5(f"{self.user}:proxy:{self.password}")
+            ha2 = _md5(f"{method}:{p.get('uri')}")
+            want = _md5(f"{ha1}:{p.get('nonce')}:{p.get('nc')}:{p.get('cnonce')}:auth:{ha2}")
+            return p.get("response") == want and p.get("uri") == uri and p.get("opaque") == "o"
+        if kind == "ntlm" and "ntlm" in (self.scheme or ""):
+            msg = base64.b64decode(value)
+            if msg[8] == 1:
+                return base64.b64encode(_ntlmChallenge(server_challenge)).decode()
+            if msg[8] == 3:
+                nt, domain, user = _field(msg, 1), _field(msg, 2).decode("utf-16-le"), _field(msg, 3).decode("utf-16-le")
+                key = hmac.new(NT_HASH, _utf16(user.upper() + domain), "md5").digest()
+                proof = hmac.new(key, server_challenge + nt[16:], "md5").digest()
+                return nt[:16] == proof and f"{domain}\\{user}" == self.user
+        return self.scheme is None
+
+    def _serve(self, conn: socket.socket, number: int) -> None:
+        try:
+            if self.ctx is not None:
+                conn = self.ctx.wrap_socket(conn, server_side=True)
+            reader = conn.makefile("rb")
+            server_challenge = os.urandom(8)
+            while True:
+                line = reader.readline()
+                if not line:
+                    return
+                method, uri, _ = line.decode().split(" ", 2)
+                headers: dict[str, str] = {}
+                raw: list[bytes] = []
+                while (h := reader.readline()) not in (b"\r\n", b"\n", b""):
+                    name, _, value = h.decode().partition(":")
+                    headers[name.strip().lower()] = value.strip()
+                    if not name.lower().startswith("proxy-") and name.lower() != "connection":
+                        raw.append(h)
+                if int(headers.get("content-length") or 0):
+                    reader.read(int(headers["content-length"]))
+                auth = headers.get("proxy-authorization", "")
+                self.log.append((method, uri, auth.partition(" ")[0], number))
+                verdict = self._check(method, uri, auth, server_challenge)
+                if isinstance(verdict, str):
+                    self._reply407(conn, [f"NTLM {verdict}"])
+                    continue
+                if not verdict:
+                    self._reply407(conn, self._challenge())
+                    continue
+                if method == "CONNECT":
+                    host, port = uri.rsplit(":", 1)
+                    up = socket.create_connection((host, int(port)))
+                    conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    return _relay(conn, up)
+                parts = urlsplit(uri)
+                up = socket.create_connection((parts.hostname, parts.port or 80))
+                target = parts.path + (f"?{parts.query}" if parts.query else "")
+                up.sendall(f"{method} {target} HTTP/1.1\r\n".encode() + b"".join(raw) + b"Connection: close\r\n\r\n")
+                while chunk := up.recv(65536):
+                    conn.sendall(chunk)
+                up.close()
+                return
+        except (OSError, ssl.SSLError, ValueError):
+            pass
+        finally:
+            try: conn.close()
+            except OSError: pass
+
+
+@pytest.fixture
+def proxies():
+    made: list[AuthProxy] = []
+
+    def make(*args, **kwargs) -> AuthProxy:
+        made.append(AuthProxy(*args, **kwargs))
+        return made[-1]
+    yield make
+    for p in made:
+        p.close()
+
+
+def _sent(log) -> list[tuple[str, str]]:
+    return [(method, scheme) for method, _, scheme, _ in log]
+
+
+# ---------------------------------------------------------------------------
+# authentication
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("scheme, auth, sent, again", [
+    ("basic", "basic", [("CONNECT", "Basic")], ["Basic"]),
+    ("digest", "digest", [("CONNECT", ""), ("CONNECT", "Digest")], ["Digest"]),
+    ("ntlm", "ntlm", [("CONNECT", "NTLM"), ("CONNECT", "NTLM")], ["NTLM", "NTLM"]),
+    ("ntlm+basic", "auto", [("CONNECT", ""), ("CONNECT", "NTLM"), ("CONNECT", "NTLM")], ["NTLM", "NTLM"]),
+    ("digest", "auto", [("CONNECT", ""), ("CONNECT", "Digest")], ["Digest"]),
+    ("basic", "auto", [("CONNECT", ""), ("CONNECT", "Basic")], ["Basic"]),
+])
+def test_https_through_an_authenticating_proxy(native, proxies, tls_target, scheme, auth, sent, again):
+    p = proxies(scheme, user="CORP\\user" if "ntlm" in scheme else "user")
+    with Session(proxy=p.url(), proxy_auth=auth, verify=False, timeout=10) as s:
+        r = s.get(f"{tls_target}/get")
+        assert r.status_code == 200 and "proxy-authorization" not in r.json()["headers"]
+        assert _sent(p.log) == sent
+        if scheme == "ntlm":
+            assert len({n for *_, n in p.log}) == 1  # the handshake on one connection
+        # the scheme found is kept: the next connection answers right away
+        p.log.clear()
+        assert s.get(f"{tls_target}/get").status_code == 200
+        assert [scheme for _, _, scheme, _ in p.log] == again
+
+
+def test_digest_reuses_the_challenge_for_new_connections(native, proxies, tls_target):
+    p = proxies("digest")
+    with Session(proxy=p.url(), proxy_auth="digest", verify=False, timeout=10) as s:
+        for _ in range(3):
+            assert s.get(f"{tls_target}/get").status_code == 200
+    assert _sent(p.log)[0] == ("CONNECT", "")
+    assert all(scheme == "Digest" for _, scheme in _sent(p.log)[1:])
+
+
+@pytest.mark.parametrize("scheme, auth, sent", [
+    ("basic", "basic", [("GET", "Basic")]),
+    ("digest", "digest", [("GET", ""), ("GET", "Digest")]),
+    ("digest", "auto", [("GET", ""), ("GET", "Digest")]),
+    ("basic", "auto", [("GET", ""), ("GET", "Basic")]),
+    # NTLM authenticates a connection: http:// requests go through a CONNECT tunnel
+    ("ntlm", "ntlm", [("CONNECT", "NTLM"), ("CONNECT", "NTLM")]),
+    ("ntlm+basic", "auto", [("GET", ""), ("CONNECT", ""), ("CONNECT", "NTLM"), ("CONNECT", "NTLM")]),
+])
+def test_http_through_an_authenticating_proxy(native, proxies, target, scheme, auth, sent):
+    p = proxies(scheme, user="CORP\\user" if "ntlm" in scheme else "user")
+    with Session(proxy=p.url(), proxy_auth=auth, timeout=10) as s:
+        r = s.get(f"{target}/get?x=1")
+        assert r.status_code == 200
+        assert r.json()["path"] == "/get?x=1" and "proxy-authorization" not in r.json()["headers"]
+    assert _sent(p.log) == sent
+    if sent[-1][0] == "GET":
+        assert p.log[-1][1] == f"{target}/get?x=1"
+
+
+def test_wrong_credentials(native, proxies, target, tls_target):
+    p = proxies("digest")
+    with Session(proxy=p.url(password="wr0ng-s3cret"), proxy_auth="digest", verify=False, timeout=10) as s:
+        with pytest.raises(ProxyError, match="407.*the proxy rejected the credentials") as info:
+            s.get(f"{tls_target}/get")
+        assert "wr0ng-s3cret" not in str(info.value)
+        # http:// requests: the proxy's 407 is the response, as with any client
+        assert s.get(f"{target}/get").status_code == 407
+
+
+def test_a_scheme_the_proxy_does_not_offer(native, proxies, tls_target):
+    p = proxies("digest")
+    with Session(proxy=p.url(), verify=False, timeout=10) as s:  # proxy_auth="basic"
+        with pytest.raises(ProxyError, match="the proxy offers Digest; proxy_auth='basic'"):
+            s.get(f"{tls_target}/get")
+    p = proxies("ntlm")
+    p.scheme = "negotiate"  # Negotiate only: Kerberos is not supported
+    with Session(proxy=p.url(), proxy_auth="auto", verify=False, timeout=10) as s:
+        with pytest.raises(ProxyError, match="the proxy offers no authentication scheme"):
+            s.get(f"{tls_target}/get")
+
+
+def test_proxy_auth_is_checked():
+    with pytest.raises(SessionConfigurationError, match="proxy_auth must be one of"):
+        Session(proxy_auth="kerberos")
+    assert Session(proxy_auth="NTLM")._core.proxy_auth == "ntlm"
+
+
+# ---------------------------------------------------------------------------
+# the certificate of an https:// proxy
+# ---------------------------------------------------------------------------
+
+def test_the_https_proxy_certificate_is_checked(native, proxies, target, tls_target, pem):
+    p = proxies(None, ctx=_tlsContext(pem))
+    url = f"https://{p.address}"
+    with Session(proxy=url, timeout=10) as s:
+        for to in (f"{target}/get", f"{tls_target}/get"):
+            with pytest.raises(ProxyError, match=r"the proxy's certificate: .*proxy_verify=False skips this check"):
+                s.get(to)
+    with Session(proxy=url, proxy_verify=False, timeout=10) as s:
+        assert s.get(f"{target}/get").status_code == 200
+    with Session(proxy=url, proxy_verify=pem, timeout=10) as s:  # trusts the proxy's CA
+        assert s.get(f"{target}/get").status_code == 200
+    # proxy_verify follows verify unless given
+    with Session(proxy=url, verify=False, timeout=10) as s:
+        assert s.get(f"{tls_target}/get").status_code == 200
+    with Session(proxy=url, verify=False, proxy_verify=True, timeout=10) as s:
+        with pytest.raises(ProxyError, match="the proxy's certificate"):
+            s.get(f"{tls_target}/get")
+    with Session(proxy=url, verify=False, proxy_verify=pem, timeout=10) as s:
+        assert s.get(f"{tls_target}/get").status_code == 200
+    # a verify that is not a bool (a requests habit) still checks the proxy, and keeps proxy_auth
+    with Session(proxy=f"https://user:pw@{p.address}", proxy_auth="ntlm", verify="ca.pem", timeout=10) as s:
+        with pytest.raises(ProxyError, match="the proxy's certificate"):
+            s.get(f"{tls_target}/get")
+
+
+def test_proxy_verify_is_checked(tmp_path):
+    with pytest.raises(SessionConfigurationError, match="proxy_verify: cannot read"):
+        Session(proxy_verify=str(tmp_path / "missing.pem"))
+    (tmp_path / "empty.pem").write_text("not a certificate")
+    with pytest.raises(SessionConfigurationError, match="holds no PEM certificate"):
+        Session(proxy_verify=tmp_path / "empty.pem")
+
+
+# ---------------------------------------------------------------------------
+# the environment and no_proxy
+# ---------------------------------------------------------------------------
+
+def test_environ_proxies():
+    env = {"HTTP_PROXY": "http://upper:1", "http_proxy": "http://lower:1", "HTTPS_PROXY": "p:3128",
+           "ALL_PROXY": "socks5://s:1080", "no_proxy": "localhost", "FTP_PROXY": "http://ftp:1"}
+    assert environ_proxies(env) == {"http": ("http://lower:1", "http_proxy"), "https": ("p:3128", "HTTPS_PROXY"),
+                                    "all": ("socks5://s:1080", "ALL_PROXY"), "no": ("localhost", "no_proxy")}
+    # an empty lowercase variable switches the uppercase one off
+    assert environ_proxies({"HTTPS_PROXY": "http://p:1", "https_proxy": ""}) == {}
+    # CGI: HTTP_PROXY can come from a request's Proxy: header (httpoxy)
+    assert environ_proxies({"HTTP_PROXY": "http://evil:1", "REQUEST_METHOD": "GET"}) == {}
+    assert environ_proxies({"http_proxy": "http://p:1", "REQUEST_METHOD": "GET"}) == {"http": ("http://p:1", "http_proxy")}
+    assert with_scheme("proxy:3128") == "http://proxy:3128" and with_scheme("socks5://p:1") == "socks5://p:1"
+
+
+@pytest.mark.parametrize("rules, url, bypass", [
+    ("*", "https://anything/", True),
+    ("example.com", "https://example.com/", True),
+    ("example.com", "https://api.example.com/", True),
+    (".example.com", "https://example.com/", True),
+    ("*.example.com", "https://a.b.example.com/", True),
+    ("example.com", "https://notexample.com/", False),
+    ("example.com:8443", "https://example.com:8443/", True),
+    ("example.com:8443", "https://example.com/", False),
+    ("example.com:443", "https://example.com/", True),
+    ("10.0.0.0/8, 192.168.1.1", "http://10.20.30.40/", True),
+    ("10.0.0.0/8 192.168.1.1", "http://192.168.1.1:8080/", True),
+    ("10.0.0.0/8", "http://11.0.0.1/", False),
+    ("::1", "http://[::1]:8080/", True),
+    ("[fe80::]/10", "http://[fe80::1%25eth0]/", True),
+    ("[::1]:8080", "http://[::1]:8080/", True),
+    ("[::1]:8080", "http://[::1]/", False),
+    ("LOCALHOST", "http://localhost./", True),
+    ("10.0.0.0/8", "http://10.example/", False),
+    ("", "http://example.com/", False),
+    ("localhost:", "http://localhost:8080/", True),
+    ("example.com", "http://[::1/x", False),
+])
+def test_no_proxy_rules(rules, url, bypass):
+    assert NoProxy(rules).matches(url) is bypass
+
+
+def test_no_proxy_rules_are_checked():
+    for bad in ("[::1", "example.com:http", "host:0", ":80"):
+        with pytest.raises(ValueError, match="no_proxy entry"):
+            NoProxy(bad)
+    with pytest.raises(SessionConfigurationError, match="no_proxy entry"):
+        Session(no_proxy="host:99999")
+    assert NoProxy(["a.com", "b.com, c.com"]).matches("http://c.com/")
+
+
+def test_proxies_from_the_environment(native, proxies, monkeypatch, target, tls_target):
+    plain, secure = proxies(None), proxies(None)
+    monkeypatch.setenv("HTTP_PROXY", f"http://{plain.address}")
+    monkeypatch.setenv("HTTPS_PROXY", secure.address)  # no scheme: an HTTP proxy
+    with Session(verify=False, timeout=10) as s:
+        assert s.get(f"{target}/get").status_code == 200
+        assert s.get(f"{tls_target}/get").status_code == 200
+    assert _sent(plain.log) == [("GET", "")] and _sent(secure.log) == [("CONNECT", "")]
+    plain.log.clear(); secure.log.clear()
+
+    with Session(verify=False, trust_env=False, timeout=10) as s:  # the environment ignored
+        s.get(f"{target}/get"); s.get(f"{tls_target}/get")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    with Session(verify=False, timeout=10) as s:  # bypassed
+        s.get(f"{target}/get"); s.get(f"{tls_target}/get")
+    assert plain.log == [] and secure.log == []
+
+    # an explicit proxy wins over the environment, and NO_PROXY does not apply to it
+    explicit = proxies(None)
+    with Session(proxy=f"http://{explicit.address}", verify=False, timeout=10) as s:
+        s.get(f"{tls_target}/get")
+        s.get(f"{tls_target}/get", proxy="")  # direct
+    assert _sent(explicit.log) == [("CONNECT", "")] and secure.log == []
+    # no_proxy= applies to an explicit proxy
+    with Session(proxy=f"http://{explicit.address}", no_proxy="127.0.0.1", verify=False, timeout=10) as s:
+        s.get(f"{tls_target}/get")
+    assert len(explicit.log) == 1
+
+
+def test_all_proxy_and_lowercase_names(native, proxies, monkeypatch, tls_target):
+    p = proxies(None)
+    monkeypatch.setenv("all_proxy", f"http://{p.address}")
+    with Session(verify=False, timeout=10) as s:
+        assert s.get(f"{tls_target}/get").status_code == 200
+    assert _sent(p.log) == [("CONNECT", "")]
+
+
+def test_a_bad_proxy_variable_names_itself(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "ftp://user:s3cret@proxy:21")
+    with pytest.raises(SessionConfigurationError, match=r"HTTPS_PROXY .*unsupported scheme 'ftp'.*trust_env=False") as info:
+        Session()
+    assert "s3cret" not in str(info.value)
+    Session(trust_env=False).close()
+    Session(proxy="").close()  # proxy="": no proxy, the environment is not read
+    monkeypatch.delenv("HTTPS_PROXY")
+    monkeypatch.setenv("NO_PROXY", "host:99999")
+    with pytest.raises(SessionConfigurationError, match=r"NO_PROXY entry 'host:99999'.*trust_env=False ignores it"):
+        Session()
+
+
+def test_redirects_keep_the_route_of_the_first_request(native, proxies, target):
+    # docs/limitations.md: no_proxy is not checked again for a redirect hop
+    p = proxies(None)
+    port = urlsplit(target).port
+    with Session(proxy=f"http://{p.address}", no_proxy="localhost", timeout=10) as s:
+        r = s.get(f"http://localhost:{port}/redirect?to=http://127.0.0.1:{port}/get")
+    assert r.status_code == 200 and r.json()["path"] == "/get" and len(r.history) == 1
+    assert p.log == []
+
+
+def test_a_malformed_url_with_an_environment_proxy(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("NO_PROXY", "example.com")
+    with Session(timeout=5) as s:
+        with pytest.raises(InvalidRequestError):
+            s.get("http://[::1/x")
+
+
+def test_auth_words_in_messages_are_not_redacted():
+    from tamamo import _redact
+    for text in ("the proxy sent an NTLM challenge without a Negotiate message",
+                 "the proxy closed the connection during NTLM authentication",
+                 "the proxy offers Basic; proxy_auth='auto' answers Digest, NTLM, or Basic"):
+        assert _redact(text) == text
+    assert _redact("Proxy-Authorization: Basic dXNlcjpwYXNz") == "Proxy-Authorization: Basic ***"
+    assert _redact("NTLM TlRMTVNTUAABAAAAB4IIog==") == "NTLM ***"
+
+
+def test_an_environment_proxy_that_cannot_carry_the_request(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    with Session(http_version="3", timeout=5) as s:
+        with pytest.raises(SessionConfigurationError, match=r"the proxy comes from HTTPS_PROXY; trust_env=False ignores it"):
+            s.get("https://example.test/")
+
+
+# ---------------------------------------------------------------------------
+# SOCKS4
+# ---------------------------------------------------------------------------
+
+class Socks4:
+    def __init__(self):
+        self.log: list[tuple[str, str, int]] = []  # (user ID, host, port)
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(8)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    @property
+    def address(self) -> str:
+        return f"127.0.0.1:{self.listener.getsockname()[1]}"
+
+    def _accept(self):
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+
+    def _serve(self, conn):
+        reader = conn.makefile("rb")
+        try:
+            version, command, port = struct.unpack(">BBH", reader.read(4))
+            ip = reader.read(4)
+            user = b"".join(iter(lambda: reader.read(1), b"\0")).decode()
+            host = socket.inet_ntoa(ip)
+            if ip[:3] == b"\0\0\0" and ip[3]:
+                host = b"".join(iter(lambda: reader.read(1), b"\0")).decode()
+            self.log.append((user, host, port))
+            up = socket.create_connection((host, port))
+            conn.sendall(b"\0\x5a" + b"\0" * 6)
+            _relay(conn, up)
+        except OSError:
+            conn.close()
+
+    def close(self):
+        self.listener.close()
+
+
+def test_socks4_sends_the_user_id(native, target):
+    port = int(target.rsplit(":", 1)[1])
+    p = Socks4()
+    try:
+        with Session(proxy=f"socks4://alice@{p.address}", timeout=10) as s:
+            assert s.get(f"{target}/get").status_code == 200
+        with Session(proxy=f"socks4a://bob@{p.address}", timeout=10) as s:
+            assert s.get(f"http://localhost:{port}/get").status_code == 200
+        with Session(proxy=f"socks4://{p.address}", timeout=10) as s:
+            assert s.get(f"{target}/get").status_code == 200
+        assert p.log == [("alice", "127.0.0.1", port), ("bob", "localhost", port), ("", "127.0.0.1", port)]
+    finally:
+        p.close()

@@ -6,9 +6,6 @@ package main
 import "C"
 
 import (
- "bufio"
- "context"
- crandtls "crypto/tls"
  "encoding/base64"
  "encoding/json"
  "fmt"
@@ -1075,7 +1072,9 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
  // racing keeps the upstream proxy URL so HTTP/3 can tunnel through a SOCKS5 proxy;
  // with a separate udp_proxy the TCP side can use our own dialers
  keepUpstream := in.WithProtocolRacing && udpProxyUrl == ""
- dialOpts, d, dialErr := transportDialOptions(proxyUrl, timeoutMs, localAddr, keepUpstream, sink)
+ sp, spErr := sessionProxyFrom(rawPayload, proxyUrl)
+ if spErr != nil { return nil, sessionId, false, src.NewTLSClientError(spErr) }
+ dialOpts, d, dialErr := transportDialOptions(proxyUrl, sp, timeoutMs, localAddr, keepUpstream, sink)
  if dialErr != nil { return nil, sessionId, false, src.NewTLSClientError(dialErr) }
  options = append(options, dialOpts...)
  sessionDialer, captured = d, d != nil
@@ -1094,7 +1093,7 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
   if in.ServerNameOverwrite != nil { strict.serverName = *in.ServerNameOverwrite }
   if adv != nil { strict.ech = adv.echConfigList }
  }
- if layerErr := applySessionLayer(client, extras.layer(), strict, plainConfig{proxyUrl: proxyUrl, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond}); layerErr != nil { return nil, sessionId, false, src.NewTLSClientError(layerErr) }
+ if layerErr := applySessionLayer(client, extras.layer(), strict, plainConfig{proxyUrl: proxyUrl, proxy: sp, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond}); layerErr != nil { return nil, sessionId, false, src.NewTLSClientError(layerErr) }
  if captured { helloSinks.Store(client, sink) }
 
  return storePatchedSession(sessionId, client), sessionId, true, nil
@@ -1197,7 +1196,9 @@ var upstreamLayerMu sync.Mutex
 // and http:// routes of ours (timeouts, per-request cookies, the session's proxy
 // and dialer for http://, the profile on http->https hops); without them its
 // http:// requests would go through a bare client of their own.
-func upstreamClient(in src.RequestInput, proxyUrl string) (tls_client.HttpClient, string, bool, *src.TLSClientError) {
+func upstreamClient(in src.RequestInput, rawPayload []byte, proxyUrl string) (tls_client.HttpClient, string, bool, *src.TLSClientError) {
+ sp, spErr := sessionProxyFrom(rawPayload, proxyUrl)
+ if spErr != nil { return nil, "", false, src.NewTLSClientError(spErr) }
  client, sessionId, withSession, cerr := src.CreateClient(in)
  if cerr != nil { return client, sessionId, withSession, cerr }
  upstreamLayerMu.Lock()
@@ -1212,7 +1213,7 @@ func upstreamClient(in src.RequestInput, proxyUrl string) (tls_client.HttpClient
  timeoutMs := in.TimeoutMilliseconds
  if timeoutMs == 0 && in.TimeoutSeconds != 0 { timeoutMs = in.TimeoutSeconds * 1000 }
  if timeoutMs == 0 { timeoutMs = 30000 }
- if err := applySessionLayer(client, httpLayer{}, nil, plainConfig{proxyUrl: proxyUrl, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond}); err != nil {
+ if err := applySessionLayer(client, httpLayer{}, nil, plainConfig{proxyUrl: proxyUrl, proxy: sp, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond}); err != nil {
   return nil, sessionId, false, src.NewTLSClientError(err)
  }
  return client, sessionId, withSession, nil
@@ -1234,7 +1235,7 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  // silently falls back to DefaultClientProfile (Chrome) for unknown identifiers,
  // so every extra profile would go out on the wire as a Chrome hello.
  if in.TLSClientIdentifier == "" {
-  return upstreamClient(in, proxyUrl)
+  return upstreamClient(in, rawPayload, proxyUrl)
  }
  sessionId := ""
  if in.SessionId != nil { sessionId = *in.SessionId }
@@ -1260,10 +1261,6 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  if timeoutMs == 0 && in.TimeoutSeconds != 0 { timeoutMs = in.TimeoutSeconds * 1000 }
  if timeoutMs == 0 { timeoutMs = 30000 }
 
- // the proxy leg is deliberately never certificate-verified: the operator picks
- // the proxy, and https:// proxies in the wild (IP hosts, self-signed/domain certs
- // without IP SANs) fail strict verification — every practical TLS client defaults
- // to lenient proxy TLS. Target verification is still governed by InsecureSkipVerify.
  extras := decodeSessionExtras(rawPayload)
  keepAlpn := extras.KeepAlpn && in.ForceHttp1
  options := []tls_client.HttpClientOption{
@@ -1282,7 +1279,9 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  sink := &helloSink{}
  udpProxyUrl := udpProxyFrom(rawPayload)
  // udp_proxy carries QUIC only; TCP keeps `proxy`
- dialOpts, sessionDialer, dialErr := transportDialOptions(proxyUrl, timeoutMs, localAddr,
+ sp, spErr := sessionProxyFrom(rawPayload, proxyUrl)
+ if spErr != nil { return nil, sessionId, false, src.NewTLSClientError(spErr) }
+ dialOpts, sessionDialer, dialErr := transportDialOptions(proxyUrl, sp, timeoutMs, localAddr,
   in.WithProtocolRacing && udpProxyUrl == "", sink)
  if dialErr != nil { return nil, sessionId, false, src.NewTLSClientError(dialErr) }
  captured := sessionDialer != nil
@@ -1314,96 +1313,10 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
    cachePolicy: sessionCachePolicyFor(in.TLSClientIdentifier)}
   if in.ServerNameOverwrite != nil { strict.serverName = *in.ServerNameOverwrite }
  }
- if layerErr := applySessionLayer(tlsClient, extras.layer(), strict, plainConfig{proxyUrl: proxyUrl, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond}); layerErr != nil { return nil, sessionId, false, src.NewTLSClientError(layerErr) }
+ if layerErr := applySessionLayer(tlsClient, extras.layer(), strict, plainConfig{proxyUrl: proxyUrl, proxy: sp, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond}); layerErr != nil { return nil, sessionId, false, src.NewTLSClientError(layerErr) }
  if captured { helloSinks.Store(tlsClient, sink) }
 
  return storePatchedSession(sessionId, tlsClient), sessionId, true, nil
-}
-
-// insecureDialer: CONNECT dialer for http:// and https:// proxies (TLS to the
-// proxy for https://); proxy certificate verification follows skipVerify, target
-// TLS stays with the uTLS client.
-type insecureDialer struct {
- proxyUrl   *url.URL
- skipVerify bool
- timeout    time.Duration
- localAddr  *net.TCPAddr
-}
-
-// localAddr: local_address binds the connection to the proxy (https:// proxies too)
-func newInsecureHttpsConnectDialer(proxyUrlStr string, timeout time.Duration, skipVerify bool, localAddr *net.TCPAddr) (*insecureDialer, error) {
- parsed, err := url.Parse(proxyUrlStr)
- if err != nil { return nil, err }
- if parsed.Host == "" { return nil, fmt.Errorf("invalid proxy url %q", proxyUrlStr) }
- if parsed.Port() == "" {
-  port := "443"
-  if strings.EqualFold(parsed.Scheme, "http") { port = "80" }
-  parsed.Host = net.JoinHostPort(parsed.Hostname(), port)
- }
- return &insecureDialer{proxyUrl: parsed, skipVerify: skipVerify, timeout: timeout, localAddr: localAddr}, nil
-}
-
-// tunneledConn serves bytes buffered during the CONNECT handshake first.
-type tunneledConn struct {
- net.Conn
- r *bufio.Reader
-}
-
-func (t *tunneledConn) Read(p []byte) (int, error) { return t.r.Read(p) }
-
-func (d *insecureDialer) connect(ctx context.Context, address string) (net.Conn, error) {
- rawDialer := &net.Dialer{Timeout: d.timeout}
- if d.localAddr != nil { rawDialer.LocalAddr = d.localAddr }
- rawConn, err := rawDialer.DialContext(ctx, "tcp", d.proxyUrl.Host)
- if err != nil { return nil, err }
- // the TLS handshake and the CONNECT exchange: bounded by the session limit and
- // by the request context, so a proxy that never answers CONNECT does not hold the
- // connection and its goroutine with no deadline after the request gave up
- if d.timeout > 0 { _ = rawConn.SetDeadline(time.Now().Add(d.timeout)) }
- stop := context.AfterFunc(ctx, func() { _ = rawConn.SetDeadline(time.Now()) })
- defer stop()
- var conn net.Conn = rawConn
- if strings.EqualFold(d.proxyUrl.Scheme, "https") {
-  tlsConn := crandtls.Client(rawConn, &crandtls.Config{
-   NextProtos:         []string{"http/1.1"},
-   ServerName:         d.proxyUrl.Hostname(),
-   InsecureSkipVerify: d.skipVerify,
-  })
-  if err := tlsConn.HandshakeContext(ctx); err != nil {
-   _ = rawConn.Close()
-   return nil, err
-  }
-  conn = tlsConn
- }
- req := &http.Request{Method: "CONNECT", URL: &url.URL{Host: address}, Header: make(http.Header), Host: address}
- if d.proxyUrl.User != nil {
-  password, _ := d.proxyUrl.User.Password()
-  req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(d.proxyUrl.User.Username()+":"+password)))
- }
- reader := bufio.NewReader(conn)
- if err := req.Write(conn); err != nil { _ = conn.Close(); return nil, err }
- resp, err := http.ReadResponse(reader, req)
- if err != nil { _ = conn.Close(); return nil, err }
- if resp.StatusCode == http.StatusOK && !stop() {
-  // the request gave up while the tunnel was opening
-  _ = conn.Close()
-  return nil, context.Cause(ctx)
- }
- _ = rawConn.SetDeadline(time.Time{})
- if resp.StatusCode != http.StatusOK {
-  _ = conn.Close()
-  // the same text as upstream's CONNECT dialer (docs/proxies.md quotes it)
-  return nil, fmt.Errorf("Proxy responded with non 200 code: %s", resp.Status)
- }
- return &tunneledConn{Conn: conn, r: reader}, nil
-}
-
-func (d *insecureDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
- return d.connect(ctx, address)
-}
-
-func (d *insecureDialer) Dial(network, address string) (net.Conn, error) {
- return d.connect(context.Background(), address)
 }
 
 // wantsNoSessionTickets reads disableSessionTickets from the raw payload, so the

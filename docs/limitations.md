@@ -94,21 +94,21 @@ DNS uses the system resolver, through Go. You cannot configure DNS-over-HTTPS or
 
 These limitations concern proxy support. For more information, see [Using proxies](proxies.md).
 
-### Only Basic proxy authentication
+### Negotiate and NTLM with integrity checks are not supported
 
-HTTP proxy authentication supports only Basic. A proxy that requires Digest, NTLM, or Negotiate rejects the request. Use a proxy that accepts Basic authentication, or a SOCKS5 proxy with a username and password.
+HTTP proxy authentication supports Basic, Digest, and NTLMv2. Negotiate (Kerberos or SPNEGO) is not supported, and NTLM responses carry no message integrity code, so a proxy that requires one rejects them. Digest supports only `qop="auth"`. With NTLM, `http://` requests go through a CONNECT tunnel, which some proxies allow only to port 443.
 
 ### SOCKS4 resolves names locally
 
-With `socks4://`, the host name is resolved by your local DNS, and the user ID field is always `nobody@0.0.0.0`: a username in the proxy URL is ignored. SOCKS4 passes only an IPv4 address to the proxy. Use `socks4a://` or `socks5://` instead.
+With `socks4://`, the host name is resolved by your local DNS. SOCKS4 passes only an IPv4 address to the proxy, so IPv6 targets cannot be reached. Use `socks4a://` or `socks5://` instead.
 
-### HTTPS proxy certificates are not verified
+### Redirects keep the proxy of the first request
 
-The certificate of an HTTPS proxy is not verified, with either `verify=True` or `verify=False`. The target server's certificate is still verified according to `verify`.
+A request and the redirects it follows use one route: the proxy, or the direct connection, chosen for the first URL. `no_proxy`, `NO_PROXY`, and the scheme of a redirect target do not change it. To route each hop on its own, pass `allow_redirects=False` and follow the `Location` header yourself.
 
-### Proxy environment variables are ignored
+### Proxy environment variables are read once
 
-`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` are not read, and there is no exception list. Pass the proxy explicitly with `proxy=`, and pass `proxy=""` in requests that must bypass it.
+The proxy variables are read when you create a session. Changing `HTTPS_PROXY` later does not affect an existing session. Proxy settings in the Windows registry and macOS system settings are not read.
 
 ## Request and response bodies
 

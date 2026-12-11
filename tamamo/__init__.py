@@ -39,6 +39,7 @@ from typing import Any, AsyncIterator, Iterator, Mapping, Sequence
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 from ._headers import Headers
+from ._proxies import NoProxy, environ_proxies, with_scheme
 from .cookies import CookieJar
 from .multipart import choose_boundary, encode_multipart
 from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, APPLE_H2_PRIORITY, FIREFOX_H2_EXTRA, HTTP3_FINGERPRINTS, NO_HTTP2, NO_HTTP3,
@@ -129,11 +130,13 @@ _ERROR_KINDS: dict[str, type[RequestError]] = {
 _RETRYABLE = frozenset({"timeout", "connect_timeout", "read_timeout", "write_timeout", "connect", "dns",
                         "proxy", "connection_closed"})
 _USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@")
-_AUTH_VALUE = re.compile(r"(?i)\b(basic|bearer)\s+[a-z0-9._~+/=-]+")
+# a token has an upper-case letter, a digit or + / =, unlike the words in messages
+# such as "NTLM challenge" or "Negotiate message"
+_AUTH_VALUE = re.compile(r"\b((?i:basic|bearer|ntlm|negotiate))\s+(?=[a-z._~-]*[A-Z0-9+/=])[A-Za-z0-9._~+/=-]+")
 
 
 def _redact(text: str) -> str:
-    """Drop credentials from URLs (scheme://user:pass@) and Basic/Bearer tokens."""
+    """Drop credentials from URLs (scheme://user:pass@) and Basic/Bearer/NTLM tokens."""
     return _AUTH_VALUE.sub(r"\1 ***", _USERINFO.sub(r"\1***@", text))
 
 
@@ -161,6 +164,57 @@ def _proxyUrl(value: Any, option: str = "proxy") -> str | None:
     if port is None and scheme.startswith("socks"):
         raise SessionConfigurationError(f"{option} {shown!r}: a SOCKS proxy needs a port (usually 1080)")
     return value
+
+
+_PROXY_AUTH = ("basic", "digest", "ntlm", "auto")
+
+
+def _proxyAuth(value: Any) -> str:
+    if not isinstance(value, str) or value.lower() not in _PROXY_AUTH:
+        raise SessionConfigurationError(f"proxy_auth must be one of {', '.join(map(repr, _PROXY_AUTH))}, got {value!r}")
+    return value.lower()
+
+
+def _proxyVerify(value: Any) -> tuple[bool | None, str | None]:
+    """proxy_verify: (check the certificate, absolute path of a PEM file of the CAs to
+    trust); None = follow verify. The native layer reads the file when it builds the
+    session's client."""
+    if value is None or isinstance(value, bool): return value, None
+    if not isinstance(value, (str, os.PathLike)):
+        raise SessionConfigurationError("proxy_verify must be True, False, None (follow verify) or the path "
+                                        f"of a PEM CA file, got {type(value).__name__}")
+    try: pem = Path(value).read_text(encoding="ascii", errors="replace")
+    except OSError as exc: raise SessionConfigurationError(f"proxy_verify: cannot read {str(value)!r}: {exc}") from None
+    if "-----BEGIN CERTIFICATE-----" not in pem:
+        raise SessionConfigurationError(f"proxy_verify: {str(value)!r} holds no PEM certificate")
+    return True, os.path.abspath(value)
+
+
+def _noProxy(value: Any, option: str = "no_proxy") -> NoProxy:
+    if value is not None and not isinstance(value, (str, list, tuple)):
+        raise SessionConfigurationError(f"{option} must be a string or a list of hosts, got {type(value).__name__}")
+    try: return NoProxy(value)
+    except ValueError as exc: raise SessionConfigurationError(str(exc).replace("no_proxy", option, 1)) from None
+
+
+def _environProxies() -> tuple[dict[str, tuple[str, str]], NoProxy]:
+    """The proxy variables of the environment ({"http"|"https"|"all": (url, variable)}),
+    checked like proxy=, and NO_PROXY."""
+    found = environ_proxies()
+    proxies: dict[str, tuple[str, str]] = {}
+    for scheme in ("http", "https", "all"):
+        if scheme not in found: continue
+        value, name = found[scheme]
+        try: proxies[scheme] = (_proxyUrl(with_scheme(value), name) or "", name)
+        except SessionConfigurationError as exc:
+            raise SessionConfigurationError(f"{exc} (an environment variable; trust_env=False ignores it)") from None
+    noProxy = NoProxy(None)
+    if "no" in found:
+        value, name = found["no"]
+        try: noProxy = _noProxy(value, name)
+        except SessionConfigurationError as exc:
+            raise SessionConfigurationError(f"{exc} (an environment variable; trust_env=False ignores it)") from None
+    return proxies, noProxy
 
 
 def _urlProblem(url: Any) -> str | None:
@@ -1213,6 +1267,8 @@ class _Core:
                  grease: bool | None = None,
                  psk_mode: str | None = None,
                  udp_proxy: str | None = None,
+                 proxy_auth: str = "basic", proxy_verify: bool | str | os.PathLike[str] | None = None,
+                 trust_env: bool = True, no_proxy: str | Sequence[str] | None = None,
                  key_share_data: Mapping[int, bytes] | None = None,
                  header_style: HeaderStyle | str | None = None,
                  keep_alpn: bool = False,
@@ -1230,6 +1286,7 @@ class _Core:
             self.header_style = resolve_header_style("" if ja3_string else self.client_identifier, header_style)
         except ValueError as exc: raise SessionConfigurationError(str(exc)) from exc
         self.keep_alpn = bool(keep_alpn)
+        direct = proxy == ""  # proxy="": direct connections, the environment not read
         proxy = _proxyUrl(proxy) or None
         udp_proxy = _proxyUrl(udp_proxy, "udp_proxy") or None
         if isinstance(alpn_protocols, str): alpn_protocols = [alpn_protocols]
@@ -1240,6 +1297,16 @@ class _Core:
         self.random_tls_extension_order = random_tls_extension_order
         self.http_version = _version(http_version)
         self.proxy, self.verify = proxy, verify
+        self.proxy_auth = _proxyAuth(proxy_auth)
+        self.proxy_verify = proxy_verify
+        self._proxyVerify, self._proxyCaFile = _proxyVerify(proxy_verify)
+        self.trust_env = bool(trust_env)
+        self.no_proxy = no_proxy
+        # the environment as it is now: http_proxy / https_proxy / all_proxy and NO_PROXY,
+        # unless proxy= is given ("" included) or trust_env=False; no_proxy= wins over NO_PROXY
+        readEnv = self.trust_env and proxy is None and not direct
+        self._envProxies, envNoProxy = _environProxies() if readEnv else ({}, NoProxy(None))
+        self._noProxy = _noProxy(no_proxy) if no_proxy is not None else envNoProxy
         self.timeout = _timeoutConfig(timeout)
         if max_content_size is not None and (isinstance(max_content_size, bool) or not isinstance(max_content_size, int) or max_content_size < 1):
             raise SessionConfigurationError("max_content_size must be a positive int (bytes) or None")
@@ -1359,7 +1426,8 @@ class _Core:
                 self.verify, self.force_http1, self.disable_http3, self.disable_session_tickets, self.tls_resumption,
                 self.server_name_overwrite, self.local_address, self.grease, self.psk_mode,
                 tuple(self.tls_extension_order or ()), self.ech_config_list, self.udp_proxy,
-                self.header_style, self.keep_alpn, json.dumps(self.custom, sort_keys=True))
+                self.header_style, self.keep_alpn, json.dumps(self.custom, sort_keys=True),
+                self.proxy_auth, self._proxyVerify, self._proxyCaFile)
 
     def _markIfChanged(self) -> str | None:
         mark = self._transportMark()
@@ -1380,6 +1448,21 @@ class _Core:
             derived, self._proxySessions = list(self._proxySessions), set()
             self._liveIds.update(main=self._sessionId, proxies=self._proxySessions)
         return [oldId, *derived]
+
+    def _route(self, url: str, proxy: str | None) -> tuple[str | None, str | None]:
+        """The proxy of a request to ``url`` and the environment variable it comes from:
+        the request's proxy= ("" = direct), else the session's proxy= or the environment's
+        proxy for the URL's scheme, unless no_proxy (NO_PROXY) names the host."""
+        if proxy is not None: return _proxyUrl(proxy), None
+        chosen, source = self.proxy, None
+        if chosen is None and self._envProxies:
+            try: scheme = urlsplit(url).scheme.lower() if isinstance(url, str) else ""
+            except ValueError: scheme = ""  # the request raises InvalidRequestError
+            scheme = {"ws": "http", "wss": "https"}.get(scheme, scheme)
+            entry = self._envProxies.get(scheme) or self._envProxies.get("all")
+            if entry is not None: chosen, source = entry
+        if chosen and self._noProxy and isinstance(url, str) and self._noProxy.matches(url): return None, None
+        return chosen or None, source
 
     def _sessionIdFor(self, proxy: str | None) -> str:
         # a Go session keeps the proxy it was built with: a per-request proxy override gets its
@@ -1439,7 +1522,7 @@ class _Core:
         handle = _handle or _RequestHandle()
         timeouts = _timeoutConfig(timeout) if timeout is not None else self.timeout
         limit = max_content_size if max_content_size is not None else self.max_content_size
-        requestProxy = _proxyUrl(proxy) if proxy is not None else self.proxy
+        requestProxy, _source = self._route(url, proxy)
         merged = Headers(self.headers)
         if headers: merged.update(headers)
         # None removes a header (requests semantics), also one the transport would add
@@ -1480,7 +1563,7 @@ class _Core:
             if isinstance(cookies, Mapping): explicitCookies = {str(k): str(v) for k, v in cookies.items()}
             elif isinstance(cookies, CookieJar): explicitCookies = cookies.to_dict(url=url)
             else: explicitCookies = {c["name"]: c["value"] for c in cookies}
-        flags = _flags if _flags is not None else self._flags(requestProxy)
+        flags = _flags if _flags is not None else self._flags(proxy, url)
         requestOrder = self._headerOrder(header_order, merged, method)
         # Safari 16 and 17 order by the set of headers, a Cookie included: the orders of
         # a hop that carries one (from the jar, cookies=, or a redirect's Set-Cookie),
@@ -1500,6 +1583,10 @@ class _Core:
                                 custom=self.custom, request_header_order=requestOrder,
                                 udp_proxy=self.udp_proxy, want_fingerprint=True,
                                 header_style=self.header_style, keep_alpn=self.keep_alpn)
+        if requestProxy and requestProxy.lower().startswith(("http://", "https://")):
+            payload["proxyAuth"] = self.proxy_auth
+            payload["proxyVerify"] = bool(self.verify) if self._proxyVerify is None else self._proxyVerify
+            if self._proxyCaFile is not None: payload["proxyCaFile"] = self._proxyCaFile
         payload["requestId"] = handle.id
         if _version(self.http_version) == "2": payload["requireProtocol"] = "h2"
         if header_order is not None or self.header_order is not None: payload["ownHeaderOrder"] = True
@@ -1578,14 +1665,19 @@ class _Core:
             self._streams.add(nativeStream)
         return response
 
-    def _flags(self, proxy: str | None) -> dict[str, bool]:
+    def _flags(self, proxy: str | None = None, url: str = "") -> dict[str, bool]:
         """Per-request protocol check and flags. Called in the caller's thread (before the
         request moves to a worker) so that errors and warnings point at the caller."""
-        return _validateTransport(http_version=self.http_version, force_http1=self.force_http1,
-                                  disable_http3=self.disable_http3, proxy=self.proxy if proxy is None else _proxyUrl(proxy),
-                                  client_identifier=self._h3Identity(), keep_alpn=self.keep_alpn,
-                                  udp_proxy=self.udp_proxy, alpn=(self.custom or {}).get("alpnProtocols"),
-                                  header_style=self.header_style)
+        routed, source = self._route(url, proxy)
+        try:
+            return _validateTransport(http_version=self.http_version, force_http1=self.force_http1,
+                                      disable_http3=self.disable_http3, proxy=routed,
+                                      client_identifier=self._h3Identity(), keep_alpn=self.keep_alpn,
+                                      udp_proxy=self.udp_proxy, alpn=(self.custom or {}).get("alpnProtocols"),
+                                      header_style=self.header_style)
+        except SessionConfigurationError as exc:
+            if source is None: raise
+            raise SessionConfigurationError(f"{exc} (the proxy comes from {source}; trust_env=False ignores it)") from None
 
     def _h3Identity(self) -> str:
         if self.custom is None: return self.client_identifier
@@ -1593,7 +1685,7 @@ class _Core:
 
     def _syncRequest(self, method: str, url: str, **kwargs: Any) -> Response:
         policy, keyed = self._retryFor(kwargs)
-        kwargs["_flags"] = self._flags(kwargs.get("proxy"))
+        kwargs["_flags"] = self._flags(kwargs.get("proxy"), url)
         attempt = 0
         while True:
             attempt += 1
@@ -1802,7 +1894,7 @@ class AsyncSession(_FixedTransport):
     async def request(self, method: str, url: str, **kwargs: Any) -> Response:
         core = self._core
         policy, keyed = core._retryFor(kwargs)
-        kwargs["_flags"] = core._flags(kwargs.get("proxy"))
+        kwargs["_flags"] = core._flags(kwargs.get("proxy"), url)
         attempt = 0
         while True:
             attempt += 1
