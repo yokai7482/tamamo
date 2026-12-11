@@ -6592,9 +6592,9 @@
    },
    "source": {
     "client_version": "18.0",
-    "clients": "URLSession (QUIC); Safari 18.6 (HTTP/3)",
+    "clients": "URLSession in the iOS 18.0 Simulator (QUIC); Safari 18.6 in the iOS 18.6 Simulator (HTTP/3)",
     "device": "iPhone XS Max (Simulator)",
-    "os": "iOS 18.0 Simulator (Xcode 26.6, macOS 26.7.3)",
+    "os": "Xcode 26.6 on macOS 26.7.3, Xcode 16.4 on macOS 15.7.9",
     "source": "simulator",
     "version": "18.0"
    }

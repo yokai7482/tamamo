@@ -194,8 +194,8 @@ LENDERS: frozenset[str] = frozenset({"cfnetwork_sim_18", "cfnetwork_sim_17_18"})
 COMPOSED: dict[str, tuple[str, str, dict]] = {
     "safari_ios_18.0": ("cfnetwork_sim_17_18", "safari_ios_18.6",
                         {"source": "simulator", "device": "iPhone XS Max (Simulator)",
-                         "os": "iOS 18.0 Simulator (Xcode 26.6, macOS 26.7.3)", "version": "18.0",
-                         "clients": "URLSession (QUIC); Safari 18.6 (HTTP/3)"}),
+                         "os": "Xcode 26.6 on macOS 26.7.3, Xcode 16.4 on macOS 15.7.9", "version": "18.0",
+                         "clients": "URLSession in the iOS 18.0 Simulator (QUIC); Safari 18.6 in the iOS 18.6 Simulator (HTTP/3)"}),
 }
 
 

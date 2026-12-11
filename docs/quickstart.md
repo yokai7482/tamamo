@@ -115,7 +115,7 @@ with Session(client_identifier="firefox_148") as s:
     )
 ```
 
-A header set to `None` is removed from that request. Headers go on the wire in insertion order, except with Firefox, Tor Browser, Safari 16 on iOS, Safari 18 and later, Chrome on iOS, and URLSession profiles, which use the order of their client. `header_order=[...]` puts the names you list first. If you don't set `Accept-Encoding`, the transport asks for compressed responses and tamamo decompresses them for you. To see the defaults of a profile, call `tamamo.default_headers("firefox_148")`. For more information, see [Making requests](requests.md).
+A header set to `None` is removed from that request. Headers go on the wire in insertion order, except with Firefox, Tor Browser, Safari 16 and 17 on iOS, Safari 18 and later, Chrome on iOS, and URLSession profiles, which use the order of their client. `header_order=[...]` puts the names you list first. If you don't set `Accept-Encoding`, the transport asks for compressed responses and tamamo decompresses them for you. To see the defaults of a profile, call `tamamo.default_headers("firefox_148")`. For more information, see [Making requests](requests.md).
 
 ## Send data
 

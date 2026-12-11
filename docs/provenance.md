@@ -173,8 +173,8 @@ Safari 18.0 in the iOS 18.0 Simulator. Safari 18.0 there kept TCP: QUIC is that 
 | Headers (HTTP/2) | recorded: Safari 18.0, iOS 18.0 (22A3351) |  |
 | HTTP/1.1 | recorded: Safari 18.0, iOS 18.0 (22A3351) |  |
 | User-Agent | recorded: Safari 18.0, iOS 18.0 (22A3351) |  |
-| QUIC | same stack: URLSession (QUIC); Safari 18.6 (HTTP/3), iOS 18.0 Simulator (Xcode 26.6, macOS 26.7.3) (`safari_ios_18.0`) | URLSession, iOS 18.0 Simulator |
-| HTTP/3 | other version: URLSession (QUIC); Safari 18.6 (HTTP/3), iOS 18.0 Simulator (Xcode 26.6, macOS 26.7.3) (`safari_ios_18.0`); requests compared with: Safari 18.6, iOS 18.6 | Safari 18.6 |
+| QUIC | same stack: URLSession in the iOS 18.0 Simulator (QUIC); Safari 18.6 in the iOS 18.6 Simulator (HTTP/3), Xcode 26.6 on macOS 26.7.3, Xcode 16.4 on macOS 15.7.9 (`safari_ios_18.0`) | URLSession, iOS 18.0 Simulator |
+| HTTP/3 | other version: URLSession in the iOS 18.0 Simulator (QUIC); Safari 18.6 in the iOS 18.6 Simulator (HTTP/3), Xcode 26.6 on macOS 26.7.3, Xcode 16.4 on macOS 15.7.9 (`safari_ios_18.0`); requests compared with: Safari 18.6, iOS 18.6 | Safari 18.6 |
 
 Known differences from the recordings:
 
