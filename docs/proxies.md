@@ -267,7 +267,7 @@ The `proxy=` parameter of a request accepts these values.
 | `10.0.0.0/8` or `[fe80::]/10` | The IP addresses in the block |
 | `example.com:8443` or `[::1]:8080` | The host on that port only |
 
-Names are compared without case and without a trailing dot. An internationalized name is compared in the form that the connection uses, mapped and encoded by IDNA (UTS #46), so it matches in its Unicode form and in its `xn--` (Punycode) form: `bücher.example` covers `xn--bcher-kva.example`, and the other way around, and `ｅｘａｍｐｌｅ.com` is `example.com`. A name does not match an IP address: `localhost` does not cover `127.0.0.1`, so list both if you need both. An invalid entry, such as a port that is not a number or the network `10.0.0.0/33`, raises `SessionConfigurationError`.
+Names are compared without case and without a trailing dot. An internationalized name is compared in the form that the connection uses, mapped and encoded by IDNA (UTS #46), so it matches in its Unicode form and in its `xn--` (Punycode) form: `bücher.example` covers `xn--bcher-kva.example`, and the other way around, and `ｅｘａｍｐｌｅ.com` is `example.com`. An address written with full-width digits, such as `１２７.0.0.1`, is that address. A name does not match an IP address: `localhost` does not cover `127.0.0.1`, so list both if you need both. An invalid entry, such as a port that is not a number or the network `10.0.0.0/33`, raises `SessionConfigurationError`.
 
 ## HTTP/3 routing
 
@@ -287,7 +287,7 @@ These rules also apply:
 * HTTP/3 never carries `http://` URLs, so an `http_version="3"` session sends them over HTTP/1.1, through any proxy. Through a proxy without UDP, its native client for that proxy has no HTTP/3.
 * A proxy from the environment or from a request's `proxy=` follows the same rules. With `http_version="3"`, an HTTP proxy from `HTTPS_PROXY` or `ALL_PROXY` makes an `https://` request raise `SessionConfigurationError`, and the message names the variable. A redirect to an `https://` URL through such a proxy raises it too, before that hop is sent, with the message `redirect to URL: ...`.
 
-With an HTTP proxy and no `udp_proxy`, the error message explains the options: `HTTP/3 with a http:// proxy for an https:// URL: QUIC needs UDP, which only SOCKS5 tunnels. Use a socks5:// proxy, add udp_proxy='socks5://...' for QUIC, or disable HTTP/3`.
+With an HTTP proxy and no `udp_proxy`, the error message explains the options: `HTTP/3 for an https:// URL through the http:// proxy: QUIC needs UDP, which only SOCKS5 tunnels. Use a socks5:// proxy, add udp_proxy='socks5://...' for QUIC, or disable HTTP/3`.
 
 ## Proxy URL errors
 

@@ -701,6 +701,11 @@ func (h *hopTransport) Close() {
 }
 
 func (h *hopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// a redirect to a name that is not ASCII: the form of the first URL (call.go)
+	if u := asciiURL(req.URL); u != req.URL {
+		req = req.WithContext(req.Context())
+		req.URL = u
+	}
 	if resp, routed, err := h.routeHop(req); routed {
 		return resp, err
 	}

@@ -362,13 +362,22 @@ def test_query_strings_and_bodies_take_the_forms_requests_takes(server, native):
         assert path(b"a=1") == "/echo?a=1"
         assert path([("a", 1), ("a", 2)]) == path({"a": [1, 2]}) == "/echo?a=1&a=2"
         assert path(types.MappingProxyType({"a": "x y"})) == "/echo?a=x+y"
+        assert path([["a", 1], ["b", 2]]) == "/echo?a=1&b=2"  # pairs as lists, as requests takes them
+
+        class Items:  # not a Mapping, but with items(), which urlencode takes
+            def items(self):
+                return [("a", "1")]
+        assert path(Items()) == "/echo?a=1"
 
         def sent(data, **kwargs):
             echo = session.post(f"{server}/echo", data=data, **kwargs).json()
             return echo["body"], echo["headers"].get("content-type")
         form = "application/x-www-form-urlencoded"
         assert sent(types.MappingProxyType({"f": "1"})) == sent([("f", "1")]) == sent((("f", "1"),)) == ("f=1", form)
+        assert sent(Items()) == ("a=1", form)
         assert sent(bytearray(b"\x00\xff")) == sent(memoryview(b"\x00\xff")) == ("\x00\xff", "application/octet-stream")
+        assert sent(memoryview(b"\x00a\xffb")[::2])[0] == "\x00\xff"  # not contiguous
+        assert sent(b"raw", files={}) == ("raw", "application/octet-stream")  # empty files: none, as in requests
         assert sent(io.BytesIO(b"raw")) == ("raw", "application/octet-stream")
         assert sent(io.StringIO("text"))[0] == sent("text")[0] == "text"
         # a file is read once, so a retry sends the same body
@@ -382,6 +391,13 @@ def test_query_strings_and_bodies_take_the_forms_requests_takes(server, native):
     ({"data": 5}, r"^data must be a dict or a list of \(name, value\) pairs \(a form\), bytes, a str, or a file object; got int$"),
     ({"data": ["x"]}, r"^data must be a dict or a list of \(name, value\) pairs$"),
     ({"data": b"x", "files": {"f": b"1"}}, r"^data= with files= must be a dict or a list of \(name, value\) pairs, .*; got bytes$"),
+    ({"data": (chunk for chunk in [b"a"])}, r"^data as an iterator of chunks \(a streamed body\) is not supported; got "
+                                             r"generator: pass the whole body"),
+    ({"cookies": "a=1"}, r"^cookies must be a dict, a cookie jar, or a list of cookies; got str \(a Cookie header goes "
+                         r"into headers=\)$"),
+    ({"cookies": [5]}, r"^cookies must be a dict, a cookie jar, or a list of cookies: cannot read a cookie from int$"),
+    ({"data": io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")},
+     r"^data: the file cannot be read as text \(.*\); open it in binary mode"),
 ])
 def test_bodies_and_query_strings_of_another_type_fail_before_sending(native, options, message):
     with Session() as session:
@@ -401,6 +417,36 @@ def test_request_cookies_from_a_stdlib_jar_or_cookie_objects(server, native):
         assert session.get(f"{server}/echo", cookies=list(stdlib)).json()["cookies"] == {"here": "v"}
         assert session.get(f"{server}/echo", cookies=[{"name": "a", "value": "1"}]).json()["cookies"] == {"a": "1"}
         assert not session.cookies
+
+
+def _foreignJar(library):
+    """A jar of requests, httpx or curl_cffi with a cookie for the test server, one for
+    another host, and one of the same name for a third host."""
+    if library == "requests":
+        jar = pytest.importorskip("requests").cookies.RequestsCookieJar()
+    elif library == "httpx":
+        jar = pytest.importorskip("httpx").Cookies()
+    else:
+        jar = pytest.importorskip("curl_cffi.requests").Cookies()
+    jar.set("here", "v", domain="127.0.0.1", path="/")
+    jar.set("elsewhere", "v", domain="example.com", path="/")
+    jar.set("here", "other", domain="example.org", path="/")
+    return jar
+
+
+@pytest.mark.parametrize("library", ["requests", "httpx", "curl_cffi"])
+def test_cookies_from_the_jar_of_another_library_keep_their_domains(server, native, library):
+    # these jars are mappings too, but name -> value would send every cookie to every host
+    # (and httpx raises CookieConflict for the two "here"): the cookies for the URL only
+    with Session() as session:
+        assert session.get(f"{server}/echo", cookies=_foreignJar(library)).json()["cookies"] == {"here": "v"}
+        assert not session.cookies
+    with Session(cookies=_foreignJar(library)) as session:
+        assert session.get(f"{server}/echo").json()["cookies"] == {"here": "v"}
+        assert sorted(c["domain"] for c in session.cookies.export()) == ["127.0.0.1", "example.com", "example.org"]
+    jar = CookieJar()
+    jar.update(_foreignJar(library))
+    assert jar.to_dict(url="https://example.org/") == {"here": "other"}
 
 
 def test_top_level_sync_api(server, native):
@@ -790,6 +836,8 @@ def test_typed_options_match_the_signatures():
     # a typo of an option that belongs to the other call
     (lambda: Session(alow_redirects=False),
      r"'alow_redirects': did you mean 'allow_redirects'\? allow_redirects is a request option: pass it to request\(\)"),
+    # the closest name, not the first close one of the call's own
+    (lambda: Session(proxy_aut="digest"), r"'proxy_aut': did you mean 'proxy_auth'\?$"),
 ])
 def test_unknown_options_raise_type_error_with_a_hint(call, message):
     with pytest.raises(TypeError, match=message):
@@ -829,14 +877,26 @@ def test_requests_session_attributes_are_refused():
                 setattr(s, name, None)
             with pytest.raises(AttributeError, match=f"^Session has no '{name}' setting: .*{hint}"):
                 getattr(s, name)  # s.proxies.update(...) as with requests
-            assert not hasattr(s, name)
+            assert not hasattr(s, name) and name not in dir(s)
         with pytest.raises(AttributeError, match=r"^'Session' object has no attribute 'nothing'$"):
             s.nothing  # noqa: B018
+    assert "not supported" in repr(Session.proxies)  # help(Session) shows the hint
 
     class Client(Session):  # a subclass may use the names for itself
         def __init__(self) -> None:
             super().__init__()
             self.auth = ("user", "secret")
     with Client() as client:
-        assert client.auth == ("user", "secret")
+        assert client.auth == ("user", "secret") and "auth" in dir(client)
+
+    class Other(Session):
+        params = {"key": "1"}  # a class attribute of its own
+
+        @property
+        def status(self) -> str:  # an AttributeError inside a property keeps its own message
+            return self.missing_part
+    with Other() as other:
+        assert other.params == {"key": "1"}
+        with pytest.raises(AttributeError, match="'missing_part'"):
+            other.status  # noqa: B018
 

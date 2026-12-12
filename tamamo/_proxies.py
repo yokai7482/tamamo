@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import unicodedata
 from typing import Any, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
 
@@ -121,9 +122,17 @@ class NoProxy:
         try:
             return "net", ipaddress.ip_network(host, strict=False), port
         except ValueError:
-            if "/" in host:  # no host name has one: a network that does not parse
-                raise ValueError(f"no_proxy entry {entry!r}: invalid network; write it as "
-                                 "address/prefix, such as 10.0.0.0/8") from None
+            pass
+        if not host.isascii():  # full-width digits read as a URL's host is: １２７.0.0.1 is 127.0.0.1
+            address, slash, bits = host.partition("/")
+            try:
+                return "net", ipaddress.ip_network(no_proxy_host(address.translate(_DOTS)) + slash
+                                                   + unicodedata.normalize("NFKC", bits), strict=False), port
+            except ValueError:
+                pass
+        if "/" in host:  # no host name has one: a network that does not parse
+            raise ValueError(f"no_proxy entry {entry!r}: invalid network; write it as "
+                             "address/prefix, such as 10.0.0.0/8")
         domain = no_proxy_host(host.translate(_DOTS).lstrip("*").lstrip("."))
         if not domain:
             raise ValueError(f"no_proxy entry {entry!r}: no host")

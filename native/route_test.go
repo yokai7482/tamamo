@@ -141,3 +141,51 @@ func TestNoProxyHost(t *testing.T) {
 		}
 	}
 }
+
+// one form of the host for every transport: the URL that the connection, SNI, the pools,
+// HTTP/3 and the cookies see
+func TestAsciiURL(t *testing.T) {
+	cases := []struct{ raw, want string }{
+		{"https://B\u00dcCHER.example/p?q=1", "https://xn--bcher-kva.example/p?q=1"},
+		{"https://b\u00fccher.example:8443/p", "https://xn--bcher-kva.example:8443/p"},
+		{"http://\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54:8080/", "http://localhost:8080/"},
+		{"https://\u4f8b\u3048\u3002test/", "https://xn--r8jz45g.test/"},
+		{"https://b\u00fccher.example./", "https://xn--bcher-kva.example./"},
+		{"http://user:pw@b\u00fccher.example/", "http://user:pw@xn--bcher-kva.example/"},
+		{"http://\uff11\uff12\uff17.0.0.1:81/", "http://127.0.0.1:81/"},
+		{"https://Example.COM/", "https://Example.COM/"}, // ASCII: as it is
+		{"https://[fe80::1%25eth0]:443/", "https://[fe80::1%25eth0]:443/"},
+		{"https://a.b\u00fccher.xn--abc/", "https://a.b%C3%BCcher.xn--abc/"}, // IDNA refuses it: as it is
+	}
+	for _, c := range cases {
+		u, err := url.Parse(c.raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", c.raw, err)
+		}
+		got := asciiURL(u)
+		if got.String() != c.want {
+			t.Errorf("asciiURL(%q) = %q, want %q", c.raw, got.String(), c.want)
+		}
+		if got.String() == u.String() && got != u {
+			t.Errorf("asciiURL(%q) copied a URL that did not change", c.raw)
+		}
+	}
+	if asciiURL(nil) != nil {
+		t.Error("asciiURL(nil) != nil")
+	}
+}
+
+// cookie names in the asciiName form: a cookie set for the Unicode name is one for the
+// encoded name, and the other way around
+func TestRequestJarIdnHosts(t *testing.T) {
+	j := newRequestJar()
+	j.seed([]seedCookie{{Name: "seeded", Value: "1", Domain: "b\u00fccher.example", Path: "/"}})
+	u, _ := url.Parse("https://xn--bcher-kva.example/")
+	if got := j.Cookies(u); len(got) != 1 || got[0].Name != "seeded" {
+		t.Errorf("Cookies(%s) = %v, want the seeded cookie", u, got)
+	}
+	v, _ := url.Parse("https://B\u00dcCHER.example/")
+	if got := j.Cookies(v); len(got) != 1 {
+		t.Errorf("Cookies(%s) = %v, want the seeded cookie", v, got)
+	}
+}

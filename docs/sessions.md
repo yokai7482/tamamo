@@ -97,7 +97,7 @@ s.proxy = "socks5://127.0.0.1:1080"
 # AttributeError: 'proxy' is fixed for the lifetime of a session
 ```
 
-The settings of `requests.Session` that tamamo does not have raise `AttributeError` too, instead of being stored without effect: `proxies` (pass `proxy=` instead), `auth` (set the `Authorization` header), `params` and `stream` (pass them to each request), `cert`, `hooks`, and `max_redirects`. A subclass of `Session` can use these names for its own attributes.
+The settings of `requests.Session` that tamamo does not have raise `AttributeError` too, instead of being stored without effect: `proxies` (pass `proxy=` instead), `auth` (set the `Authorization` header), `params` and `stream` (pass them to each request), `cert`, `hooks`, and `max_redirects`, and so do the names of curl_cffi and httpx: `impersonate` (choose `client_identifier=`), `ja3` (pass `ja3_string=`), `http2` (choose `http_version=`), and `follow_redirects` (pass `allow_redirects=` to a request). A subclass of `Session` can use these names for its own attributes.
 
 You can change the session headers and the contents of the cookie jar at any time:
 

@@ -63,12 +63,14 @@ func newRequestJar() *requestJar {
 	return &requestJar{entries: map[string]*jarEntry{}, changed: map[string]*jarEntry{}}
 }
 
+// normalizeDomain, canonicalHost: names in the form that the connection uses (asciiName),
+// so a cookie for "bücher.example" is one for "xn--bcher-kva.example" (as in Go's cookiejar)
 func normalizeDomain(d string) string {
-	return strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(d), "."), "."))
+	return strings.ToLower(strings.TrimSuffix(asciiName(strings.TrimPrefix(strings.TrimSpace(d), ".")), "."))
 }
 
 func canonicalHost(u *url.URL) string {
-	return strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	return strings.ToLower(strings.TrimSuffix(asciiName(u.Hostname()), "."))
 }
 
 // seed adds the Python snapshot without recording changes.

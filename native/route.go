@@ -47,10 +47,10 @@ type routeFlags struct {
 	WithProtocolRacing bool `json:"withProtocolRacing"`
 }
 
-// tlsHop: a hop to an https:// or wss:// URL.
+// tlsHop: a hop to an https:// URL (wss:// is no URL that a session sends: the hop
+// fails on its scheme, not on the route).
 func tlsHop(u *url.URL) bool {
-	scheme := strings.ToLower(u.Scheme)
-	return scheme == "https" || scheme == "wss"
+	return strings.EqualFold(u.Scheme, "https")
 }
 
 // noProxyRules: tamamo/_proxies.py NoProxy, its rules parsed in Python.
@@ -106,24 +106,51 @@ func (n *noProxyRules) matches(u *url.URL) bool {
 	return false
 }
 
-// noProxyHost: the form in which no_proxy compares host names, here and in
-// tamamo/_proxies.py (no_proxy_host, which calls it through tamamo_host for a name that
-// is not ASCII): the name the transport connects to (fhttp's canonicalAddr: an ASCII
-// name as it is, any other mapped and encoded by idna.Lookup, kept as it is when that
-// fails), in lower case and without trailing dots. So "BÜCHER.example" and
-// "xn--bcher-kva.example" are one name, "ｅｘａｍｐｌｅ.com" is "example.com", and
-// "İstanbul.example" is "xn--istanbul-o0e.example", another domain than "istanbul.example".
-func noProxyHost(host string) string {
-	host = strings.TrimRight(host, ".")
-	for i := 0; i < len(host); i++ {
-		if host[i] >= utf8.RuneSelf {
-			if a, err := idna.Lookup.ToASCII(host); err == nil {
-				host = a
+// asciiName: a host name as every transport connects to it: an ASCII name as it is, any
+// other mapped and encoded by idna.Lookup (UTS #46, as requests encodes it), kept as it is
+// when that fails (the connection then reports the name). So "BÜCHER.example" is
+// "xn--bcher-kva.example", "ｅｘａｍｐｌｅ.com" is "example.com" and "例え。test" is
+// "xn--r8jz45g.test".
+func asciiName(name string) string {
+	for i := 0; i < len(name); i++ {
+		if name[i] >= utf8.RuneSelf {
+			if a, err := idna.Lookup.ToASCII(name); err == nil {
+				return a
 			}
-			break
+			return name
 		}
 	}
-	return strings.TrimRight(strings.ToLower(host), ".")
+	return name
+}
+
+// asciiURL: u with its host in the asciiName form, so the connection, SNI, the
+// connection pools, HTTP/3, cookies and no_proxy all see one name (the transports would
+// otherwise encode it each in their own way, or not at all); u itself when nothing changes.
+func asciiURL(u *url.URL) *url.URL {
+	if u == nil || strings.HasPrefix(u.Host, "[") {
+		return u
+	}
+	name := u.Hostname()
+	a := asciiName(name)
+	if a == name {
+		return u
+	}
+	v := *u
+	v.Host = a
+	if port := u.Port(); port != "" || strings.HasSuffix(u.Host, ":") {
+		v.Host = a + ":" + port
+	}
+	return &v
+}
+
+// noProxyHost: the form in which no_proxy compares host names, here and in
+// tamamo/_proxies.py (no_proxy_host, which calls it through tamamo_host for a name that
+// is not ASCII): the asciiName that the connection uses, in lower case and without
+// trailing dots. So "BÜCHER.example" and "xn--bcher-kva.example" are one name,
+// "ｅｘａｍｐｌｅ.com" is "example.com", and "İstanbul.example" is
+// "xn--istanbul-o0e.example", another domain than "istanbul.example".
+func noProxyHost(host string) string {
+	return strings.TrimRight(strings.ToLower(asciiName(strings.TrimRight(host, "."))), ".")
 }
 
 // stripZone: "fe80::1%eth0/128" -> "fe80::1/128"; a rule ignores the zone, as an

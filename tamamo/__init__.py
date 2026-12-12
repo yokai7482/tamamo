@@ -38,13 +38,13 @@ from concurrent.futures import ThreadPoolExecutor, wait as _waitFutures
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import (IO, TYPE_CHECKING, Any, AsyncIterator, Collection, Iterable, Iterator, Literal, Mapping, Sequence,
-                    TypeAlias, TypedDict, Unpack)
+from typing import (TYPE_CHECKING, Any, AsyncIterator, Collection, Iterable, Iterator, Literal, Mapping, Protocol,
+                    Sequence, TypeAlias, TypedDict, Unpack)
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from ._headers import Headers
 from ._proxies import NoProxy, environ_proxies, with_scheme
-from .cookies import CookieJar, JarCookie
+from .cookies import CookieJar, JarCookie, _stdlibJar
 from .multipart import choose_boundary, encode_multipart
 from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, APPLE_H2_PRIORITY, FIREFOX_H2_EXTRA, HTTP3_FINGERPRINTS, NO_HTTP2, NO_HTTP3,
                        ClientIdentifier, ClientOs, HeaderStyle, Profiles, chromium_major, default_headers, find,
@@ -358,7 +358,18 @@ class TimeoutConfig:
 
 # the forms of options that the session and a request take, for type checkers (SessionOptions,
 # RequestOptions and the signature of Session)
-_TimeoutArg: TypeAlias = float | tuple[float | None, float | None] | list[float | None] | TimeoutConfig | None
+class _Readable(Protocol):
+    """An open file, binary or text (anything with read(), as gzip.open() returns)."""
+    def read(self) -> bytes | str: ...
+
+
+class _H2SettingsArg(Protocol):
+    """HTTP/2 SETTINGS, names or ids -> values: a dict with keys of either type, or both (a
+    Mapping[str | int, int] would not take a dict[str, int], whose keys are invariant)."""
+    def items(self) -> Iterable[tuple[str | int, int]]: ...
+
+
+_TimeoutArg: TypeAlias = float | tuple[float | None, float | None] | Sequence[float | None] | TimeoutConfig | None
 _HeadersArg: TypeAlias = Mapping[str, str | None] | Sequence[tuple[str, str | None]] | None
 _CookiesArg: TypeAlias = (Mapping[str, str] | CookieJar | http.cookiejar.CookieJar
                           | Iterable[Mapping[str, Any] | JarCookie | http.cookiejar.Cookie] | None)
@@ -366,7 +377,7 @@ _HttpVersionArg: TypeAlias = Literal["auto", "1", "1.1", "h1", "2", "h2", "3", "
 _ProxyAuthArg: TypeAlias = Literal["basic", "digest", "ntlm", "auto"] | str
 _ParamsArg: TypeAlias = Mapping[str, Any] | Sequence[tuple[str, Any]] | str | bytes | None
 _DataArg: TypeAlias = (Mapping[str, Any] | Sequence[tuple[str, Any]] | bytes | bytearray | memoryview | str
-                       | IO[bytes] | IO[str] | None)
+                       | _Readable | None)
 _FilesArg: TypeAlias = Mapping[str, Any] | Sequence[tuple[str, Any]] | None
 
 
@@ -533,7 +544,8 @@ def _native() -> ctypes.CDLL:
             lib.tamamo_stream_read.restype = ctypes.c_void_p
             lib.tamamo_stream_close.argtypes = [ctypes.c_char_p]; lib.tamamo_stream_close.restype = None
             lib.tamamo_ca_add.argtypes = [ctypes.c_char_p, ctypes.c_int]; lib.tamamo_ca_add.restype = ctypes.c_void_p
-            lib.tamamo_host.argtypes = [ctypes.c_char_p]; lib.tamamo_host.restype = ctypes.c_void_p
+            if hasattr(lib, "tamamo_host"):  # a library older than the package has not: _nativeHost tells
+                lib.tamamo_host.argtypes = [ctypes.c_char_p]; lib.tamamo_host.restype = ctypes.c_void_p
             _library = lib
         return _library
 
@@ -576,6 +588,9 @@ def _nativeHost(host: str) -> str:
     """native/route.go noProxyHost: a host name in the form that no_proxy compares (see
     tamamo/_proxies.py no_proxy_host)."""
     lib = _native()
+    if not hasattr(lib, "tamamo_host"):
+        raise TLSClientError(f"the native library {_libraryPath()} is older than this package (it has no tamamo_host, "
+                             "which a host name that is not ASCII needs); rebuild native/")
     result = _decodeNative(lib, lib.tamamo_host(json.dumps(host).encode()))
     if "host" not in result:
         raise TLSClientError(f"native library: {result.get('error') or result.get('body')}")
@@ -910,7 +925,7 @@ def _carriesQuic(proxy: str | None, udp_proxy: str | None) -> bool:
 def _tlsUrl(url: Any) -> bool:
     """Whether a request to url would use TLS. A URL that cannot be sent is not: the request
     raises InvalidRequestError for it, as in a session without these checks."""
-    try: return isinstance(url, str) and urlsplit(url).scheme.lower() in ("https", "wss")
+    try: return isinstance(url, str) and urlsplit(url).scheme.lower() == "https"
     except ValueError: return False
 
 
@@ -942,7 +957,7 @@ def _checkProtocol(*, http_version: str, force_http1: bool, disable_http3: bool,
                                         "with http_version='auto' the profile's ALPN is already sent unchanged")
     if keep_alpn and udp_proxy: raise SessionConfigurationError("keep_alpn cannot be combined with udp_proxy")
     if httpVer == "3" and proxy and not _carriesQuic(proxy, udp_proxy):
-        raise SessionConfigurationError(f"HTTP/3 with a {proxy.split(':', 1)[0]}:// proxy for an https:// URL: QUIC "
+        raise SessionConfigurationError(f"HTTP/3 for an https:// URL through the {proxy.split(':', 1)[0].lower()}:// proxy: QUIC "
                                         "needs UDP, which only SOCKS5 tunnels. Use a socks5:// proxy, add "
                                         "udp_proxy='socks5://...' for QUIC, or disable HTTP/3")
     if alpn is None: return
@@ -1034,7 +1049,7 @@ def _encodeBody(*, data: Any, jsonBody: Any, files: Any, headers: dict[str, str]
     RequestBody without a MediaType sends none, HttpURLConnection sends its form type);
     pass Content-Type to match the app. rawType=False
     (Content-Type: None) drops the octet-stream default, which requests never adds."""
-    if files is not None:
+    if files:  # as in requests, empty files= are no files
         if data is not None and not _isForm(data):
             raise InvalidRequestError(f"data= with files= must be a dict or a list of (name, value) pairs, the "
                                       f"fields of the multipart body; got {type(data).__name__}", kind="invalid_request")
@@ -1045,27 +1060,59 @@ def _encodeBody(*, data: Any, jsonBody: Any, files: Any, headers: dict[str, str]
         headers.setdefault("Content-Type", "application/json")
         return json.dumps(jsonBody, separators=(",", ":")), False
     if data is None: return None, False
-    if hasattr(data, "read"): data = data.read()  # a file object: its content
-    if isinstance(data, (bytes, bytearray, memoryview)):
+    if hasattr(data, "read"): data = _readData(data)  # a file object: its content
+    if isinstance(data, memoryview): data = data.tobytes()  # any layout
+    if isinstance(data, (bytes, bytearray)):
         if not layer and rawType: headers.setdefault("Content-Type", "application/octet-stream")
         return base64.b64encode(data).decode(), True
     if isinstance(data, str): return data, False
     if _isForm(data):
         headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
         return _urlencode("data", data), False
+    if hasattr(data, "__iter__"):  # requests streams an iterator of chunks
+        raise InvalidRequestError(f"data as an iterator of chunks (a streamed body) is not supported; got "
+                                  f"{type(data).__name__}: pass the whole body, for example b''.join(chunks)",
+                                  kind="invalid_request")
     raise InvalidRequestError(f"data must be a dict or a list of (name, value) pairs (a form), bytes, a str, or a "
                               f"file object; got {type(data).__name__}", kind="invalid_request")
 
 
 def _isForm(value: Any) -> bool:
-    return isinstance(value, (Mapping, list, tuple))
+    """A mapping (or an object with items(), as urlencode takes) or a list of pairs."""
+    return hasattr(value, "items") or isinstance(value, (list, tuple))
 
 
 def _urlencode(name: str, value: Any) -> str:
-    """A form or a query string from a mapping or (name, value) pairs; a list value repeats the name."""
-    try: return urlencode(list(value.items()) if isinstance(value, Mapping) else value, doseq=True)
+    """A form or a query string from a mapping or (name, value) pairs (tuples or lists, as
+    requests takes them); a list value repeats the name."""
+    try:
+        pairs: list[tuple[Any, Any]] = []
+        for pair in (value.items() if hasattr(value, "items") else value):
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2: raise TypeError
+            pairs.append((pair[0], pair[1]))
+        return urlencode(pairs, doseq=True)
     except (TypeError, ValueError):
         raise InvalidRequestError(f"{name} must be a dict or a list of (name, value) pairs", kind="invalid_request") from None
+
+
+def _readData(file: Any) -> Any:
+    """The content of a file in data=; a text file that its encoding cannot decode raises
+    InvalidRequestError, which tells to open it in binary mode."""
+    try: return file.read()
+    except UnicodeDecodeError as exc:
+        raise InvalidRequestError(f"data: the file cannot be read as text ({exc}); open it in binary mode "
+                                  "('rb') to send its bytes as they are", kind="invalid_request") from None
+
+
+def _cookiesFor(cookies: Any, url: str) -> dict[str, str]:
+    """name -> value of the cookies for url, from a cookie jar or a list of cookies."""
+    if isinstance(cookies, (str, bytes)):
+        raise InvalidRequestError("cookies must be a dict, a cookie jar, or a list of cookies; got "
+                                  f"{type(cookies).__name__} (a Cookie header goes into headers=)", kind="invalid_request")
+    try: return CookieJar(cookies).to_dict(url=url)
+    except (TypeError, ValueError) as exc:
+        raise InvalidRequestError(f"cookies must be a dict, a cookie jar, or a list of cookies: {exc}",
+                                  kind="invalid_request") from None
 
 
 def _query(params: Any) -> str:
@@ -1107,7 +1154,7 @@ def _buildPayload(sessionId: str, *, method: str, url: str, params: Any, headers
                   want_fingerprint: bool = False, header_style: str = "raw",
                   keep_alpn: bool = False) -> dict[str, Any]:
     requestUrl = url
-    query = _query(params) if params is not None else ""
+    query = _query(params) if params else ""  # as before, and as requests: an empty or false value adds nothing
     if query:
         requestUrl += ("&" if "?" in requestUrl else "?") + query
     order = list(request_header_order) if request_header_order is not None else (list(header_order) if header_order is not None else list(headers))
@@ -1244,7 +1291,7 @@ def _h2SettingName(value: Any) -> str:
     return str(number)
 
 
-def _h2Settings(settings: Mapping[Any, int] | None, order: Sequence[Any] | None) -> tuple[dict[str, int] | None, list[str] | None]:
+def _h2Settings(settings: _H2SettingsArg | None, order: Sequence[Any] | None) -> tuple[dict[str, int] | None, list[str] | None]:
     resolved = None
     if settings is not None:
         resolved = {}
@@ -1407,7 +1454,7 @@ class _Core:
                  key_share_curves: Sequence[str | int] | None = None, supported_versions: Sequence[str | int] | None = None,
                  alpn_protocols: Sequence[str] | None = None, alps_protocols: Sequence[str] | None = None,
                  cert_compression_algos: Sequence[str | int] | None = None, trust_anchors_payload: bytes | str | None = None,
-                 h2_settings: Mapping[str | int, int] | None = None, h2_settings_order: Sequence[str | int] | None = None,
+                 h2_settings: _H2SettingsArg | None = None, h2_settings_order: Sequence[str | int] | None = None,
                  connection_flow: int = 0, pseudo_header_order: Sequence[str] | None = None,
                  priority_frames: Sequence[Mapping[str, Any]] | None = None,
                  header_priority: Mapping[str, Any] | None = None,
@@ -1755,14 +1802,11 @@ class _Core:
         # never stored unless the server sets them (jar cookies are selected natively per hop)
         explicitCookies: dict[str, str] = {}
         if cookies:
-            if isinstance(cookies, Mapping): explicitCookies = {str(k): str(v) for k, v in cookies.items()}
-            elif isinstance(cookies, CookieJar): explicitCookies = cookies.to_dict(url=url)
-            else:
-                items: Any = cookies if isinstance(cookies, (str, bytes, http.cookiejar.CookieJar)) else list(cookies)
-                if isinstance(items, list) and all(isinstance(c, Mapping) for c in items):
-                    explicitCookies = {c["name"]: c["value"] for c in items}
-                else:  # a jar of requests / httpx / curl_cffi, or cookie objects: the ones for this URL
-                    explicitCookies = CookieJar(items).to_dict(url=url)
+            if isinstance(cookies, CookieJar): explicitCookies = cookies.to_dict(url=url)
+            elif isinstance(cookies, Mapping) and _stdlibJar(cookies) is None:
+                explicitCookies = {str(k): str(v) for k, v in cookies.items()}
+            else:  # a jar of requests / httpx / curl_cffi, or cookies with their domains: the ones for this URL
+                explicitCookies = _cookiesFor(cookies, url)
         flags = _flags if _flags is not None else self._flags(proxy, url)
         requestOrder = self._headerOrder(header_order, merged, method)
         # Safari 16 and 17 order by the set of headers, a Cookie included: the orders of
@@ -1900,6 +1944,7 @@ class _Core:
 
     def _syncRequest(self, method: str, url: str, **kwargs: Any) -> Response:
         policy, keyed = self._retryFor(kwargs)
+        if self._bodiesToRead(kwargs, policy): self._readBodies(kwargs)
         kwargs["_flags"] = self._flags(kwargs.get("proxy"), url)
         attempt = 0
         while True:
@@ -1924,17 +1969,28 @@ class _Core:
 
     def _retryFor(self, kwargs: dict[str, Any]) -> tuple[Retry, bool]:
         """The request's Retry (``retries=`` or the session's) and whether the request carries an
-        ``Idempotency-Key`` header (then any method may be repeated); file objects in ``files=``
-        are read once so every attempt sends the same body."""
+        ``Idempotency-Key`` header (then any method may be repeated). Iterators in ``headers=``
+        and ``cookies=`` become lists, so that every attempt has them; see _readBodies for files."""
         policy = _retryPolicy(kwargs.pop("retries")) if "retries" in kwargs else self.retries
-        if policy.total and kwargs.get("files") is not None: kwargs["files"] = _rewindableFiles(kwargs["files"])
-        if policy.total and hasattr(kwargs.get("data"), "read"): kwargs["data"] = kwargs["data"].read()
+        for name in ("headers", "cookies"):
+            if isinstance(kwargs.get(name), Iterator): kwargs[name] = list(kwargs[name])
         keyed = "idempotency-key" in self.headers
         headers = kwargs.get("headers")
         if headers:
             for name, value in (headers.items() if hasattr(headers, "items") else headers):
                 if str(name).lower() == "idempotency-key": keyed = value is not None
         return policy, keyed
+
+    @staticmethod
+    def _bodiesToRead(kwargs: Mapping[str, Any], policy: Retry) -> bool:
+        return bool(policy.total) and (bool(kwargs.get("files")) or hasattr(kwargs.get("data"), "read"))
+
+    @staticmethod
+    def _readBodies(kwargs: dict[str, Any]) -> None:
+        """File objects in ``files=`` and ``data=`` are read once, so every attempt sends the
+        same body (the async session calls this in a worker thread)."""
+        if kwargs.get("files"): kwargs["files"] = _rewindableFiles(kwargs["files"])
+        if hasattr(kwargs.get("data"), "read"): kwargs["data"] = _readData(kwargs["data"])
 
     def _cancelInflight(self, grace: float | None) -> None:
         """Let in-flight requests (other threads) finish for ``grace`` seconds, then cancel them."""
@@ -2002,7 +2058,7 @@ class SessionOptions(_SharedOptions, total=False):
     alps_protocols: Sequence[str] | None
     cert_compression_algos: Sequence[str | int] | None
     trust_anchors_payload: bytes | str | None
-    h2_settings: Mapping[str | int, int] | None
+    h2_settings: _H2SettingsArg | None
     h2_settings_order: Sequence[str | int] | None
     connection_flow: int
     pseudo_header_order: Sequence[str] | None
@@ -2060,6 +2116,15 @@ _FOREIGN_OPTIONS = {
 }
 
 
+def _closest(name: str, own: frozenset[str], other: frozenset[str]) -> str | None:
+    """The option closest to a misspelled name (difflib's 0.6 cutoff); one of the call's own
+    options wins a tie."""
+    scored = [(difflib.SequenceMatcher(None, name, option).ratio(), option in own, option)
+              for option in sorted(own | other)]
+    best = max(scored, default=None)
+    return best[2] if best is not None and best[0] >= 0.6 else None
+
+
 def _checkOptions(where: str, given: Mapping[str, Any], allowed: frozenset[str], owner: str = "Session") -> None:
     """TypeError for an unknown keyword argument, with a hint: the option belongs to the session
     or to a request, requests (or curl_cffi, httpx) spells it differently, or a close match (a
@@ -2072,9 +2137,8 @@ def _checkOptions(where: str, given: Mapping[str, Any], allowed: frozenset[str],
         if name in allowed: continue
         if name in _FOREIGN_OPTIONS: hint = _FOREIGN_OPTIONS[name]
         elif name in _SESSION_OPTIONS or name in _REQUEST_OPTIONS: hint = place(name)
-        elif close := difflib.get_close_matches(name, sorted(allowed), n=1): hint = f"did you mean {close[0]!r}?"
-        elif close := difflib.get_close_matches(name, sorted((_SESSION_OPTIONS | _REQUEST_OPTIONS) - allowed), n=1):
-            hint = f"did you mean {close[0]!r}? {place(close[0])}"
+        elif close := _closest(name, allowed, (_SESSION_OPTIONS | _REQUEST_OPTIONS) - allowed):
+            hint = f"did you mean {close!r}?" + ("" if close in allowed else f" {place(close)}")
         else: hint = ""
         raise TypeError(f"{where} got an unexpected keyword argument {name!r}" + (f": {hint}" if hint else ""))
 
@@ -2128,13 +2192,31 @@ class _FixedTransport:
             raise AttributeError(f"{type(self).__name__} has no {name!r} setting: {_FOREIGN_ATTRIBUTES[name]}")
         object.__setattr__(self, name, value)
 
-    if not TYPE_CHECKING:  # type checkers keep flagging unknown attributes
-        def __getattr__(self, name: str) -> Any:
-            """Only for a name that the session does not have: s.proxies.update(...) gets the hint too."""
-            if name in _FOREIGN_ATTRIBUTES:
-                raise AttributeError(f"{type(self).__name__} has no {name!r} setting: {_FOREIGN_ATTRIBUTES[name]}",
-                                     name=name, obj=self)
-            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}", name=name, obj=self)
+    def __dir__(self) -> list[str]:  # the _Refused names are not attributes
+        own = getattr(self, "__dict__", {})
+        return [name for name in super().__dir__() if name not in _FOREIGN_ATTRIBUTES or name in own]
+
+
+class _Refused:
+    """A requests.Session attribute that a session does not have: reading it, as in
+    s.proxies.update(...), raises AttributeError with the tamamo way. A non-data descriptor,
+    so a subclass that sets the name for itself reads its own value, and an AttributeError
+    from elsewhere (a property, a missing _core) keeps its own message."""
+    __slots__ = ("name",)
+
+    def __init__(self, name: str) -> None: self.name = name
+
+    def __get__(self, obj: Any, owner: Any = None) -> Any:
+        if obj is None: return self
+        raise AttributeError(f"{type(obj).__name__} has no {self.name!r} setting: {_FOREIGN_ATTRIBUTES[self.name]}",
+                             name=self.name, obj=obj)
+
+    def __repr__(self) -> str: return f"<not supported: {_FOREIGN_ATTRIBUTES[self.name]}>"
+
+
+if not TYPE_CHECKING:  # type checkers keep flagging the names as unknown attributes
+    for _name in _FOREIGN_ATTRIBUTES: setattr(_FixedTransport, _name, _Refused(_name))
+    del _name
 
 
 class Session(_FixedTransport):
@@ -2157,7 +2239,7 @@ class Session(_FixedTransport):
     @property
     def headers(self) -> dict[str, str]: return self._core.headers
     @headers.setter
-    def headers(self, value: Mapping[str, str]) -> None: self._core.headers = Headers(value)
+    def headers(self, value: _HeadersArg) -> None: self._core.headers = Headers(value)
 
     def reset_connection(self) -> None:
         """Force a fresh Go session (new TLS connection) on the next request."""
@@ -2203,7 +2285,7 @@ class AsyncSession(_FixedTransport):
     @property
     def headers(self) -> dict[str, str]: return self._core.headers
     @headers.setter
-    def headers(self, value: Mapping[str, str]) -> None: self._core.headers = Headers(value)
+    def headers(self, value: _HeadersArg) -> None: self._core.headers = Headers(value)
 
     @classmethod
     def configure_executor(cls, workers: int = 64) -> None:
@@ -2246,6 +2328,7 @@ class AsyncSession(_FixedTransport):
         core = self._core
         options: dict[str, Any] = dict(kwargs)
         policy, keyed = core._retryFor(options)
+        if core._bodiesToRead(options, policy): await asyncio.to_thread(core._readBodies, options)
         options["_flags"] = core._flags(options.get("proxy"), url)
         attempt = 0
         while True:

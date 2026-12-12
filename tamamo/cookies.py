@@ -106,6 +106,15 @@ def _fromStdlib(c: http.cookiejar.Cookie) -> dict[str, Any]:
             "host_only": bool(c.domain) and not c.domain.startswith(".") and not c.domain_specified}
 
 
+def _stdlibJar(value: Any) -> http.cookiejar.CookieJar | None:
+    """The http.cookiejar.CookieJar of a cookie jar from another library: requests'
+    RequestsCookieJar is one, httpx.Cookies and curl_cffi's Cookies keep one in ``.jar``.
+    They are mappings too, but name -> value would lose the domains."""
+    if isinstance(value, http.cookiejar.CookieJar): return value
+    inner = getattr(value, "jar", None) if not isinstance(value, CookieJar) else None
+    return inner if isinstance(inner, http.cookiejar.CookieJar) else None
+
+
 def _toStdlib(c: JarCookie) -> http.cookiejar.Cookie:
     """The inverse of _fromStdlib: HttpOnly and SameSite go into the nonstandard attributes,
     a host-only cookie has no Domain attribute (domain_specified=False), and a domain cookie
@@ -229,8 +238,9 @@ class CookieJar:
         if isinstance(values, (str, bytes)):
             raise TypeError("CookieJar.update() takes cookies, not text: use load() for a Cookie header "
                             "or load_file() for a cookies.json / cookies.txt file")
+        stdlib = _stdlibJar(values)
         if isinstance(values, CookieJar): items = [vars(c).copy() for c in values._copy()]
-        elif isinstance(values, http.cookiejar.CookieJar): items = [_fromStdlib(c) for c in values]
+        elif stdlib is not None: items = [_fromStdlib(c) for c in stdlib]
         elif hasattr(values, "items"):
             items = [{"name": name, "value": value, "domain": domain} for name, value in values.items()]
         else:

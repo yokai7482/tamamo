@@ -602,6 +602,10 @@ def test_environ_proxies():
     ("*\uff0eexample.com", "http://example.com/", True),
     ("10.0.0.0/8", "http://10\uff0e0\uff0e0\uff0e1/", True),
     ("[fe80::]/10", "http://[fe80::1%25eth\u00fc]/", True),
+    # an address with full-width digits is that address, as in a URL
+    ("\uff11\uff12\uff17.0.0.1", "http://127.0.0.1/", True),
+    ("\uff11\uff12\uff17.0.0.0/\uff18", "http://127.9.9.9/", True),
+    ("\uff11\uff12\uff17\uff0e0.0.1:\uff18\uff10", "http://127.0.0.1:80/", True),
 ])
 def test_no_proxy_rules(rules, url, bypass):
     assert NoProxy(rules).matches(url) is bypass
@@ -771,8 +775,8 @@ def test_a_redirect_to_a_route_that_cannot_carry_the_request(native, proxies, mo
     monkeypatch.setenv("HTTPS_PROXY", f"http://{p.address}")
     monkeypatch.setenv("NO_PROXY", "localhost")
     with Session(http_version="3", verify=False, timeout=10) as s:
-        with pytest.raises(SessionConfigurationError, match=r"redirect to https://127\.0\.0\.1:\d+/get: HTTP/3 with a "
-                           r"http:// proxy for an https:// URL.*comes from HTTPS_PROXY;"):
+        with pytest.raises(SessionConfigurationError, match=r"redirect to https://127\.0\.0\.1:\d+/get: HTTP/3 for an "
+                           r"https:// URL through the http:// proxy.*comes from HTTPS_PROXY;"):
             s.get(f"http://localhost:{port}/redirect?to={tls_target}/get")
     assert p.log == []
     # the same URL in HTTP_PROXY: an http:// hop goes through it (HTTP/3 never carries
@@ -803,13 +807,19 @@ def test_an_http3_session_sends_http_requests_through_a_proxy_without_udp(native
         r = s.get(f"{target}/get")
         assert r.status_code == 200 and r.used_protocol.startswith("HTTP/1.") and _sent(p.log) == [("GET", "")]
         p.log.clear()
-        with pytest.raises(SessionConfigurationError, match=r"^HTTP/3 with a http:// proxy for an https:// URL: "
+        with pytest.raises(SessionConfigurationError, match=r"^HTTP/3 for an https:// URL through the http:// proxy: "
                                                             r"QUIC needs UDP"):
             s.get(f"{tls_target}/get")
         with pytest.raises(SessionConfigurationError, match=r"^redirect to https://127\.0\.0\.1:\d+/get: HTTP/3 "
-                                                            r"with a http:// proxy"):
+                                                            r"for an https:// URL through the http:// proxy"):
             s.get(f"{target}/redirect?to={tls_target}/get")
         assert _sent(p.log) == [("GET", "")]  # the first hop only
+        # wss:// is no URL that a session sends: the scheme is the error, not the route
+        with pytest.raises(InvalidRequestError, match="unsupported URL scheme 'wss'"):
+            s.get("WSS://127.0.0.1:1/")
+        with pytest.raises(tamamo.RequestError) as info:
+            s.get(f"{target}/redirect?to=wss://127.0.0.1:1/x")
+        assert not isinstance(info.value, SessionConfigurationError)
     p.log.clear()
     # the request's proxy= carries every hop: the same
     with Session(http_version="3", verify=False, timeout=10) as s:
@@ -820,9 +830,10 @@ def test_an_http3_session_sends_http_requests_through_a_proxy_without_udp(native
             s.get(f"{target}/redirect?to={tls_target}/get", proxy=f"http://{p.address}")
         assert _sent(p.log) == [("GET", ""), ("GET", "")]
     # a SOCKS4 or an https:// proxy tunnels TCP only too; the session is created
-    for scheme in ("socks4", "socks4a", "https"):
+    for scheme in ("socks4", "socks4a", "https", "HTTP"):
         with Session(http_version="3", proxy=f"{scheme}://127.0.0.1:1") as s:
-            with pytest.raises(SessionConfigurationError, match=f"HTTP/3 with a {scheme}:// proxy for an https:// URL"):
+            with pytest.raises(SessionConfigurationError,
+                               match=f"HTTP/3 for an https:// URL through the {scheme.lower()}:// proxy"):
                 s.get("https://127.0.0.1:1/")
 
 
@@ -995,6 +1006,37 @@ class Socks4:
 
     def close(self):
         self.listener.close()
+
+
+def test_a_host_name_that_is_not_ascii_is_dialed_in_one_form(native, target, tls_target):
+    # every transport connects to the name that IDNA (UTS #46) makes, as requests sends it:
+    # ｌｏｃａｌｈｏｓｔ is localhost directly, through a proxy and on a redirect, so the
+    # connection, its certificate name, cookies and no_proxy all see one name
+    wide = "\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54"
+    port, tlsPort = (int(url.rsplit(":", 1)[1]) for url in (target, tls_target))
+    with Session(verify=False, timeout=10) as s:
+        r = s.get(f"https://{wide}:{tlsPort}/get")
+        assert r.status_code == 200 and r.url == f"https://localhost:{tlsPort}/get"
+        assert r.json()["headers"]["host"] == f"localhost:{tlsPort}"
+        r = s.get(f"{target}/redirect?to=http://{quote(wide)}:{port}/get")
+        assert r.status_code == 200 and r.url == f"http://localhost:{port}/get"
+    p = Socks4()
+    try:
+        with Session(proxy=f"socks4a://{p.address}", verify=False, timeout=10) as s:
+            assert s.get(f"https://{wide}:{tlsPort}/get").status_code == 200
+            assert s.get(f"http://{wide}:{port}/get").status_code == 200
+        assert [host for _, host, _ in p.log] == ["localhost", "localhost"]
+    finally:
+        p.close()
+
+
+def test_a_library_older_than_the_package_says_so(monkeypatch):
+    class Old:  # a native library without tamamo_host
+        pass
+    monkeypatch.setattr(tamamo, "_library", Old())
+    with pytest.raises(tamamo.TLSClientError, match="older than this package"):
+        no_proxy_host("b\u00fccher.example")
+    assert no_proxy_host("ascii.example") == "ascii.example"  # ASCII names need no library
 
 
 def test_socks4_sends_the_user_id(native, target):

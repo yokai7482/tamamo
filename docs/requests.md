@@ -231,7 +231,7 @@ For how tamamo follows redirects, see [Redirect behavior](#redirect-behavior), l
 | `json` | Any JSON-serializable object | `None` | JSON body with `Content-Type: application/json`. Takes precedence over `data`. |
 | `files` | `dict` or list of pairs | `None` | Files for a `multipart/form-data` body. |
 | `headers` | `dict` or list of pairs | `None` | Headers for this request on top of the session headers. `None` as a value removes a header. |
-| `cookies` | `dict`, list of dicts, `CookieJar`, `http.cookiejar.CookieJar`, or list of cookies | `None` | Cookies for this request only. They do not go into the session jar. From a jar (yours, or the one of `requests`, `httpx`, or `curl_cffi`) or a list of `http.cookiejar.Cookie` and `JarCookie` objects, the request gets the cookies for its URL. |
+| `cookies` | `dict`, list of dicts, `CookieJar`, `http.cookiejar.CookieJar`, or list of cookies | `None` | Cookies for this request only. They do not go into the session jar. From a jar (yours, or the one of `requests`, `httpx`, or `curl_cffi`) or a list of cookies (dicts in a browser export format, `http.cookiejar.Cookie`, or `JarCookie` objects), the request gets the cookies for its URL; a dict without a `domain` goes to any URL. |
 | `timeout` | `float`, `tuple` or list of two, `TimeoutConfig`, or `None` | Session timeout | Replaces the session timeout. See [Timeouts, retries, and errors](timeouts-and-errors.md). |
 | `proxy` | `str` | The session's route | A proxy for this request and all its redirects; `no_proxy` does not apply to it. `""` sends the request directly, even when the session or the environment has a proxy. See [Using proxies](proxies.md). |
 | `allow_redirects` | `bool` | `True` | Follow redirects. |
@@ -253,10 +253,10 @@ The type of `data` or `json` sets the default `Content-Type` and the encoding of
 | `data=` as a `dict` or list of pairs | `application/x-www-form-urlencoded` | `urlencode(doseq=True)` |
 | `data=` as `bytes`, `bytearray`, or `memoryview` | `application/octet-stream`, none in okhttp style | As is |
 | `data=` as `str` | None | UTF-8 |
-| `data=` as an open file | As for its content: `bytes` or `str` | Its content, read once before the request, so a retry sends it again |
+| `data=` as an open file | As for its content: `bytes` or `str` | Its content, read once before the request, so a retry sends it again; a file opened in text mode is decoded with its encoding and sent as UTF-8 |
 | `files=` | `multipart/form-data` with the boundary | Multipart parts |
 
-A `data` of another type raises `InvalidRequestError` before any network access, as does a `data` that is not a form in a request with `files`.
+A `data` of another type raises `InvalidRequestError` before any network access, as does a `data` that is not a form in a request with `files`. So does an iterator of chunks, which requests sends as a streamed body: tamamo sends a whole body, so join the chunks first, as in `data=b"".join(chunks)`.
 
 A `Content-Type` that you set always takes precedence over the default. `headers={"Content-Type": None}` removes the default for `bytes`. A form, JSON, and multipart always get their type, because without it the server cannot parse the body. The `requests` library behaves the same way.
 

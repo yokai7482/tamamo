@@ -21,7 +21,7 @@ class ScriptedServer:
     request."""
 
     def __init__(self, *script: str):
-        self.script, self.requests, self.bodies = list(script), 0, []
+        self.script, self.requests, self.bodies, self.heads = list(script), 0, [], []
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(32)
@@ -60,6 +60,7 @@ class ScriptedServer:
                 action = self.script[min(self.requests, len(self.script) - 1)]
                 self.requests += 1
                 self.bodies.append(body)
+                self.heads.append(head.decode("latin-1").lower())
             kind, _, arg = action.partition(":")
             if kind == "eof":
                 return
@@ -253,6 +254,26 @@ def test_file_objects_are_sent_again(scripted):
     with Session(timeout=5, retries=Retry(total=1, backoff=0, methods=None)) as s:
         s.post(srv.url, files={"f": ("a.txt", io.BytesIO(b"file-content"))})
     assert len(srv.bodies) == 2 and all(b"file-content" in body for body in srv.bodies)
+
+
+def test_bodies_headers_and_cookies_of_one_pass_are_sent_again(scripted):
+    # an open file in data= is read once (sync: before the first attempt; async: in a
+    # thread, off the event loop), and iterators of headers and cookies are read once,
+    # so every attempt sends them all
+    srv = scripted("eof", "ok")
+    with Session(timeout=5, retries=Retry(total=1, backoff=0, methods=None)) as s:
+        r = s.post(srv.url, data=io.BytesIO(b"raw-content"), headers=iter([("X-Once", "1")]),
+                   cookies=(c for c in [{"name": "once", "value": "1"}]))
+    assert r.attempts == 2 and srv.bodies == [b"raw-content"] * 2
+    assert all("x-once: 1" in head and "cookie: once=1" in head for head in srv.heads)
+
+    srv = scripted("eof", "ok")
+
+    async def main():
+        async with AsyncSession(timeout=5, retries=Retry(total=1, backoff=0, methods=None)) as s:
+            return await s.post(srv.url, data=io.BytesIO(b"async-content"))
+
+    assert asyncio.run(main()).attempts == 2 and srv.bodies == [b"async-content"] * 2
 
 
 def test_async_session_retries(scripted):
