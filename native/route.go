@@ -306,6 +306,17 @@ func sameAddress(from, to *url.URL) bool {
 	return errA == nil && errB == nil && a == b
 }
 
+// sameAddressInAnyZone: to has the IP address of from, the URL before it, with another
+// zone or none.
+func sameAddressInAnyZone(from, to *url.URL) bool {
+	if from == nil || to == nil {
+		return false
+	}
+	a, errA := netip.ParseAddr(from.Hostname())
+	b, errB := netip.ParseAddr(to.Hostname())
+	return errA == nil && errB == nil && a.WithZone("") == b.WithZone("")
+}
+
 // validPort: "" (no port, or "name:") or a number from 1 to 65535.
 func validPort(port string) bool {
 	n, err := strconv.ParseUint(port, 10, 16)

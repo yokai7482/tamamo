@@ -86,13 +86,14 @@ def _ipv6(address: str, domain: str, escaped: bool) -> str:
 
 
 def _ipv6Text(address: ipaddress.IPv6Address) -> str:
-    """The short form, with an IPv4-mapped address in dotted form ("::ffff:1.2.3.4"), as Go
-    writes it (native/cookiejar.go) and Python from 3.13; Python 3.11 and 3.12 write
-    "::ffff:102:304"."""
+    """The short form in lower case, with an IPv4-mapped address in dotted form
+    ("::ffff:1.2.3.4"), as Go writes it (native/cookiejar.go) and Python from 3.13; Python
+    3.11 and 3.12 write "::ffff:102:304". The zone, an interface name, keeps its case
+    ("fe80::1%Eth0"), as in the native jar and in redirects."""
     mapped = address.ipv4_mapped
-    if mapped is None: return str(address).lower()
+    if mapped is None: return str(address)
     zone = f"%{address.scope_id}" if address.scope_id else ""
-    return f"::ffff:{mapped}{zone}".lower()
+    return f"::ffff:{mapped}{zone}"
 
 
 def _asciiHost(host: str) -> str:
@@ -101,12 +102,11 @@ def _asciiHost(host: str) -> str:
     of a response for that form (native/cookiejar.go), so "bücher.example" and
     "xn--bcher-kva.example" are one name; an IPv6 address in its short form ("::1", not
     "0:0:0:0:0:0:0:1"). Without the native library, a name that is not ASCII as it is."""
-    if not host.isascii(): return _idnaHost(host)
-    host = host.lower()
     if ":" in host:
         try: return _ipv6Text(ipaddress.IPv6Address(host))
         except ValueError: pass
-    return host
+    if not host.isascii(): return _idnaHost(host)
+    return host.lower()
 
 
 def _idnaHost(host: str) -> str:
@@ -213,7 +213,7 @@ def _fromStdlib(c: http.cookiejar.Cookie) -> dict[str, Any]:
     hostOnly = bool(domain) and not domain.startswith(".") and not c.domain_specified
     base = domain.lower().lstrip(".")
     if base.endswith(".local") and (base == "localhost.local" or base.startswith("[")):
-        domain, hostOnly = base[:-6], True
+        domain, hostOnly = domain.lstrip(".")[:-6], True  # the zone of an address keeps its case
     return {"name": c.name, "value": c.value or "", "domain": domain, "path": c.path or "/",
             "expires": _expiry(c.expires), "secure": bool(c.secure), "http_only": httpOnly,
             "same_site": _SAME_SITE.get(str(sameSite).lower()) if sameSite else None,

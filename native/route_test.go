@@ -272,9 +272,72 @@ func TestRequestReference(t *testing.T) {
 	if got := http.RequestReference("http://h.example\\a/b"); got != "http://h.example/a/b" {
 		t.Errorf("RequestReference(backslash after the host) = %q", got)
 	}
-	for _, raw := range []string{"http://h.example", "ftp://h/a b", "h.example/a b"} {
+	for _, raw := range []string{"ftp://h/a b", "h.example/a b"} {
 		if got := http.RequestReference(raw); got != raw {
 			t.Errorf("RequestReference(%q) = %q", raw, got)
+		}
+	}
+	// an empty path is "/", as browsers and requests write it
+	for raw, want := range map[string]string{"http://h.example": "http://h.example/", "http://h.example?q": "http://h.example/?q",
+		"http://u@h.example#f": "http://u@h.example/#f", "http://h.example/?q": "http://h.example/?q"} {
+		if got := http.RequestReference(raw); got != want {
+			t.Errorf("RequestReference(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+// one spelling of a host and port; a host that is not one is left as it is, for the
+// checks of the route (hostError)
+func TestCanonicalHost(t *testing.T) {
+	for host, want := range map[string]string{"A.EXAMPLE:0080": "a.example", "a.example:": "a.example",
+		"a.example:443": "a.example:443", "[0:0:0:0:0:0:0:1]:080": "[::1]", "[::FFFF:127.0.0.1]": "[::ffff:7f00:1]",
+		"[FE80::1%Eth0]:80": "[fe80::1%Eth0]", "a.example:80:80": "a.example:80:80", "a.example:x": "a.example:x",
+		"[foo]:80": "[foo]", "[::1]x": "[::1]x", "a.example:00": "a.example:0"} {
+		if got := http.CanonicalHost("http", host); got != want {
+			t.Errorf("CanonicalHost(%q) = %q, want %q", host, got, want)
+		}
+	}
+	if got := http.CanonicalHost("https", "a.example:443"); got != "a.example" {
+		t.Errorf("CanonicalHost(https, a.example:443) = %q", got)
+	}
+}
+
+// the same address, its zone too (sameAddress), or in any zone; okhttp's HttpUrl takes
+// the zone only of the address of the URL before (tamamo's first URL)
+func TestSameAddressAndOkhttpRefuses(t *testing.T) {
+	parse := func(raw string) *url.URL {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	from := parse("http://[fe80::1%25eth0]/")
+	for raw, want := range map[string][3]bool{ // sameAddress, sameAddressInAnyZone, okhttpRefuses
+		"http://[fe80::1%25eth0]:8080/": {true, true, false}, "http://[fe80::1]/": {false, true, false},
+		"http://[fe80::1%25eth1]/": {false, true, true}, "http://[fe80::1%25Eth0]/": {false, true, true},
+		"http://[fe80::2%25eth0]/": {false, false, true}, "http://a.example/": {false, false, false},
+		"https://[fe80::2]/": {false, false, false}, "ftp://a.example/": {false, false, true},
+		"http://a.example:0/": {false, false, true}, "http://a%25b.example/": {false, false, true}} {
+		to := parse(raw)
+		got := [3]bool{sameAddress(from, to), sameAddressInAnyZone(from, to), okhttpRefuses(from, to)}
+		if got != want {
+			t.Errorf("%s: sameAddress, sameAddressInAnyZone, okhttpRefuses = %v, want %v", raw, got, want)
+		}
+	}
+	if sameAddress(nil, from) || sameAddressInAnyZone(from, nil) || !okhttpRefuses(from, nil) {
+		t.Error("a nil URL")
+	}
+}
+
+// HttpUrl.toHostHeader(): no zone (RFC 6874), an IPv4-mapped address as the IPv4 one
+func TestOkhttpHostHeader(t *testing.T) {
+	for raw, want := range map[string]string{"http://[fe80::1%25Eth0]:8080/": "[fe80::1]:8080",
+		"http://[::ffff:7f00:1]/": "127.0.0.1", "https://[::FFFF:127.0.0.1]:443/": "127.0.0.1",
+		"http://[0:0::1]:80/": "[::1]", "http://A.example:81/": "a.example:81"} {
+		u, _ := url.Parse(raw)
+		if got := okhttpHostHeader(&http.Request{URL: u, Host: u.Host}); got != want {
+			t.Errorf("okhttpHostHeader(%s) = %q, want %q", raw, got, want)
 		}
 	}
 }
@@ -510,6 +573,23 @@ func TestRequestJarDomainAttributes(t *testing.T) {
 	j, _ = set("http://[fe80::1%25eth0]/", "z=1; Domain=[FE80::1%25eth0]")
 	if got := names(j, "http://[fe80::1%25eth0]/"); !reflect.DeepEqual(got, []string{"z"}) {
 		t.Errorf("Domain=[fe80::1%%25eth0]: got %v", got)
+	}
+	// the zone is an interface name: its case stays
+	j, _ = set("http://[fe80::1%25Eth0]/", "z=1")
+	if got := names(j, "http://[fe80::1%25eth0]/"); len(got) != 0 {
+		t.Errorf("a cookie of fe80::1%%Eth0 went to fe80::1%%eth0: %v", got)
+	}
+	if got := names(j, "http://[FE80::1%25Eth0]/"); !reflect.DeepEqual(got, []string{"z"}) {
+		t.Errorf("a cookie of fe80::1%%Eth0: got %v", got)
+	}
+	// a Domain with a dot at the end is ignored, as okhttp ignores it: host-only
+	j, _ = set("http://a.example/", "d1=1; Domain=a.example.", "d2=1; Domain=a.example\u3002", "d3=1; Domain=a.example\uff0e",
+		"d4=1; Domain=.a.example")
+	if got := names(j, "http://sub.a.example/"); !reflect.DeepEqual(got, []string{"d4"}) {
+		t.Errorf("Domain with a dot at the end: the subdomain got %v", got)
+	}
+	if got := names(j, "http://a.example/"); !reflect.DeepEqual(got, []string{"d1", "d2", "d3", "d4"}) {
+		t.Errorf("Domain with a dot at the end: the host got %v", got)
 	}
 }
 

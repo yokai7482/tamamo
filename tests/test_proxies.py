@@ -1214,7 +1214,7 @@ def test_a_redirect_to_the_same_host_in_another_spelling_keeps_the_credentials(n
     # address in its short form and the port as a number, with no default port: these are
     # one host (one origin, one connection), and Authorization and the cookies stay; the
     # URL is in that form (before, the browser profiles dropped both for "[0:0::1]" and
-    # ":080", and the okhttp profiles the cookies)
+    # ":080", and the okhttp profiles the cookies; the cookies ignore the port)
     with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
         for first, then in (("http://xn--bcher-kva.example", quote("http://b\u00fccher.example", safe=":/")),
                             ("http://example.com", quote("http://\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45.com", safe=":/")),
@@ -1229,7 +1229,8 @@ def test_a_redirect_to_the_same_host_in_another_spelling_keeps_the_credentials(n
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
 def test_the_user_info_of_the_first_url_stays_on_the_same_host(native, target, identifier):
     # as requests sends it: its Basic goes to the first URL and, as any Authorization, to
-    # a redirect to the same host (before, a relative redirect dropped it), not to another
+    # a redirect to the same host (before, a redirect by an absolute URL dropped it), not
+    # to another
     port = int(target.rsplit(":", 1)[1])
     with Session(timeout=10, client_identifier=identifier) as s:
         for to in ("/get", f"http://127.0.0.1:{port}/get", f"http://127.0.0.1:0{port}/get"):
@@ -1242,22 +1243,54 @@ def test_the_user_info_of_the_first_url_stays_on_the_same_host(native, target, i
 
 
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_the_user_info_of_the_first_url_does_not_go_to_a_subdomain(native, target, identifier):
+    # requests drops its Basic on any other host name (should_strip_auth), and for good;
+    # an Authorization that you set goes to a subdomain with a browser profile, as in Go,
+    # but not one made of the URL (before this was fixed, it did). An empty name and
+    # password make none, as in requests
+    with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
+        for url, hops in (("http://u:p@a.example/redirect?to=http://sub.a.example/get", 1),
+                          ("http://u:p@a.example/redirect?to=http://sub.a.example/redirect?to=http://a.example/get", 2)):
+            r = s.get(url)
+            assert (len(r.history), r.json()["headers"].get("authorization")) == (hops, None), url
+        for url, auth in (("http://@a.example/get", None), ("http://:@a.example/get", None),
+                          ("http://u@a.example/get", "Basic dTo="), ("http://:p@a.example/get", "Basic OnA=")):
+            assert s.get(url).json()["headers"].get("authorization") == auth, url
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
 def test_a_redirect_from_an_address_with_a_zone_keeps_the_zone(native, target, identifier):
     # a Location of the same address takes the zone of the URL before it (a relative one
     # too): followed (before, every redirect from such a URL failed); another address
     # with a zone is refused, as before: an error in a browser profile, and the redirect
     # is the response in the okhttp ones (HttpUrl takes no zone)
+    # A Location without the zone (a server writes the address without it: a Host header
+    # has none, RFC 6874) takes it too. The Host header has no zone with every profile
     with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
-        for to in ("/get", "http://[fe80::1%25eth0]/get", "http://[FE80:0::1%25eth0]:80/get"):
+        for to in ("/get", "http://[fe80::1%25eth0]/get", "http://[FE80:0::1%25eth0]:80/get", "http://[fe80::1]/get"):
             r = s.get(f"http://[fe80::1%25eth0]/redirect?to={to}")
             assert (r.status_code, r.json()["path"], r.url) == (200, "/get", "http://[fe80::1%25eth0]/get"), to
-        other = "http://[fe80::1%25eth0]/redirect?to=http://[fe80::2%25eth0]/get"
-        if identifier == "chrome_133":
-            with pytest.raises(InvalidRequestError, match="an IPv6 address with a zone cannot be in a redirect"):
-                s.get(other)
-        else:
-            r = s.get(other)
-            assert (r.status_code, r.history) == (302, [])
+            assert r.json()["headers"]["host"] == "[fe80::1]", to
+        for to, error in (("http://[fe80::2%25eth0]/get", "an IPv6 address with a zone cannot be in a redirect to another address"),
+                          ("http://[fe80::1%25eth1]/get", "a redirect cannot give an IPv6 address another zone"),
+                          ("http://[fe80::1%25Eth0]/get", "a redirect cannot give an IPv6 address another zone")):
+            if identifier == "chrome_133":
+                with pytest.raises(InvalidRequestError, match=error):
+                    s.get(f"http://[fe80::1%25eth0]/redirect?to={to}")
+            else:
+                r = s.get(f"http://[fe80::1%25eth0]/redirect?to={to}")
+                assert (r.status_code, r.history) == (302, []), to
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_the_host_header_of_an_ipv4_mapped_address(native, target, identifier):
+    # okhttp's HttpUrl writes an IPv4-mapped address as the IPv4 address (InetAddress
+    # makes an Inet4Address of it); browsers in hexadecimal, as the URL has it
+    host = "127.0.0.1:8080" if identifier != "chrome_133" else "[::ffff:7f00:1]:8080"
+    with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
+        for url in ("http://[::ffff:127.0.0.1]:8080/get", "http://[::FFFF:7F00:1]:8080/get"):
+            r = s.get(url)
+            assert (r.json()["headers"]["host"], r.url) == (host, "http://[::ffff:7f00:1]:8080/get"), url
 
 
 def test_a_backslash_in_the_authority_of_a_request_url_is_a_slash(native, target):
@@ -1267,13 +1300,19 @@ def test_a_backslash_in_the_authority_of_a_request_url_is_a_slash(native, target
     assert tamamo._browserUrl("ftp://a\\b") == "ftp://a\\b"
     for url, read in (("http://h/a/../b/%2E%2e/c?x/../y#z/..", "http://h/c?x/../y#z/.."), ("http://h/a/./b/.", "http://h/a/b/"),
                       ("http://h/..", "http://h/"), ("http://h/a/.%2e", "http://h/"), ("http://h/.a/..b/a.", "http://h/.a/..b/a."),
-                      ("HTTP://h/a//../b", "HTTP://h/a/b"), ("http://h", "http://h"), ("http:/h/../x", "http:/h/../x")):
+                      ("HTTP://h/a//../b", "HTTP://h/a/b"), ("http://h", "http://h/"), ("http:/h/../x", "http:/h/../x"),
+                      ("http://h?q", "http://h/?q"), ("http://u@h#f", "http://u@h/#f")):
         assert tamamo._browserUrl(url) == read, url
     with Session(proxy=target, timeout=10, no_proxy="b.example") as s:
         before = len(Echo.seen)
         r = s.get("http://a.example\\@b.example/get")
         assert (r.json()["path"], r.json()["headers"]["host"], r.url) == ("/@b.example/get", "a.example", "http://a.example/@b.example/get")
         assert Echo.seen[before:] == ["http://a.example/@b.example/get"]  # through the proxy: a.example is not b.example
+    # and so does the check of the protocol against the route (before, it read b.example,
+    # and the request failed in the native library with another error)
+    with Session(proxy=target, timeout=10, http_version="3", no_proxy="b.example") as s:
+        with pytest.raises(SessionConfigurationError, match="HTTP/3 for an https:// URL through the http:// proxy"):
+            s.get("https://a.example\\@b.example/")
 
 
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
@@ -1290,6 +1329,35 @@ def test_a_cookie_domain_takes_the_form_browsers_give_it(native, target, identif
         assert s.get("http://sub.b\u00fccher.example/get").json()["headers"].get("cookie") == "c1=1"
         assert s.get("http://sub.a.test/get").json()["headers"].get("cookie") == "c2=1"
         assert s.get("http://[0:0::1]/get").json()["headers"].get("cookie") == "c3=1"
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_a_cookie_domain_with_a_dot_at_the_end_is_ignored(native, target, identifier):
+    # as okhttp ignores it (parseDomain refuses it): the cookie is host-only; Chrome and
+    # Go's cookiejar drop the cookie. Before, the dot was dropped, and "Domain=a.example."
+    # made a cookie for the subdomains too
+    with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
+        s.get("http://a.example/set-cookie?c=" + quote("d1=1; Domain=a.example.; Path=/"))
+        s.get("http://a.example/set-cookie?c=" + quote("d2=1; Domain=A.example\u3002; Path=/"))
+        assert sorted((c.name, c.domain, c.host_only) for c in s.cookies) == [
+            ("d1", "a.example", True), ("d2", "a.example", True)]
+        assert s.get("http://sub.a.example/get").json()["headers"].get("cookie") is None
+        assert s.get("http://a.example/get").json()["headers"].get("cookie") == "d1=1; d2=1"
+
+
+def test_the_zone_of_a_cookie_domain_keeps_its_case(native, target):
+    # the zone is an interface name, which is case-sensitive on Linux: a cookie of
+    # "fe80::1%Eth0" is not one of "fe80::1%eth0", as a redirect between them is refused
+    with Session(proxy=target, timeout=10) as s:
+        s.get("http://[fe80::1%25Eth0]/set-cookie?c=z=1")
+        assert [(c.domain, c.host_only) for c in s.cookies] == [("fe80::1%Eth0", True)]
+        assert s.get("http://[fe80::1%25eth0]/get").json()["headers"].get("cookie") is None
+        assert s.get("http://[FE80::1%25Eth0]/get").json()["headers"].get("cookie") == "z=1"
+    jar = tamamo.CookieJar()
+    jar.set("a", "1", domain="[FE80::1%25Eth0]")
+    jar.set("b", "1", domain="fe80::1%Eth0")
+    assert sorted((c.name, c.domain) for c in jar) == [("a", "fe80::1%Eth0"), ("b", "fe80::1%Eth0")]
+    assert [c.name for c in jar.for_url("http://[fe80::1%25eth0]/")] == []
 
 
 @pytest.mark.parametrize("identifier", ALL_PROFILES)

@@ -711,10 +711,15 @@ func (h *hopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		// a zone names an interface of this machine; browsers (the WHATWG URL standard)
 		// and okhttp take none in a URL, and the okhttp profiles return such a redirect.
 		// tamamo takes one in the first URL (as requests does), and so in a redirect to
-		// that address (a relative Location keeps it), not to another one
+		// that address (a relative Location keeps it, and fhttp's keepZone gives it to
+		// the address without one), not to another address or zone
 		if strings.HasPrefix(req.URL.Host, "[") && strings.Contains(req.URL.Host, "%") &&
 			(req.Response.Request == nil || !sameAddress(req.Response.Request.URL, req.URL)) {
-			return nil, newRouteError(req.URL, "invalid_request", "an IPv6 address with a zone cannot be in a redirect to another address")
+			msg := "an IPv6 address with a zone cannot be in a redirect to another address"
+			if req.Response.Request != nil && sameAddressInAnyZone(req.Response.Request.URL, req.URL) {
+				msg = "a redirect cannot give an IPv6 address another zone"
+			}
+			return nil, newRouteError(req.URL, "invalid_request", msg)
 		}
 	}
 	// a name that is not ASCII: the form of the first URL (call.go)

@@ -324,10 +324,10 @@ def test_a_domain_is_stored_in_one_form():
              # the domain of http://[fe80::1%25251]/ as "fe80::1%251"
              "fe80::1%25eth0": "fe80::1%25eth0", "fe80::1%251": "fe80::1%251", "[fe80::1%25251]": "fe80::1%251",
              "[::FFFF:1.2.3.4]": "::ffff:1.2.3.4", "::ffff:102:304": "::ffff:1.2.3.4", "x_y.example": "x_y.example",
-             # the spaces that the native jar trims (Go's TrimSpace), the zone in lower case
-             # as Go writes it, a trailing dot after an address
+             # the spaces that the native jar trims (Go's TrimSpace), the zone in its case
+             # (an interface name), as Go writes it, a trailing dot after an address
              "\xa0example.com\u3000": "example.com", "\x85example.com": "example.com",
-             "[::FFFF:1.2.3.4%25ETH0]": "::ffff:1.2.3.4%eth0", "::1.": "::1", "[::1].": "::1",
+             "[::FFFF:1.2.3.4%25ETH0]": "::ffff:1.2.3.4%ETH0", "::1.": "::1", "[::1].": "::1",
              # the dots that IDNA maps to "." are dots at the ends too
              "\u3002example.com": "example.com", "example.com\uff0e": "example.com",
              "b\u00fccher\uff61example": "xn--bcher-kva.example", "x" * 63 + ".example": "x" * 63 + ".example"}

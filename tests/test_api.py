@@ -422,6 +422,7 @@ def test_query_strings_and_bodies_take_the_forms_requests_takes(server, native):
         assert session.get(f"{server}/echo?q=1#frag", params={"k": "v w"}).json()["path"] == "/echo?q=1&k=v+w"
         assert session.get(f"{server}/echo#frag", params={"k": "v"}).json()["path"] == "/echo?k=v"
         assert session.get(f"{server}/echo?", params={"k": "v"}).json()["path"] == "/echo?k=v"
+        assert session.get(f"{server}/echo?a?", params={"k": "v"}).json()["path"] == "/echo?a?&k=v"  # the query "a?"
 
         def sent(data, **kwargs):
             echo = session.post(f"{server}/echo", data=data, **kwargs).json()

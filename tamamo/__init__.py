@@ -311,6 +311,7 @@ def _browserUrl(url: str) -> str:
         head = rest[:end].replace("\\", "/")
         if head.startswith("//") and (slash := head.find("/", 2)) >= 0:
             head = head[:slash] + _removeDots(head[slash:])
+        elif head.startswith("//"): head += "/"  # "http://h?q": the path "/", as browsers and requests write it
         url = scheme + colon + head + rest[end:]
     return url
 
@@ -1223,7 +1224,8 @@ def _buildPayload(sessionId: str, *, method: str, url: str, params: Any, headers
     query = _query(params) if params else ""  # as before, and as requests: an empty or false value adds nothing
     if query:  # before the fragment, which is not sent, as requests puts it
         base, hash, fragment = url.partition("#")
-        joint = "" if base.endswith("?") else "&" if "?" in base else "?"  # "?" alone: an empty query
+        # after an empty query ("p?") none, as requests joins them; "p?a?" has the query "a?"
+        joint = "&" if base.partition("?")[2] else "" if "?" in base else "?"
         requestUrl = base + joint + query + hash + fragment
     order = list(request_header_order) if request_header_order is not None else (list(header_order) if header_order is not None else list(headers))
     # HTTP/1.1: Host first, as every browser and client sends it (the transport put it
@@ -1995,7 +1997,10 @@ class _Core:
 
     def _flags(self, proxy: str | None = None, url: str = "") -> dict[str, bool]:
         """Per-request protocol check and flags. Called in the caller's thread (before the
-        request moves to a worker) so that errors and warnings point at the caller."""
+        request moves to a worker) so that errors and warnings point at the caller. The URL
+        is read as the request reads it (_browserUrl): "https://a.example\\@b.example/"
+        goes to a.example, and so do its proxy rules."""
+        if isinstance(url, str): url = _browserUrl(url)
         routed, source = self._route(url, proxy)
         try:
             return _validateTransport(http_version=self.http_version, force_http1=self.force_http1,

@@ -589,25 +589,28 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 	}
 
 	// tamamo: the user info of the first URL is the Authorization of the request, as
-	// requests makes it (prepare_auth), so the header copier treats it as an
-	// Authorization header that the caller set: kept on the redirects that stay on the
-	// host and port (a relative Location keeps the user info of its base, and the
-	// okhttp profiles read via[0]), dropped for good after another one. The user info
-	// of a Location is not sent: browsers and okhttp send none, requests only that of
-	// the first URL. Go made Basic from the URL of every hop.
+	// requests makes it (prepare_auth; none when the name and the password are both
+	// empty, "http://:@host"): kept on the redirects that stay on the host and port (a
+	// relative Location keeps the user info of its base, and the okhttp profiles read
+	// via[0]), dropped for good after another one, a subdomain too (requests'
+	// should_strip_auth), where the header copier keeps an Authorization header that
+	// the caller set. The user info of a Location is not sent: browsers and okhttp send
+	// none, requests only that of the first URL. Go made Basic from the URL of every hop.
+	urlAuth := false
 	if u := req.URL.User; u != nil && req.Header.Get("Authorization") == "" {
-		password, _ := u.Password()
-		withAuth := *req
-		withAuth.Header = cloneOrMakeHeader(req.Header)
-		withAuth.Header.Set("Authorization", "Basic "+basicAuth(u.Username(), password))
-		req = &withAuth
+		if password, _ := u.Password(); u.Username() != "" || password != "" {
+			withAuth := *req
+			withAuth.Header = cloneOrMakeHeader(req.Header)
+			withAuth.Header.Set("Authorization", "Basic "+basicAuth(u.Username(), password))
+			req, urlAuth = &withAuth, true
+		}
 	}
 
 	var (
 		deadline      = c.deadline()
 		reqs          []*Request
 		resp          *Response
-		copyHeaders   = c.makeHeadersCopier(req)
+		copyHeaders   = c.makeHeadersCopier(req, urlAuth)
 		reqBodyClosed = false // have we closed the current req.Body?
 
 		// Redirect behavior:
@@ -657,6 +660,7 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 				return nil, uerr(&LocationError{Location: loc, Err: err})
 			}
 			u.Host = CanonicalHost(u.Scheme, u.Host) // tamamo: one spelling for the header copier and the jar
+			keepZone(req.URL, u)
 			ireq := reqs[0]
 			host := ""
 			if ireq.Host != "" && ireq.Host != ireq.URL.Host && SameAuthority(ireq.URL, u) {
@@ -762,7 +766,7 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 // makeHeadersCopier makes a function that copies headers from the
 // initial Request, ireq. For every redirect, this function must be called
 // so that it can copy headers into the upcoming Request.
-func (c *Client) makeHeadersCopier(ireq *Request) func(*Request) {
+func (c *Client) makeHeadersCopier(ireq *Request, urlAuth bool) func(*Request) {
 	// The headers to copy are from the very initial request.
 	// We use a closured callback to keep a reference to these original headers.
 	var (
@@ -780,8 +784,9 @@ func (c *Client) makeHeadersCopier(ireq *Request) func(*Request) {
 	// that the caller set (Authorization, Cookie) are not sent again, even to a
 	// later hop on that domain: Go 1.23.5 (CVE-2024-45336) and Fetch drop them for
 	// good, and okhttp builds each hop from the previous one. fhttp compared each hop
-	// with the previous one, so A -> B -> B sent them to B.
-	stripSensitive := false
+	// with the previous one, so A -> B -> B sent them to B. The Authorization made
+	// from the user info of the first URL (urlAuth) stays on its host and port.
+	stripSensitive, stripAuth := false, false
 	return func(req *Request) {
 		// If Jar is present and there was some initial cookies provided
 		// via the request header, then we may need to alter the initial
@@ -821,6 +826,9 @@ func (c *Client) makeHeadersCopier(ireq *Request) func(*Request) {
 		if !stripSensitive && !shouldCopyHeaderOnRedirect("Authorization", ireq.URL, req.URL) {
 			stripSensitive = true
 		}
+		if urlAuth && !SameAuthority(ireq.URL, req.URL) {
+			stripAuth = true
+		}
 		for k, vv := range ireqhdr {
 			// tamamo: a Host header that the caller set goes only to the host
 			// and port of the first request (httpx: the origin; curl: the host
@@ -834,6 +842,9 @@ func (c *Client) makeHeadersCopier(ireq *Request) func(*Request) {
 				if stripSensitive {
 					continue
 				}
+			}
+			if stripAuth && strings.EqualFold(k, "Authorization") {
+				continue
 			}
 			req.Header[k] = vv
 		}
@@ -1078,7 +1089,8 @@ func unhex(c byte) byte {
 // url.Parse reads and url.URL sends as it is written:
 //   - tabs and newlines are removed, and spaces and control characters at the ends;
 //   - a backslash before the query or fragment is a slash ("http://h\a" is "http://h/a");
-//   - the path has no dot segments (removeDots; "/a/../b" and "/a/%2e%2e/b" are "/b");
+//   - the path has no dot segments (removeDots; "/a/../b" and "/a/%2e%2e/b" are "/b"),
+//     and an empty one is "/" ("http://h?q" is "http://h/?q");
 //   - the path, query, and fragment are escaped as lenientPath escapes them, so a space
 //     in the query is not sent raw and "a%2Fb c" goes as "a%2Fb%20c".
 //
@@ -1094,12 +1106,15 @@ func RequestReference(raw string) string {
 	}
 	end := strings.IndexAny(rest[2:], "/?#")
 	if end < 0 {
-		return scheme + ":" + rest
+		return scheme + ":" + rest + "/"
 	}
 	tail := lenientPath(rest[end+2:])
 	path := strings.IndexAny(tail, "?#")
 	if path < 0 {
 		path = len(tail)
+	}
+	if path == 0 { // "http://h?q": the path "/", as browsers and requests write it
+		return scheme + ":" + rest[:end+2] + "/" + tail
 	}
 	return scheme + ":" + rest[:end+2] + removeDots(tail[:path]) + tail[path:]
 }
@@ -1135,7 +1150,8 @@ func specialScheme(s string) bool {
 //   - a port as a number ("080" is "80"), and none for the default port of the scheme
 //     or an empty one ("http://h:80/" and "http://h:/" are "http://h/").
 //
-// A port that is not digits is left as it is, for the checks of the route.
+// A port that is not digits is left as it is, and a host with another colon
+// ("a.example:80:80") all of it, for the checks of the route.
 func CanonicalHost(scheme, host string) string {
 	name, port := host, ""
 	if strings.HasPrefix(host, "[") {
@@ -1144,6 +1160,9 @@ func CanonicalHost(scheme, host string) string {
 		}
 	} else if i := strings.LastIndexByte(host, ':'); i >= 0 {
 		name, port = host[:i], host[i:]
+		if strings.Contains(name, ":") {
+			return host
+		}
 	}
 	if a, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(name, "["), "]")); err == nil &&
 		a.Is6() && strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
@@ -1163,6 +1182,22 @@ func CanonicalHost(scheme, host string) string {
 		}
 	}
 	return name + port
+}
+
+// keepZone: to, the URL of a redirect from from, with the zone of from when it names the
+// IPv6 address of from without one: the server, which a zone does not reach (RFC 6874:
+// a Host header has none), writes the address in a Location without it, and an address
+// with a zone (a link-local one) needs it.
+func keepZone(from, to *url.URL) {
+	if from == nil || to == nil || !strings.HasPrefix(to.Host, "[") || strings.Contains(to.Host, "%") {
+		return
+	}
+	a, errA := netip.ParseAddr(from.Hostname())
+	b, errB := netip.ParseAddr(to.Hostname())
+	if errA != nil || errB != nil || a.Zone() == "" || a.WithZone("") != b {
+		return
+	}
+	to.Host = "[" + ipv6Text(a) + "]" + to.Host[strings.LastIndexByte(to.Host, ']')+1:]
 }
 
 // ipv6Text: a in the form of the WHATWG IPv6 serializer, its zone as it is: netip's

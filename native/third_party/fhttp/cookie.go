@@ -427,7 +427,6 @@ func sanitizeOrWarn(fieldName string, valid func(byte) bool, v string) string {
 	return string(buf)
 }
 
-// parseCookieValue parses a cookie value according to RFC 6265.
 // cookieDomainBytes: raw (the value of a Domain attribute) has only bytes that a cookie
 // value can have, and bytes that are not ASCII.
 func cookieDomainBytes(raw string) bool {
@@ -439,6 +438,7 @@ func cookieDomainBytes(raw string) bool {
 	return true
 }
 
+// parseCookieValue parses a cookie value according to RFC 6265.
 func parseCookieValue(raw string, allowDoubleQuote bool) (value string, quoted, ok bool) {
 	// Strip the quotes, if present.
 	if allowDoubleQuote && len(raw) > 1 && raw[0] == '"' && raw[len(raw)-1] == '"' {

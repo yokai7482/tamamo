@@ -95,14 +95,32 @@ func canonicalHost(u *url.URL) string {
 	return canonicalName(u.Hostname())
 }
 
+// canonicalName: h in lower case (an IPv6 address in its short form, its zone, an
+// interface name, as it is), in the asciiName form, without a dot at the end.
 func canonicalName(h string) string {
-	h = strings.ToLower(strings.TrimSuffix(asciiName(h), "."))
 	if strings.Contains(h, ":") {
 		if a, err := netip.ParseAddr(h); err == nil {
-			return strings.ToLower(a.String())
+			return a.String()
 		}
 	}
-	return h
+	return strings.ToLower(strings.TrimSuffix(asciiName(h), "."))
+}
+
+// endsInDot: a Domain attribute that ends with a dot ("example.com.", or "example.com。",
+// which IDNA maps to one). okhttp ignores it (parseDomain refuses it), so the cookie is
+// host-only; Chrome and Go's cookiejar drop such a cookie. Without the dot it would be
+// a domain cookie, sent to the subdomains.
+func endsInDot(d string) bool {
+	d = strings.TrimSpace(d)
+	if strings.HasSuffix(asciiName(d), ".") {
+		return true
+	}
+	for _, dot := range []string{"\u3002", "\uff0e", "\uff61"} {
+		if strings.HasSuffix(d, dot) {
+			return true
+		}
+	}
+	return false
 }
 
 // seed adds the Python snapshot without recording changes.
@@ -286,7 +304,7 @@ func (j *requestJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		case http.SameSiteNoneMode:
 			e.sameSite = "None"
 		}
-		if d := normalizeDomain(c.Domain); d != "" {
+		if d := normalizeDomain(c.Domain); d != "" && !endsInDot(c.Domain) {
 			if !domainMatch(host, d) {
 				continue // a host may not set cookies for an unrelated domain
 			}

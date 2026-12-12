@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"reflect"
 	"sort"
@@ -177,8 +178,9 @@ func okhttpRedirect(req *http.Request, via []*http.Request) error {
 // okhttpRefuses: HttpUrl has only http:// and https:// URLs, each with a host
 // without the characters that HttpUrl refuses in a name (an escaped "%" is one), and
 // an IPv6 address without a zone (decodeIpv6 refuses the "%"; tamamo takes the zone of
-// the first URL, from, which the redirect keeps), and a port from 1 to 65535. HttpUrl takes "<" and ">" in a name: okhttp follows such a redirect and fails to
-// resolve the name, and the profile raises InvalidRequestError, as the others do.
+// the first URL, from, which the redirect keeps), and a port from 1 to 65535. HttpUrl
+// takes "<" and ">" in a name: okhttp follows such a redirect and fails to resolve the
+// name, and the profile raises InvalidRequestError, as the others do.
 func okhttpRefuses(from, to *url.URL) bool {
 	if to == nil {
 		return true
@@ -345,7 +347,9 @@ func foldKeys(h http.Header, name string) []string {
 
 // okhttpHostHeader = HttpUrl.toHostHeader(): lowercase ASCII host, IPv6 in
 // brackets, ":port" only when not the scheme default. An explicit Host override
-// (requestHostOverride) wins.
+// (requestHostOverride) wins. An IPv6 address has no zone (RFC 6874; HttpUrl takes
+// none, tamamo the one of the first URL), and an IPv4-mapped one is the IPv4 address,
+// as HttpUrl writes it (InetAddress makes an Inet4Address of it).
 func okhttpHostHeader(r *http.Request) string {
 	if r.URL == nil {
 		return r.Host
@@ -354,6 +358,9 @@ func okhttpHostHeader(r *http.Request) string {
 		return r.Host
 	}
 	host := strings.ToLower(r.URL.Hostname())
+	if a, err := netip.ParseAddr(host); err == nil {
+		host = a.WithZone("").Unmap().String()
+	}
 	if a, err := idna.Lookup.ToASCII(host); err == nil && a != "" {
 		host = a
 	}
