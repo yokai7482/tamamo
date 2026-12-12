@@ -166,7 +166,7 @@ diff --git a/client.go b/client.go
  			req = &Request{
  				Method:   redirectMethod,
  				Response: resp,
-@@ -660,17 +713,24 @@
+@@ -660,17 +713,26 @@
  				req.ContentLength = ireq.ContentLength
  			}
  
@@ -189,8 +189,10 @@ diff --git a/client.go b/client.go
 +			// 303) drops the body headers and Origin, like Chromium
 +			// (net/url_request/redirect_util.cc) and requests, and so do the
 +			// redirects after it: copyHeaders gives each the headers of the
-+			// first request, and Chromium those of the one before it
-+			if redirectMethod != reqs[0].Method {
++			// first request, and Chromium those of the one before it. So does
++			// one that drops the body of a GET or HEAD (301, 302, 303), which
++			// browsers cannot send.
++			if redirectMethod != reqs[0].Method || (!includeBody && reqs[0].outgoingLength() != 0) {
 +				for k := range req.Header {
 +					switch strings.ToLower(k) {
 +					case "content-type", "content-encoding", "content-language", "content-location",
@@ -200,7 +202,7 @@ diff --git a/client.go b/client.go
  				}
  			}
  			err = c.checkRedirect(req, reqs)
-@@ -721,7 +781,7 @@
+@@ -721,7 +783,7 @@
  		}
  
  		var shouldRedirect bool
@@ -209,7 +211,7 @@ diff --git a/client.go b/client.go
  		if !shouldRedirect {
  			return resp, nil
  		}
-@@ -733,7 +793,7 @@
+@@ -733,7 +795,7 @@
  // makeHeadersCopier makes a function that copies headers from the
  // initial Request, ireq. For every redirect, this function must be called
  // so that it can copy headers into the upcoming Request.
@@ -218,7 +220,7 @@ diff --git a/client.go b/client.go
  	// The headers to copy are from the very initial request.
  	// We use a closured callback to keep a reference to these original headers.
  	var (
-@@ -747,7 +807,16 @@
+@@ -747,7 +809,16 @@
  		}
  	}
  
@@ -236,7 +238,7 @@ diff --git a/client.go b/client.go
  	return func(req *Request) {
  		// If Jar is present and there was some initial cookies provided
  		// via the request header, then we may need to alter the initial
-@@ -784,19 +853,471 @@
+@@ -784,19 +855,471 @@
  
  		// Copy the initial request's Header Values
  		// (at least the safe ones).

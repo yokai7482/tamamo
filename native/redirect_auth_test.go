@@ -269,6 +269,15 @@ func TestRedirectMethodAndHeaders(t *testing.T) {
 		{"okhttp", okhttpRedirect, "PUT", []int{307, 302}, []string{"PUT B " + all, "PUT B " + all, "GET  " + kept}, nil},
 		{"urlconnection", urlconnectionRedirect, "TRACE", []int{302, 303}, []string{"TRACE B " + all, "TRACE B " + all, "TRACE B " + all}, nil},
 		{"urlconnection", urlconnectionRedirect, "OPTIONS", []int{301}, []string{"OPTIONS B " + all, "GET  " + kept}, nil},
+		// a GET or HEAD with a body loses it on 301, 302 and 303, with the body headers
+		{"browser", nil, "GET", []int{302, 307}, []string{"GET B " + all, "GET  ", "GET  "}, nil},
+		{"okhttp", okhttpRedirect, "GET", []int{302, 307}, []string{"GET B " + all, "GET  " + kept, "GET  " + kept}, nil},
+		{"okhttp", okhttpRedirect, "HEAD", []int{301}, []string{"HEAD B " + all, "HEAD  " + kept}, nil},
+		{"okhttp", okhttpRedirect, "GET", []int{307}, []string{"GET B " + all, "GET B " + all}, nil},
+		{"urlconnection", urlconnectionRedirect, "GET", []int{303, 302}, []string{"GET B " + all, "GET  " + kept, "GET  " + kept}, nil},
+		// urlconnection: a method of its own keeps it on 303, and 307 after TRACE is the response
+		{"urlconnection", urlconnectionRedirect, "FOO", []int{303}, []string{"FOO B " + all, "FOO B " + all}, nil},
+		{"urlconnection", urlconnectionRedirect, "TRACE", []int{307}, []string{"TRACE B " + all}, nil},
 		// headers in other letter cases, and Authorization on the same host
 		{"okhttp", okhttpRedirect, "POST", []int{302, 307}, []string{"POST B content-type,origin,authorization",
 			"GET  origin,authorization", "GET  origin,authorization"}, mixedCase},

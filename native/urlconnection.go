@@ -177,7 +177,7 @@ func urlconnectionSameConnection(a, b *url.URL) bool {
 //     HttpURLConnectionImpl sends its buffered body again, with the form Content-Type
 //     (the application's was dropped);
 //   - any other method but GET and HEAD, such as TRACE, keeps its method, body and
-//     headers on every redirect status (fhttp turns it into GET on 303);
+//     headers on 301, 302 and 303 (fhttp turns it into GET on 303);
 //   - the application headers are those of the first request (fhttp drops Cookie and
 //     Authorization to other domains), Authorization while every hop stays on the same
 //     host, port and scheme (HttpEngine.sameConnection drops it for good).
@@ -260,8 +260,9 @@ func urlconnectionLayout(r *http.Request, jar http.CookieJar, userAgent string) 
 		method = "GET"
 	}
 	// HttpMethod.permitsRequestBody; HttpURLConnection turns a GET with a body into a
-	// POST and refuses a body on HEAD and other methods, tamamo sends them as given
-	// (without the form Content-Type)
+	// POST and refuses a body on HEAD, TRACE and the methods it does not know. tamamo
+	// sends GET and HEAD with their body as given, without the form Content-Type, and a
+	// body of another method as one of a method that permits it
 	permitsBody := urlconnectionBodyMethods[method] || (hasBody && method != "GET" && method != "HEAD")
 
 	has := func(name string) bool { return len(foldKeys(h, name)) > 0 }

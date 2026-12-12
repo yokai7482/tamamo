@@ -300,6 +300,7 @@ HttpURLConnection differs from okhttp 4 in these ways:
 The layer differs from HttpURLConnection in these cases:
 
 * A 300 response is not followed: you get it. HttpURLConnection follows its `Location`.
+* HttpURLConnection sends only the methods `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`, and `PATCH`, turns a `GET` with a body into `POST`, and refuses a body on `HEAD` and `TRACE`. The layer sends any method, with a body too. A `GET` or `HEAD` body goes without the form `Content-Type`, and a 301, 302, or 303 drops the body with its headers. A body of another method that HttpURLConnection refuses gets the form `Content-Type` if you set none. The redirect rules for `PROPFIND`, `TRACE`, and methods of your own follow the HttpURLConnection code that an app cannot reach.
 * A `Cookie` header you set is merged with the jar's cookies into one `Cookie` header, after `Accept-Encoding`. With a `CookieManager`, HttpURLConnection keeps your header in its place and adds the jar's cookies as a second `Cookie` header.
 * `urlconnection_android_7` lists the DHE-RSA cipher suites of Android 7.0, but tamamo cannot negotiate them. A server that picks one fails the request with `TLSError` (`tls: server chose an unconfigured cipher suite`). Servers that accept ECDHE, which is nearly all of them, are not affected.
 

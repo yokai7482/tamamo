@@ -723,8 +723,10 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 			// 303) drops the body headers and Origin, like Chromium
 			// (net/url_request/redirect_util.cc) and requests, and so do the
 			// redirects after it: copyHeaders gives each the headers of the
-			// first request, and Chromium those of the one before it
-			if redirectMethod != reqs[0].Method {
+			// first request, and Chromium those of the one before it. So does
+			// one that drops the body of a GET or HEAD (301, 302, 303), which
+			// browsers cannot send.
+			if redirectMethod != reqs[0].Method || (!includeBody && reqs[0].outgoingLength() != 0) {
 				for k := range req.Header {
 					switch strings.ToLower(k) {
 					case "content-type", "content-encoding", "content-language", "content-location",

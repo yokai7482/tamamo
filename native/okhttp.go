@@ -158,6 +158,8 @@ func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool 
 // it into GET. 307 and 308 keep both, as in fhttp. The other headers stay: fhttp's
 // rule for a changed method, Chromium's, takes Origin and the other Content- headers
 // too (the follow-up gets the first request's headers back from makeHeadersCopier).
+// A GET or HEAD with a body, which okhttp cannot send, loses it on 301, 302 and 303,
+// with the same headers.
 func okhttpRedirect(req *http.Request, via []*http.Request) error {
 	if okhttpRefuses(via[len(via)-1].URL, req.URL) {
 		return http.ErrUseLastResponse
@@ -181,7 +183,7 @@ func okhttpRedirect(req *http.Request, via []*http.Request) error {
 			followUpWithoutBody(req)
 		}
 	}
-	if req.Method == first.Method {
+	if req.Method == first.Method && (sendsBody(req) || !sendsBody(first)) {
 		restoreHeaders(req, first, methodChangeHeaders...)
 	} else {
 		restoreHeaders(req, first, "origin", "content-encoding", "content-language", "content-location")
@@ -392,6 +394,11 @@ func followUpWithBody(req *http.Request, method string, first *http.Request) err
 	return nil
 }
 
+// sendsBody: r has a body to send (http.Request.outgoingLength() != 0)
+func sendsBody(r *http.Request) bool {
+	return r.Body != nil && r.Body != http.NoBody
+}
+
 // followUpWithoutBody: the follow-up req is a GET without a body
 func followUpWithoutBody(req *http.Request) {
 	req.Method = "GET"
@@ -518,11 +525,6 @@ func okhttpLayout(r *http.Request, jar http.CookieJar) {
 	contentType, haveCT := "", false
 	if hasBody {
 		contentType, haveCT = take("content-type")
-		take("content-length")
-		take("transfer-encoding")
-	} else if hop {
-		// a redirect without a body: okhttpRedirect dropped Content-Type with the body,
-		// and keeps an application's on a GET that stays a GET
 		take("content-length")
 		take("transfer-encoding")
 	}

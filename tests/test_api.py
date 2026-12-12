@@ -717,6 +717,7 @@ _KEPT = _ALL_SENT - {"content-type"}
     ("raw", "PUT", True, "302,303,302", "GET", "", set()),
     ("raw", "PROPFIND", True, "301,308", "PROPFIND", "payload", _ALL_SENT),
     ("raw", "GET", False, "302", "GET", "", _ALL_SENT),
+    ("raw", "GET", True, "302", "GET", "", set()),
     ("okhttp", "PUT", True, "301", "GET", "", _KEPT),
     ("okhttp", "POST", True, "303,307", "GET", "", _KEPT),
     ("okhttp", "POST", True, "302,307,302", "GET", "", _KEPT),
@@ -724,17 +725,23 @@ _KEPT = _ALL_SENT - {"content-type"}
     ("okhttp", "PROPFIND", True, "303,302", "PROPFIND", "payload", _ALL_SENT),
     ("okhttp", "GET", False, "302", "GET", "", _ALL_SENT),
     ("okhttp", "DELETE", False, "307", "DELETE", "", _ALL_SENT),
+    ("okhttp", "GET", True, "302,302", "GET", "", _KEPT),
+    ("okhttp", "GET", True, "307", "GET", "payload", _ALL_SENT),
     ("urlconnection", "DELETE", True, "302,302", "GET", "", _KEPT),
     ("urlconnection", "PROPFIND", True, "303", "PROPFIND", "payload", _ALL_SENT),
     ("urlconnection", "TRACE", True, "302,303", "TRACE", "payload", _ALL_SENT),
     ("urlconnection", "GET", False, "302", "GET", "", _ALL_SENT),
+    ("urlconnection", "GET", True, "303", "GET", "", _KEPT),
+    ("urlconnection", "TRACE", False, "303", "TRACE", "", _ALL_SENT),
 ])
 def test_redirect_method_and_headers_of_each_style(native, style, method, data, codes, sent, body, kept):
     # browsers: a method changed to GET loses its body, the body headers, and Origin,
     # also on the redirects after it, and a 307 after it sends no body; okhttp and
     # HttpURLConnection turn every method that permits a body but PROPFIND into GET on
     # 301, 302, and 303 and drop only Content-Type with the body; HttpURLConnection keeps
-    # TRACE on 303 too, and a request without a body keeps its headers
+    # TRACE on 303 too, and a request without a body keeps its headers; a GET with a
+    # body, which neither browsers nor okhttp send, loses it on 301, 302, and 303, with
+    # the headers dropped with a body
     class Redirect(Handler):
         def do_POST(self):
             length = int(self.headers.get("Content-Length") or 0)
@@ -761,6 +768,26 @@ def test_redirect_method_and_headers_of_each_style(native, style, method, data, 
     finally:
         httpd.shutdown()
 
+
+
+def test_okhttp_style_keeps_your_content_length_on_a_redirect_that_keeps_the_method(native):
+    # okhttp's buildRedirectRequest keeps the headers on 307 and 308 (maintainBody), and
+    # BridgeInterceptor leaves Content-Length alone for a request without a body
+    class Redirect(Handler):
+        def do_DELETE(self):
+            if self.path == "/go":
+                return self._send(307, headers=[("Location", "/to")])
+            return self._send(body=json.dumps({"method": self.command,
+                                               "length": self.headers.get("Content-Length")}).encode())
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        with Session(timeout=10, header_style="okhttp") as s:
+            r = s.delete(f"http://127.0.0.1:{httpd.server_address[1]}/go", headers={"Content-Length": "0"})
+        assert r.json() == {"method": "DELETE", "length": "0"} and [h.status_code for h in r.history] == [307]
+    finally:
+        httpd.shutdown()
 
 def test_too_many_redirects(server, native):
     # 20 redirects are followed, the 21st is an error (Fetch, Chromium); Go stopped at the 10th
