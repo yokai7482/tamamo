@@ -10,7 +10,18 @@ diff --git a/client.go b/client.go
  	"net/url"
  	"reflect"
  	"sort"
-@@ -235,13 +236,7 @@
+@@ -59,6 +60,10 @@
+ 	// HTTP requests are made.
+ 	// If nil, DefaultTransport is used.
+ 	Transport RoundTripper
++
++	// tamamo: FollowMultipleChoices follows a 300 with a Location as a 302, as
++	// okhttp and HttpURLConnection do; browsers and Go return it.
++	FollowMultipleChoices bool
+ 
+ 	// CheckRedirect specifies the policy for handling redirects.
+ 	// If CheckRedirect is not nil, the client calls it before
+@@ -235,13 +240,7 @@
  		req.Header = make(Header)
  	}
  
@@ -25,18 +36,23 @@ diff --git a/client.go b/client.go
  
  	if !deadline.IsZero() {
  		forkReq()
-@@ -494,26 +489,36 @@
+@@ -494,26 +493,40 @@
  
  // redirectBehavior describes what should happen when the
  // client encounters a 3xx status code from the server
 -func redirectBehavior(reqMethod string, resp *Response, ireq *Request) (redirectMethod string, shouldRedirect, includeBody bool) {
+-	switch resp.StatusCode {
 +//
 +// tamamo: last is the request that got resp. A follow-up carries the body of the first
 +// request ireq only while the request before it did: none after a redirect that
 +// dropped it (a 303 to GET, then a 307), as in browsers and okhttp, where Go sent the
 +// first body again with the GET.
-+func redirectBehavior(reqMethod string, resp *Response, ireq, last *Request) (redirectMethod string, shouldRedirect, includeBody bool) {
- 	switch resp.StatusCode {
++func redirectBehavior(reqMethod string, resp *Response, ireq, last *Request, multipleChoices bool) (redirectMethod string, shouldRedirect, includeBody bool) {
++	code := resp.StatusCode
++	if code == 300 && multipleChoices {
++		code = 302 // tamamo: Client.FollowMultipleChoices
++	}
++	switch code {
  	case 301, 302, 303:
  		redirectMethod = reqMethod
  		shouldRedirect = true
@@ -51,7 +67,7 @@ diff --git a/client.go b/client.go
 +		// turns everything but GET/HEAD into GET; other methods keep the method and
 +		// the body (Go turned every method into GET)
 +		switch {
-+		case resp.StatusCode == 303 && reqMethod != "GET" && reqMethod != "HEAD", resp.StatusCode != 303 && reqMethod == "POST":
++		case code == 303 && reqMethod != "GET" && reqMethod != "HEAD", code != 303 && reqMethod == "POST":
  			redirectMethod = "GET"
 +		case reqMethod != "GET" && reqMethod != "HEAD":
 +			includeBody = last.outgoingLength() != 0
@@ -71,7 +87,7 @@ diff --git a/client.go b/client.go
  			// We had a request body, and 307/308 require
  			// re-sending it, but GetBody is not defined. So just
  			// return this response to the user instead of an
-@@ -588,11 +593,33 @@
+@@ -588,11 +601,33 @@
  		}
  	}
  
@@ -106,7 +122,7 @@ diff --git a/client.go b/client.go
  		reqBodyClosed = false // have we closed the current req.Body?
  
  		// Redirect behavior:
-@@ -627,21 +654,47 @@
+@@ -627,21 +662,47 @@
  				// observed in the wild. See issues #17773 and #49281.
  				return resp, nil
  			}
@@ -166,7 +182,7 @@ diff --git a/client.go b/client.go
  			req = &Request{
  				Method:   redirectMethod,
  				Response: resp,
-@@ -660,17 +713,26 @@
+@@ -660,17 +721,26 @@
  				req.ContentLength = ireq.ContentLength
  			}
  
@@ -202,16 +218,16 @@ diff --git a/client.go b/client.go
  				}
  			}
  			err = c.checkRedirect(req, reqs)
-@@ -721,7 +783,7 @@
+@@ -721,7 +791,7 @@
  		}
  
  		var shouldRedirect bool
 -		redirectMethod, shouldRedirect, includeBody = redirectBehavior(req.Method, resp, reqs[0])
-+		redirectMethod, shouldRedirect, includeBody = redirectBehavior(req.Method, resp, reqs[0], req)
++		redirectMethod, shouldRedirect, includeBody = redirectBehavior(req.Method, resp, reqs[0], req, c.FollowMultipleChoices)
  		if !shouldRedirect {
  			return resp, nil
  		}
-@@ -733,7 +795,7 @@
+@@ -733,7 +803,7 @@
  // makeHeadersCopier makes a function that copies headers from the
  // initial Request, ireq. For every redirect, this function must be called
  // so that it can copy headers into the upcoming Request.
@@ -220,7 +236,7 @@ diff --git a/client.go b/client.go
  	// The headers to copy are from the very initial request.
  	// We use a closured callback to keep a reference to these original headers.
  	var (
-@@ -747,7 +809,16 @@
+@@ -747,7 +817,16 @@
  		}
  	}
  
@@ -238,7 +254,7 @@ diff --git a/client.go b/client.go
  	return func(req *Request) {
  		// If Jar is present and there was some initial cookies provided
  		// via the request header, then we may need to alter the initial
-@@ -784,19 +855,471 @@
+@@ -784,19 +863,471 @@
  
  		// Copy the initial request's Header Values
  		// (at least the safe ones).

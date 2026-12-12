@@ -1023,7 +1023,7 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
  }
  var transportOpts *tls_client.TransportOptions
  if extras.layer().active() { transportOpts = okhttpTransportOptions() }
- if rp := extras.layer().redirectPolicy(); rp != nil { options = append(options, tls_client.WithCustomRedirectFunc(rp)) }
+ if rp := extras.layer().redirectPolicy(); rp != nil { options = append(options, tls_client.WithCustomRedirectFunc(rp), tls_client.WithFollowMultipleChoices()) }
  if adv != nil && len(adv.echConfigList) > 0 {
   // ech_config_list: real ECH over TCP (utls encrypts the inner ClientHello into the
   // profile's ECH extension)
@@ -1283,7 +1283,7 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  if rootsErr != nil { return nil, sessionId, false, src.NewTLSClientError(rootsErr) }
  transportOpts = withRoots(transportOpts, roots)
  if transportOpts != nil { options = append(options, tls_client.WithTransportOptions(transportOpts)) }
- if rp := extras.layer().redirectPolicy(); rp != nil { options = append(options, tls_client.WithCustomRedirectFunc(rp)) }
+ if rp := extras.layer().redirectPolicy(); rp != nil { options = append(options, tls_client.WithCustomRedirectFunc(rp), tls_client.WithFollowMultipleChoices()) }
  var localAddr *net.TCPAddr
  if in.LocalAddress != nil {
   la, resolveErr := net.ResolveTCPAddr("", *in.LocalAddress)

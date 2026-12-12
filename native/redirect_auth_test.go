@@ -284,6 +284,11 @@ func TestRedirectMethodAndHeaders(t *testing.T) {
 		// urlconnection: a method of its own keeps it on 303, and 307 after TRACE is the response
 		{"urlconnection", urlconnectionRedirect, "FOO", []int{303}, []string{"FOO B " + all, "FOO B " + all}, nil, false},
 		{"urlconnection", urlconnectionRedirect, "TRACE", []int{307}, []string{"TRACE B " + all}, nil, false},
+		// okhttp and HttpURLConnection follow a 300 as a 302; browsers return it
+		{"browser", nil, "POST", []int{300}, []string{"POST B " + all}, nil, false},
+		{"okhttp", okhttpRedirect, "POST", []int{300}, []string{"POST B " + all, "GET  " + kept}, nil, false},
+		{"okhttp", okhttpRedirect, "PROPFIND", []int{300}, []string{"PROPFIND B " + all, "PROPFIND B " + all}, nil, false},
+		{"urlconnection", urlconnectionRedirect, "TRACE", []int{300}, []string{"TRACE B " + all, "TRACE B " + all}, nil, false},
 		// a request without a body keeps its headers while the method stays
 		{"browser", nil, "GET", []int{302}, []string{"GET  " + all, "GET  " + all}, nil, true},
 		{"browser", nil, "POST", []int{302}, []string{"POST  " + all, "GET  "}, nil, true},
@@ -315,7 +320,7 @@ func TestRedirectMethodAndHeaders(t *testing.T) {
 			req.Header = http.Header{"Content-Type": {"text/plain"}, "Content-Encoding": {"identity"},
 				"Content-Language": {"de"}, "Content-Location": {"/c"}, "Origin": {"http://o.example"}}
 		}
-		resp, err := (&http.Client{Transport: m, CheckRedirect: c.check}).Do(req)
+		resp, err := (&http.Client{Transport: m, CheckRedirect: c.check, FollowMultipleChoices: c.check != nil}).Do(req)
 		if err != nil {
 			t.Fatalf("%s %s %v: %v", c.name, c.method, c.codes, err)
 		}

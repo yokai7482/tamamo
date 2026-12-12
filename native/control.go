@@ -838,7 +838,7 @@ func (h *hopTransport) roundTrip(req *http.Request) (*http.Response, error) {
 				c.jar.SetCookies(req.URL, rc)
 			}
 		}
-		if c.follow && followsRedirect(req, resp) && !h.layer.refusesRedirect(req, resp) {
+		if c.follow && followsRedirect(req, resp, h.layer.active()) && !h.layer.refusesRedirect(req, resp) {
 			c.recordHop(req, resp)
 		}
 	}
@@ -882,14 +882,17 @@ const (
 	historyCaptureLimit = 2 * time.Second
 )
 
-// followsRedirect: the responses http.Client follows (net/http redirectBehavior):
+// followsRedirect: the responses http.Client follows (net/http redirectBehavior), a 300
+// too with multipleChoices (okhttp and urlconnection style, FollowMultipleChoices):
 // 301/302/303, and 307/308 when the body can be sent again. Only these are recorded
 // in Response.history; any other 3xx is the final response and keeps its body.
-func followsRedirect(req *http.Request, resp *http.Response) bool {
+func followsRedirect(req *http.Request, resp *http.Response, multipleChoices bool) bool {
 	if resp.Header.Get("Location") == "" {
 		return false
 	}
 	switch resp.StatusCode {
+	case http.StatusMultipleChoices:
+		return multipleChoices
 	case http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther:
 		return true
 	case http.StatusTemporaryRedirect, http.StatusPermanentRedirect:

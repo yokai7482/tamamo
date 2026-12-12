@@ -61,6 +61,10 @@ type Client struct {
 	// If nil, DefaultTransport is used.
 	Transport RoundTripper
 
+	// tamamo: FollowMultipleChoices follows a 300 with a Location as a 302, as
+	// okhttp and HttpURLConnection do; browsers and Go return it.
+	FollowMultipleChoices bool
+
 	// CheckRedirect specifies the policy for handling redirects.
 	// If CheckRedirect is not nil, the client calls it before
 	// following an HTTP redirect. The arguments req and via are
@@ -494,8 +498,12 @@ func (c *Client) checkRedirect(req *Request, via []*Request) error {
 // request ireq only while the request before it did: none after a redirect that
 // dropped it (a 303 to GET, then a 307), as in browsers and okhttp, where Go sent the
 // first body again with the GET.
-func redirectBehavior(reqMethod string, resp *Response, ireq, last *Request) (redirectMethod string, shouldRedirect, includeBody bool) {
-	switch resp.StatusCode {
+func redirectBehavior(reqMethod string, resp *Response, ireq, last *Request, multipleChoices bool) (redirectMethod string, shouldRedirect, includeBody bool) {
+	code := resp.StatusCode
+	if code == 300 && multipleChoices {
+		code = 302 // tamamo: Client.FollowMultipleChoices
+	}
+	switch code {
 	case 301, 302, 303:
 		redirectMethod = reqMethod
 		shouldRedirect = true
@@ -505,7 +513,7 @@ func redirectBehavior(reqMethod string, resp *Response, ireq, last *Request) (re
 		// turns everything but GET/HEAD into GET; other methods keep the method and
 		// the body (Go turned every method into GET)
 		switch {
-		case resp.StatusCode == 303 && reqMethod != "GET" && reqMethod != "HEAD", resp.StatusCode != 303 && reqMethod == "POST":
+		case code == 303 && reqMethod != "GET" && reqMethod != "HEAD", code != 303 && reqMethod == "POST":
 			redirectMethod = "GET"
 		case reqMethod != "GET" && reqMethod != "HEAD":
 			includeBody = last.outgoingLength() != 0
@@ -783,7 +791,7 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 		}
 
 		var shouldRedirect bool
-		redirectMethod, shouldRedirect, includeBody = redirectBehavior(req.Method, resp, reqs[0], req)
+		redirectMethod, shouldRedirect, includeBody = redirectBehavior(req.Method, resp, reqs[0], req, c.FollowMultipleChoices)
 		if !shouldRedirect {
 			return resp, nil
 		}

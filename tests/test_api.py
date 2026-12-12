@@ -727,12 +727,16 @@ _KEPT = _ALL_SENT - {"content-type"}
     ("okhttp", "DELETE", False, "307", "DELETE", "", _ALL_SENT),
     ("okhttp", "GET", True, "302,302", "GET", "", _KEPT),
     ("okhttp", "GET", True, "307", "GET", "payload", _ALL_SENT),
+    ("okhttp", "POST", True, "300", "GET", "", _KEPT),
+    ("okhttp", "PROPFIND", True, "300,307", "PROPFIND", "payload", _ALL_SENT),
     ("urlconnection", "DELETE", True, "302,302", "GET", "", _KEPT),
     ("urlconnection", "PROPFIND", True, "303", "PROPFIND", "payload", _ALL_SENT),
     ("urlconnection", "TRACE", True, "302,303", "TRACE", "payload", _ALL_SENT),
     ("urlconnection", "GET", False, "302", "GET", "", _ALL_SENT),
     ("urlconnection", "GET", True, "303", "GET", "", _KEPT),
     ("urlconnection", "TRACE", False, "303", "TRACE", "", _ALL_SENT),
+    ("urlconnection", "PUT", True, "300", "GET", "", _KEPT),
+    ("urlconnection", "TRACE", True, "300", "TRACE", "payload", _ALL_SENT),
 ])
 def test_redirect_method_and_headers_of_each_style(native, style, method, data, codes, sent, body, kept):
     # browsers: a method changed to GET loses its body, the body headers, and Origin,

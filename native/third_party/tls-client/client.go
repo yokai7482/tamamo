@@ -271,6 +271,8 @@ func buildFromConfig(logger Logger, config *httpClientConfig) (*http.Client, pro
 		Timeout:       config.timeout,
 		Transport:     transport,
 		CheckRedirect: redirectFunc,
+		// tamamo
+		FollowMultipleChoices: config.followMultipleChoices,
 	}
 
 	if config.cookieJar != nil {

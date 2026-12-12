@@ -107,6 +107,9 @@ type httpClientConfig struct {
 
 	preHooks  []PreRequestHookFunc
 	postHooks []PostResponseHookFunc
+
+	// tamamo: follow a 300 with a Location as a 302 (http.Client.FollowMultipleChoices)
+	followMultipleChoices bool
 }
 
 // WithProxyUrl configures an HTTP client to use the specified proxy URL.
@@ -238,6 +241,14 @@ func WithLocalAddr(localAddr net.TCPAddr) HttpClientOption {
 func WithCustomRedirectFunc(redirectFunc func(req *http.Request, via []*http.Request) error) HttpClientOption {
 	return func(config *httpClientConfig) {
 		config.customRedirectFunc = redirectFunc
+	}
+}
+
+// WithFollowMultipleChoices makes the client follow a 300 response with a Location
+// as a 302, as okhttp and HttpURLConnection do. tamamo.
+func WithFollowMultipleChoices() HttpClientOption {
+	return func(config *httpClientConfig) {
+		config.followMultipleChoices = true
 	}
 }
 

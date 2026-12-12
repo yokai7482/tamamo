@@ -340,9 +340,11 @@ The path and query are sent percent-escaped, as browsers send them: in the query
 
 ## Redirect behavior
 
-A request follows at most 20 redirects, like a browser that follows the Fetch standard. The 21st redirect raises `TooManyRedirects`. Other 3xx responses, such as 300 and 304, are not followed: you get them, with every header style.
+A request follows at most 20 redirects, like a browser that follows the Fetch standard. The 21st redirect raises `TooManyRedirects`.
 
 Some rules below depend on the header style. With `header_style="okhttp"`, a request follows the okhttp rules. With `header_style="urlconnection"`, it follows the urlconnection rules. With `header_style="raw"`, the default of the other profiles, it follows the browser rules. The okhttp and urlconnection profiles use their own style by default.
+
+The okhttp and urlconnection rules follow a 300 response with a `Location` as a 302, as okhttp and HttpURLConnection do. With the browser rules, a 300 is the response, as in browsers and requests. Other 3xx responses, such as 304, are not followed with any header style.
 
 With the browser rules, the method of the next request is chosen as in browsers:
 

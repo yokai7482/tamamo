@@ -86,7 +86,7 @@ class _Handler(BaseHTTPRequestHandler):
         elif parts.path == "/slow-hop":
             time.sleep(0.3)
             self._send(302, b"", {"Location": "/final"})
-        elif parts.path == "/multiple":  # 300 is not followed: the final response
+        elif parts.path == "/multiple":  # 300: the final response, but okhttp follows it
             self._send(300, b"m" * 100_000, {"Location": "/final"})
         elif parts.path == "/deflate":  # ?raw=1: RFC 1951 without the zlib wrapper
             body = _deflate(b"deflated " * 1000, raw=bool(query.get("raw")))
@@ -239,11 +239,23 @@ def test_zstd_redirect_body_is_captured(server):
     assert r.status_code == 200 and r.history[0].content == b"zstd body"
 
 
-@pytest.mark.parametrize("style", ["raw", "okhttp", "urlconnection"])
-def test_unfollowed_3xx_is_the_final_response(server, style):
-    with Session(timeout=5, header_style=style) as s:
+def test_unfollowed_3xx_is_the_final_response(server):
+    # browsers, requests, and Go do not follow a 300
+    with Session(timeout=5) as s:
         r = s.get(server + "/multiple")
     assert r.status_code == 300 and r.history == [] and r.content == b"m" * 100_000
+
+
+@pytest.mark.parametrize("style", ["okhttp", "urlconnection"])
+def test_okhttp_and_urlconnection_style_follow_a_300(server, style):
+    # okhttp's RetryAndFollowUpInterceptor and HttpURLConnection's HttpEngine follow a
+    # 300 with a Location as a 302 (its body is above the 64 KiB kept in the history)
+    with Session(timeout=5, header_style=style) as s:
+        r = s.get(server + "/multiple")
+        assert r.status_code == 200 and r.url == f"{server}/final"
+        assert [(h.status_code, h.content) for h in r.history] == [(300, b"")]
+        r = s.get(server + "/multiple", allow_redirects=False)
+        assert r.status_code == 300 and r.history == [] and r.content == b"m" * 100_000
 
 
 def test_history_elapsed_is_per_hop(server):
