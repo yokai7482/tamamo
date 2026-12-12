@@ -206,14 +206,17 @@ def _fromStdlib(c: http.cookiejar.Cookie) -> dict[str, Any]:
     subdomains. A "localhost.local" cookie is a host-only cookie of "localhost" (RFC 6761:
     localhost is this machine), with the Domain attribute or without, and so is a
     "[<IPv6 address>].local" cookie the address's. Any other "<host>.local" stays as it
-    is: it is also an mDNS name, which another machine can answer for."""
+    is: it is also an mDNS name, which another machine can answer for. The domain is
+    taken as it is: http.cookiejar lowercases the domains of the cookies that it takes
+    from responses, the zone of an address too ("fe80::1%eth0" for a response from
+    "[fe80::1%25Eth0]"), so such a cookie is for the zone in lower case."""
     httpOnly = any(c.has_nonstandard_attr(k) for k in ("HttpOnly", "httponly"))
     sameSite = next((c.get_nonstandard_attr(k) for k in ("SameSite", "samesite") if c.has_nonstandard_attr(k)), None)
     domain = c.domain or ""
     hostOnly = bool(domain) and not domain.startswith(".") and not c.domain_specified
     base = domain.lower().lstrip(".")
     if base.endswith(".local") and (base == "localhost.local" or base.startswith("[")):
-        domain, hostOnly = domain.lstrip(".")[:-6], True  # the zone of an address keeps its case
+        domain, hostOnly = domain.lstrip(".")[:-6], True
     return {"name": c.name, "value": c.value or "", "domain": domain, "path": c.path or "/",
             "expires": _expiry(c.expires), "secure": bool(c.secure), "http_only": httpOnly,
             "same_site": _SAME_SITE.get(str(sameSite).lower()) if sameSite else None,
@@ -506,8 +509,10 @@ class CookieJar:
 
     def for_url(self, url: str) -> list[JarCookie]:
         """Cookies a request to ``url`` sends, in RFC 6265 order (longer path first, then older):
-        domain / host-only match, path match, Secure only over https, not expired."""
-        parts = urlsplit(url)
+        domain / host-only match, path match, Secure only over https, not expired. The URL
+        is read as the request reads it (backslashes, tabs, dot segments)."""
+        from . import _browserUrl  # tamamo imports this module first
+        parts = urlsplit(_browserUrl(url))
         host = parts.hostname or ""
         if not host.isascii() or "%" in host or ":" in host: host = _asciiHost(_host(parts.netloc))  # as the request goes
         host = host.rstrip(".")

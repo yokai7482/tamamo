@@ -249,7 +249,7 @@ To send headers exactly as passed on an okhttp profile, set `header_style="raw"`
 The okhttp style follows these rules:
 
 * `Host`, `Connection`, `Accept-Encoding`, and `User-Agent` that you set stay in your position and in your spelling. okhttp adds only the missing ones. `None` removes them as well.
-* The `Host` that okhttp adds has the host of the URL as `HttpUrl` writes it: an IPv4-mapped address, such as `[::ffff:127.0.0.1]`, is the IPv4 address, `127.0.0.1`, and an IPv6 address has no zone. `Response.url` has the address as the other profiles have it, `[::ffff:7f00:1]`.
+* The host of the URL is as `HttpUrl` holds it: an IPv4-mapped address, such as `[::ffff:127.0.0.1]`, is the IPv4 address, `127.0.0.1`, in the `Host` that okhttp adds, the cookies, the redirects, and `Response.url`; the other profiles have `[::ffff:7f00:1]`. The `Host` of an IPv6 address has no zone, as with every profile.
 * `json=` sends `Content-Type: application/json`, and `data=dict` sends `application/x-www-form-urlencoded`. `data=bytes` has no implicit `Content-Type`, like a `RequestBody` without a `MediaType`. If the app sends `application/json; charset=utf-8`, pass it explicitly.
 * Connections are reused as in the okhttp `ConnectionPool`: up to 5 idle connections for 5 minutes.
 * A request of up to 8 KiB, headers and body together, goes out in one write, as one TLS record, like Conscrypt does.

@@ -589,16 +589,19 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 	}
 
 	// tamamo: the user info of the first URL is the Authorization of the request, as
-	// requests makes it (prepare_auth; none when the name and the password are both
-	// empty, "http://:@host"): kept on the redirects that stay on the host and port (a
-	// relative Location keeps the user info of its base, and the okhttp profiles read
-	// via[0]), dropped for good after another one, a subdomain too (requests'
-	// should_strip_auth), where the header copier keeps an Authorization header that
-	// the caller set. The user info of a Location is not sent: browsers and okhttp send
-	// none, requests only that of the first URL. Go made Basic from the URL of every hop.
+	// requests makes it (prepare_auth: none without a password, "http://u@host", or
+	// when the name and the password are both empty, "http://:@host"; none over an
+	// Authorization header that the caller set, in any spelling): kept on the redirects
+	// that stay on the scheme, host, and port (a relative Location keeps the user info
+	// of its base, and the okhttp profiles read via[0]), dropped for good after another
+	// one, a subdomain too (requests' should_strip_auth), where the header copier keeps
+	// an Authorization header that the caller set. The user info of a Location is not
+	// sent: browsers and okhttp send none, requests only that of the first URL. Go made
+	// Basic from the URL of every hop.
 	urlAuth := false
-	if u := req.URL.User; u != nil && req.Header.Get("Authorization") == "" {
-		if password, _ := u.Password(); u.Username() != "" || password != "" {
+	if _, set := headerFold(req.Header, "Authorization"); req.URL.User != nil && !set {
+		u := req.URL.User
+		if password, ok := u.Password(); ok && (u.Username() != "" || password != "") {
 			withAuth := *req
 			withAuth.Header = cloneOrMakeHeader(req.Header)
 			withAuth.Header.Set("Authorization", "Basic "+basicAuth(u.Username(), password))
@@ -661,6 +664,12 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 			}
 			u.Host = CanonicalHost(u.Scheme, u.Host) // tamamo: one spelling for the header copier and the jar
 			keepZone(req.URL, u)
+			if specialScheme(u.Scheme) && u.Host != "" && u.Path == "" && u.Opaque == "" {
+				u.Path, u.RawPath = "/", "" // as RequestReference gives the first URL its path
+			}
+			if httpUrlHosts(req.Context()) {
+				u.Host = HttpUrlHost(u.Host)
+			}
 			ireq := reqs[0]
 			host := ""
 			if ireq.Host != "" && ireq.Host != ireq.URL.Host && SameAuthority(ireq.URL, u) {
@@ -784,8 +793,11 @@ func (c *Client) makeHeadersCopier(ireq *Request, urlAuth bool) func(*Request) {
 	// that the caller set (Authorization, Cookie) are not sent again, even to a
 	// later hop on that domain: Go 1.23.5 (CVE-2024-45336) and Fetch drop them for
 	// good, and okhttp builds each hop from the previous one. fhttp compared each hop
-	// with the previous one, so A -> B -> B sent them to B. The Authorization made
-	// from the user info of the first URL (urlAuth) stays on its host and port.
+	// with the previous one, so A -> B -> B sent them to B. They are dropped on
+	// another scheme too, as requests drops them (should_strip_auth) and as browsers
+	// keep credentials to an origin: an https:// URL redirected to http:// on the same
+	// port would send them in clear. The Authorization made from the user info of the
+	// first URL (urlAuth) stays on its scheme, host, and port.
 	stripSensitive, stripAuth := false, false
 	return func(req *Request) {
 		// If Jar is present and there was some initial cookies provided
@@ -823,10 +835,11 @@ func (c *Client) makeHeadersCopier(ireq *Request, urlAuth bool) func(*Request) {
 
 		// Copy the initial request's Header Values
 		// (at least the safe ones).
-		if !stripSensitive && !shouldCopyHeaderOnRedirect("Authorization", ireq.URL, req.URL) {
+		sameScheme := strings.EqualFold(ireq.URL.Scheme, req.URL.Scheme)
+		if !stripSensitive && (!sameScheme || !shouldCopyHeaderOnRedirect("Authorization", ireq.URL, req.URL)) {
 			stripSensitive = true
 		}
-		if urlAuth && !SameAuthority(ireq.URL, req.URL) {
+		if urlAuth && (!sameScheme || !SameAuthority(ireq.URL, req.URL)) {
 			stripAuth = true
 		}
 		for k, vv := range ireqhdr {
@@ -1182,6 +1195,36 @@ func CanonicalHost(scheme, host string) string {
 		}
 	}
 	return name + port
+}
+
+type httpUrlHostsKey struct{}
+
+// WithHttpUrlHosts: ctx for a request whose URL and redirects have their host in the
+// form of okhttp's HttpUrl (HttpUrlHost).
+func WithHttpUrlHosts(ctx context.Context) context.Context {
+	return context.WithValue(ctx, httpUrlHostsKey{}, true)
+}
+
+func httpUrlHosts(ctx context.Context) bool {
+	on, _ := ctx.Value(httpUrlHostsKey{}).(bool)
+	return on
+}
+
+// HttpUrlHost: host (host[:port], in the CanonicalHost form) as okhttp's HttpUrl holds
+// it (toCanonicalHost): an IPv4-mapped address as the IPv4 address ("[::ffff:7f00:1]"
+// is "127.0.0.1"; InetAddress makes an Inet4Address of it), so the Host header, the
+// cookies, the redirects, and the URL of the response have that address. One with a
+// zone, which HttpUrl refuses, is left as it is.
+func HttpUrlHost(host string) string {
+	end := strings.IndexByte(host, ']')
+	if !strings.HasPrefix(host, "[") || end < 0 {
+		return host
+	}
+	a, err := netip.ParseAddr(host[1:end])
+	if err != nil || !a.Is4In6() || a.Zone() != "" {
+		return host
+	}
+	return a.Unmap().String() + host[end+1:]
 }
 
 // keepZone: to, the URL of a redirect from from, with the zone of from when it names the

@@ -166,6 +166,10 @@ func runCall(rawInput []byte) map[string]any {
 	if nameErr != nil {
 		return failure("invalid_request", nameErr.Error(), ctl)
 	}
+	httpUrlHosts := decodeSessionExtras(rawInput).HeaderStyle == "okhttp"
+	if httpUrlHosts {
+		req = httpUrlRequest(req) // its redirects: the client, by the context
+	}
 	// cookies: a fresh RFC 6265 jar per call, seeded from the Python jar; explicit
 	// per-request cookies (requestCookies) override same-name jar cookies for this URL
 	ctl.jar = newRequestJar()
@@ -193,6 +197,9 @@ func runCall(rawInput []byte) map[string]any {
 	}
 	if len(opts.H1HeaderOrder) > 0 {
 		ctx = http.WithH1HeaderOrder(ctx, opts.H1HeaderOrder)
+	}
+	if httpUrlHosts {
+		ctx = http.WithHttpUrlHosts(ctx)
 	}
 	req = req.WithContext(withControl(ctx, ctl))
 	resp, err := wrapClient(client, sessionProxy).Do(req)

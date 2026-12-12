@@ -106,21 +106,21 @@ func canonicalName(h string) string {
 	return strings.ToLower(strings.TrimSuffix(asciiName(h), "."))
 }
 
-// endsInDot: a Domain attribute that ends with a dot ("example.com.", or "example.com。",
-// which IDNA maps to one). okhttp ignores it (parseDomain refuses it), so the cookie is
-// host-only; Chrome and Go's cookiejar drop such a cookie. Without the dot it would be
-// a domain cookie, sent to the subdomains.
-func endsInDot(d string) bool {
+// endsInDot: a Domain attribute that ends with a dot, and whether in a form that IDNA
+// maps to one ("example.com。", U+3002, U+FF0E, U+FF61). okhttp ignores
+// "example.com." (parseDomain refuses it), so the cookie is host-only, and drops a
+// cookie with the other form: IDN makes "example.com." of it, which does not match the
+// host. Chrome and Go's cookiejar drop both. Without the dot it would be a domain
+// cookie, sent to the subdomains.
+func endsInDot(d string) (dot, idn bool) {
 	d = strings.TrimSpace(d)
+	if strings.HasSuffix(d, ".") {
+		return true, false
+	}
 	if strings.HasSuffix(asciiName(d), ".") {
-		return true
+		return true, true
 	}
-	for _, dot := range []string{"\u3002", "\uff0e", "\uff61"} {
-		if strings.HasSuffix(d, dot) {
-			return true
-		}
-	}
-	return false
+	return false, false
 }
 
 // seed adds the Python snapshot without recording changes.
@@ -304,7 +304,11 @@ func (j *requestJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		case http.SameSiteNoneMode:
 			e.sameSite = "None"
 		}
-		if d := normalizeDomain(c.Domain); d != "" && !endsInDot(c.Domain) {
+		dot, idnDot := endsInDot(c.Domain)
+		if idnDot {
+			continue
+		}
+		if d := normalizeDomain(c.Domain); d != "" && !dot {
 			if !domainMatch(host, d) {
 				continue // a host may not set cookies for an unrelated domain
 			}

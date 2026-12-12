@@ -331,13 +331,45 @@ func TestSameAddressAndOkhttpRefuses(t *testing.T) {
 }
 
 // HttpUrl.toHostHeader(): no zone (RFC 6874), an IPv4-mapped address as the IPv4 one
+// (httpUrlRequest, as HttpUrl holds it)
 func TestOkhttpHostHeader(t *testing.T) {
 	for raw, want := range map[string]string{"http://[fe80::1%25Eth0]:8080/": "[fe80::1]:8080",
 		"http://[::ffff:7f00:1]/": "127.0.0.1", "https://[::FFFF:127.0.0.1]:443/": "127.0.0.1",
 		"http://[0:0::1]:80/": "[::1]", "http://A.example:81/": "a.example:81"} {
+		req, _ := http.NewRequest("GET", raw, nil)
+		req, err := asciiRequest(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := okhttpHostHeader(httpUrlRequest(req)); got != want {
+			t.Errorf("okhttpHostHeader(%s) = %q, want %q", raw, got, want)
+		}
+	}
+	// without httpUrlRequest (the urlconnection profiles): the form of the URL
+	for raw, want := range map[string]string{"http://[::ffff:127.0.0.1]/": "[::ffff:7f00:1]",
+		"http://[::ffff:7f00:1%25eth0]:81/": "[::ffff:7f00:1]:81"} {
 		u, _ := url.Parse(raw)
 		if got := okhttpHostHeader(&http.Request{URL: u, Host: u.Host}); got != want {
 			t.Errorf("okhttpHostHeader(%s) = %q, want %q", raw, got, want)
+		}
+	}
+	// the URL, the Host, and the redirects (the client, by the context) too
+	req, _ := http.NewRequest("GET", "http://[::ffff:7f00:1]:8080/x", nil)
+	req, _ = asciiRequest(req)
+	if out := httpUrlRequest(req); out.URL.String() != "http://127.0.0.1:8080/x" || out.Host != "127.0.0.1:8080" ||
+		req.URL.Host != "[::ffff:7f00:1]:8080" {
+		t.Errorf("httpUrlRequest: %s, Host %q (the request: %s)", out.URL, out.Host, req.URL)
+	}
+	req, _ = http.NewRequest("GET", "http://[::ffff:7f00:1]/", nil)
+	req.Host = "other.example"
+	if out := httpUrlRequest(req); out.URL.Host != "127.0.0.1" || out.Host != "other.example" {
+		t.Errorf("httpUrlRequest with a host_override: %s, Host %q", out.URL, out.Host)
+	}
+	for host, want := range map[string]string{"[::ffff:7f00:1]": "127.0.0.1", "[::ffff:7f00:1]:81": "127.0.0.1:81",
+		"[::ffff:7f00:1%25eth0]": "[::ffff:7f00:1%25eth0]", "[::1]:80": "[::1]:80", "127.0.0.1": "127.0.0.1",
+		"a.example:81": "a.example:81", "[": "[", "[::ffff:7f00:1": "[::ffff:7f00:1"} {
+		if got := http.HttpUrlHost(host); got != want {
+			t.Errorf("HttpUrlHost(%q) = %q, want %q", host, got, want)
 		}
 	}
 }
@@ -582,13 +614,14 @@ func TestRequestJarDomainAttributes(t *testing.T) {
 	if got := names(j, "http://[FE80::1%25Eth0]/"); !reflect.DeepEqual(got, []string{"z"}) {
 		t.Errorf("a cookie of fe80::1%%Eth0: got %v", got)
 	}
-	// a Domain with a dot at the end is ignored, as okhttp ignores it: host-only
+	// a Domain with a dot at the end is ignored, as okhttp ignores it: host-only; with
+	// a dot that IDNA maps to one, okhttp drops the cookie
 	j, _ = set("http://a.example/", "d1=1; Domain=a.example.", "d2=1; Domain=a.example\u3002", "d3=1; Domain=a.example\uff0e",
-		"d4=1; Domain=.a.example")
+		"d4=1; Domain=.a.example", "d5=1; Domain=a.example\uff61", "d6=1; Domain= a.example. ")
 	if got := names(j, "http://sub.a.example/"); !reflect.DeepEqual(got, []string{"d4"}) {
 		t.Errorf("Domain with a dot at the end: the subdomain got %v", got)
 	}
-	if got := names(j, "http://a.example/"); !reflect.DeepEqual(got, []string{"d1", "d2", "d3", "d4"}) {
+	if got := names(j, "http://a.example/"); !reflect.DeepEqual(got, []string{"d1", "d4", "d6"}) {
 		t.Errorf("Domain with a dot at the end: the host got %v", got)
 	}
 }

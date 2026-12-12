@@ -345,11 +345,35 @@ func foldKeys(h http.Header, name string) []string {
 	return keys
 }
 
+// httpUrlRequest: req of an okhttp session with the host of its URL as HttpUrl holds it
+// (http.HttpUrlHost: an IPv4-mapped address as the IPv4 address), for the Host header,
+// the cookies, the Authorization of its redirects, and Response.url.
+func httpUrlRequest(req *http.Request) *http.Request {
+	if req.URL == nil {
+		return req
+	}
+	host := http.HttpUrlHost(req.URL.Host)
+	if host == req.URL.Host {
+		return req
+	}
+	out := req.WithContext(req.Context())
+	u := *req.URL
+	u.Host = host
+	if out.Host == req.URL.Host {
+		out.Host = host
+	}
+	out.URL = &u
+	return out
+}
+
 // okhttpHostHeader = HttpUrl.toHostHeader(): lowercase ASCII host, IPv6 in
 // brackets, ":port" only when not the scheme default. An explicit Host override
 // (requestHostOverride) wins. An IPv6 address has no zone (RFC 6874; HttpUrl takes
-// none, tamamo the one of the first URL), and an IPv4-mapped one is the IPv4 address,
-// as HttpUrl writes it (InetAddress makes an Inet4Address of it).
+// none, tamamo the one of the first URL) and is in its short form. An IPv4-mapped one
+// is the IPv4 address in the URL of an okhttp session already (httpUrlRequest), as
+// HttpUrl holds it; the urlconnection profiles keep the form of the URL, as browsers
+// write it ("[::ffff:7f00:1]"): the HttpUrl of Android's HttpURLConnection (okhttp
+// 2.7.5) fails on such an address.
 func okhttpHostHeader(r *http.Request) string {
 	if r.URL == nil {
 		return r.Host
@@ -359,7 +383,7 @@ func okhttpHostHeader(r *http.Request) string {
 	}
 	host := strings.ToLower(r.URL.Hostname())
 	if a, err := netip.ParseAddr(host); err == nil {
-		host = a.WithZone("").Unmap().String()
+		host = strings.Trim(http.CanonicalHost("", "["+a.WithZone("").String()+"]"), "[]")
 	}
 	if a, err := idna.Lookup.ToASCII(host); err == nil && a != "" {
 		host = a

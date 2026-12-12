@@ -1222,6 +1222,8 @@ def test_a_redirect_to_the_same_host_in_another_spelling_keeps_the_credentials(n
                             ("http://[::ffff:7f00:1]:8080", "http://[::FFFF:127.0.0.1]:08080")):
             r = s.get(f"{first}/cookie-redirect?to={then}/get", headers={"Authorization": "Bearer S"})
             headers = r.json()["headers"]
+            if identifier == "okhttp4_android_13" and first.startswith("http://[::ffff"):
+                first = "http://127.0.0.1:8080"  # as HttpUrl holds it
             assert (len(r.history), headers.get("authorization"), headers.get("cookie"), r.url) == (
                 1, "Bearer S", "hop=1", f"{first}/get"), then
 
@@ -1238,23 +1240,25 @@ def test_the_user_info_of_the_first_url_stays_on_the_same_host(native, target, i
             assert (len(r.history), r.json()["headers"].get("authorization")) == (1, "Basic dTpw"), to
         r = s.get(f"http://u:p@127.0.0.1:{port}/redirect?to=http://localhost:{port}/get")
         assert (len(r.history), r.json()["headers"].get("authorization")) == (1, None)
-        r = s.get(f"http://u:p@127.0.0.1:{port}/get", headers={"Authorization": "Bearer S"})
-        assert r.json()["headers"].get("authorization") == "Bearer S"  # yours first
+        for name in ("Authorization", "authorization"):  # yours first, the only one
+            r = s.get(f"http://u:p@127.0.0.1:{port}/redirect?to=/get", headers={name: "Bearer S"})
+            assert (len(r.history), r.json()["headers"].get("authorization")) == (1, "Bearer S"), name
 
 
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
 def test_the_user_info_of_the_first_url_does_not_go_to_a_subdomain(native, target, identifier):
     # requests drops its Basic on any other host name (should_strip_auth), and for good;
     # an Authorization that you set goes to a subdomain with a browser profile, as in Go,
-    # but not one made of the URL (before this was fixed, it did). An empty name and
-    # password make none, as in requests
+    # but not one made of the URL (before this was fixed, it did). A name without a
+    # password, or an empty name and password, make none, as in requests
     with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
         for url, hops in (("http://u:p@a.example/redirect?to=http://sub.a.example/get", 1),
                           ("http://u:p@a.example/redirect?to=http://sub.a.example/redirect?to=http://a.example/get", 2)):
             r = s.get(url)
             assert (len(r.history), r.json()["headers"].get("authorization")) == (hops, None), url
         for url, auth in (("http://@a.example/get", None), ("http://:@a.example/get", None),
-                          ("http://u@a.example/get", "Basic dTo="), ("http://:p@a.example/get", "Basic OnA=")):
+                          ("http://u@a.example/get", None), ("http://u:@a.example/get", "Basic dTo="),
+                          ("http://:p@a.example/get", "Basic OnA=")):
             assert s.get(url).json()["headers"].get("authorization") == auth, url
 
 
@@ -1284,13 +1288,18 @@ def test_a_redirect_from_an_address_with_a_zone_keeps_the_zone(native, target, i
 
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
 def test_the_host_header_of_an_ipv4_mapped_address(native, target, identifier):
-    # okhttp's HttpUrl writes an IPv4-mapped address as the IPv4 address (InetAddress
-    # makes an Inet4Address of it); browsers in hexadecimal, as the URL has it
-    host = "127.0.0.1:8080" if identifier != "chrome_133" else "[::ffff:7f00:1]:8080"
+    # okhttp's HttpUrl holds an IPv4-mapped address as the IPv4 address (InetAddress
+    # makes an Inet4Address of it): the Host header, the URL, the cookies; browsers write
+    # it in hexadecimal, and so do the urlconnection profiles (the HttpUrl of Android's
+    # HttpURLConnection, okhttp 2.7.5, fails on it)
+    host = "127.0.0.1:8080" if identifier == "okhttp4_android_13" else "[::ffff:7f00:1]:8080"
     with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
         for url in ("http://[::ffff:127.0.0.1]:8080/get", "http://[::FFFF:7F00:1]:8080/get"):
             r = s.get(url)
-            assert (r.json()["headers"]["host"], r.url) == (host, "http://[::ffff:7f00:1]:8080/get"), url
+            assert (r.json()["headers"]["host"], r.url) == (host, f"http://{host}/get"), url
+        r = s.get("http://[::ffff:7f00:1]:8080/cookie-redirect?to=/get")
+        domain = "127.0.0.1" if identifier == "okhttp4_android_13" else "::ffff:127.0.0.1"
+        assert (r.json()["headers"].get("cookie"), [c.domain for c in s.cookies]) == ("hop=1", [domain])
 
 
 def test_a_backslash_in_the_authority_of_a_request_url_is_a_slash(native, target):
@@ -1334,15 +1343,16 @@ def test_a_cookie_domain_takes_the_form_browsers_give_it(native, target, identif
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
 def test_a_cookie_domain_with_a_dot_at_the_end_is_ignored(native, target, identifier):
     # as okhttp ignores it (parseDomain refuses it): the cookie is host-only; Chrome and
-    # Go's cookiejar drop the cookie. Before, the dot was dropped, and "Domain=a.example."
-    # made a cookie for the subdomains too
+    # Go's cookiejar drop the cookie. A dot that IDNA maps to one ("\u3002") makes okhttp
+    # drop it too: IDN gives "a.example.", which does not match the host. Before, the dot
+    # was dropped, and both made a cookie for the subdomains too
     with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
         s.get("http://a.example/set-cookie?c=" + quote("d1=1; Domain=a.example.; Path=/"))
-        s.get("http://a.example/set-cookie?c=" + quote("d2=1; Domain=A.example\u3002; Path=/"))
-        assert sorted((c.name, c.domain, c.host_only) for c in s.cookies) == [
-            ("d1", "a.example", True), ("d2", "a.example", True)]
+        for dot in ("\u3002", "\uff0e", "\uff61"):
+            s.get("http://a.example/set-cookie?c=" + quote(f"d2=1; Domain=A.example{dot}; Path=/"))
+        assert sorted((c.name, c.domain, c.host_only) for c in s.cookies) == [("d1", "a.example", True)]
         assert s.get("http://sub.a.example/get").json()["headers"].get("cookie") is None
-        assert s.get("http://a.example/get").json()["headers"].get("cookie") == "d1=1; d2=1"
+        assert s.get("http://a.example/get").json()["headers"].get("cookie") == "d1=1"
 
 
 def test_the_zone_of_a_cookie_domain_keeps_its_case(native, target):
@@ -1358,6 +1368,34 @@ def test_the_zone_of_a_cookie_domain_keeps_its_case(native, target):
     jar.set("b", "1", domain="fe80::1%Eth0")
     assert sorted((c.name, c.domain) for c in jar) == [("a", "fe80::1%Eth0"), ("b", "fe80::1%Eth0")]
     assert [c.name for c in jar.for_url("http://[fe80::1%25eth0]/")] == []
+    assert sorted(c.name for c in jar.for_url("http://[fe80::1%25Eth0]/")) == ["a", "b"]
+
+
+def test_for_url_reads_the_url_as_the_request_does():
+    # as _browserUrl: the host and path that the request goes to
+    jar = tamamo.CookieJar()
+    jar.set("a", "1", domain="a.example")
+    jar.set("c", "1", domain="a.example", path="/p")
+    jar.set("b", "1", domain="b.example")
+    for url, names in (("http://a.example\\@b.example/p", ["a"]), ("http://a.example\\p\\x", ["c", "a"]),
+                       ("http://a.example/q/../p", ["c", "a"]), (" http://a.ex\tample/p ", ["c", "a"]),
+                       ("http://b.example\\@a.example/", ["b"])):
+        assert [c.name for c in jar.for_url(url)] == names, url
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_a_location_without_a_path_has_the_path_slash(native, target, identifier):
+    # as a request URL has it (RequestReference), in r.url and r.history too; before, the
+    # request line had "/" and r.url none
+    port = int(target.rsplit(":", 1)[1])
+    with Session(timeout=10, client_identifier=identifier) as s:
+        for to, url in ((f"http://127.0.0.1:{port}?x=1", f"http://127.0.0.1:{port}/?x=1"),
+                        (f"//127.0.0.1:{port}?x=1", f"http://127.0.0.1:{port}/?x=1"),
+                        (f"http://127.0.0.1:{port}", f"http://127.0.0.1:{port}/")):
+            r = s.get(f"{target}/redirect?to={to}")
+            assert (r.json()["path"], r.url) == (url.split(str(port), 1)[1], url), to
+            r = s.get(f"{target}/redirect?to=/redirect?to={to}")
+            assert [h.url for h in r.history][1:] + [r.url] == [f"{target}/redirect?to={to}", url], to
 
 
 @pytest.mark.parametrize("identifier", ALL_PROFILES)

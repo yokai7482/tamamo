@@ -37,7 +37,7 @@ tamamo applies browser rules to the cookies that a server sets:
 
 * A cookie for another domain is dropped. For example, a response from `a.com` with `Domain=b.com` is dropped.
 * A cookie for a public suffix, such as `Domain=com`, `co.uk`, or `github.io` in the Mozilla Public Suffix List, is dropped, as in browsers. For the suffix host itself, the cookie becomes host-only.
-* A `Domain` that ends with a dot, such as `Domain=example.com.`, is ignored, as okhttp ignores it, and the cookie becomes host-only. Chrome drops such a cookie.
+* A `Domain` that ends with a dot, such as `Domain=example.com.`, is ignored, as okhttp ignores it, and the cookie becomes host-only. Chrome drops such a cookie. A cookie whose `Domain` ends with a character that IDNA maps to a dot, such as `Domain=example.com。`, is dropped, as okhttp and Chrome drop it.
 * A cookie with `Domain=` on an IP address becomes host-only. The address can be written in brackets, as in `Domain=[::1]`, and in any of its forms, as okhttp takes it; Chrome takes it only in the form of the URL, such as `[::1]`.
 * A cookie with `Max-Age=0` or an `Expires` date in the past is removed from the jar.
 
@@ -64,7 +64,7 @@ with Session() as s:
 
 A cookie without a domain behaves as in the `requests` library: it is sent to any host. If a cookie with the same name and a matching domain exists for the host, that cookie is sent instead.
 
-The `domain` of `set()` and of the other methods is compared in the same form: case, a leading or trailing dot, a port, and the brackets of an IPv6 address do not matter, so `domain="Example.COM.:443"` is `example.com`. An IPv6 address is in its short form, with an IPv4-mapped address as `::ffff:1.2.3.4`. Its zone, an interface name, keeps its case and is written escaped in brackets, as in a URL, such as `[fe80::1%25eth0]`, or as it is without them, such as `fe80::1%eth0`. A domain that names no host, such as `.`, `:443`, `a b`, `a/b`, `[::1]x`, `example.com:http`, a name that IDNA maps to one, such as `a／b.example`, or a name with an empty label or a label longer than 63 bytes, such as `a..example`, raises `ValueError` in `set()` and `update()`, whatever the cookies come from. A lookup by such a domain, or by one that is not a `str`, with `get()`, `get_cookie()`, `remove()`, `clear_domain()`, or `to_dict(domain=)`, finds nothing, as `RequestsCookieJar.get()` does.
+The `domain` of `set()` and of the other methods is compared in the same form: the case of a name or an address, a leading or trailing dot, a port, and the brackets of an IPv6 address do not matter, so `domain="Example.COM.:443"` is `example.com`. An IPv6 address is in its short form, with an IPv4-mapped address as `::ffff:1.2.3.4`. Its zone, an interface name, keeps its case: `fe80::1%Eth0` is not `fe80::1%eth0`. You can write the zone escaped in brackets, as in a URL, such as `[fe80::1%25Eth0]`, or as it is without them, such as `fe80::1%Eth0`, and the jar stores it as `fe80::1%Eth0`. A jar of requests or httpx, which is an `http.cookiejar` jar, lowercases the domains that it takes from responses, zones too, so its cookies of `[fe80::1%25Eth0]` are those of `fe80::1%eth0` in tamamo. A domain that names no host, such as `.`, `:443`, `a b`, `a/b`, `[::1]x`, `example.com:http`, a name that IDNA maps to one, such as `a／b.example`, or a name with an empty label or a label longer than 63 bytes, such as `a..example`, raises `ValueError` in `set()` and `update()`, whatever the cookies come from. A lookup by such a domain, or by one that is not a `str`, with `get()`, `get_cookie()`, `remove()`, `clear_domain()`, or `to_dict(domain=)`, finds nothing, as `RequestsCookieJar.get()` does.
 
 `s.cookies[name] = value` changes the value of an existing cookie with this name and path `/`. If there are several, the one with the longest domain changes. If there is none, tamamo creates a cookie without a domain.
 
@@ -195,7 +195,7 @@ A response shows cookies in three places:
 | `jar.load(header, *, domain="")` | Parses a `Cookie` header value such as `"a=1; b=2"`. |
 | `jar.remove(name, *, domain=None, path=None)` | Deletes cookies. Without `domain` and `path`, deletes all cookies with this name. |
 | `jar.clear_domain(domain)` | Deletes the cookies with this domain. Subdomain cookies stay. |
-| `jar.for_url(url)` | The `list[JarCookie]` that a request to `url` sends, in header order. |
+| `jar.for_url(url)` | The `list[JarCookie]` that a request to `url` sends, in header order. The URL is read as a request reads it, so `http://a.example\@b.example/` is a URL of `a.example` (see [URLs](requests.md#urls)). |
 | `jar.to_dict(*, url=None, domain=None)` | Name to value. With `url`, by all the rules. With `domain`, by host only. Without arguments, all unexpired cookies. |
 | `jar.get_cookie(name, *, domain=None, path=None)` | An `http.cookiejar.Cookie`, or `None`. `domain` and `path` work as in `get()`. |
 | `jar.export(*, format="json", expired=True)` | A list of dicts for saving. With `format="netscape"`, the `cookies.txt` text. With `expired=False`, leaves out expired cookies. |
