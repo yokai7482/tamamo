@@ -117,10 +117,10 @@ A request with its own `proxy=` ignores `no_proxy`, and its redirects go through
 
 ## Verify the certificate of an HTTPS proxy
 
-The TLS connection to an `https://` proxy is verified like the connection to the server: the certificate must be valid for the proxy's host name, and it must chain to a trusted root. By default, `proxy_verify` follows `verify`, so `verify=False` turns off both checks. To set them apart, pass `proxy_verify=`:
+The TLS connection to an `https://` proxy is verified like the connection to the server: the certificate must be valid for the proxy's host name, and it must chain to a trusted root. By default, `proxy_verify` follows `verify`: `verify=False` turns off both checks, and `verify="ca.pem"` checks both certificates against the CAs in the file. To set them apart, pass `proxy_verify=`:
 
 * `False`: The proxy's certificate is not checked. The server's certificate is still checked according to `verify`.
-* `True`: The proxy's certificate is checked against the system roots, even with `verify=False`.
+* `True`: The proxy's certificate is checked against the system roots, even with `verify=False` or `verify="ca.pem"`.
 * A path to a PEM file: The proxy's certificate is checked against the CA certificates in the file instead of the system roots. Use it for a proxy with a certificate from a private CA. The file must stay in place while the session is open, because tamamo reads it again when it opens the first connection through the proxy.
 
 ```python

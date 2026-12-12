@@ -177,6 +177,21 @@ HTTP/3 connections resume too, with the hello the browser sends when it resumes 
 
 Safari, Chrome on iOS, and URLSession were not recorded resuming over QUIC. With `tls_resumption=True`, these profiles resume HTTP/3 connections without early data. Over TCP, no profile sends early data. For more information, see [Known limitations](limitations.md#some-details-of-session-resumption-are-not-emulated).
 
+## Trust a private CA
+
+By default, the server's certificate must chain to a root that the system trusts. For a server with a certificate from a private CA, such as a test server or a corporate service, pass the path of a PEM file with the CA certificates as `verify=`. The certificate is then checked against the CAs in the file instead of the system roots, over HTTP/1.1, HTTP/2, and HTTP/3:
+
+```python
+from tamamo import Session
+
+with Session(verify="corp-ca.pem") as s:
+    s.get("https://intranet.example/")
+```
+
+The CAs of the file apply to an `https://` proxy too, unless you pass `proxy_verify=`. For more information, see [Verify the certificate of an HTTPS proxy](proxies.md#verify-the-certificate-of-an-https-proxy).
+
+The file is checked when you create the session: a file that cannot be read or holds no certificate raises `SessionConfigurationError`, for example `verify: 'ca.pem' holds no PEM certificate`. The file must stay in place while the session is open, because tamamo reads it again when it sends the first request and when a redirect takes another route. `verify` takes `True`, `False`, or a path: other values, such as `None`, raise `SessionConfigurationError`.
+
 ## Change the size of the AsyncSession thread pool
 
 `AsyncSession` runs native calls in a shared pool of 64 threads. Up to 64 requests from all `AsyncSession` objects in the process can be in flight at once, and the rest wait in a queue. To change the size, call `configure_executor()` before the first request.
@@ -257,7 +272,7 @@ These parameters control proxies, timeouts, certificates, and limits.
 | `no_proxy` | `str`, list, or `None` | `None` | Hosts that bypass the proxy, such as `"localhost,10.0.0.0/8"`. Replaces `NO_PROXY`. |
 | `udp_proxy` | `str` | `None` | A separate proxy for QUIC: `socks5://` or `socks5h://`. |
 | `timeout` | `float`, `tuple`, `TimeoutConfig`, or `None` | `30` | A number limits the whole exchange. A `(connect, read)` tuple or a `TimeoutConfig` sets limits per stage. `None` sets no limits. |
-| `verify` | `bool` | `True` | Verify the server certificate. |
+| `verify` | `bool`, `str`, or path | `True` | Verify the server certificate: `True`, `False`, or a PEM file of CA certificates to trust instead of the system roots. See [Trust a private CA](#trust-a-private-ca). |
 | `server_name_overwrite` | `str` | `None` | Name to send in the Server Name Indication (SNI) instead of the host from the URL. The certificate is verified for this name. |
 | `local_address` | `str` | `None` | Local address for outgoing connections, `"IP:port"`. Port `0` means any port. |
 | `max_content_size` | `int` | `None` | Maximum size of the decompressed response body in bytes. A larger body raises `ResponseTooLarge`. |

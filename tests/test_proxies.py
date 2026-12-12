@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import pytest
@@ -31,6 +32,27 @@ def native():
         Session(timeout=10).close()
     except tamamo.TLSClientError as exc:
         pytest.skip(f"native library unavailable: {exc}")
+
+
+# a CA that signed nothing here: a verify= or proxy_verify= file that trusts none of the test servers
+_UNRELATED_CA = """-----BEGIN CERTIFICATE-----
+MIIBZzCCAQ2gAwIBAgIUIXAVw29Ldn7yRUejvhqFsnc5vM0wCgYIKoZIzj0EAwIw
+KDEmMCQGA1UEAwwddGFtYW1vIHRlc3RzOiBhbiB1bnJlbGF0ZWQgQ0EwIBcNMjYw
+MTAxMDAwMDAwWhgPMjEyNTEyMDgwMDAwMDBaMCgxJjAkBgNVBAMMHXRhbWFtbyB0
+ZXN0czogYW4gdW5yZWxhdGVkIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE
+EdmX+42F981u7/h5NWz/BmomFkvvzpskrjRvC1VzpnRlIEw2EmFgW8G0RwhZm+Lo
+7yMoFALG4Cg6iYOGAbpDvaMTMBEwDwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQD
+AgNIADBFAiBMRQgJOqT+fbsChrf6fWLTY6w9/pc5obUm7TtcEIIQUgIhAJSlRVPL
+zqIeZkZPMDUo9P1bGImXEQ307v6jyYavxiQJ
+-----END CERTIFICATE-----
+"""
+
+
+@pytest.fixture(scope="module")
+def unrelated_ca(tmp_path_factory):
+    path = tmp_path_factory.mktemp("ca") / "unrelated.pem"
+    path.write_text(_UNRELATED_CA)
+    return str(path)
 
 
 @pytest.fixture(scope="module")
@@ -361,7 +383,7 @@ def test_proxy_auth_is_checked():
 # the certificate of an https:// proxy
 # ---------------------------------------------------------------------------
 
-def test_the_https_proxy_certificate_is_checked(native, proxies, target, tls_target, pem):
+def test_the_https_proxy_certificate_is_checked(native, proxies, target, tls_target, pem, unrelated_ca):
     p = proxies(None, ctx=_tlsContext(pem))
     url = f"https://{p.address}"
     with Session(proxy=url, timeout=10) as s:
@@ -380,8 +402,14 @@ def test_the_https_proxy_certificate_is_checked(native, proxies, target, tls_tar
             s.get(f"{tls_target}/get")
     with Session(proxy=url, verify=False, proxy_verify=pem, timeout=10) as s:
         assert s.get(f"{tls_target}/get").status_code == 200
-    # a verify that is not a bool (a requests habit) still checks the proxy, and keeps proxy_auth
-    with Session(proxy=f"https://user:pw@{p.address}", proxy_auth="ntlm", verify="ca.pem", timeout=10) as s:
+    # verify='ca.pem' covers the proxy too: its CAs, not the system roots, and proxy_auth is kept
+    with Session(proxy=url, verify=pem, timeout=10) as s:
+        assert s.get(f"{target}/get").status_code == 200
+        assert s.get(f"{tls_target}/get").status_code == 200
+    with Session(proxy=url, verify=pem, proxy_verify=True, timeout=10) as s:
+        with pytest.raises(ProxyError, match="the proxy's certificate"):
+            s.get(f"{tls_target}/get")
+    with Session(proxy=f"https://user:pw@{p.address}", proxy_auth="ntlm", verify=unrelated_ca, timeout=10) as s:
         with pytest.raises(ProxyError, match="the proxy's certificate"):
             s.get(f"{tls_target}/get")
 
@@ -392,6 +420,50 @@ def test_proxy_verify_is_checked(tmp_path):
     (tmp_path / "empty.pem").write_text("not a certificate")
     with pytest.raises(SessionConfigurationError, match="holds no PEM certificate"):
         Session(proxy_verify=tmp_path / "empty.pem")
+
+
+# ---------------------------------------------------------------------------
+# the servers' certificates: verify='ca.pem'
+# ---------------------------------------------------------------------------
+
+CHROME_JA3 = ("771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,"
+              "0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17613-65037-21,4588-29-23-24,0")
+
+
+@pytest.mark.parametrize("options", [{}, {"http_version": "1.1"}, {"http_version": "1.1", "keep_alpn": True,
+                                                                 "client_identifier": "okhttp4_conscrypt"},
+                                     {"client_identifier": "okhttp4_conscrypt"}, {"ja3_string": CHROME_JA3}],
+                         ids=["default", "http1", "keep_alpn", "okhttp", "ja3"])
+def test_verify_takes_a_ca_file(native, tls_target, pem, unrelated_ca, options):
+    # the server's certificate must chain to a CA of the file, instead of the system roots
+    with Session(timeout=10, **options) as s:
+        with pytest.raises(tamamo.TLSError):
+            s.get(f"{tls_target}/get")
+    with Session(verify=pem, timeout=10, **options) as s:
+        assert s.get(f"{tls_target}/get").status_code == 200
+    with Session(verify=Path(unrelated_ca), timeout=10, **options) as s:
+        with pytest.raises(tamamo.TLSError, match="certificate"):
+            s.get(f"{tls_target}/get")
+
+
+def test_verify_ca_file_covers_the_hops_of_another_route(native, proxies, tls_target, pem):
+    # a redirect from a bypassed host goes through the proxy: that route checks with the same CAs
+    p = proxies(None)
+    start = tls_target.replace("127.0.0.1", "localhost")
+    with Session(proxy=f"http://{p.address}", no_proxy="localhost", verify=pem, timeout=10) as s:
+        assert s.get(f"{start}/redirect?to={tls_target}/get").json()["path"] == "/get"
+    assert [m for m, *_ in p.log] == ["CONNECT"]
+
+
+def test_verify_is_checked(tmp_path):
+    for value in (None, 0, b"ca.pem"):
+        with pytest.raises(SessionConfigurationError, match="verify must be True, False or the path of a PEM CA file"):
+            Session(verify=value)
+    with pytest.raises(SessionConfigurationError, match="verify: cannot read"):
+        Session(verify=str(tmp_path / "missing.pem"))
+    (tmp_path / "empty.pem").write_text("not a certificate")
+    with pytest.raises(SessionConfigurationError, match="verify: .* holds no PEM certificate"):
+        Session(verify=tmp_path / "empty.pem")
 
 
 # ---------------------------------------------------------------------------

@@ -177,19 +177,34 @@ def _proxyAuth(value: Any) -> str:
     return value.lower()
 
 
-def _proxyVerify(value: Any) -> tuple[bool | None, str | None]:
-    """proxy_verify: (check the certificate, absolute path of a PEM file of the CAs to
-    trust); None = follow verify. The native layer reads the file when it builds the
+def _caFile(value: str | os.PathLike[str], option: str) -> str:
+    """The absolute path of a PEM file of the CAs to trust instead of the system roots
+    (verify=, proxy_verify=). The native layer reads the file when it builds the
     session's client."""
+    try: pem = Path(value).read_text(encoding="ascii", errors="replace")
+    except OSError as exc: raise SessionConfigurationError(f"{option}: cannot read {str(value)!r}: {exc}") from None
+    if "-----BEGIN CERTIFICATE-----" not in pem:
+        raise SessionConfigurationError(f"{option}: {str(value)!r} holds no PEM certificate")
+    return os.path.abspath(value)
+
+
+def _verify(value: Any) -> str | None:
+    """verify: the CA file of verify='ca.pem'; None for True and False."""
+    if isinstance(value, bool): return None
+    if not isinstance(value, (str, os.PathLike)):
+        # verify=None or verify=0 used to pass as "no check" or "check" by truthiness
+        raise SessionConfigurationError("verify must be True, False or the path of a PEM CA file, "
+                                        f"got {type(value).__name__}")
+    return _caFile(value, "verify")
+
+
+def _proxyVerify(value: Any) -> tuple[bool | None, str | None]:
+    """proxy_verify: (check the certificate, the CA file to trust); None = follow verify."""
     if value is None or isinstance(value, bool): return value, None
     if not isinstance(value, (str, os.PathLike)):
         raise SessionConfigurationError("proxy_verify must be True, False, None (follow verify) or the path "
                                         f"of a PEM CA file, got {type(value).__name__}")
-    try: pem = Path(value).read_text(encoding="ascii", errors="replace")
-    except OSError as exc: raise SessionConfigurationError(f"proxy_verify: cannot read {str(value)!r}: {exc}") from None
-    if "-----BEGIN CERTIFICATE-----" not in pem:
-        raise SessionConfigurationError(f"proxy_verify: {str(value)!r} holds no PEM certificate")
-    return True, os.path.abspath(value)
+    return True, _caFile(value, "proxy_verify")
 
 
 def _noProxy(value: Any, option: str = "no_proxy") -> NoProxy:
@@ -954,7 +969,7 @@ def _buildPayload(sessionId: str, *, method: str, url: str, params: Any, headers
                   header_order: Sequence[str] | None, body: str | None, byteRequest: bool,
                   cookies: dict[str, str], flags: dict[str, bool], timeouts: TimeoutConfig,
                   proxy: str | None, allow_redirects: bool, host_override: str | None,
-                  identifier: str, random_tls_extension_order: bool, verify: bool,
+                  identifier: str, random_tls_extension_order: bool, verify: bool, ca_file: str | None,
                   disable_session_tickets: bool, server_name_overwrite: str | None,
                   tls_resumption: bool | None,
                   local_address: str | None, custom: dict[str, Any] | None,
@@ -992,6 +1007,7 @@ def _buildPayload(sessionId: str, *, method: str, url: str, params: Any, headers
         "forceHttp1": flags["forceHttp1"], "disableHttp3": flags["disableHttp3"],
         "withProtocolRacing": flags["withProtocolRacing"], "disableSessionTickets": disable_session_tickets}
     if tls_resumption is not None: payload["tlsResumption"] = tls_resumption
+    if ca_file is not None: payload["caFile"] = ca_file
     if header_style in _LAYER_STYLES: payload["headerStyle"] = header_style
     if header_style == "urlconnection": payload["defaultUserAgent"] = dalvik_user_agent(identifier)
     if keep_alpn: payload["keepAlpn"] = True
@@ -1252,7 +1268,8 @@ class _Core:
     def __init__(self, *, client_identifier: str | None = None, client_os: ClientOs | str | None = None,
                  random_tls_extension_order: bool = True, http_version: Any = "auto",
                  proxy: str | None = None, timeout: float = 30, header_order: Sequence[str] | None = None,
-                 headers: Mapping[str, str] | None = None, cookies: Any = None, verify: bool = True,
+                 headers: Mapping[str, str] | None = None, cookies: Any = None,
+                 verify: bool | str | os.PathLike[str] = True,
                  force_http1: bool = False, disable_http3: bool = False, disable_session_tickets: bool = False,
                  tls_resumption: bool | None = None, server_name_overwrite: str | None = None, local_address: str | None = None,
                  ja3_string: str | None = None, supported_signature_algorithms: Sequence[str] | None = None,
@@ -1299,6 +1316,7 @@ class _Core:
         self.random_tls_extension_order = random_tls_extension_order
         self.http_version = _version(http_version)
         self.proxy, self.verify = proxy, verify
+        self._caFile = _verify(verify)
         self.proxy_auth = _proxyAuth(proxy_auth)
         self.proxy_verify = proxy_verify
         self._proxyVerify, self._proxyCaFile = _proxyVerify(proxy_verify)
@@ -1609,7 +1627,8 @@ class _Core:
                                 timeouts=timeouts, proxy=requestProxy, allow_redirects=allow_redirects,
                                 host_override=host_override,
                                 identifier=_native_identifier(self.client_identifier, self.client_os),
-                                random_tls_extension_order=self.random_tls_extension_order, verify=self.verify,
+                                random_tls_extension_order=self.random_tls_extension_order,
+                                verify=bool(self.verify), ca_file=self._caFile,
                                 disable_session_tickets=self.disable_session_tickets,
                                 tls_resumption=self.tls_resumption,
                                 server_name_overwrite=self.server_name_overwrite, local_address=self.local_address,
@@ -1622,8 +1641,10 @@ class _Core:
                for route in ([requestProxy] if requestProxy else []) + list(routes["routes"] if routes else [])):
             # the routes of the redirect hops too: the native side builds their sessions
             payload["proxyAuth"] = self.proxy_auth
+            # proxy_verify=None follows verify, its CA file included
             payload["proxyVerify"] = bool(self.verify) if self._proxyVerify is None else self._proxyVerify
-            if self._proxyCaFile is not None: payload["proxyCaFile"] = self._proxyCaFile
+            proxyCaFile = self._caFile if self._proxyVerify is None else self._proxyCaFile
+            if proxyCaFile is not None: payload["proxyCaFile"] = proxyCaFile
         payload["requestId"] = handle.id
         if _version(self.http_version) == "2": payload["requireProtocol"] = "h2"
         if header_order is not None or self.header_order is not None: payload["ownHeaderOrder"] = True

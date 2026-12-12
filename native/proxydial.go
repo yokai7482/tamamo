@@ -2,7 +2,8 @@ package main
 
 // The session's proxy: options from the payload (proxy_auth, proxy_verify), the
 // CONNECT dialer for http:// and https:// proxies, the SOCKS4 dialer, and the
-// transport of http:// requests forwarded to an HTTP proxy.
+// transport of http:// requests forwarded to an HTTP proxy. Also the CA file of
+// verify='ca.pem', read the same way as proxy_verify='ca.pem'.
 
 import (
 	"bufio"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	http "github.com/bogdanfinn/fhttp"
+	tls_client "github.com/bogdanfinn/tls-client"
 	tls "github.com/bogdanfinn/utls"
 )
 
@@ -50,17 +52,55 @@ func proxyOptionsFrom(rawPayload []byte) (proxyOptions, error) {
 	}
 	opts.verify = env.ProxyVerify == nil || *env.ProxyVerify
 	if env.ProxyCaFile != "" {
-		pem, err := os.ReadFile(env.ProxyCaFile)
+		pool, err := caPool(env.ProxyCaFile, "proxy_verify")
 		if err != nil {
-			return opts, fmt.Errorf("proxy_verify: %w", err)
-		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return opts, fmt.Errorf("proxy_verify: %q holds no PEM certificate", env.ProxyCaFile)
+			return opts, err
 		}
 		opts.roots, opts.verify = pool, true
 	}
 	return opts, nil
+}
+
+// caPool: the CA certificates of a PEM file (verify='ca.pem', proxy_verify='ca.pem'),
+// trusted instead of the system roots.
+func caPool(path, option string) (*x509.CertPool, error) {
+	pem, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", option, err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("%s: %q holds no PEM certificate", option, path)
+	}
+	return pool, nil
+}
+
+// serverRootsFrom: verify='ca.pem' - the CAs that the servers' certificates must chain
+// to; nil = the system roots.
+func serverRootsFrom(rawPayload []byte) (*x509.CertPool, error) {
+	var env struct {
+		CaFile string `json:"caFile"`
+	}
+	if err := json.Unmarshal(rawPayload, &env); err != nil {
+		return nil, fmt.Errorf("verify: %w", err) // fail closed: never fall back to the system roots
+	}
+	if env.CaFile == "" {
+		return nil, nil
+	}
+	return caPool(env.CaFile, "verify")
+}
+
+// withRoots: the transport options that carry verify='ca.pem' to every TLS
+// connection tls-client opens (HTTP/1.1, HTTP/2, HTTP/3).
+func withRoots(opts *tls_client.TransportOptions, roots *x509.CertPool) *tls_client.TransportOptions {
+	if roots == nil {
+		return opts
+	}
+	if opts == nil {
+		opts = &tls_client.TransportOptions{}
+	}
+	opts.RootCAs = roots
+	return opts
 }
 
 // sessionProxy: a session's http:// or https:// proxy - its address, credentials

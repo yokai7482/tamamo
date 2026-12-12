@@ -165,6 +165,18 @@ def test_chromium_profiles_send_chrome_http3_settings(h3, identifier):
     assert [k for k, _ in ordered if k.startswith(":")] == [k for k in real["header_order"] if k.startswith(":")]
 
 
+def test_verify_ca_file_covers_quic(h3):
+    # verify='ca.pem' reaches the QUIC handshake too (the server has no TCP side, so the race
+    # can only be won by QUIC); without the CA the QUIC handshake fails and so does the request
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with Session(verify=h3._pem, timeout=8, http_version="3") as s:
+            assert s.get(f"https://localhost:{h3.port}/").used_protocol == "HTTP/3.0"
+        with Session(timeout=8, http_version="3") as s:
+            with pytest.raises(tamamo.ConnectError):
+                s.get(f"https://localhost:{h3.port}/")
+
+
 def test_custom_ja3_with_chrome_fill_sends_chrome_http3_settings(h3):
     ja3 = ("771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,"
            "0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17613-21,29-23-24,0")
