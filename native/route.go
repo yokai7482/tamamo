@@ -462,9 +462,8 @@ func (r *hopRouter) transportFor(u *url.URL) (*hopTransport, error) {
 	// a session removed (by a failed request) right after the lookup is closing:
 	// its replacement is built on the next lookup
 	for tries := 0; ; tries++ {
-		// an existing session is taken as it is: createPatchedClient would set its
-		// redirect policy, which a request of its own may be using (the redirects of
-		// this request run in the client of the first hop)
+		// an existing session is taken as it is (the redirects of this request run
+		// in the client of the first hop)
 		client, id := existingPatchedClient(session), session
 		if client == nil {
 			var err *src.TLSClientError

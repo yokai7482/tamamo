@@ -30,7 +30,7 @@ package main
 // Redirects (HttpEngine.followUpRequest, HttpHandler): 307 and 308 only after
 // GET and HEAD, never between http:// and https://, at most 20 follow-ups; 301 to
 // 303 turn a method that permits a body into GET (PROPFIND keeps its method) and
-// drop the body. 300 is not followed (okhttp 2.7.5 follows it, fhttp does not).
+// drop the body. 300 is followed as 302 (http.Client.FollowMultipleChoices).
 
 import (
 	"fmt"

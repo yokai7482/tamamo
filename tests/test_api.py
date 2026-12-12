@@ -812,17 +812,18 @@ def test_okhttp_style_keeps_your_content_length_on_a_redirect_that_keeps_the_met
 @pytest.mark.parametrize("style", ["raw", "okhttp", "urlconnection"])
 @pytest.mark.parametrize("order", [None, ["X-A"]])
 def test_your_referer_goes_to_every_redirect(native, style, order):
-    # no Referer is added on a redirect, and one that you set stays, as in browsers,
-    # requests, okhttp, and HttpURLConnection; before, okhttp and urlconnection style
-    # dropped it when header_order did not list it
-    seen = []
+    # no Referer is added on a redirect, and one that you set stays in its place, on
+    # another host too, as in requests, okhttp, and HttpURLConnection; before, okhttp
+    # and urlconnection style dropped it when header_order did not list it
+    seen, names = [], []
 
     class Redirect(Handler):
         def do_GET(self):
             seen.append(self.headers.get_all("Referer") or [])
+            names.append([k for k in self.headers.keys() if k.lower() in ("x-a", "referer", "zz")])
             if self.path.startswith("/go/"):
                 rest = self.path[4:].split(",", 1)
-                to = "/go/" + rest[1] if len(rest) > 1 else "/to"
+                to = "/go/" + rest[1] if len(rest) > 1 else f"http://localhost:{self.server.server_address[1]}/to"
                 return self._send(int(rest[0]), headers=[("Location", to)])
             return self._send(body=b"ok")
 
@@ -831,8 +832,9 @@ def test_your_referer_goes_to_every_redirect(native, style, order):
     try:
         url = f"http://127.0.0.1:{httpd.server_address[1]}/go/302,307"
         with Session(timeout=10, header_style=style, header_order=order) as s:
-            r = s.get(url, headers={"X-A": "1", "Referer": "https://r.example/"})
-            assert r.content == b"ok" and seen == [["https://r.example/"]] * 3
+            r = s.get(url, headers={"X-A": "1", "Referer": "https://r.example/", "Zz": "2"})
+            assert r.content == b"ok" and r.url.startswith("http://localhost:")
+            assert seen == [["https://r.example/"]] * 3 and names == [names[0]] * 3
             seen.clear()
             r = s.get(url, headers={"X-A": "1"})
             assert r.content == b"ok" and seen == [[]] * 3
@@ -852,6 +854,66 @@ def test_too_many_redirects(server, native, style):
         with pytest.raises(tamamo.TooManyRedirects):
             s.get(f"{server}/loop")
     assert info.value.kind == "too_many_redirects" and not info.value.retryable
+
+
+_JA3 = ("771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,"
+        "0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17513,29-23-24,0")
+
+
+@pytest.mark.parametrize("style, kwargs", [("raw", {}), ("okhttp", {}), ("urlconnection", {}),
+                                           ("raw", {"ja3_string": _JA3})])
+def test_allow_redirects_is_per_request_on_a_shared_session(native, style, kwargs):
+    # requests of one session share its client: the redirects of a request follow its
+    # own allow_redirects, not that of a request sent while it waited for the response
+    arrived, release = threading.Event(), threading.Event()
+
+    class Redirect(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/slow":
+                arrived.set()
+                release.wait(10)
+                body, code = b"r" * 100_000, 302
+            elif self.path == "/go":
+                body, code = b"g", 302
+            else:
+                body, code = b"ok", 200
+            self.send_response(code)
+            if code == 302:
+                self.send_header("Location", "/final")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        with Session(timeout=10, header_style=style, **kwargs) as s:
+            for follow in (True, False):
+                arrived.clear()
+                release.clear()
+                out: dict[str, Response] = {}
+                t = threading.Thread(target=lambda: out.update(a=s.get(base + "/slow", allow_redirects=follow)))
+                t.start()
+                assert arrived.wait(10)
+                other = s.get(base + "/go", allow_redirects=not follow)
+                release.set()
+                t.join(10)
+                slow = out["a"]
+                if follow:
+                    assert (slow.status_code, slow.content, [h.status_code for h in slow.history]) == (200, b"ok", [302])
+                    assert (other.status_code, other.content, other.history) == (302, b"g", [])
+                else:
+                    assert (slow.status_code, slow.content, slow.history) == (302, b"r" * 100_000, [])
+                    assert (other.status_code, other.content, [h.status_code for h in other.history]) == (200, b"ok", [302])
+    finally:
+        release.set()
+        httpd.shutdown()
 
 
 def test_response_headers_stay_as_sent(server, native):

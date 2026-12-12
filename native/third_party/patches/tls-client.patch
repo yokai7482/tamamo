@@ -40,16 +40,7 @@ diff --git a/client.go b/client.go
  	if err != nil {
  		return nil, nil, nil, clientProfile, err
  	}
-@@ -271,6 +271,8 @@
- 		Timeout:       config.timeout,
- 		Transport:     transport,
- 		CheckRedirect: redirectFunc,
-+		// tamamo
-+		FollowMultipleChoices: config.followMultipleChoices,
- 	}
- 
- 	if config.cookieJar != nil {
-@@ -347,7 +349,11 @@
+@@ -347,7 +347,11 @@
  	// validateConfig only runs when the client is built, so the proxy related checks have
  	// to be repeated here. Otherwise a client created without a proxy could be switched to
  	// a TCP only proxy at runtime and silently bypass them.
@@ -62,7 +53,7 @@ diff --git a/client.go b/client.go
  		return err
  	}
  
-@@ -402,7 +408,7 @@
+@@ -402,7 +406,7 @@
  		}
  	}
  
@@ -101,17 +92,7 @@ diff --git a/client_options.go b/client_options.go
  	enableProtocolRacing        bool
  
  	// Establish a connection to origin server via ipv4 only
-@@ -101,6 +107,9 @@
- 
- 	preHooks  []PreRequestHookFunc
- 	postHooks []PostResponseHookFunc
-+
-+	// tamamo: follow a 300 with a Location as a 302 (http.Client.FollowMultipleChoices)
-+	followMultipleChoices bool
- }
- 
- // WithProxyUrl configures an HTTP client to use the specified proxy URL.
-@@ -108,6 +117,24 @@
+@@ -108,6 +114,24 @@
  // proxyUrl should be formatted as:
  //
  //	"http://user:pass@host:port"
@@ -136,22 +117,7 @@ diff --git a/client_options.go b/client_options.go
  func WithProxyUrl(proxyUrl string) HttpClientOption {
  	return func(config *httpClientConfig) {
  		config.proxyUrl = proxyUrl
-@@ -217,6 +244,14 @@
- 	}
- }
- 
-+// WithFollowMultipleChoices makes the client follow a 300 response with a Location
-+// as a 302, as okhttp and HttpURLConnection do. tamamo.
-+func WithFollowMultipleChoices() HttpClientOption {
-+	return func(config *httpClientConfig) {
-+		config.followMultipleChoices = true
-+	}
-+}
-+
- // WithRandomTLSExtensionOrder configures a TLS client to randomize the order of TLS extensions being sent in the ClientHello.
- //
- // Placement of GREASE and padding is fixed and will not be affected by this.
-@@ -283,6 +318,14 @@
+@@ -283,6 +307,14 @@
  func WithDisableSessionTickets() HttpClientOption {
  	return func(config *httpClientConfig) {
  		config.disableSessionTickets = true

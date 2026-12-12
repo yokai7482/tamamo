@@ -330,3 +330,57 @@ func TestRedirectMethodAndHeaders(t *testing.T) {
 		}
 	}
 }
+
+// followsRedirect takes a 300 only for okhttp and urlconnection style
+// (FollowMultipleChoices), and checkRedirect reads allow_redirects from the control
+// of each request, not from the session's client
+func TestFollowsRedirectAndCheckRedirect(t *testing.T) {
+	req, err := http.NewRequest("GET", "http://a.example/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		code     int
+		location string
+		multiple bool
+		want     bool
+	}{
+		{300, "/to", false, false},
+		{300, "/to", true, true},
+		{300, "", true, false},
+		{302, "/to", false, true},
+		{302, "", false, false},
+		{304, "/to", true, false},
+		{308, "/to", false, true},
+	} {
+		resp := &http.Response{StatusCode: c.code, Header: http.Header{}}
+		if c.location != "" {
+			resp.Header.Set("Location", c.location)
+		}
+		if got := followsRedirect(req, resp, c.multiple); got != c.want {
+			t.Errorf("followsRedirect(%d, %q, %v) = %v, want %v", c.code, c.location, c.multiple, got, c.want)
+		}
+	}
+
+	policyCalls := 0
+	policy := func(*http.Request, []*http.Request) error { policyCalls++; return nil }
+	at := func(follow bool) *http.Request {
+		return req.WithContext(withControl(context.Background(), &reqControl{follow: follow}))
+	}
+	via := func(n int) []*http.Request { return make([]*http.Request, n) }
+	if err := checkRedirect(policy)(at(false), via(1)); err != http.ErrUseLastResponse || policyCalls != 0 {
+		t.Errorf("allow_redirects=False: %v, policy called %d times", err, policyCalls)
+	}
+	if err := checkRedirect(policy)(at(true), via(1)); err != nil || policyCalls != 1 {
+		t.Errorf("allow_redirects=True: %v, policy called %d times", err, policyCalls)
+	}
+	if err := checkRedirect(nil)(at(true), via(20)); err != nil {
+		t.Errorf("the 20th redirect: %v", err)
+	}
+	if err := checkRedirect(nil)(at(true), via(21)); err == nil || err.Error() != "stopped after 20 redirects" {
+		t.Errorf("the 21st redirect: %v", err)
+	}
+	if err := checkRedirect(nil)(req, via(1)); err != nil {
+		t.Errorf("a request without a control: %v", err)
+	}
+}

@@ -1874,7 +1874,8 @@ class _Core:
         if _version(self.http_version) == "2": payload["requireProtocol"] = "h2"
         if header_order is not None or self.header_order is not None: payload["ownHeaderOrder"] = True
         if allow_redirects and method.upper() not in ("GET", "HEAD"):
-            # a 301, 302 or 303 turns the request into a GET: that hop takes the GET order
+            # a 301, 302 or 303 (a 300 in okhttp and urlconnection style) turns the request
+            # into a GET: that hop takes the GET order
             # (whose headers lack the ones the redirect drops: native fhttp client.go)
             getHeaders = Headers((k, v) for k, v in merged.items() if k.lower() not in _REDIRECT_DROPPED)
             getOrder = self._headerOrder(header_order, getHeaders, "GET")

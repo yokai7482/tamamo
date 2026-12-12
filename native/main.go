@@ -995,7 +995,6 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
  patchedSessions.Lock()
  if existing, ok := patchedSessions.m[sessionId]; ok {
   patchedSessions.Unlock()
-  if setter, ok := existing.(interface{ SetFollowRedirect(bool) }); ok { setter.SetFollowRedirect(in.FollowRedirects) }
   return existing, sessionId, true, nil
  }
  patchedSessions.Unlock()
@@ -1023,7 +1022,6 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
  }
  var transportOpts *tls_client.TransportOptions
  if extras.layer().active() { transportOpts = okhttpTransportOptions() }
- if rp := extras.layer().redirectPolicy(); rp != nil { options = append(options, tls_client.WithCustomRedirectFunc(rp), tls_client.WithFollowMultipleChoices()) }
  if adv != nil && len(adv.echConfigList) > 0 {
   // ech_config_list: real ECH over TCP (utls encrypts the inner ClientHello into the
   // profile's ECH extension)
@@ -1050,7 +1048,6 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
   // takes the JA3's curve list, so X25519MLKEM768 in the JA3 does not rule HTTP/3 out
   options = append(options, tls_client.WithProtocolRacing())
  }
- if !in.FollowRedirects { options = append(options, tls_client.WithNotFollowRedirects()) }
  if in.InsecureSkipVerify { options = append(options, tls_client.WithInsecureSkipVerify()) }
  if in.ServerNameOverwrite != nil && *in.ServerNameOverwrite != "" {
   options = append(options, tls_client.WithServerNameOverwrite(*in.ServerNameOverwrite))
@@ -1208,6 +1205,9 @@ func upstreamClient(in src.RequestInput, rawPayload []byte, proxyUrl string) (tl
  }
  sp, spErr := sessionProxyFrom(rawPayload, proxyUrl)
  if spErr != nil { return nil, "", false, src.NewTLSClientError(spErr) }
+ // built following redirects, so that upstream code never switches the session's
+ // redirect policy per request: installRequestControl decides it per request
+ in.FollowRedirects = true
  client, sessionId, withSession, cerr := src.CreateClient(in)
  if cerr != nil { return client, sessionId, withSession, cerr }
  upstreamLayerMu.Lock()
@@ -1253,7 +1253,6 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  patchedSessions.Lock()
  if existing, ok := patchedSessions.m[sessionId]; ok {
   patchedSessions.Unlock()
-  if setter, ok := existing.(interface{ SetFollowRedirect(bool) }); ok { setter.SetFollowRedirect(in.FollowRedirects) }
   return existing, sessionId, true, nil
  }
  patchedSessions.Unlock()
@@ -1283,7 +1282,6 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  if rootsErr != nil { return nil, sessionId, false, src.NewTLSClientError(rootsErr) }
  transportOpts = withRoots(transportOpts, roots)
  if transportOpts != nil { options = append(options, tls_client.WithTransportOptions(transportOpts)) }
- if rp := extras.layer().redirectPolicy(); rp != nil { options = append(options, tls_client.WithCustomRedirectFunc(rp), tls_client.WithFollowMultipleChoices()) }
  var localAddr *net.TCPAddr
  if in.LocalAddress != nil {
   la, resolveErr := net.ResolveTCPAddr("", *in.LocalAddress)
@@ -1311,7 +1309,6 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  options = append(options, tls_client.WithSessionCachePolicy(sessionCachePolicyFor(in.TLSClientIdentifier)))
  if in.DisableHttp3 { options = append(options, tls_client.WithDisableHttp3()) }
  if in.WithProtocolRacing { options = append(options, tls_client.WithProtocolRacing()) }
- if !in.FollowRedirects { options = append(options, tls_client.WithNotFollowRedirects()) }
  if in.InsecureSkipVerify { options = append(options, tls_client.WithInsecureSkipVerify()) }
  if in.ServerNameOverwrite != nil && *in.ServerNameOverwrite != "" {
   options = append(options, tls_client.WithServerNameOverwrite(*in.ServerNameOverwrite))
@@ -1499,10 +1496,7 @@ func (g *schemeGuard) Do(req *http.Request) (*http.Response, error) {
    p := &plainRoutes{proxyUrl: g.proxyUrl}
    rt, err := p.transport(false)
    if err != nil { return nil, err }
-   c := &http.Client{Transport: rt}
-   if fr, ok := g.inner.(interface{ GetFollowRedirect() bool }); ok && !fr.GetFollowRedirect() {
-    c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-   }
+   c := &http.Client{Transport: rt, CheckRedirect: checkRedirect(nil)}
    defer p.closeIdle()
    return c.Do(req)
   }

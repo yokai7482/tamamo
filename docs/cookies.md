@@ -83,7 +83,7 @@ with Session() as s:
 
 `cookies` accepts a `dict`, a cookie jar of tamamo, requests, httpx, or curl_cffi, or a list of cookies: dicts such as `{"name": ..., "value": ...}`, `http.cookiejar.Cookie` objects, or `JarCookie` objects. From a jar or a list, tamamo sends the cookies that a jar sends to the request URL, by domain, path, `Secure`, and expiry; a cookie without a domain goes to any host.
 
-A `Cookie` header that you set yourself, such as `headers={"Cookie": "a=1"}`, is sent as is, and cookies from the jar are appended to the same header: `Cookie: a=1; sid=...`. On a redirect to another host, port, or scheme, tamamo removes your header for the rest of the redirects and selects cookies from the jar again for the new address. A subdomain counts as the same host. In urlconnection style, your header goes to every host, as in HttpURLConnection. For details, see [Redirect behavior](requests.md#redirect-behavior). In most cases, `cookies=` or `s.cookies.set(...)` is more convenient.
+A `Cookie` header that you set yourself, such as `headers={"Cookie": "a=1"}`, is sent as is, and cookies from the jar are appended to the same header: `Cookie: a=1; sid=...`. On a redirect to another host, port, or scheme, tamamo removes your header for the rest of the redirects and selects cookies from the jar again for the new address. A subdomain of the original host, with the same scheme and port, counts as the same host. In urlconnection style, your header goes to every host, as in HttpURLConnection. For details, see [Redirect behavior](requests.md#redirect-behavior). In most cases, `cookies=` or `s.cookies.set(...)` is more convenient.
 
 ## Save cookies to a file
 

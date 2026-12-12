@@ -217,7 +217,7 @@ type reqControl struct {
 	// cookieOrders: requestOptions.CookieOrders, for the hops that carry a Cookie
 	cookieOrders *hopOrders
 	// bodyMethod: the request's method is not GET or HEAD, so a GET or HEAD hop is
-	// one a redirect made (301, 302, 303)
+	// one a redirect made (301, 302, 303; 300 in okhttp and urlconnection style)
 	bodyMethod bool
 	history    []hopRecord
 
@@ -761,8 +761,8 @@ func (h *hopTransport) roundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	if c != nil {
-		// the request was a POST (or another method) and a 301, 302 or 303 made this
-		// hop a GET: the order of the client's GET, not of its request with a body
+		// the request was a POST (or another method) and a 301, 302 or 303 (a 300 in
+		// okhttp and urlconnection style) made this hop a GET: the order of the client's GET, not of its request with a body
 		toGet := c.bodyMethod && (req.Method == http.MethodGet || req.Method == http.MethodHead)
 		order, h1Order := []string(nil), []string(nil)
 		if toGet {
@@ -1048,6 +1048,14 @@ func installRequestControl(client tls_client.HttpClient, plain *plainConfig, lay
 		return errors.New("tls-client: http.Client.Jar is not settable")
 	}
 	jar.Set(reflect.Zero(jar.Type())) // cookies: per-request jar in hopTransport
+	check := c.FieldByName("CheckRedirect")
+	multiple := c.FieldByName("FollowMultipleChoices")
+	if !check.CanSet() || !multiple.CanSet() {
+		return errors.New("tls-client: http.Client redirect fields are not settable")
+	}
+	policy := layer.redirectPolicy()
+	check.Set(reflect.ValueOf(checkRedirect(policy)))
+	multiple.SetBool(policy != nil) // okhttp and HttpURLConnection follow a 300 as a 302
 	return swapTransport(client, func(rt http.RoundTripper) http.RoundTripper {
 		h := &hopTransport{inner: rt, layer: layer}
 		if plain != nil {
@@ -1055,6 +1063,25 @@ func installRequestControl(client tls_client.HttpClient, plain *plainConfig, lay
 		}
 		return h
 	})
+}
+
+// checkRedirect: CheckRedirect of every session client. The requests of a session
+// share its client, so allow_redirects is not set on the client: each redirect reads
+// it from the control of its own request. policy is the layer's redirect policy, nil
+// for fhttp's default (defaultCheckRedirect: 20 redirects).
+func checkRedirect(policy func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if c := controlFrom(req.Context()); c != nil && !c.follow {
+			return http.ErrUseLastResponse
+		}
+		if policy != nil {
+			return policy(req, via)
+		}
+		if len(via) > 20 {
+			return errors.New("stopped after 20 redirects")
+		}
+		return nil
+	}
 }
 
 // closeClient closes a session's connections: CloseIdleConnections, then the full

@@ -87,7 +87,8 @@ class _Handler(BaseHTTPRequestHandler):
             time.sleep(0.3)
             self._send(302, b"", {"Location": "/final"})
         elif parts.path == "/multiple":  # 300: the final response, but okhttp follows it
-            self._send(300, b"m" * 100_000, {"Location": "/final"})
+            to = query.get("to", "/final")  # ?to=none: no Location
+            self._send(300, b"m" * 100_000, {} if to == "none" else {"Location": to})
         elif parts.path == "/deflate":  # ?raw=1: RFC 1951 without the zlib wrapper
             body = _deflate(b"deflated " * 1000, raw=bool(query.get("raw")))
             if query.get("redirect"):
@@ -106,7 +107,9 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length)
-        if self.path == "/post-303":
+        if self.path == "/multiple":
+            self._send(300, b"m" * 100, {"Location": "/final"})
+        elif self.path == "/post-303":
             self._send(303, b"", {"Location": "/final"})
         elif self.path == "/post-307":
             self._send(307, b"", {"Location": "/echo"})
@@ -246,16 +249,43 @@ def test_unfollowed_3xx_is_the_final_response(server):
     assert r.status_code == 300 and r.history == [] and r.content == b"m" * 100_000
 
 
+_JA3 = ("771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,"
+        "0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17513,29-23-24,0")
+
+
 @pytest.mark.parametrize("style", ["okhttp", "urlconnection"])
-def test_okhttp_and_urlconnection_style_follow_a_300(server, style):
+@pytest.mark.parametrize("kwargs", [{}, {"ja3_string": _JA3}])
+def test_okhttp_and_urlconnection_style_follow_a_300(server, style, kwargs):
     # okhttp's RetryAndFollowUpInterceptor and HttpURLConnection's HttpEngine follow a
     # 300 with a Location as a 302 (its body is above the 64 KiB kept in the history)
-    with Session(timeout=5, header_style=style) as s:
+    with Session(timeout=5, header_style=style, **kwargs) as s:
         r = s.get(server + "/multiple")
         assert r.status_code == 200 and r.url == f"{server}/final"
         assert [(h.status_code, h.content) for h in r.history] == [(300, b"")]
         r = s.get(server + "/multiple", allow_redirects=False)
         assert r.status_code == 300 and r.history == [] and r.content == b"m" * 100_000
+
+
+@pytest.mark.parametrize("style, to", [("okhttp", "none"), ("okhttp", "http://[::1/"), ("okhttp", "ftp://a.example/"),
+                                       ("urlconnection", "none"), ("urlconnection", "http://[::1/"),
+                                       ("urlconnection", "ftp://a.example/"), ("urlconnection", "https://127.0.0.1:1/")])
+def test_a_300_that_okhttp_does_not_follow_is_the_final_response(server, style, to):
+    # no Location, one that does not parse, another scheme (urlconnection: https too):
+    # the 300 is the response, with its body
+    with Session(timeout=5, header_style=style) as s:
+        r = s.get(server + "/multiple", params={"to": to})
+    assert r.status_code == 300 and r.history == [] and r.content == b"m" * 100_000
+
+
+@pytest.mark.parametrize("style", ["okhttp", "urlconnection"])
+def test_a_300_after_a_post_is_a_get(server, style):
+    with Session(timeout=5, header_style=style) as s:
+        r = s.post(server + "/multiple", data=b"x", stream=True)
+        try:
+            assert r.status_code == 200 and r.content == b"final:"
+            assert [(h.status_code, h.content) for h in r.history] == [(300, b"m" * 100)]
+        finally:
+            r.close()
 
 
 def test_history_elapsed_is_per_hop(server):

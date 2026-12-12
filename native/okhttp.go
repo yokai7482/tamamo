@@ -152,13 +152,13 @@ func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool 
 // makeHeadersCopier) keeps it off other hosts and schemes.
 //
 // The method and body: buildRedirectRequest turns a method that permits a body (all
-// but GET and HEAD) into GET on 301, 302 and 303, without the body, Transfer-Encoding,
+// but GET and HEAD) into GET on 300, 301, 302 and 303, without the body, Transfer-Encoding,
 // Content-Length and Content-Type; fhttp keeps PUT, DELETE and the like on 301 and 302,
 // with their body. PROPFIND keeps its method and body, on 303 too, where fhttp turns
 // it into GET. 307 and 308 keep both, as in fhttp. The other headers stay: fhttp's
 // rule for a changed method, Chromium's, takes Origin and the other Content- headers
 // too (the follow-up gets the first request's headers back from makeHeadersCopier).
-// A GET or HEAD with a body, which okhttp cannot send, loses it on 301, 302 and 303,
+// A GET or HEAD with a body, which okhttp cannot send, loses it on 300 to 303,
 // with Content-Type, Content-Length and Transfer-Encoding.
 func okhttpRedirect(req *http.Request, via []*http.Request) error {
 	if okhttpRefuses(via[len(via)-1].URL, req.URL) {
