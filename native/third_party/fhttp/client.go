@@ -885,20 +885,27 @@ func LocationReference(base *url.URL, loc string) string {
 	return lenientPath(rest)
 }
 
-// lenientAuthority: s (an authority and what follows it) with the escapes of ASCII
-// characters in the host name decoded (the WHATWG host parser decodes the host;
-// url.Parse refuses an escaped ASCII character there), then lenientPath.
+// lenientAuthority: s (an authority and what follows it) with a "%" that does not start
+// an escape in the user info as "%25", and the escapes of ASCII characters in the host
+// name decoded (the WHATWG host parser decodes the host; url.Parse refuses an escaped
+// ASCII character there), but not in the port, which is digits; then lenientPath.
 func lenientAuthority(s string) string {
 	end := strings.IndexAny(s, "/?#")
 	if end < 0 {
 		end = len(s)
 	}
-	host := s[strings.LastIndex(s[:end], "@")+1 : end]
+	at := strings.LastIndex(s[:end], "@") + 1
+	userinfo, host, port := strayPercents(s[:at]), s[at:end], ""
+	if !strings.HasPrefix(host, "[") {
+		if i := strings.LastIndexByte(host, ':'); i >= 0 {
+			host, port = host[:i], host[i:]
+		}
+	}
 	if strings.HasPrefix(host, "[") || !strings.Contains(host, "%") {
-		return s[:end] + lenientPath(s[end:])
+		return userinfo + host + port + lenientPath(s[end:])
 	}
 	var b strings.Builder
-	b.WriteString(s[:end-len(host)])
+	b.WriteString(userinfo)
 	for i := 0; i < len(host); i++ {
 		if host[i] == '%' && i+2 < len(host) && ishex(host[i+1]) && ishex(host[i+2]) {
 			c := unhex(host[i+1])<<4 | unhex(host[i+2])
@@ -910,12 +917,32 @@ func lenientAuthority(s string) string {
 		}
 		b.WriteByte(host[i])
 	}
-	return b.String() + lenientPath(s[end:])
+	return b.String() + port + lenientPath(s[end:])
+}
+
+// strayPercents: s with a "%" that does not start an escape as "%25".
+func strayPercents(s string) string {
+	if !strings.Contains(s, "%") {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && !(i+2 < len(s) && ishex(s[i+1]) && ishex(s[i+2])) {
+			b.WriteString("%25")
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 // lenientPath: s (a path, query, and fragment) with control characters escaped, as the
 // WHATWG URL parser escapes them, and a "%" that does not start an escape in the path
 // and fragment as "%25" (url.Parse refuses both; the query keeps such a "%" as it is).
+// In the query, a space, '"', "'", "<", ">" and the bytes of a character that is not
+// ASCII are escaped too, as browsers escape the query of an http or https URL and okhttp
+// does (QUERY_ENCODE_SET); url.Parse keeps the query as it is, and the request line
+// would carry them raw. The path needs none of this: url.URL escapes it when it is sent.
 func lenientPath(s string) string {
 	inQuery, inFragment := false, false
 	var b strings.Builder
@@ -926,7 +953,7 @@ func lenientPath(s string) string {
 			inQuery = true
 		case c == '#' && !inFragment:
 			inQuery, inFragment = false, true
-		case c < ' ' || c == 0x7f:
+		case c < ' ' || c == 0x7f || inQuery && (c == ' ' || c == '"' || c == '\'' || c == '<' || c == '>' || c >= 0x80):
 			fmt.Fprintf(&b, "%%%02X", c)
 			continue
 		case c == '%' && !inQuery && !(i+2 < len(s) && ishex(s[i+1]) && ishex(s[i+2])):

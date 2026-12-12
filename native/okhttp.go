@@ -141,6 +141,13 @@ func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool 
 // HttpUrl resolves is the URL that http.LocationReference reads (the same rules as
 // HttpUrl.Builder.parse for http and https); one that url.Parse cannot read comes
 // here without a URL (fhttp's Client.do).
+//
+// Authorization: buildRedirectRequest makes each follow-up from the request before it
+// and removes the header when the connection cannot be reused for the new URL (another
+// host, port, or scheme), so once removed it stays removed; a subdomain is another
+// host. fhttp keeps it on a subdomain, so it is removed here. okhttp keeps a Cookie
+// header that you set on every host; the profile does not, for tamamo's rule (fhttp's
+// makeHeadersCopier) keeps it off other hosts.
 func okhttpRedirect(req *http.Request, via []*http.Request) error {
 	if okhttpRefuses(req.URL) {
 		return http.ErrUseLastResponse
@@ -148,18 +155,28 @@ func okhttpRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) > 20 {
 		return errors.New("stopped after 20 redirects")
 	}
+	sameConnection := urlconnectionSameConnection(via[len(via)-1].URL, req.URL)
+	for i := 1; i < len(via) && sameConnection; i++ {
+		sameConnection = urlconnectionSameConnection(via[i-1].URL, via[i].URL)
+	}
+	if !sameConnection {
+		for _, k := range foldKeys(req.Header, "authorization") {
+			delete(req.Header, k)
+		}
+	}
 	return nil
 }
 
 // okhttpRefuses: HttpUrl has only http:// and https:// URLs, each with a host
-// without the characters that HttpUrl refuses in a name (an escaped "%" is one).
+// without the characters that HttpUrl refuses in a name (an escaped "%" is one), and
+// an IPv6 address without a zone (decodeIpv6 refuses the "%"), and a port up to 65535.
 func okhttpRefuses(to *url.URL) bool {
 	if to == nil {
 		return true
 	}
 	s := strings.ToLower(to.Scheme)
-	return s != "http" && s != "https" || to.Hostname() == "" ||
-		!strings.HasPrefix(to.Host, "[") && strings.ContainsAny(to.Hostname(), " #%/?@[\\]")
+	return s != "http" && s != "https" || to.Hostname() == "" || strings.ContainsAny(to.Hostname(), " #%/?@[\\]") ||
+		!validPort(to.Port())
 }
 
 func okhttpTransportOptions() *tls_client.TransportOptions {

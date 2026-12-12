@@ -16,7 +16,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import pytest
 
@@ -81,17 +81,21 @@ class Echo(BaseHTTPRequestHandler):
 
     def do_GET(self):
         Echo.seen.append(self.path)
-        if self.path.startswith(("/redirect?to=", "/cookie-redirect?to=", "/slow-redirect?to=")):
-            if self.path.startswith("/slow-redirect"):
+        # as an HTTP proxy (an absolute URL), Echo is the server of every host name
+        path = "/" + self.path.split("/", 3)[3] if self.path.startswith("http://") else self.path
+        if path.startswith(("/redirect?to=", "/cookie-redirect?to=", "/slow-redirect?to=", "/raw-redirect?to=")):
+            if path.startswith("/slow-redirect"):
                 time.sleep(1)
             self.send_response(302)
-            if self.path.startswith("/cookie-redirect"):
+            if path.startswith("/cookie-redirect"):
                 self.send_header("Set-Cookie", "hop=1; Path=/")
-            self.send_header("Location", self.path.split("=", 1)[1])
+            location = path.split("=", 1)[1]
+            # raw-redirect: the Location unescaped, with what a URL does not carry as it is
+            self.send_header("Location", unquote(location) if path.startswith("/raw-redirect") else location)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        body = json.dumps({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}}).encode()
+        body = json.dumps({"path": path, "headers": {k.lower(): v for k, v in self.headers.items()}}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -1168,9 +1172,9 @@ def test_a_redirect_keeps_the_host_header_on_the_same_host_and_port(native, targ
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
 def test_credentials_do_not_come_back_on_a_later_redirect(native, target, identifier):
     # once a redirect leaves the host of the request, its Authorization and Cookie headers
-    # are gone for the rest of the chain, as in Go 1.23.5 (CVE-2024-45336), Fetch and
-    # okhttp (before, A -> B -> B sent them to B on the last hop); the
-    # urlconnection profile keeps the Cookie header everywhere, as HttpURLConnection does
+    # are gone for the rest of the chain, as in Go 1.23.5 (CVE-2024-45336) (before,
+    # A -> B -> B sent them to B on the last hop); the urlconnection profile keeps the
+    # Cookie header everywhere, as HttpURLConnection does
     port = int(target.rsplit(":", 1)[1])
     other = f"http://localhost:{port}"
     secret = {"Authorization": "Bearer A-secret", "Cookie": "session=A-only"}
@@ -1183,6 +1187,18 @@ def test_credentials_do_not_come_back_on_a_later_redirect(native, target, identi
         r = s.get(f"{target}/redirect?to=/redirect?to=/get", headers=secret)  # the same host: kept
         assert (r.json()["headers"]["authorization"], r.json()["headers"]["cookie"]) == ("Bearer A-secret",
                                                                                         "session=A-only")
+
+
+@pytest.mark.parametrize("identifier", ["chrome_133", "okhttp4_android_13", "urlconnection_android_14"])
+def test_authorization_stays_off_once_okhttp_changes_the_connection(native, target, identifier):
+    # okhttp and HttpURLConnection remove Authorization when the connection cannot be
+    # reused (another host, a subdomain too, port, or scheme), for good; a browser profile
+    # keeps it on a subdomain, as Go does
+    kept = "Bearer S" if identifier == "chrome_133" else None
+    with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
+        r = s.get("http://a.example/redirect?to=http://sub.a.example/redirect?to=http://a.example/get",
+                  headers={"Authorization": "Bearer S"})
+        assert (len(r.history), r.json()["headers"].get("authorization")) == (2, kept)
 
 
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
@@ -1268,7 +1284,8 @@ def test_a_redirect_with_the_scheme_and_no_host_is_relative(native, target, iden
 
 @pytest.mark.parametrize("identifier", ["okhttp4_android_13", "urlconnection_android_14"])
 @pytest.mark.parametrize("location", ["ftp://127.0.0.1/x", "wss://127.0.0.1/x", "http://", "https:",
-                                      "http://:1/x", "http://a%20b/"])
+                                      "http://:1/x", "http://a%20b/", "http://a%25b.example/", "http://[::1%251]:1/",
+                                      "http://127.0.0.1:99999/", "http://127.0.0.1:%38%30/"])
 def test_okhttp_returns_a_redirect_it_cannot_follow(native, target, identifier, location):
     # okhttp's HttpUrl takes no such URL (RetryAndFollowUpInterceptor: resolve returns
     # null): the redirect is the response; HttpURLConnection follows okhttp
@@ -1311,9 +1328,26 @@ def test_a_location_with_a_stray_percent_is_followed(native, target, identifier)
     port = int(target.rsplit(":", 1)[1])
     with Session(timeout=10, client_identifier=identifier) as s:
         for location, path in (("/100%", "/100%25"), ("/get%zz?a=%zz", "/get%25zz?a=%zz"),
-                               (f"http://local%68ost:{port}/get", "/get")):
+                               (f"http://local%68ost:{port}/get", "/get"), (f"http://u%zz@localhost:{port}/get", "/get")):
             r = s.get(f"{target}/redirect?to={location}")
             assert (r.status_code, r.json()["path"], len(r.history)) == (200, path, 1), location
+        # what a URL does not carry as it is: escaped in the path, and in the query as
+        # browsers and okhttp escape it (before, the query went raw, and servers answer 400)
+        r = s.get(f"{target}/raw-redirect?to=" + quote("/p q?a b\"<>'c"))
+        assert (r.status_code, r.json()["path"]) == (200, "/p%20q?a%20b%22%3C%3E%27c")
+
+
+@pytest.mark.parametrize("location, message", [
+    ("http://a%25b.example/", 'invalid host name "a%b.example": %, <, and > cannot be in a host name'),
+    ("http://127.0.0.1:99999/", 'invalid port "99999": out of range 0-65535'),
+])
+def test_a_redirect_to_a_host_that_no_url_has_is_an_invalid_request(native, target, location, message):
+    # url.Parse takes them; browsers do not
+    with Session(timeout=10, retries=2) as s:
+        before = len(Echo.seen)
+        with pytest.raises(InvalidRequestError, match=f"^redirect to {re.escape(location)}: {re.escape(message)}"):
+            s.get(f"{target}/redirect?to={location}")
+        assert len(Echo.seen) == before + 1  # not retried
 
 
 def test_a_library_older_than_the_package_says_so(monkeypatch):

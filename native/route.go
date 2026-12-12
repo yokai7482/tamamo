@@ -227,7 +227,15 @@ func asciiURL(u *url.URL) (*url.URL, error) {
 	if err != nil {
 		return u, err
 	}
+	if port := u.Port(); !validPort(port) { // url.Parse takes any digits; a redirect has no other check
+		return u, fmt.Errorf("invalid port %q: out of range 0-65535", port)
+	}
 	if name := u.Hostname(); name != "" && !strings.HasPrefix(host, "[") {
+		// url.Parse takes "<", ">", and an escaped "%" ("a%25b") in a name; no host name
+		// has them (the forbidden domain code points of the WHATWG URL standard)
+		if strings.ContainsAny(name, "%<>") {
+			return u, fmt.Errorf("invalid host name %q: %%, <, and > cannot be in a host name", name)
+		}
 		if err := dnsLength(asciiName(name)); err != nil {
 			return u, fmt.Errorf("invalid host name %q: %v", name, err)
 		}
@@ -239,6 +247,12 @@ func asciiURL(u *url.URL) (*url.URL, error) {
 	v := *u
 	v.Host = host
 	return &v, nil
+}
+
+// validPort: "" (no port, or "name:") or a number up to 65535.
+func validPort(port string) bool {
+	n, err := strconv.ParseUint(port, 10, 16)
+	return port == "" || err == nil && n <= 65535
 }
 
 // asciiHostport: a host with an optional port ("name", "name:443", "name:") in the

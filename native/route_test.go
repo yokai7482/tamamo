@@ -185,9 +185,15 @@ func TestAsciiURL(t *testing.T) {
 	long := strings.Repeat("x", 60) + "\u00fc" // 64 bytes encoded
 	for _, raw := range []string{"https://a.b\u00fccher.xn--abc/", "https://a\u200db.example/",
 		"https://b\u00fccher..example/", "https://.b\u00fccher.example/", "https://" + long + ".example/",
-		"https://" + strings.Repeat("a.", 125) + "b\u00fccher.example/"} {
-		u, _ := url.Parse(raw)
-		if _, err := asciiURL(u); err == nil || !strings.Contains(err.Error(), "invalid host name") {
+		"https://" + strings.Repeat("a.", 125) + "b\u00fccher.example/",
+		// what url.Parse takes in a name and the WHATWG URL standard does not
+		"http://a%25b.example/", "http://a<b.example/", "http://a>b.example:80/", "http://a.example:65536/"} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", raw, err)
+		}
+		if _, err := asciiURL(u); err == nil || !strings.Contains(err.Error(), "invalid host name") &&
+			!strings.Contains(err.Error(), "invalid port") {
 			t.Errorf("asciiURL(%q): err = %v, want an invalid host name", raw, err)
 		}
 	}
@@ -285,9 +291,19 @@ func TestLocationReference(t *testing.T) {
 		"http://ex%61mple.com/%7e": "http://example.com/%7e",
 		"//ex%61mple.com:80/x":     "http://example.com:80/x",
 		"http://u%40:p@ex%61.com/": "http://u%40:p@exa.com/",
+		"http://u%zz@b.example/":   "http://u%25zz@b.example/",
+		"//b.example:8%30/x":       "", // the port is digits, not escapes
+		// the query escapes of browsers and okhttp; the path is escaped by url.URL
+		"/p q?a b\"c'<d>\xc3\xbc%zz": "http://h.example/p%20q?a%20b%22c%27%3Cd%3E%C3%BC%zz",
 	}
 	for loc, want := range cases {
 		u, err := base.Parse(http.LocationReference(base, loc))
+		if want == "" {
+			if err == nil {
+				t.Errorf("%q: %v; want an error", loc, u)
+			}
+			continue
+		}
 		if err != nil || u.String() != want {
 			t.Errorf("%q: %v, %v; want %q", loc, u, err, want)
 		}

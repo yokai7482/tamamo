@@ -247,8 +247,7 @@ def test_a_cookie_domain_in_any_form_of_its_host():
     for domain in (".", ":443", "[", "[]:80", ".."):
         with pytest.raises(ValueError, match="the cookie domain"):
             jar.set("s", "x", domain=domain)
-        with pytest.raises(ValueError, match="the cookie domain"):
-            jar.to_dict(domain=domain)
+        assert jar.to_dict(domain=domain) == {}  # a lookup finds nothing
     assert [c.name for c in jar] == ["a", "z", "t"]
 
 
@@ -305,7 +304,9 @@ def test_get_chooses_by_domain_and_path_as_requests_does():
 
 
 @pytest.mark.parametrize("domain", [".", ":443", "[]", "]", "a b", "a/b", "a%41b", "[v1.x]", "a:b:c",
-                                    "[::1]junk", "[::1", "example.com:http", "[::1]:x"])
+                                    "[::1]junk", "[::1", "example.com:http", "[::1]:x",
+                                    # what IDNA maps to a character that no host name has
+                                    "a\uff0fb.example", "\u2100.example", "a\uff05b.example", "a\uff20b.example"])
 def test_a_domain_that_names_no_host_is_refused(domain):
     # before, "a b" and "a/b" were kept as names, "[::1]junk" and "[::1" were ::1
     with pytest.raises(ValueError, match="cookie domain"):
@@ -315,11 +316,64 @@ def test_a_domain_that_names_no_host_is_refused(domain):
 def test_a_domain_is_stored_in_one_form():
     forms = {" Example.COM.:443 ": "example.com", "[::1]:8080": "::1", "0:0:0:0:0:0:0:1": "::1",
              "[fe80::1%25eth0]": "fe80::1%eth0", "fe80::1%25eth0": "fe80::1%eth0", "fe80::1%eth0": "fe80::1%eth0",
-             "[::FFFF:1.2.3.4]": "::ffff:1.2.3.4", "::ffff:102:304": "::ffff:1.2.3.4", "x_y.example": "x_y.example"}
+             "[::FFFF:1.2.3.4]": "::ffff:1.2.3.4", "::ffff:102:304": "::ffff:1.2.3.4", "x_y.example": "x_y.example",
+             # the spaces that the native jar trims (Go's TrimSpace), the zone in lower case
+             # as Go writes it, a trailing dot after an address
+             "\xa0example.com\u3000": "example.com", "\x85example.com": "example.com",
+             "[::FFFF:1.2.3.4%25ETH0]": "::ffff:1.2.3.4%eth0", "::1.": "::1"}
     for domain, stored in forms.items():
         jar = CookieJar()
         jar.set("a", "1", domain=domain)
         assert [c.domain for c in jar] == [stored], domain
+
+
+def test_update_adds_no_cookie_when_one_names_no_host():
+    # every domain is read first: before, the cookies up to the bad one stayed in the jar
+    jar = CookieJar()
+    jar.set("kept", "0", domain="example.test")
+    with pytest.raises(ValueError, match="^the cookie 'b': the cookie domain 'a b'"):
+        jar.update([{"name": "a", "value": "1", "domain": "ok.example"}, {"name": "b", "value": "2", "domain": "a b"}])
+    assert [c.name for c in jar] == ["kept"]
+    with pytest.raises(ValueError):
+        jar.update({"x": "1"}, domain="a/b")
+    assert [c.name for c in jar] == ["kept"]
+
+
+def test_a_lookup_by_a_domain_that_names_no_host_finds_nothing():
+    # as RequestsCookieJar's lookups: the default, no change, an empty dict (set() raises)
+    jar = CookieJar()
+    jar.set("a", "1", domain="example.test")
+    assert jar.get("a", "default", domain="a b") == "default"
+    assert jar.get_cookie("a", domain="a/b") is None
+    jar.remove("a", domain="a b")
+    jar.clear_domain("[::1]junk")
+    assert jar.to_dict(domain="a b") == {}
+    assert jar.to_dict() == {"a": "1"}
+
+
+def test_a_cookie_of_the_native_jar_with_a_domain_python_refuses_is_kept():
+    # Go's url.Parse takes "a%25b.example" as a host: its cookies stay as Go stores them,
+    # and the response does not fail on them; a deletion finds them; a copy keeps them
+    jar = CookieJar()
+    jar._applyNative([{"name": "x", "value": "1", "domain": "a%b.example", "path": "/"},
+                      {"name": "y", "value": "2", "domain": "Example.TEST", "path": "/", "hostOnly": True}])
+    assert [(c.name, c.domain, c.host_only) for c in jar] == [("x", "a%b.example", False), ("y", "example.test", True)]
+    assert [c.domain for c in CookieJar(jar)] == ["a%b.example", "example.test"]
+    assert [c.domain for c in CookieJar(list(jar))] == ["a%b.example", "example.test"]
+    jar._applyNative([{"name": "x", "domain": "a%b.example", "path": "/", "deleted": True}])
+    assert [c.name for c in jar] == ["y"]
+
+
+def test_a_requests_cookie_of_an_ipv6_address_is_for_that_address():
+    # http.cookiejar stores the host-only cookie of http://[::1]:8080/ for "[::1].local"
+    # (its effective host name); before, reading it raised ValueError
+    import http.cookiejar
+    std = http.cookiejar.CookieJar()
+    std.set_cookie(http.cookiejar.Cookie(0, "v6", "1", None, False, "[::1].local", False, False, "/", True,
+                                         False, None, True, None, None, {}))
+    jar = CookieJar(std)
+    assert [(c.name, c.domain, c.host_only) for c in jar] == [("v6", "::1", True)]
+    assert [c.name for c in jar.for_url("http://[::1]:8080/")] == ["v6"]
 
 
 def test_the_idna_form_is_not_cached_without_the_native_library(monkeypatch):

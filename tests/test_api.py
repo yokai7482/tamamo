@@ -451,16 +451,34 @@ def test_query_strings_and_bodies_take_the_forms_requests_takes(server, native):
     (lambda: {"data": io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")},
      r"^data: the file cannot be read as text \(.*\); open it in binary mode"),
     (lambda: {"files": {"f": io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")}},
-     r"^files: the file cannot be read as text \(.*\); open it in binary mode"),
+     r"^files=: the file 'f' cannot be read as text \(.*\); open it in binary mode"),
     ({"files": {"f": ("a.txt",)}}, r"^files=: the file 'f': file spec must be \(filename, content"),
     ({"files": [("f",)]}, r"^files must be a dict or a list of \(name, file\) pairs"),
     ({"files": {"f": 1.5}}, r"^files=: the file 'f': the content of a file must be bytes, a str, or a file object; got float$"),
+    (lambda: {"files": {"f": _closedFile()}}, r"^files=: the file 'f': I/O operation on closed file"),
+    (lambda: {"files": [("g", ("g.bin", _closedFile()))]}, r"^files=: the file 'g': I/O operation on closed file"),
 ])
 def test_bodies_and_query_strings_of_another_type_fail_before_sending(native, options, message):
+    # each error of a file names it, as encode_multipart's errors do
     for retries in (0, 2):  # a session with retries reads the files first: the same error
         with Session(retries=retries) as session:
             with pytest.raises(tamamo.InvalidRequestError, match=message):
                 session.post("http://127.0.0.1:9/", **(options() if callable(options) else options))
+
+
+def _closedFile():
+    handle = io.BytesIO(b"x")
+    handle.close()
+    return handle
+
+
+def test_a_field_error_can_be_pickled_and_copied():
+    import copy
+    import pickle
+    from tamamo.multipart import FieldError
+    error = FieldError("the field 'a': bad", "data")
+    for clone in (pickle.loads(pickle.dumps(error)), copy.copy(error)):
+        assert (type(clone), str(clone), clone.argument) == (FieldError, "the field 'a': bad", "data")
 
 
 def test_a_number_as_the_content_of_a_file_is_its_text():

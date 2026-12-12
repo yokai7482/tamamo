@@ -21,15 +21,18 @@ from ._proxies import _host
 # what no host name has: the forbidden domain code points of the WHATWG URL standard
 # (C0 controls, space, "#", "%", "/", ":", "<", ">", "?", "@", "[", "\\", "]", "^", "|", DEL)
 _NOT_IN_NAME = frozenset(map(chr, range(0x21))) | frozenset('#%/:<>?@[\\]^|\x7f')
+# the spaces that Go's strings.TrimSpace removes (unicode.IsSpace), as the native jar trims a domain
+_SPACES = "\t\n\v\f\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a" \
+          "\u2028\u2029\u202f\u205f\u3000"
 
 
 def _normalize_domain(domain: str) -> str:
     """A cookie domain as the jar stores it: without spaces at the ends, a port, and a leading
     or trailing dot; an IPv6 address without brackets (its zone unescaped, as in a URL); a
     name in the form of _asciiHost. A domain that names no host (".", ":443", "[]", "a b",
-    "a/b", "[::1]x", "example.com:http") is a ValueError: an empty domain is the one of a
-    cookie for every host."""
-    name = domain.strip(" \t\r\n").lstrip(".")
+    "a/b", "[::1]x", "example.com:http", "a／b.example", which IDNA maps to "a/b.example")
+    is a ValueError: an empty domain is the one of a cookie for every host."""
+    name = domain.strip(_SPACES).lstrip(".")
     port = ""
     if name.startswith("["):  # [::1], [::1]:8080, [fe80::1%25eth0]
         name, close, port = name[1:].partition("]")
@@ -37,15 +40,36 @@ def _normalize_domain(domain: str) -> str:
         if port: port = port[1:] if port[0] == ":" else "x"
         name = _ipv6(name, domain)
     elif name.count(":") == 1: name, port = name.split(":")  # name:port; an IPv6 address has more
-    elif ":" in name: name = _ipv6(name, domain)  # ::1, fe80::1%25eth0
+    elif ":" in name: name = _ipv6(name.rstrip("."), domain)  # ::1, fe80::1%25eth0
     if port and not (port.isascii() and port.isdigit()):
         raise ValueError(f"the cookie domain {domain!r} has a port that is not a number")
     if ":" not in name:
         name = name.strip(".")
         if any(c in _NOT_IN_NAME for c in name): raise ValueError(f"the cookie domain {domain!r} is not a host name")
-        name = _asciiHost(name)
+        if name.isascii(): name = name.lower()
+        else:
+            try: name = _idnaName(name)
+            except RuntimeError: name = name.lower()  # TLSClientError: no native library, the name as it is
+            else:  # what IDNA refuses or maps to a character that no host name has ("℀" is "a/c")
+                if not name.isascii() or any(c in _NOT_IN_NAME for c in name):
+                    raise ValueError(f"the cookie domain {domain!r} is not a host name") from None
     if domain and not name: raise ValueError(f"the cookie domain {domain!r} names no host")
     return name
+
+
+def _lookupDomain(domain: str) -> str | None:
+    """The domain of a lookup (get, remove, clear_domain, to_dict) in the form of the jar, or
+    None for a domain that names no host, which no cookie has: a lookup finds nothing, as
+    RequestsCookieJar's does, instead of raising as set() does."""
+    try: return _normalize_domain(domain)
+    except ValueError: return None
+
+
+def _nativeDomain(domain: str) -> str:
+    """A domain that the native jar reports: in the form of _normalize_domain, or as Go
+    stores it if Python refuses it, so that a response never fails on its cookies."""
+    try: return _normalize_domain(domain)
+    except ValueError: return domain
 
 
 def _ipv6(address: str, domain: str) -> str:
@@ -63,7 +87,7 @@ def _ipv6Text(address: ipaddress.IPv6Address) -> str:
     mapped = address.ipv4_mapped
     if mapped is None: return str(address).lower()
     zone = f"%{address.scope_id}" if address.scope_id else ""
-    return f"::ffff:{mapped}{zone}"
+    return f"::ffff:{mapped}{zone}".lower()
 
 
 def _asciiHost(host: str) -> str:
@@ -173,12 +197,15 @@ def _fromStdlib(c: http.cookiejar.Cookie) -> dict[str, Any]:
     without the leading dot that was not set by a Domain attribute is host-only.
     http.cookiejar keeps the cookies of a host without a dot for "<host>.local" (its
     effective host name, RFC 2965) and sends them to both names; a "localhost.local"
-    cookie is "localhost"'s (RFC 6761: localhost is this machine). Any other "<host>.local"
-    stays as it is: it is also an mDNS name, which another machine can answer for."""
+    cookie is "localhost"'s (RFC 6761: localhost is this machine), and so is a
+    "[<IPv6 address>].local" cookie the address's. Any other "<host>.local" stays as it is:
+    it is also an mDNS name, which another machine can answer for."""
     httpOnly = any(c.has_nonstandard_attr(k) for k in ("HttpOnly", "httponly"))
     sameSite = next((c.get_nonstandard_attr(k) for k in ("SameSite", "samesite") if c.has_nonstandard_attr(k)), None)
     domain = c.domain or ""
-    if not c.domain_specified and domain.lower() == "localhost.local": domain = domain[:-6]
+    if not c.domain_specified and domain.lower().endswith(".local") and (
+            domain.lower() == "localhost.local" or domain.startswith("[")):
+        domain = domain[:-6]
     return {"name": c.name, "value": c.value or "", "domain": domain, "path": c.path or "/",
             "expires": _expiry(c.expires), "secure": bool(c.secure), "http_only": httpOnly,
             "same_site": _SAME_SITE.get(str(sameSite).lower()) if sameSite else None,
@@ -295,7 +322,7 @@ class CookieJar:
         with self._lock: self._set(name, value, domain, path, expires, secure, http_only, same_site, host_only)
 
     def _set(self, name: str, value: str, domain: str, path: str, expires: float | None, secure: bool,
-             http_only: bool, same_site: str | None, host_only: bool) -> None:
+             http_only: bool, same_site: str | None, host_only: bool, normalized: bool = False) -> None:
         if not domain:
             # update the most specific existing same-name cookie in place instead of
             # shadowing it with a domainless duplicate (jar["sid"] = "x" semantics)
@@ -305,7 +332,7 @@ class CookieJar:
                 target.value = str(value)
                 if expires is not None: target.expires = expires
                 return
-        domain = _normalize_domain(domain)
+        if not normalized: domain = _normalize_domain(domain)
         self._items = [c for c in self._items if not (c.name == name and c.domain == domain and c.path == path)]
         self._items.append(JarCookie(str(name), str(value), domain, path or "/", expires, secure, http_only, same_site, bool(host_only and domain)))
 
@@ -314,27 +341,51 @@ class CookieJar:
         cookie gets ``domain``), another :class:`CookieJar`, an ``http.cookiejar.CookieJar``
         (requests, curl_cffi, httpx), or a list of :class:`JarCookie`, ``http.cookiejar.Cookie``
         or dicts in a browser / Playwright / Selenium export format (see :func:`_fromMapping`).
-        Every cookie without a domain gets ``domain``."""
+        Every cookie without a domain gets ``domain``. A domain that names no host raises
+        ValueError, and then no cookie is added."""
         if isinstance(values, (str, bytes)):
             raise TypeError("CookieJar.update() takes cookies, not text: use load() for a Cookie header "
                             "or load_file() for a cookies.json / cookies.txt file")
         stdlib = _stdlibJar(values)
-        if isinstance(values, CookieJar): items = [vars(c).copy() for c in values._copy()]
+        fromJar: list[bool] = []  # a cookie of a jar keeps a domain that names no host (see _nativeDomain)
+        if isinstance(values, CookieJar):
+            items = [vars(c).copy() for c in values._copy()]
+            fromJar = [True] * len(items)
         elif stdlib is not None: items = [_fromStdlib(c) for c in stdlib]
         elif hasattr(values, "items"):
             items = [{"name": name, "value": value, "domain": domain} for name, value in values.items()]
         else:
             items = []
             for item in values:
+                fromJar.append(isinstance(item, JarCookie))
                 if isinstance(item, JarCookie): items.append(vars(item).copy())
                 elif isinstance(item, http.cookiejar.Cookie): items.append(_fromStdlib(item))
                 elif isinstance(item, Mapping): items.append(_fromMapping(item, domain))
                 else: raise TypeError(f"cannot read a cookie from {type(item).__name__}")
-        if domain:
-            for item in items:
-                if not item.get("domain"): item["domain"] = domain
+        fromJar += [False] * (len(items) - len(fromJar))
+        for item, jarCookie in zip(items, fromJar):  # every domain first: a domain that names no host adds no cookie
+            if domain and not item.get("domain"): item["domain"] = domain
+            if item.get("domain"):
+                try: item["domain"] = _normalize_domain(item["domain"])
+                except ValueError as exc:
+                    if jarCookie: continue
+                    raise ValueError(f"the cookie {item.get('name')!r}: {exc}") from None
         with self._lock:
-            for item in items: self._set(**{**_COOKIE_DEFAULTS, **item})
+            for item in items: self._set(**{**_COOKIE_DEFAULTS, **item}, normalized=True)
+
+    def _applyNative(self, delta: list[dict[str, Any]]) -> None:
+        """What the server set and deleted during one request, as the native jar reports it."""
+        with self._lock:
+            for item in delta:
+                domain, path = _nativeDomain(item.get("domain") or ""), item.get("path") or "/"
+                if item.get("deleted"):
+                    self._items = [c for c in self._items if not (c.name == item["name"] and c.domain == domain
+                                                                  and c.path == path)]
+                    continue
+                expires = item.get("expires")
+                self._set(item["name"], str(item.get("value", "")), domain, path, float(expires) if expires else None,
+                          bool(item.get("secure")), bool(item.get("httpOnly")), item.get("sameSite"),
+                          bool(item.get("hostOnly")), normalized=True)
 
     # -- files ----------------------------------------------------------------
     def save(self, path: Any, *, format: str | None = None) -> None:
@@ -391,8 +442,10 @@ class CookieJar:
 
     def get_cookie(self, name: str, *, domain: str | None = None, path: str | None = None) -> Cookie | None:
         """The cookie ``name`` (of ``domain`` and ``path`` when given); of several, the one
-        with the longest domain."""
-        domain = None if domain is None else _normalize_domain(domain)
+        with the longest domain. A domain that names no host has none."""
+        if domain is not None:
+            domain = _lookupDomain(domain)
+            if domain is None: return None
         with self._lock:
             found = [c for c in self._items if c.name == name and (domain is None or c.domain == domain)
                      and (path is None or c.path == path)]
@@ -406,11 +459,15 @@ class CookieJar:
         return item.value if item else default
 
     def remove(self, name: str, *, domain: str | None = None, path: str | None = None) -> None:
-        domain = None if domain is None else _normalize_domain(domain)
+        if domain is not None:
+            domain = _lookupDomain(domain)
+            if domain is None: return
         with self._lock: self._items = [c for c in self._items if not (c.name == name and (domain is None or c.domain == domain) and (path is None or c.path == path))]
 
     def clear_domain(self, domain: str) -> None:
-        domain = _normalize_domain(domain)
+        normalized = _lookupDomain(domain)
+        if normalized is None: return
+        domain = normalized
         with self._lock: self._items = [c for c in self._items if c.domain != domain]
 
     def to_dict(self, *, domain: str | None = None, url: str | None = None) -> dict[str, str]:
@@ -421,7 +478,8 @@ class CookieJar:
             selected: dict[str, str] = {}
             for c in self.for_url(url): selected.setdefault(c.name, c.value)
             return selected
-        host = _normalize_domain(domain) if domain else ""
+        host = _lookupDomain(domain) if domain else ""
+        if host is None: return {}
         chosen: dict[str, JarCookie] = {}
         for c in self._copy():
             if host and not c.matches(host): continue

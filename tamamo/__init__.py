@@ -509,18 +509,21 @@ def _rewindableFiles(files: Any) -> Any:
     (a second read of a file object returns nothing)."""
     if files is None: return None
     from .multipart import _guessFilename
+    try: pairs = list(files.items()) if hasattr(files, "items") else [(name, spec) for name, spec in files]
+    except (TypeError, ValueError) as exc: raise _filesError(exc) from None
     out = []
-    try:
-        for name, spec in (list(files.items()) if hasattr(files, "items") else list(files)):
+    for name, spec in pairs:
+        what = f"files=: the file {name!r}"  # as encode_multipart's errors name it
+        try:
             if isinstance(spec, (tuple, list)):
-                spec = tuple(_readData(item, "files") if index == 1 and hasattr(item, "read") else item
+                spec = tuple(_readData(item, what) if index == 1 and hasattr(item, "read") else item
                              for index, item in enumerate(spec))
             elif hasattr(spec, "read"):
-                spec = (_guessFilename(spec) or name, _readData(spec, "files"))
-            out.append((name, spec))
-    except InvalidRequestError: raise  # a text file that cannot be decoded
-    except (TypeError, ValueError) as exc:
-        raise _filesError(exc) from None
+                spec = (_guessFilename(spec) or name, _readData(spec, what))
+        except InvalidRequestError: raise  # a text file that cannot be decoded
+        except (TypeError, ValueError) as exc:  # a closed file, a name that is not a file name
+            raise InvalidRequestError(f"{what}: {exc}", kind="invalid_request") from None
+        out.append((name, spec))
     return out
 
 
@@ -926,17 +929,7 @@ class Response:
 def _applyJarDelta(jar: CookieJar, delta: Any) -> None:
     """Merge what the server set / deleted during one request (every redirect hop) into the jar."""
     if not isinstance(delta, list): return
-    for item in delta:
-        if not isinstance(item, dict) or not item.get("name"): continue
-        domain, path = item.get("domain") or "", item.get("path") or "/"
-        if item.get("deleted"):
-            jar.remove(item["name"], domain=domain, path=path)
-            continue
-        expires = item.get("expires")
-        jar.set(item["name"], str(item.get("value", "")), domain=domain, path=path,
-                expires=float(expires) if expires else None, secure=bool(item.get("secure")),
-                http_only=bool(item.get("httpOnly")), same_site=item.get("sameSite"),
-                host_only=bool(item.get("hostOnly")))
+    jar._applyNative([item for item in delta if isinstance(item, dict) and item.get("name")])
 
 
 def _carriesQuic(proxy: str | None, udp_proxy: str | None) -> bool:
@@ -1126,12 +1119,12 @@ def _urlencode(name: str, value: Any) -> str:
         raise InvalidRequestError(f"{name} must be a dict or a list of (name, value) pairs", kind="invalid_request") from None
 
 
-def _readData(file: Any, option: str = "data") -> Any:
+def _readData(file: Any, what: str = "data: the file") -> Any:
     """The content of a file in data= or files=; a text file that its encoding cannot decode
     raises InvalidRequestError, which tells to open it in binary mode."""
     try: return file.read()
     except UnicodeDecodeError as exc:
-        raise InvalidRequestError(f"{option}: the file cannot be read as text ({exc}); open it in binary mode "
+        raise InvalidRequestError(f"{what} cannot be read as text ({exc}); open it in binary mode "
                                   "('rb') to send its bytes as they are", kind="invalid_request") from None
 
 
