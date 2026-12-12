@@ -236,7 +236,7 @@ For how tamamo follows redirects, see [Redirect behavior](#redirect-behavior), l
 | `proxy` | `str` | The session's route | A proxy for this request and all its redirects; `no_proxy` does not apply to it. `""` sends the request directly, even when the session or the environment has a proxy. See [Using proxies](proxies.md). |
 | `allow_redirects` | `bool` | `True` | Follow redirects. |
 | `header_order` | `list[str]` | Session header order | Header order for this request. |
-| `host_override` | `str` | `None` | Value of the `Host` header (`:authority` for HTTP/2 and HTTP/3); a name that is not ASCII is sent in its IDNA form (`xn--...`). The connection, Server Name Indication (SNI), and certificate verification use the host from the URL. A `Host` header that you set wins over it. A value that is not a host name or address with an optional port, such as `a b` or `a/b`, raises `InvalidRequestError`. |
+| `host_override` | `str` | `None` | Value of the `Host` header (`:authority` for HTTP/2 and HTTP/3); a name that is not ASCII is sent in its IDNA form (`xn--...`). The connection, Server Name Indication (SNI), and certificate verification use the host from the URL. A `Host` header that you set wins over it. A value that is not a host name or address with an optional port, such as `a b`, `a/b`, or `example.com:0`, raises `InvalidRequestError`. |
 | `stream` | `bool` | `False` | Return the response when the headers arrive, and read the body later. |
 | `max_content_size` | `int` | Session limit | Limit on the decompressed body for this request. |
 | `retries` | `int` or `Retry` | Session retries | Replaces the session's retries for this request. |
@@ -305,7 +305,7 @@ As in the `requests` library, some headers stay:
 
 ### The Host header
 
-A `Host` header that you set, in any spelling, replaces the one that tamamo adds, and over HTTP/2 and HTTP/3 it is the `:authority`. It wins over `host_override`. It changes only what the server sees: the connection, the TLS server name, the certificate check, the request to an HTTP proxy, and the cookies use the host of the URL. A redirect to the same host and port keeps the header; a redirect to another host or port sends the name of that host. curl compares only the host name, so it keeps the header on a redirect to another port or from `http://` to `https://`, and okhttp keeps it on every redirect; the okhttp profiles follow tamamo's rule. A value that is not a host name or address with an optional port, such as `a b` or `a/b`, raises `InvalidRequestError` before the request is sent.
+A `Host` header that you set, in any spelling, replaces the one that tamamo adds, and over HTTP/2 and HTTP/3 it is the `:authority`. It wins over `host_override`. It changes only what the server sees: the connection, the TLS server name, the certificate check, the request to an HTTP proxy, and the cookies use the host of the URL. A redirect to the same host and port keeps the header; a redirect to another host or port sends the name of that host. curl compares only the host name, so it keeps the header on a redirect to another port or from `http://` to `https://`, and okhttp keeps it on every redirect; the okhttp profiles follow tamamo's rule. A value that is not a host name or address with an optional port, such as `a b`, `a/b`, a name with `%`, `<`, or `>`, or a port of 0 or above 65535, raises `InvalidRequestError` before the request is sent.
 
 ### Header validation
 
@@ -322,6 +322,10 @@ Over HTTP/2 and HTTP/3, you cannot send `Connection` (except `keep-alive` and `c
 * If `Accept-Encoding` is in neither the session nor the request, the transport adds `Accept-Encoding: gzip, deflate, br` (`gzip` in okhttp style). To leave it out, pass `{"Accept-Encoding": None}`. The response is decompressed automatically.
 * The transport does not add `User-Agent` on its own, except in okhttp style. If you remove it from the session, it is not sent.
 
+## URLs
+
+The path and query of a URL are sent percent-escaped, as browsers send them: in the query, a space, `"`, `'`, `<`, `>`, and the bytes of a character that is not ASCII; in the path, these except `'`, and `\`, `^`, `` ` ``, `{`, `|`, and `}`. A percent-escape is sent as it is, so `%2F` stays `%2F`, and a `%` that does not start one is sent as `%25`, except in the query. A host name that is not ASCII is mapped and encoded by IDNA (UTS #46), as in requests, and its letters are lowercased.
+
 ## Redirect behavior
 
 A request follows at most 20 redirects, like a browser that follows the Fetch standard. The 21st redirect raises `TooManyRedirects`.
@@ -336,10 +340,11 @@ The method of the next request is chosen as in browsers.
 
 * When the method changes, `Content-Type`, `Content-Encoding`, `Content-Language`, `Content-Location`, `Content-Length`, and `Origin` are dropped together with the body, as in Chromium.
 * `Referer` is not added on redirects. The browser keeps the original referrer, and so does the `requests` library. Your own `Referer` is carried over as is.
-* On a move to another host or port, `Authorization` and your `Cookie` header are dropped. A subdomain of the original host with the same port counts as the same host. Ports are compared with defaults applied, so a move from `http://host/` to `https://host/` (port 80 to 443) drops them too. Once dropped, they stay dropped for the rest of the redirects, even back on the original host, as in Go. The okhttp and urlconnection profiles drop `Authorization` as okhttp does: on a move to another host, a subdomain too, or to another port or scheme. The urlconnection profiles keep your `Cookie` header on every host, as HttpURLConnection does. Cookies from the jar are selected again for the new address.
+* On a move to another host or port, `Authorization` and your `Cookie` header are dropped. A subdomain of the original host with the same port counts as the same host. Ports are compared with defaults applied, so a move from `http://host/` to `https://host/` (port 80 to 443) drops them too. Once dropped, they stay dropped for the rest of the redirects, even back on the original host, as in Go. The okhttp and urlconnection profiles drop `Authorization` as okhttp does: on a move to another host, a subdomain too, or to another port or scheme, but not to the same host and port written in another form, such as `[0:0:0:0:0:0:0:1]` for `[::1]` or the `xn--` form of a name. The urlconnection profiles keep your `Cookie` header on every host, as HttpURLConnection does. Cookies from the jar are selected again for the new address.
 * Every redirect uses the profile's TLS and HTTP/2 parameters, including moves between `http://` and `https://`.
 * Each redirect takes the route of its own URL: `no_proxy`, `NO_PROXY`, and the `HTTP_PROXY` or `HTTPS_PROXY` of its scheme apply again, unless the request has its own `proxy=`. A redirect to a URL whose route cannot carry the request, such as an `https://` URL through an HTTP proxy with `http_version="3"`, raises `SessionConfigurationError`, as the same request to that URL does. For more information, see [Bypass the proxy for some hosts](proxies.md#bypass-the-proxy-for-some-hosts).
-* Your `Proxy-Authorization` header is dropped on every redirect.
+* Your `Proxy-Authorization` header is dropped on every redirect. A user name and password in the `Location` are not sent, as in browsers and okhttp.
+* The `Location` is read as browsers and okhttp read it: a backslash is a slash, and the path and query are percent-escaped as in a request URL (see [URLs](#urls)). A redirect to a URL that browsers refuse, such as a host name with `%`, `<`, or `>`, a port of 0 or above 65535, or an IPv6 address with a zone, raises `InvalidRequestError`. The okhttp and urlconnection profiles return a redirect that okhttp cannot follow, such as one with such a port, as the response.
 * Cookies set on any redirect go into the jar.
 * The redirects that were followed are in `r.history`.
 

@@ -156,6 +156,8 @@ func runCall(rawInput []byte) map[string]any {
 	if opts.RedirectRoutes != nil && in.FollowRedirects && !opts.Describe {
 		ctl.router = newHopRouter(opts.RedirectRoutes, in, rawInput, sessionProxy, ctl)
 	}
+	// a space in the query, "a%2Fb c" in the path: sent escaped, as by browsers and requests
+	in.RequestUrl = http.RequestReference(in.RequestUrl)
 	req, clientErr := src.BuildRequest(in)
 	if clientErr != nil {
 		return failure("invalid_request", clientErr.Error(), ctl)

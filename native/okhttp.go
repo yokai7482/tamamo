@@ -145,7 +145,8 @@ func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool 
 // Authorization: buildRedirectRequest makes each follow-up from the request before it
 // and removes the header when the connection cannot be reused for the new URL (another
 // host, port, or scheme), so once removed it stays removed; a subdomain is another
-// host. fhttp keeps it on a subdomain, so it is removed here. okhttp keeps a Cookie
+// host, and another spelling of the host or port is the same one. fhttp keeps it on a
+// subdomain and drops it for another spelling, so it is set here. okhttp keeps a Cookie
 // header that you set on every host; the profile does not, for tamamo's rule (fhttp's
 // makeHeadersCopier) keeps it off other hosts.
 func okhttpRedirect(req *http.Request, via []*http.Request) error {
@@ -159,9 +160,15 @@ func okhttpRedirect(req *http.Request, via []*http.Request) error {
 	for i := 1; i < len(via) && sameConnection; i++ {
 		sameConnection = urlconnectionSameConnection(via[i-1].URL, via[i].URL)
 	}
-	if !sameConnection {
-		for _, k := range foldKeys(req.Header, "authorization") {
-			delete(req.Header, k)
+	for _, k := range foldKeys(req.Header, "authorization") {
+		delete(req.Header, k)
+	}
+	if sameConnection { // fhttp drops it for the host in another spelling ("[0:0:0:0:0:0:0:1]", port "080")
+		if req.Header == nil {
+			req.Header = http.Header{}
+		}
+		for _, k := range foldKeys(via[0].Header, "authorization") {
+			req.Header[k] = append([]string(nil), via[0].Header[k]...)
 		}
 	}
 	return nil
@@ -169,7 +176,9 @@ func okhttpRedirect(req *http.Request, via []*http.Request) error {
 
 // okhttpRefuses: HttpUrl has only http:// and https:// URLs, each with a host
 // without the characters that HttpUrl refuses in a name (an escaped "%" is one), and
-// an IPv6 address without a zone (decodeIpv6 refuses the "%"), and a port up to 65535.
+// an IPv6 address without a zone (decodeIpv6 refuses the "%"), and a port from 1 to
+// 65535. HttpUrl takes "<" and ">" in a name: okhttp follows such a redirect and fails to
+// resolve the name, and the profile raises InvalidRequestError, as the others do.
 func okhttpRefuses(to *url.URL) bool {
 	if to == nil {
 		return true

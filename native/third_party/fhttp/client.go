@@ -235,7 +235,9 @@ func send(ireq *Request, rt RoundTripper, deadline time.Time) (resp *Response, d
 		req.Header = make(Header)
 	}
 
-	if u := req.URL.User; u != nil && req.Header.Get("Authorization") == "" {
+	// the user info of the URL of a request, not of a Location: browsers and okhttp
+	// send none of it, and requests only the user info of the first URL
+	if u := req.URL.User; u != nil && req.Response == nil && req.Header.Get("Authorization") == "" {
 		username := u.Username()
 		password, _ := u.Password()
 		forkReq()
@@ -842,12 +844,10 @@ func (c *Client) makeHeadersCopier(ireq *Request) func(*Request) {
 //     "https:get" from an http:// page is https://get/ (requests: /get on the same host);
 //   - a first path segment with a colon that does not follow a scheme ("1abc:x") is a
 //     path, which url.Parse refuses;
-//   - an escape of an ASCII character in the host name is decoded ("ex%41mple.com"),
-//     unless the character cannot be in a host name ("a%2Fb", which then fails);
-//   - control characters in the path, query, and fragment are escaped ("%0B"), and a
-//     "%" that does not start an escape in the path and fragment is "%25": browsers
-//     and okhttp send such a "%" as it is, which url.URL cannot hold, and servers
-//     read "%25" as the same "%".
+//   - an escape of an ASCII character in the host name is decoded ("ex%41mple.com",
+//     "a%3Cb" as "a<b", which asciiURL then refuses), unless url.Parse refuses the
+//     character in a host name ("a%2Fb", which then fails);
+//   - the path, query, and fragment are escaped as lenientPath escapes them.
 //
 // Tabs and newlines are removed, and spaces and control characters at the ends. Any
 // other loc, such as one with another scheme, is returned as it is.
@@ -887,8 +887,8 @@ func LocationReference(base *url.URL, loc string) string {
 
 // lenientAuthority: s (an authority and what follows it) with a "%" that does not start
 // an escape in the user info as "%25", and the escapes of ASCII characters in the host
-// name decoded (the WHATWG host parser decodes the host; url.Parse refuses an escaped
-// ASCII character there), but not in the port, which is digits; then lenientPath.
+// name decoded (the WHATWG host parser and okhttp decode the host; url.Parse refuses an
+// escaped ASCII character there), but not in the port, which is digits; then lenientPath.
 func lenientAuthority(s string) string {
 	end := strings.IndexAny(s, "/?#")
 	if end < 0 {
@@ -909,7 +909,7 @@ func lenientAuthority(s string) string {
 	for i := 0; i < len(host); i++ {
 		if host[i] == '%' && i+2 < len(host) && ishex(host[i+1]) && ishex(host[i+2]) {
 			c := unhex(host[i+1])<<4 | unhex(host[i+2])
-			if c > ' ' && c < 0x7f && !strings.ContainsRune(`#%/:<>?@[\]^|`, rune(c)) {
+			if c > ' ' && c < 0x7f && !strings.ContainsRune(`#%/:?@[\]^|`, rune(c)) {
 				b.WriteByte(c)
 				i += 2
 				continue
@@ -939,10 +939,17 @@ func strayPercents(s string) string {
 // lenientPath: s (a path, query, and fragment) with control characters escaped, as the
 // WHATWG URL parser escapes them, and a "%" that does not start an escape in the path
 // and fragment as "%25" (url.Parse refuses both; the query keeps such a "%" as it is).
+//
 // In the query, a space, '"', "'", "<", ">" and the bytes of a character that is not
 // ASCII are escaped too, as browsers escape the query of an http or https URL and okhttp
-// does (QUERY_ENCODE_SET); url.Parse keeps the query as it is, and the request line
-// would carry them raw. The path needs none of this: url.URL escapes it when it is sent.
+// does (QUERY_ENCODE_SET): url.Parse keeps the query as it is, and the request line
+// would carry them raw.
+//
+// In the path, a space, '"', "<", ">", "\\", "^", "`", "{", "|", "}" and the bytes of a
+// character that is not ASCII are escaped, as okhttp escapes them (PATH_SEGMENT_ENCODE_SET):
+// url.URL sends the path as it is written only when it has none of these; otherwise it
+// sends the decoded path escaped again, and "a%2Fb" goes as "a/b". Browsers escape these
+// too, except "\\" (a slash to them) and some of "^" and "|", which url.URL cannot send.
 func lenientPath(s string) string {
 	inQuery, inFragment := false, false
 	var b strings.Builder
@@ -953,7 +960,8 @@ func lenientPath(s string) string {
 			inQuery = true
 		case c == '#' && !inFragment:
 			inQuery, inFragment = false, true
-		case c < ' ' || c == 0x7f || inQuery && (c == ' ' || c == '"' || c == '\'' || c == '<' || c == '>' || c >= 0x80):
+		case c < ' ' || c == 0x7f || inQuery && (c == ' ' || c == '"' || c == '\'' || c == '<' || c == '>' || c >= 0x80),
+			!inQuery && !inFragment && (c == ' ' || c >= 0x80 || strings.IndexByte("\"<>\\^`{|}", c) >= 0):
 			fmt.Fprintf(&b, "%%%02X", c)
 			continue
 		case c == '%' && !inQuery && !(i+2 < len(s) && ishex(s[i+1]) && ishex(s[i+2])):
@@ -977,6 +985,24 @@ func unhex(c byte) byte {
 		return c - 'a' + 10
 	}
 	return c - 'A' + 10
+}
+
+// RequestReference: the URL of a request (an http or https URL with an authority) in the
+// form that url.Parse reads and url.URL sends as it is written: its path, query, and
+// fragment escaped as lenientPath escapes them, as browsers and requests (requote_uri)
+// escape them, so a space in the query is not sent raw and "a%2Fb c" goes as "a%2Fb%20c";
+// its authority as it is. Any other URL is returned as it is.
+func RequestReference(raw string) string {
+	scheme, rest, ok := cutScheme(raw)
+	if !ok || !specialScheme(scheme) || !strings.HasPrefix(rest, "//") {
+		return raw
+	}
+	end := strings.IndexAny(rest[2:], "/?#")
+	if end < 0 {
+		return raw
+	}
+	end += 2
+	return raw[:len(raw)-len(rest)] + rest[:end] + lenientPath(rest[end:])
 }
 
 // cutScheme: the scheme of loc (a letter, then letters, digits, "+", "-", "."; then

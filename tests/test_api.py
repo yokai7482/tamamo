@@ -477,8 +477,10 @@ def test_a_field_error_can_be_pickled_and_copied():
     import pickle
     from tamamo.multipart import FieldError
     error = FieldError("the field 'a': bad", "data")
-    for clone in (pickle.loads(pickle.dumps(error)), copy.copy(error)):
-        assert (type(clone), str(clone), clone.argument) == (FieldError, "the field 'a': bad", "data")
+    error.add_note("a note")
+    for clone in (pickle.loads(pickle.dumps(error)), copy.copy(error), copy.deepcopy(error)):
+        assert (type(clone), str(clone), clone.argument, clone.__notes__) == (FieldError, "the field 'a': bad", "data",
+                                                                                ["a note"])
 
 
 def test_a_number_as_the_content_of_a_file_is_its_text():

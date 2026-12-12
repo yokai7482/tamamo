@@ -183,18 +183,74 @@ func TestAsciiURL(t *testing.T) {
 	}
 	// names that IDNA refuses or DNS cannot carry fail, as requests raises InvalidURL for them
 	long := strings.Repeat("x", 60) + "\u00fc" // 64 bytes encoded
-	for _, raw := range []string{"https://a.b\u00fccher.xn--abc/", "https://a\u200db.example/",
-		"https://b\u00fccher..example/", "https://.b\u00fccher.example/", "https://" + long + ".example/",
-		"https://" + strings.Repeat("a.", 125) + "b\u00fccher.example/",
+	refused := map[string]string{"https://a.b\u00fccher.xn--abc/": "invalid host name",
+		"https://a\u200db.example/": "invalid host name", "https://b\u00fccher..example/": "is empty",
+		"https://.b\u00fccher.example/": "is empty", "https://" + long + ".example/": "longer than 63",
+		"https://" + strings.Repeat("a.", 125) + "b\u00fccher.example/": "longer than 253",
 		// what url.Parse takes in a name and the WHATWG URL standard does not
-		"http://a%25b.example/", "http://a<b.example/", "http://a>b.example:80/", "http://a.example:65536/"} {
+		"http://a%25b.example/":  `invalid host name "a%b.example": %, <, and > cannot be in a host name`,
+		"http://a<b.example/":    `invalid host name "a<b.example": %, <, and > cannot be in a host name`,
+		"http://a>b.example:80/": `invalid host name "a>b.example": %, <, and > cannot be in a host name`,
+		// a port that neither okhttp nor a request URL in Python takes
+		"http://a.example:65536/": `invalid port "65536": out of range 1-65535`,
+		"http://a.example:0/":     `invalid port "0": out of range 1-65535`,
+		"http://[::1]:00/":        `invalid port "00": out of range 1-65535`}
+	for raw, want := range refused {
 		u, err := url.Parse(raw)
 		if err != nil {
 			t.Fatalf("url.Parse(%q): %v", raw, err)
 		}
-		if _, err := asciiURL(u); err == nil || !strings.Contains(err.Error(), "invalid host name") &&
-			!strings.Contains(err.Error(), "invalid port") {
-			t.Errorf("asciiURL(%q): err = %v, want an invalid host name", raw, err)
+		if _, err := asciiURL(u); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("asciiURL(%q): err = %v, want %q", raw, err, want)
+		}
+	}
+	for _, port := range []string{"", "1", "080", "65535"} {
+		if !validPort(port) {
+			t.Errorf("validPort(%q) = false", port)
+		}
+	}
+}
+
+// okhttp's canReuseConnectionFor and HttpEngine.sameConnection compare HttpUrl's host,
+// port, and scheme, in which each spelling of a URL is one
+func TestUrlconnectionSameConnection(t *testing.T) {
+	same := [][2]string{{"http://xn--bcher-kva.example/", "http://b\u00fccher.example/get"},
+		{"http://example.com/", "http://\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45.com/get"},
+		{"http://[::1]/", "http://[0:0:0:0:0:0:0:1]/get"}, {"http://a.example/", "http://a.example:080/get"},
+		{"http://A.example/", "HTTP://a.EXAMPLE:80/"}, {"https://a.example:443/", "https://a.example/"}}
+	other := [][2]string{{"http://a.example/", "http://sub.a.example/"}, {"http://a.example/", "http://a.example:81/"},
+		{"http://a.example/", "https://a.example/"}, {"http://a.example:443/", "https://a.example/"},
+		{"http://a.example/", "http://a.example./"}}
+	for i, pairs := range [][][2]string{same, other} {
+		for _, p := range pairs {
+			a, _ := url.Parse(p[0])
+			b, _ := url.Parse(p[1])
+			if got := urlconnectionSameConnection(a, b); got != (i == 0) {
+				t.Errorf("urlconnectionSameConnection(%q, %q) = %v", p[0], p[1], got)
+			}
+		}
+	}
+}
+
+// the URL of a request: its path and query escaped as a Location's, so url.URL sends the
+// path as written ("a%2Fb" stays "a%2Fb") and no space goes raw in the query
+func TestRequestReference(t *testing.T) {
+	cases := map[string]string{
+		"http://h.example/p q?a b\"c<d>e'f\xc3\xbc%zz": "/p%20q?a%20b%22c%3Cd%3Ee%27f%C3%BC%zz",
+		"http://h.example/x/a%2Fb c":                   "/x/a%2Fb%20c",
+		"https://u:p@h.example:8443/a%zz":              "/a%25zz",
+		"http://h.example?q=1 2":                       "/?q=1%202",
+		"http://h.example/(a)!*'b\"c;d=e@f:g$h&i+j,k":  "/(a)!*'b%22c;d=e@f:g$h&i+j,k",
+	}
+	for raw, want := range cases {
+		req, err := http.NewRequest("GET", http.RequestReference(raw), nil)
+		if err != nil || req.URL.RequestURI() != want {
+			t.Errorf("RequestReference(%q): %v, %v; want %q", raw, req, err, want)
+		}
+	}
+	for _, raw := range []string{"http://h.example", "ftp://h/a b", "h.example/a b"} {
+		if got := http.RequestReference(raw); got != raw {
+			t.Errorf("RequestReference(%q) = %q", raw, got)
 		}
 	}
 }
@@ -245,6 +301,27 @@ func TestAsciiRequest(t *testing.T) {
 	if _, err := asciiRequest(named); err == nil || !strings.Contains(err.Error(), "invalid host name") {
 		t.Errorf("asciiRequest(refused Host header): err = %v", err)
 	}
+	// a Host header or a host_override that no URL can have
+	for value, want := range map[string]string{"a%b.example": "cannot be in a host name", "a.example:99999": "out of range",
+		"a.example:0": "out of range", "a.example:http": "invalid port in", "a<b.example": `"a<b.example"`} {
+		named.Header["host"] = []string{value}
+		if _, err := asciiRequest(named); err == nil || !strings.Contains(err.Error(), "invalid Host header") ||
+			!strings.Contains(err.Error(), want) {
+			t.Errorf("asciiRequest(Host header %q): err = %v, want %q", value, err, want)
+		}
+		over, _ := http.NewRequest("GET", "http://127.0.0.1/", nil)
+		over.Host = value
+		if _, err := asciiRequest(over); err == nil || !strings.Contains(err.Error(), "invalid host_override") ||
+			!strings.Contains(err.Error(), want) {
+			t.Errorf("asciiRequest(host_override %q): err = %v, want %q", value, err, want)
+		}
+	}
+	// a name that DNS cannot carry goes to no resolver: sent as it is, as curl and requests send it
+	named.Header["host"] = []string{"a..example"}
+	if got, err := asciiRequest(named); err != nil || got.Host != "a..example" {
+		t.Errorf("asciiRequest(Host header a..example): %v", err)
+	}
+	named.Header["host"] = []string{"b\u00fccher.example:81"}
 	// an override that differs from the URL only in case stays as it is
 	odd, _ := http.NewRequest("GET", "http://Example.com/", nil)
 	odd.Host = "EXAMPLE.com"
@@ -292,9 +369,14 @@ func TestLocationReference(t *testing.T) {
 		"//ex%61mple.com:80/x":     "http://example.com:80/x",
 		"http://u%40:p@ex%61.com/": "http://u%40:p@exa.com/",
 		"http://u%zz@b.example/":   "http://u%25zz@b.example/",
-		"//b.example:8%30/x":       "", // the port is digits, not escapes
-		// the query escapes of browsers and okhttp; the path is escaped by url.URL
+		"//b.example:8%30/x":       "",                    // the port is digits, not escapes
+		"http://a%3Cb.example/":    "http://a<b.example/", // as "<", which asciiURL refuses
+		// the query escapes of browsers and okhttp, the path escapes of okhttp; an
+		// escape in the path is sent as it is
 		"/p q?a b\"c'<d>\xc3\xbc%zz": "http://h.example/p%20q?a%20b%22c%27%3Cd%3E%C3%BC%zz",
+		"/x/a%2Fb%2Bc%3Bd e":         "http://h.example/x/a%2Fb%2Bc%3Bd%20e",
+		"/x/(a)!*'b\"c":              "http://h.example/x/(a)!*'b%22c",
+		"/x/^|{}`<>\xc3\xbc?^|{}`":   "http://h.example/x/%5E%7C%7B%7D%60%3C%3E%C3%BC?^|{}`",
 	}
 	for loc, want := range cases {
 		u, err := base.Parse(http.LocationReference(base, loc))

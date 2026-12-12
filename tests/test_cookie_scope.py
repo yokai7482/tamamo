@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import pytest
 
 from tamamo import AsyncSession, CookieJar, Session
+from tamamo.cookies import JarCookie
 
 
 class _Echo(BaseHTTPRequestHandler):
@@ -306,7 +307,10 @@ def test_get_chooses_by_domain_and_path_as_requests_does():
 @pytest.mark.parametrize("domain", [".", ":443", "[]", "]", "a b", "a/b", "a%41b", "[v1.x]", "a:b:c",
                                     "[::1]junk", "[::1", "example.com:http", "[::1]:x",
                                     # what IDNA maps to a character that no host name has
-                                    "a\uff0fb.example", "\u2100.example", "a\uff05b.example", "a\uff20b.example"])
+                                    "a\uff0fb.example", "\u2100.example", "a\uff05b.example", "a\uff20b.example",
+                                    # what DNS cannot carry, ASCII or not (no request URL has it)
+                                    "a..example", "b\u00fccher..example", "x" * 64 + ".example",
+                                    ("a" * 62 + ".") * 4 + "example"])
 def test_a_domain_that_names_no_host_is_refused(domain):
     # before, "a b" and "a/b" were kept as names, "[::1]junk" and "[::1" were ::1
     with pytest.raises(ValueError, match="cookie domain"):
@@ -320,7 +324,10 @@ def test_a_domain_is_stored_in_one_form():
              # the spaces that the native jar trims (Go's TrimSpace), the zone in lower case
              # as Go writes it, a trailing dot after an address
              "\xa0example.com\u3000": "example.com", "\x85example.com": "example.com",
-             "[::FFFF:1.2.3.4%25ETH0]": "::ffff:1.2.3.4%eth0", "::1.": "::1"}
+             "[::FFFF:1.2.3.4%25ETH0]": "::ffff:1.2.3.4%eth0", "::1.": "::1", "[::1].": "::1",
+             # the dots that IDNA maps to "." are dots at the ends too
+             "\u3002example.com": "example.com", "example.com\uff0e": "example.com",
+             "b\u00fccher\uff61example": "xn--bcher-kva.example", "x" * 63 + ".example": "x" * 63 + ".example"}
     for domain, stored in forms.items():
         jar = CookieJar()
         jar.set("a", "1", domain=domain)
@@ -336,7 +343,16 @@ def test_update_adds_no_cookie_when_one_names_no_host():
     assert [c.name for c in jar] == ["kept"]
     with pytest.raises(ValueError):
         jar.update({"x": "1"}, domain="a/b")
+    # a JarCookie, another jar and domain= are checked too
+    source = CookieJar()
+    source.set("free", "1")
+    for values, domain in (([JarCookie("j", "1")], "a b"), ([JarCookie("j", "1", domain=" A B ")], ""),
+                           (source, "a/b")):
+        with pytest.raises(ValueError, match="cookie domain"):
+            jar.update(values, domain=domain)
     assert [c.name for c in jar] == ["kept"]
+    jar.update([JarCookie("j", "1", domain=" Ex.TEST. ")])
+    assert [(c.name, c.domain) for c in jar] == [("kept", "example.test"), ("j", "ex.test")]
 
 
 def test_a_lookup_by_a_domain_that_names_no_host_finds_nothing():
@@ -348,20 +364,23 @@ def test_a_lookup_by_a_domain_that_names_no_host_finds_nothing():
     jar.remove("a", domain="a b")
     jar.clear_domain("[::1]junk")
     assert jar.to_dict(domain="a b") == {}
+    # nor one that is not a str (requests compares it with each cookie's)
+    assert jar.get("a", "default", domain=b"example.test") == "default"
+    jar.remove("a", domain=1)  # type: ignore[arg-type]
     assert jar.to_dict() == {"a": "1"}
 
 
-def test_a_cookie_of_the_native_jar_with_a_domain_python_refuses_is_kept():
-    # Go's url.Parse takes "a%25b.example" as a host: its cookies stay as Go stores them,
-    # and the response does not fail on them; a deletion finds them; a copy keeps them
+def test_a_cookie_of_the_native_jar_with_a_domain_python_refuses_is_left_out():
+    # no request URL has such a host (native/route.go asciiURL refuses "a%25b.example"):
+    # the response does not fail, and every cookie of the jar can be found, saved and
+    # loaded by its domain
     jar = CookieJar()
     jar._applyNative([{"name": "x", "value": "1", "domain": "a%b.example", "path": "/"},
                       {"name": "y", "value": "2", "domain": "Example.TEST", "path": "/", "hostOnly": True}])
-    assert [(c.name, c.domain, c.host_only) for c in jar] == [("x", "a%b.example", False), ("y", "example.test", True)]
-    assert [c.domain for c in CookieJar(jar)] == ["a%b.example", "example.test"]
-    assert [c.domain for c in CookieJar(list(jar))] == ["a%b.example", "example.test"]
-    jar._applyNative([{"name": "x", "domain": "a%b.example", "path": "/", "deleted": True}])
+    assert [(c.name, c.domain, c.host_only) for c in jar] == [("y", "example.test", True)]
+    jar._applyNative([{"name": "y", "domain": "a%b.example", "path": "/", "deleted": True}])
     assert [c.name for c in jar] == ["y"]
+    assert [c.name for c in CookieJar(jar.export())] == ["y"]
 
 
 def test_a_requests_cookie_of_an_ipv6_address_is_for_that_address():
@@ -374,6 +393,17 @@ def test_a_requests_cookie_of_an_ipv6_address_is_for_that_address():
     jar = CookieJar(std)
     assert [(c.name, c.domain, c.host_only) for c in jar] == [("v6", "::1", True)]
     assert [c.name for c in jar.for_url("http://[::1]:8080/")] == ["v6"]
+    # with Domain=[::1].local or Domain=localhost.local (".<name>.local"), which
+    # http.cookiejar sends to [::1] and localhost: before, the first raised ValueError, and
+    # the second was a cookie of localhost.local only
+    std = http.cookiejar.CookieJar()
+    for name, domain in (("d6", ".[::1].local"), ("dl", ".localhost.local")):
+        std.set_cookie(http.cookiejar.Cookie(0, name, "1", None, False, domain, True, True, "/", True,
+                                             False, None, False, None, None, {}))
+    jar = CookieJar(std)
+    assert sorted((c.name, c.domain, c.host_only) for c in jar) == [("d6", "::1", False), ("dl", "localhost", False)]
+    assert [c.name for c in jar.for_url("http://[::1]:8080/")] == ["d6"]
+    assert [c.name for c in jar.for_url("http://localhost:8080/")] == ["dl"]
 
 
 def test_the_idna_form_is_not_cached_without_the_native_library(monkeypatch):

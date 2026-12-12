@@ -184,6 +184,8 @@ func asciiRequest(req *http.Request) (*http.Request, error) {
 		return nil, err
 	} else if !httpguts.ValidHostHeader(host) {
 		return nil, fmt.Errorf("invalid host_override %q", host)
+	} else if err = hostError(host, false); err != nil {
+		return nil, fmt.Errorf("invalid host_override %q: %v", host, err)
 	}
 	header, cloned := req.Header, false
 	for _, k := range foldKeys(req.Header, "host") {
@@ -194,6 +196,9 @@ func asciiRequest(req *http.Request) (*http.Request, error) {
 			}
 			if !httpguts.ValidHostHeader(a) {
 				return nil, fmt.Errorf("invalid Host header %q", v)
+			}
+			if err := hostError(a, false); err != nil {
+				return nil, fmt.Errorf("invalid Host header %q: %v", v, err)
 			}
 			if a != v {
 				if !cloned {
@@ -227,18 +232,8 @@ func asciiURL(u *url.URL) (*url.URL, error) {
 	if err != nil {
 		return u, err
 	}
-	if port := u.Port(); !validPort(port) { // url.Parse takes any digits; a redirect has no other check
-		return u, fmt.Errorf("invalid port %q: out of range 0-65535", port)
-	}
-	if name := u.Hostname(); name != "" && !strings.HasPrefix(host, "[") {
-		// url.Parse takes "<", ">", and an escaped "%" ("a%25b") in a name; no host name
-		// has them (the forbidden domain code points of the WHATWG URL standard)
-		if strings.ContainsAny(name, "%<>") {
-			return u, fmt.Errorf("invalid host name %q: %%, <, and > cannot be in a host name", name)
-		}
-		if err := dnsLength(asciiName(name)); err != nil {
-			return u, fmt.Errorf("invalid host name %q: %v", name, err)
-		}
+	if err := hostError(u.Host, true); err != nil { // url.Parse takes these; a redirect has no other check
+		return u, err
 	}
 	host = http.LowerHost(host)
 	if host == u.Host {
@@ -249,10 +244,40 @@ func asciiURL(u *url.URL) (*url.URL, error) {
 	return &v, nil
 }
 
-// validPort: "" (no port, or "name:") or a number up to 65535.
+// hostError: why host (of a URL, a host_override, or a Host header: "name", "name:443",
+// "[::1]:8080") names no host that a request can go to, or nil:
+//   - a port that is not a number from 1 to 65535 (url.Parse takes any digits; okhttp's
+//     HttpUrl and a request URL in Python take no other);
+//   - a name with "<", ">", or an escaped "%" ("a%25b"), which url.Parse takes and no host
+//     name has (the forbidden domain code points of the WHATWG URL standard);
+//   - with dns, a name that DNS cannot carry (dnsLength): the name of a URL goes to a
+//     resolver, that of a Host header or a host_override only to the server, as it is
+//     (as curl and requests send it).
+func hostError(host string, dns bool) error {
+	h := &url.URL{Host: host}
+	if port := h.Port(); !validPort(port) {
+		return fmt.Errorf("invalid port %q: out of range 1-65535", port)
+	}
+	name := h.Hostname()
+	if name == "" || strings.HasPrefix(host, "[") {
+		return nil
+	}
+	if strings.Contains(name, ":") { // "name:http": Port() takes only digits
+		return fmt.Errorf("invalid port in %q", host)
+	}
+	if strings.ContainsAny(name, "%<>") {
+		return fmt.Errorf("invalid host name %q: %%, <, and > cannot be in a host name", name)
+	}
+	if err := dnsLength(asciiName(name)); dns && err != nil {
+		return fmt.Errorf("invalid host name %q: %v", name, err)
+	}
+	return nil
+}
+
+// validPort: "" (no port, or "name:") or a number from 1 to 65535.
 func validPort(port string) bool {
 	n, err := strconv.ParseUint(port, 10, 16)
-	return port == "" || err == nil && n <= 65535
+	return port == "" || err == nil && n >= 1
 }
 
 // asciiHostport: a host with an optional port ("name", "name:443", "name:") in the

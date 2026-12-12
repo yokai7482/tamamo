@@ -1201,6 +1201,30 @@ def test_authorization_stays_off_once_okhttp_changes_the_connection(native, targ
         assert (len(r.history), r.json()["headers"].get("authorization")) == (2, kept)
 
 
+@pytest.mark.parametrize("identifier", ["okhttp4_android_13", "urlconnection_android_14"])
+def test_okhttp_keeps_authorization_on_the_same_host_in_another_spelling(native, target, identifier):
+    # HttpUrl holds the host in its IDNA form in lower case, an IPv6 address in its short
+    # form and the port as a number: these are one connection, and Authorization stays
+    with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
+        for first, then in (("http://xn--bcher-kva.example", quote("http://b\u00fccher.example")),
+                            ("http://example.com", quote("http://\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45.com")),
+                            ("http://[::1]", "http://[0:0:0:0:0:0:0:1]"), ("http://a.example", "http://a.example:080")):
+            r = s.get(f"{first}/redirect?to={then}/get", headers={"Authorization": "Bearer S"})
+            assert (len(r.history), r.json()["headers"].get("authorization")) == (1, "Bearer S"), then
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_the_user_info_of_a_location_is_not_sent(native, target, identifier):
+    # browsers and okhttp send no Authorization made of it, and requests sends only that
+    # of the first URL (Go sent "Basic" with the redirector's credentials)
+    port = int(target.rsplit(":", 1)[1])
+    with Session(timeout=10, client_identifier=identifier) as s:
+        r = s.get(f"{target}/redirect?to=http://u:p@127.0.0.1:{port}/get")
+        assert (len(r.history), r.json()["headers"].get("authorization")) == (1, None)
+        r = s.get(f"{target}/redirect?to=http://u:p@127.0.0.1:{port}/get", headers={"Authorization": "Bearer S"})
+        assert r.json()["headers"].get("authorization") == "Bearer S"  # yours, to the same host
+
+
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
 def test_a_redirect_to_the_same_host_in_other_case_keeps_the_credentials(native, target, identifier):
     # a host name in another case is the same host: Authorization stays, and the URL is
@@ -1285,7 +1309,7 @@ def test_a_redirect_with_the_scheme_and_no_host_is_relative(native, target, iden
 @pytest.mark.parametrize("identifier", ["okhttp4_android_13", "urlconnection_android_14"])
 @pytest.mark.parametrize("location", ["ftp://127.0.0.1/x", "wss://127.0.0.1/x", "http://", "https:",
                                       "http://:1/x", "http://a%20b/", "http://a%25b.example/", "http://[::1%251]:1/",
-                                      "http://127.0.0.1:99999/", "http://127.0.0.1:%38%30/"])
+                                      "http://127.0.0.1:99999/", "http://127.0.0.1:0/", "http://127.0.0.1:%38%30/"])
 def test_okhttp_returns_a_redirect_it_cannot_follow(native, target, identifier, location):
     # okhttp's HttpUrl takes no such URL (RetryAndFollowUpInterceptor: resolve returns
     # null): the redirect is the response; HttpURLConnection follows okhttp
@@ -1335,11 +1359,29 @@ def test_a_location_with_a_stray_percent_is_followed(native, target, identifier)
         # browsers and okhttp escape it (before, the query went raw, and servers answer 400)
         r = s.get(f"{target}/raw-redirect?to=" + quote("/p q?a b\"<>'c"))
         assert (r.status_code, r.json()["path"]) == (200, "/p%20q?a%20b%22%3C%3E%27c")
+        # an escape in the path is sent as it is ("%2F" is not "/"), as okhttp escapes the rest
+        for location, path in (("/x/a%2Fb%2Bc%3Bd e", "/x/a%2Fb%2Bc%3Bd%20e"), ("/x/(a)!*'b\"c", "/x/(a)!*'b%22c"),
+                               ("/x/^|{}`" + "\u00fc".encode().decode("latin-1"), "/x/%5E%7C%7B%7D%60%C3%BC")):
+            r = s.get(f"{target}/raw-redirect?to=" + quote(location))
+            assert (r.status_code, r.json()["path"]) == (200, path), location
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_a_request_url_is_escaped_as_browsers_escape_it(native, target, identifier):
+    # a space or a quote in the query went raw (servers answer 400), and a path with a
+    # space lost its escapes ("a%2Fb c" went as "a/b%20c"); requests escapes these too
+    with Session(timeout=10, client_identifier=identifier) as s:
+        for path, sent in (("/p q?a b\"c<d>e'f\u00fc%zz", "/p%20q?a%20b%22c%3Cd%3Ee%27f%C3%BC%zz"),
+                           ("/x/a%2Fb c", "/x/a%2Fb%20c"), ("/100%", "/100%25"), ("/get?a=%41", "/get?a=%41")):
+            r = s.get(target + path)
+            assert (r.status_code, r.json()["path"]) == (200, sent), path
 
 
 @pytest.mark.parametrize("location, message", [
     ("http://a%25b.example/", 'invalid host name "a%b.example": %, <, and > cannot be in a host name'),
-    ("http://127.0.0.1:99999/", 'invalid port "99999": out of range 0-65535'),
+    ("http://127.0.0.1:99999/", 'invalid port "99999": out of range 1-65535'),
+    ("http://127.0.0.1:0/", 'invalid port "0": out of range 1-65535'),
+    ("http://[fe80::1%25eth0]:1/", "an IPv6 address with a zone cannot be in a redirect"),
 ])
 def test_a_redirect_to_a_host_that_no_url_has_is_an_invalid_request(native, target, location, message):
     # url.Parse takes them; browsers do not
@@ -1348,6 +1390,16 @@ def test_a_redirect_to_a_host_that_no_url_has_is_an_invalid_request(native, targ
         with pytest.raises(InvalidRequestError, match=f"^redirect to {re.escape(location)}: {re.escape(message)}"):
             s.get(f"{target}/redirect?to={location}")
         assert len(Echo.seen) == before + 1  # not retried
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_a_redirect_to_a_name_with_angle_brackets_is_an_invalid_request(native, target, identifier):
+    # escaped or not: browsers refuse the name, okhttp follows and cannot resolve it
+    message = 'invalid host name "a<b.example": %, <, and > cannot be in a host name'
+    with Session(timeout=10, client_identifier=identifier) as s:
+        for path in ("/raw-redirect?to=" + quote("http://a<b.example/"), "/redirect?to=http://a%3Cb.example/"):
+            with pytest.raises(InvalidRequestError, match=re.escape(message)):
+                s.get(target + path)
 
 
 def test_a_library_older_than_the_package_says_so(monkeypatch):

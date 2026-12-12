@@ -708,6 +708,11 @@ func (h *hopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if req.URL.Hostname() == "" { // "http://", "http://:8080/" (http.LocationReference: "http:a" is relative)
 			return nil, newRouteError(req.URL, "invalid_request", "no host name in the URL")
 		}
+		// a zone names an interface of this machine; browsers (the WHATWG URL standard)
+		// and okhttp take none in a URL, and the okhttp profiles return such a redirect
+		if strings.HasPrefix(req.URL.Host, "[") && strings.Contains(req.URL.Host, "%") {
+			return nil, newRouteError(req.URL, "invalid_request", "an IPv6 address with a zone cannot be in a redirect")
+		}
 	}
 	// a name that is not ASCII: the form of the first URL (call.go)
 	ascii, err := asciiRequest(req)

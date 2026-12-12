@@ -34,8 +34,10 @@ package main
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 
 	http "github.com/bogdanfinn/fhttp"
@@ -134,21 +136,36 @@ func urlconnectionRefuses(method string, from, to *url.URL, status int) bool {
 	return false
 }
 
-// urlconnectionSameConnection: HttpEngine.sameConnection, same host, port and scheme
+// urlconnectionSameConnection: HttpEngine.sameConnection (and okhttp's
+// canReuseConnectionFor): the same host, port, and scheme, as HttpUrl holds them, so in
+// any spelling of the URL: a name in the asciiName form in lower case ("bücher.example"
+// is "xn--bcher-kva.example", "ｅｘａｍｐｌｅ.com" is "example.com"), an IPv6 address in
+// its short form ("[0:0:0:0:0:0:0:1]" is "[::1]"), and the port as a number ("080" is
+// 80, no port the default of the scheme).
 func urlconnectionSameConnection(a, b *url.URL) bool {
 	if a == nil || b == nil {
 		return false
 	}
-	port := func(u *url.URL) string {
-		if p := u.Port(); p != "" {
-			return p
+	host := func(u *url.URL) string {
+		h := u.Hostname()
+		if strings.Contains(h, ":") {
+			if addr, err := netip.ParseAddr(h); err == nil {
+				return addr.String()
+			}
+			return strings.ToLower(h)
+		}
+		return strings.ToLower(asciiName(h))
+	}
+	port := func(u *url.URL) int {
+		if n, err := strconv.Atoi(u.Port()); err == nil {
+			return n
 		}
 		if strings.EqualFold(u.Scheme, "https") {
-			return "443"
+			return 443
 		}
-		return "80"
+		return 80
 	}
-	return strings.EqualFold(a.Hostname(), b.Hostname()) && port(a) == port(b) && strings.EqualFold(a.Scheme, b.Scheme)
+	return host(a) == host(b) && port(a) == port(b) && strings.EqualFold(a.Scheme, b.Scheme)
 }
 
 // urlconnectionRedirect: CheckRedirect of header_style="urlconnection" sessions. req is

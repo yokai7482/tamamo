@@ -12,7 +12,7 @@ from __future__ import annotations
 import mimetypes
 import os
 import uuid
-from typing import Any, Mapping, Sequence, Union
+from typing import Any, Iterable, Mapping, Union
 
 __all__ = ["encode_multipart", "choose_boundary"]
 
@@ -29,8 +29,8 @@ class FieldError(TypeError, ValueError):
         super().__init__(message)
         self.argument = argument
 
-    def __reduce__(self) -> tuple[Any, ...]:  # pickle and copy: both arguments
-        return type(self), (str(self), self.argument)
+    def __reduce__(self) -> tuple[Any, ...]:  # pickle and copy: both arguments, and notes (add_note)
+        return type(self), (str(self), self.argument), self.__dict__
 
 
 def choose_boundary() -> str:
@@ -85,8 +85,8 @@ def _multipartEntries(value: Any) -> list[tuple[str, Any]]:
     return list(value.items()) if hasattr(value, "items") else list(value)
 
 
-def encode_multipart(data: Mapping[Any, Any] | Sequence[tuple[FieldName, Any] | list[Any]] | None,
-                     files: Mapping[Any, Any] | Sequence[tuple[FieldName, Any] | list[Any]] | None,
+def encode_multipart(data: Mapping[Any, Any] | Iterable[tuple[FieldName, Any] | list[Any]] | None,
+                     files: Mapping[Any, Any] | Iterable[tuple[FieldName, Any] | list[Any]] | None,
                      boundary: str | None = None) -> tuple[bytes, str]:
     """Encode multipart/form-data like requests+urllib3: file tuple len 2..4,
     mimetype guessed from filename, quoted CR/LF/quote in names, Chrome-style boundary,
