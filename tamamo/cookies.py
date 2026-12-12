@@ -334,7 +334,7 @@ class CookieJar:
         for c in state.get("_items", []):
             domain = _lookupDomain(c.domain or "")
             if domain is None: continue
-            c.domain, c.host_only = domain, bool(c.host_only and domain)
+            c.domain, c.host_only, c.path = domain, bool(c.host_only and domain), c.path or "/"
             items.pop((c.name, domain, c.path), None)
             items[(c.name, domain, c.path)] = c
         self._items = list(items.values())
@@ -463,7 +463,8 @@ class CookieJar:
 
     def get_cookie(self, name: str, *, domain: str | None = None, path: str | None = None) -> Cookie | None:
         """The cookie ``name`` (of ``domain`` and ``path`` when given); of several, the one
-        with the longest domain. A domain that names no host has none."""
+        with the longest domain. A domain that names no host has none; ``path=""`` is "/"."""
+        if path == "": path = "/"
         if domain is not None:
             domain = _lookupDomain(domain)
             if domain is None: return None
@@ -480,6 +481,7 @@ class CookieJar:
         return item.value if item else default
 
     def remove(self, name: str, *, domain: str | None = None, path: str | None = None) -> None:
+        if path == "": path = "/"
         if domain is not None:
             domain = _lookupDomain(domain)
             if domain is None: return

@@ -1364,11 +1364,16 @@ def test_a_location_without_a_fragment_has_that_of_the_request(native, target, i
             [f"{target}/redirect?to=/redirect?to=/get#top", f"{target}/redirect?to=/get{top}"], f"{target}/get{top}", "/get")
         r = s.get(f"{target}/raw-redirect?to=/get%23own#top")
         assert (r.url, r.json()["path"]) == (f"{target}/get#own", "/get")
+        # an empty one: none, in every style (Go's ResolveReference gave "#" that of the request)
+        r = s.get(f"{target}/raw-redirect?to=/redirect%3Fto%3D/get%23#top")
+        assert ([h.url for h in r.history], r.url) == (
+            [f"{target}/raw-redirect?to=/redirect%3Fto%3D/get%23#top", f"{target}/redirect?to=/get"], f"{target}/get")
     # nor through an HTTP proxy, in the absolute form of the request line
     with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
         before = len(Echo.seen)
         r = s.get("http://a.example/redirect?to=/get#top")
-        assert (Echo.seen[before:], r.url) == (["http://a.example/redirect?to=/get", "http://a.example/get"],
+        seen = [uri for uri in Echo.seen[before:] if "a.example" in uri]  # Echo.seen: of every server
+        assert (seen, r.url) == (["http://a.example/redirect?to=/get", "http://a.example/get"],
                                                "http://a.example/get" + top)
 
 

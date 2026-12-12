@@ -130,6 +130,15 @@ def test_a_path_that_does_not_start_with_a_slash(session):
     assert sorted((c.name, c.value, c.path) for c in jar) == [("e", "2", "/"), ("x", "1", "x")]
     assert [c.name for c in jar.for_url("http://example.test/x")] == ["e"]
     assert sent(session.get(url("example.test", "/x"))) == ["e=2"]
+    assert (jar.get("e", path=""), jar.get_cookie("e", path="").value) == ("2", "2")
+    jar.set("e", "3", path="")  # without a domain: that cookie, in place
+    assert [(c.value, c.domain) for c in jar if c.name == "e"] == [("3", "example.test")]
+    jar.remove("e", domain="example.test", path="")
+    assert [(c.name, c.path) for c in jar] == [("x", "x")]
+    # a server's cookie of that name is another one, as in http.cookiejar
+    session.get(url("example.test", "/x", set=["x=2; Path=/"]))
+    assert sorted((c.value, c.path) for c in jar) == [("1", "x"), ("2", "/")]
+    assert sent(session.get(url("example.test", "/x"))) == ["x=2"]
 
 
 def test_default_path_from_response(session):
