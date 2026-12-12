@@ -18,17 +18,52 @@ from urllib.parse import unquote, urlsplit
 from ._proxies import _host
 
 
+# what no host name has: the forbidden domain code points of the WHATWG URL standard
+# (C0 controls, space, "#", "%", "/", ":", "<", ">", "?", "@", "[", "\\", "]", "^", "|", DEL)
+_NOT_IN_NAME = frozenset(map(chr, range(0x21))) | frozenset('#%/:<>?@[\\]^|\x7f')
+
+
 def _normalize_domain(domain: str) -> str:
-    """A cookie domain as the jar stores it: without a port and a leading or trailing dot, an
-    IPv6 address without brackets (its zone unescaped, as in a URL), a name in the form of
-    _asciiHost. A domain that names no host (".", ":443", "[]") is a ValueError: an empty
-    domain is the one of a cookie for every host."""
-    name = domain.lstrip(".")
-    if name.startswith("["): name = unquote(name[1:].split("]", 1)[0])  # [::1], [::1]:8080, [fe80::1%25eth0]
-    elif name.count(":") == 1: name = name.split(":", 1)[0]  # name:port; an IPv6 address has more
-    name = _asciiHost(name.strip("."))
+    """A cookie domain as the jar stores it: without spaces at the ends, a port, and a leading
+    or trailing dot; an IPv6 address without brackets (its zone unescaped, as in a URL); a
+    name in the form of _asciiHost. A domain that names no host (".", ":443", "[]", "a b",
+    "a/b", "[::1]x", "example.com:http") is a ValueError: an empty domain is the one of a
+    cookie for every host."""
+    name = domain.strip(" \t\r\n").lstrip(".")
+    port = ""
+    if name.startswith("["):  # [::1], [::1]:8080, [fe80::1%25eth0]
+        name, close, port = name[1:].partition("]")
+        if not close: raise ValueError(f"the cookie domain {domain!r} has no closing bracket")
+        if port: port = port[1:] if port[0] == ":" else "x"
+        name = _ipv6(name, domain)
+    elif name.count(":") == 1: name, port = name.split(":")  # name:port; an IPv6 address has more
+    elif ":" in name: name = _ipv6(name, domain)  # ::1, fe80::1%25eth0
+    if port and not (port.isascii() and port.isdigit()):
+        raise ValueError(f"the cookie domain {domain!r} has a port that is not a number")
+    if ":" not in name:
+        name = name.strip(".")
+        if any(c in _NOT_IN_NAME for c in name): raise ValueError(f"the cookie domain {domain!r} is not a host name")
+        name = _asciiHost(name)
     if domain and not name: raise ValueError(f"the cookie domain {domain!r} names no host")
     return name
+
+
+def _ipv6(address: str, domain: str) -> str:
+    """An IPv6 address (with a zone, escaped as in a URL or not) in its short form."""
+    head, sep, zone = address.partition("%")
+    if zone.startswith("25") and len(zone) > 2: zone = unquote(zone[2:])  # fe80::1%25eth0 (RFC 6874)
+    try: return _ipv6Text(ipaddress.IPv6Address(head + sep + zone))
+    except ValueError: raise ValueError(f"the cookie domain {domain!r} is not an IPv6 address") from None
+
+
+def _ipv6Text(address: ipaddress.IPv6Address) -> str:
+    """The short form, with an IPv4-mapped address in dotted form ("::ffff:1.2.3.4"), as Go
+    writes it (native/cookiejar.go) and Python from 3.13; Python 3.11 and 3.12 write
+    "::ffff:102:304"."""
+    mapped = address.ipv4_mapped
+    if mapped is None: return str(address).lower()
+    zone = f"%{address.scope_id}" if address.scope_id else ""
+    return f"::ffff:{mapped}{zone}"
 
 
 def _asciiHost(host: str) -> str:
@@ -40,7 +75,7 @@ def _asciiHost(host: str) -> str:
     if not host.isascii(): return _idnaHost(host)
     host = host.lower()
     if ":" in host:
-        try: return str(ipaddress.IPv6Address(host))
+        try: return _ipv6Text(ipaddress.IPv6Address(host))
         except ValueError: pass
     return host
 
@@ -135,14 +170,15 @@ def _fromMapping(item: Mapping[str, Any], domain: str) -> dict[str, Any]:
 
 def _fromStdlib(c: http.cookiejar.Cookie) -> dict[str, Any]:
     """An http.cookiejar.Cookie (requests' RequestsCookieJar, curl_cffi, httpx): a domain
-    without the leading dot that was not set by a Domain attribute is host-only. Such a
-    cookie of a host without a dot is kept for "<host>.local" (http.cookiejar's effective
-    host name, RFC 2965): it is the cookie of the host, as http.cookiejar sends it to both."""
+    without the leading dot that was not set by a Domain attribute is host-only.
+    http.cookiejar keeps the cookies of a host without a dot for "<host>.local" (its
+    effective host name, RFC 2965) and sends them to both names; a "localhost.local"
+    cookie is "localhost"'s (RFC 6761: localhost is this machine). Any other "<host>.local"
+    stays as it is: it is also an mDNS name, which another machine can answer for."""
     httpOnly = any(c.has_nonstandard_attr(k) for k in ("HttpOnly", "httponly"))
     sameSite = next((c.get_nonstandard_attr(k) for k in ("SameSite", "samesite") if c.has_nonstandard_attr(k)), None)
     domain = c.domain or ""
-    if not c.domain_specified and domain.lower().endswith(".local") and "." not in domain[:-6].strip("."):
-        domain = domain[:-6]
+    if not c.domain_specified and domain.lower() == "localhost.local": domain = domain[:-6]
     return {"name": c.name, "value": c.value or "", "domain": domain, "path": c.path or "/",
             "expires": _expiry(c.expires), "secure": bool(c.secure), "http_only": httpOnly,
             "same_site": _SAME_SITE.get(str(sameSite).lower()) if sameSite else None,
@@ -228,10 +264,7 @@ class JarCookie:
 
     def matches(self, host: str) -> bool:
         if not self.domain: return True  # set without a domain: every host (requests semantics)
-        if self.host_only:
-            # a host without a dot, as "localhost", is "localhost.local" too, as in
-            # http.cookiejar (requests); see _fromStdlib
-            return host == self.domain or ("." not in self.domain and host == self.domain + ".local")
+        if self.host_only: return host == self.domain
         return _domain_match(host, self.domain)
 
 

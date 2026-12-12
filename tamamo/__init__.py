@@ -391,7 +391,7 @@ _FormPair: TypeAlias = tuple[str | bytes | int | float, Any] | list[Any]
 _ParamsArg: TypeAlias = _FormItems | Iterable[_FormPair] | str | bytes | None
 _DataArg: TypeAlias = (_FormItems | Sequence[_FormPair] | bytes | bytearray | memoryview | str
                        | _Readable | None)
-_FilesArg: TypeAlias = Mapping[str, Any] | Sequence[tuple[str, Any]] | None
+_FilesArg: TypeAlias = _FormItems | Sequence[_FormPair] | None
 
 
 def _timeoutConfig(value: Any) -> TimeoutConfig:
@@ -1079,7 +1079,8 @@ def _encodeBody(*, data: Any, jsonBody: Any, files: Any, headers: dict[str, str]
         files = _rewindableFiles(files)  # InvalidRequestError for a list that is not of pairs
         try: bodyBytes, contentType = encode_multipart(data, files)
         except FieldError as exc:
-            raise InvalidRequestError(f"data= with files=: {exc}", kind="invalid_request") from None
+            argument = "data= with files=" if exc.argument == "data" else "files="
+            raise InvalidRequestError(f"{argument}: {exc}", kind="invalid_request") from None
         except (TypeError, ValueError) as exc: raise _filesError(exc) from None
         headers.setdefault("Content-Type", contentType)
         return base64.b64encode(bodyBytes).decode("ascii"), True

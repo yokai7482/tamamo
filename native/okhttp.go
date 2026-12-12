@@ -123,7 +123,10 @@ func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool 
 	}
 	to, err := req.URL.Parse(http.LocationReference(req.URL, resp.Header.Get("Location")))
 	if err != nil {
-		return true // HttpUrl.resolve returns null
+		// LocationReference takes what HttpUrl takes and url.Parse does not (a stray
+		// "%", control characters, an escaped letter in the host); what is left,
+		// such as a space or an escaped "/" in the host, HttpUrl.resolve refuses too
+		return true
 	}
 	if l.style == "urlconnection" {
 		return urlconnectionRefuses(req.Method, req.URL, to, resp.StatusCode)
@@ -148,13 +151,15 @@ func okhttpRedirect(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// okhttpRefuses: HttpUrl has only http:// and https:// URLs, each with a host.
+// okhttpRefuses: HttpUrl has only http:// and https:// URLs, each with a host
+// without the characters that HttpUrl refuses in a name (an escaped "%" is one).
 func okhttpRefuses(to *url.URL) bool {
 	if to == nil {
 		return true
 	}
 	s := strings.ToLower(to.Scheme)
-	return s != "http" && s != "https" || to.Hostname() == ""
+	return s != "http" && s != "https" || to.Hostname() == "" ||
+		!strings.HasPrefix(to.Host, "[") && strings.ContainsAny(to.Hostname(), " #%/?@[\\]")
 }
 
 func okhttpTransportOptions() *tls_client.TransportOptions {

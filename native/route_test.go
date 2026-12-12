@@ -277,11 +277,25 @@ func TestLocationReference(t *testing.T) {
 		"rel":                   "http://h.example/r/rel",
 		"javascript:alert(1)":   "javascript:alert(1)",
 		"ftp://f.example/x":     "ftp://f.example/x",
+		// what url.Parse refuses: a stray "%" (sent as "%25", except in the query),
+		// control characters (escaped), an escaped ASCII letter in the host (decoded)
+		"/100%":                    "http://h.example/100%25",
+		"/get%zz?a=%zz#f%":         "http://h.example/get%25zz?a=%zz#f%25",
+		"/a\x0bb?c\x01d":           "http://h.example/a%0Bb?c%01d",
+		"http://ex%61mple.com/%7e": "http://example.com/%7e",
+		"//ex%61mple.com:80/x":     "http://example.com:80/x",
+		"http://u%40:p@ex%61.com/": "http://u%40:p@exa.com/",
 	}
 	for loc, want := range cases {
 		u, err := base.Parse(http.LocationReference(base, loc))
 		if err != nil || u.String() != want {
 			t.Errorf("%q: %v, %v; want %q", loc, u, err, want)
+		}
+	}
+	// what neither browsers nor okhttp take stays refused
+	for _, loc := range []string{"http://a%20b/", "http://a%2Fb/", "http://a%3Ab/", "http://[::1%zz]/"} {
+		if u, err := base.Parse(http.LocationReference(base, loc)); err == nil && u.Hostname() != "" {
+			t.Errorf("%q: %v; want an error", loc, u)
 		}
 	}
 	secure, _ := url.Parse("https://h.example/")

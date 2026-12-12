@@ -180,6 +180,20 @@ def test_http3_sends_the_host_name_in_one_form(h3):
                                                            "xn--bcher-kva.example"]
 
 
+def test_http3_refuses_a_host_that_is_not_a_host(h3):
+    # an error at once, with no request stream (before, a host_override such as "a/b"
+    # waited for a response until the timeout); the connection still works
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with Session(verify=False, timeout=8, http_version="3") as s:
+            assert s.get(f"https://localhost:{h3.port}/").used_protocol == "HTTP/3.0"
+            for options in ({"headers": {"Host": "a b"}}, {"host_override": "a/b"}, {"host_override": "a@b"}):
+                with pytest.raises(tamamo.InvalidRequestError, match="invalid"):
+                    s.get(f"https://localhost:{h3.port}/", **options)
+            assert s.get(f"https://localhost:{h3.port}/").used_protocol == "HTTP/3.0"
+    assert len(h3.requests) == 2 and h3.connections == 1
+
+
 def test_verify_ca_file_covers_quic(h3):
     # verify='ca.pem' reaches the QUIC handshake too (the server has no TCP side, so the race
     # can only be won by QUIC); without the CA the QUIC handshake fails and so does the request

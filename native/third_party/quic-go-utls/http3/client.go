@@ -683,6 +683,8 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Res
 		// tamamo: a header that cannot be encoded (an invalid Host) fails the
 		// request, which was not sent; upstream waited for its response until the
 		// timeout. A failed write still reads the response (0-RTT rejections).
+		// Defence in depth: tamamo refuses an invalid Host before the request gets
+		// here (asciiRequest in native/route.go).
 		var invalid *invalidHeaderError
 		if errors.As(err, &invalid) {
 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))

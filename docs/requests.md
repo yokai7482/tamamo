@@ -266,14 +266,16 @@ A `Content-Type` that you set always takes precedence over the default. `headers
 
 | Value | File name | Part `Content-Type` |
 |---|---|---|
-| `bytes`, `str`, or an open file | The `name` of the open file. For `bytes` and `str`, the field name. | By extension (`mimetypes`) |
+| `bytes`, `str`, a buffer such as `bytearray` or `memoryview`, or an open file | The base name of the open file's `name`, `str` or `bytes`, unless it starts with `<` or ends with `>`, as `<stdin>` does. Otherwise, the field name. | By extension (`mimetypes`) |
 | `(name, content)` | `name` | By extension |
 | `(name, content, type)` | `name` | `type` |
 | `(name, content, type, headers)` | `name` | `type`, plus the extra part headers |
 
 * `files` and `data` can be passed together. The `data` fields come first.
 * Lists of pairs keep the order of parts and allow repeated names.
-* `str` content is encoded as UTF-8, and an `int` is sent as its text, as in requests. Quotes, CR, and LF in names are escaped, as browsers do.
+* `str` content is encoded as UTF-8, and an `int` is sent as its text, as in requests. Any buffer, such as `bytearray`, `memoryview`, or `array.array`, is sent as its bytes.
+* Field names, file names, and the names of `data` fields can be `str`, `bytes` in UTF-8, as in requests, or numbers, which are sent as their text. Quotes, CR, and LF in names are escaped, as browsers do.
+* A field or file that cannot be encoded raises `InvalidRequestError` that names it, such as `files=: the file 'f': ...` or `data= with files=: the field 'a': ...`.
 * The boundary has the same form as Chrome's: `----WebKitFormBoundary` and 16 hex characters.
 
 ## Header rules
@@ -303,7 +305,7 @@ As in the `requests` library, some headers stay:
 
 ### The Host header
 
-A `Host` header that you set, in any spelling, replaces the one that tamamo adds, and over HTTP/2 and HTTP/3 it is the `:authority`. It wins over `host_override`. It changes only what the server sees: the connection, the TLS server name, the certificate check, the request to an HTTP proxy, and the cookies use the host of the URL. A redirect to the same host and port keeps the header; a redirect to another host or port sends the name of that host, as in curl. A value that is not a host name or address with an optional port, such as `a b` or `a/b`, raises `InvalidRequestError` before the request is sent.
+A `Host` header that you set, in any spelling, replaces the one that tamamo adds, and over HTTP/2 and HTTP/3 it is the `:authority`. It wins over `host_override`. It changes only what the server sees: the connection, the TLS server name, the certificate check, the request to an HTTP proxy, and the cookies use the host of the URL. A redirect to the same host and port keeps the header; a redirect to another host or port sends the name of that host. curl compares only the host name, so it keeps the header on a redirect to another port or from `http://` to `https://`, and okhttp keeps it on every redirect; the okhttp profiles follow tamamo's rule. A value that is not a host name or address with an optional port, such as `a b` or `a/b`, raises `InvalidRequestError` before the request is sent.
 
 ### Header validation
 
@@ -334,7 +336,7 @@ The method of the next request is chosen as in browsers.
 
 * When the method changes, `Content-Type`, `Content-Encoding`, `Content-Language`, `Content-Location`, `Content-Length`, and `Origin` are dropped together with the body, as in Chromium.
 * `Referer` is not added on redirects. The browser keeps the original referrer, and so does the `requests` library. Your own `Referer` is carried over as is.
-* On a move to another host or port, `Authorization` and your `Cookie` header are dropped. A subdomain of the original host with the same port counts as the same host. Ports are compared with defaults applied, so a move from `http://host/` to `https://host/` (port 80 to 443) drops them too. Cookies from the jar are selected again for the new address.
+* On a move to another host or port, `Authorization` and your `Cookie` header are dropped. A subdomain of the original host with the same port counts as the same host. Ports are compared with defaults applied, so a move from `http://host/` to `https://host/` (port 80 to 443) drops them too. Once dropped, they stay dropped for the rest of the redirects, even back on the original host, as in Go and browsers. The urlconnection profiles keep your `Cookie` header on every host, as HttpURLConnection does. Cookies from the jar are selected again for the new address.
 * Every redirect uses the profile's TLS and HTTP/2 parameters, including moves between `http://` and `https://`.
 * Each redirect takes the route of its own URL: `no_proxy`, `NO_PROXY`, and the `HTTP_PROXY` or `HTTPS_PROXY` of its scheme apply again, unless the request has its own `proxy=`. A redirect to a URL whose route cannot carry the request, such as an `https://` URL through an HTTP proxy with `http_version="3"`, raises `SessionConfigurationError`, as the same request to that URL does. For more information, see [Bypass the proxy for some hosts](proxies.md#bypass-the-proxy-for-some-hosts).
 * Your `Proxy-Authorization` header is dropped on every redirect.

@@ -1119,6 +1119,22 @@ def test_a_host_that_is_not_a_host_is_an_invalid_request(native, target, identif
         assert len(Echo.seen) == before
 
 
+def test_http2_refuses_a_host_that_is_not_a_host(native):
+    # as over HTTP/1.1: an error, with no request stream, and the connection still works
+    from test_protocol import H2Server
+    srv = H2Server(tls=True)
+    try:
+        with Session(verify=False, timeout=10, retries=2, http_version="2", client_identifier="chrome_133") as s:
+            assert s.get(f"https://127.0.0.1:{srv.port}/").status_code == 200
+            for options in ({"headers": {"Host": "a b"}}, {"host_override": "a/b"}, {"host_override": "a@b"}):
+                with pytest.raises(InvalidRequestError, match="invalid"):
+                    s.get(f"https://127.0.0.1:{srv.port}/", **options)
+            assert s.get(f"https://127.0.0.1:{srv.port}/").status_code == 200
+        assert (srv.streams, srv.connections) == (2, 1)
+    finally:
+        srv.close()
+
+
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
 @pytest.mark.parametrize("scheme", [None, "digest"])
 def test_a_proxy_is_asked_for_the_url_not_the_host_header(native, proxies, target, identifier, scheme):
@@ -1136,8 +1152,8 @@ def test_a_proxy_is_asked_for_the_url_not_the_host_header(native, proxies, targe
 
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
 def test_a_redirect_keeps_the_host_header_on_the_same_host_and_port(native, target, identifier):
-    # as curl (the same host) and httpx (the same origin): a Host header or a host_override
-    # is for the host of the request; a redirect to another one goes to that one (before,
+    # a Host header or a host_override is for the host and port of the request (httpx:
+    # the origin; curl: the host name); a redirect to another one goes to that one (before,
     # the Host header went to every host, and a host_override was dropped on an absolute
     # redirect to the same URL)
     port = int(target.rsplit(":", 1)[1])
@@ -1147,6 +1163,26 @@ def test_a_redirect_keeps_the_host_header_on_the_same_host_and_port(native, targ
                                    (f"http://localhost:{port}/get", f"localhost:{port}")):
                 r = s.get(f"{target}/redirect?to={location}", **options)
                 assert (r.json()["headers"]["host"], len(r.history)) == (host, 1), (options, location)
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_credentials_do_not_come_back_on_a_later_redirect(native, target, identifier):
+    # once a redirect leaves the host of the request, its Authorization and Cookie headers
+    # are gone for the rest of the chain, as in Go 1.23.5 (CVE-2024-45336), Fetch and
+    # okhttp (before, A -> B -> B sent them to B on the last hop); the
+    # urlconnection profile keeps the Cookie header everywhere, as HttpURLConnection does
+    port = int(target.rsplit(":", 1)[1])
+    other = f"http://localhost:{port}"
+    secret = {"Authorization": "Bearer A-secret", "Cookie": "session=A-only"}
+    cookie = "session=A-only" if identifier.startswith("urlconnection") else None
+    with Session(timeout=10, client_identifier=identifier) as s:
+        for location in (f"{other}/redirect?to=/get", f"{other}/redirect?to={target}/get"):
+            r = s.get(f"{target}/redirect?to={location}", headers=secret)
+            seen = r.json()["headers"]
+            assert (len(r.history), seen.get("authorization"), seen.get("cookie")) == (2, None, cookie), location
+        r = s.get(f"{target}/redirect?to=/redirect?to=/get", headers=secret)  # the same host: kept
+        assert (r.json()["headers"]["authorization"], r.json()["headers"]["cookie"]) == ("Bearer A-secret",
+                                                                                        "session=A-only")
 
 
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
@@ -1263,6 +1299,19 @@ def test_a_location_resolves_as_browsers_and_okhttp_resolve_it(native, target, i
                                (f"\\\\{authority}\\get", "/get"), (f"/\\{authority}/get", "/get"),
                                (f"http:\\\\{authority}\\get", "/get"), ("1abc:x", "/1abc:x"),
                                ("/g%09et", "/g%09et")):
+            r = s.get(f"{target}/redirect?to={location}")
+            assert (r.status_code, r.json()["path"], len(r.history)) == (200, path, 1), location
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_a_location_with_a_stray_percent_is_followed(native, target, identifier):
+    # browsers and okhttp follow "/100%" (Go refused it, and the okhttp profiles returned
+    # the 302): its "%" goes as "%25", except in the query; an escaped letter in the
+    # host name is the letter
+    port = int(target.rsplit(":", 1)[1])
+    with Session(timeout=10, client_identifier=identifier) as s:
+        for location, path in (("/100%", "/100%25"), ("/get%zz?a=%zz", "/get%25zz?a=%zz"),
+                               (f"http://local%68ost:{port}/get", "/get")):
             r = s.get(f"{target}/redirect?to={location}")
             assert (r.status_code, r.json()["path"], len(r.history)) == (200, path, 1), location
 

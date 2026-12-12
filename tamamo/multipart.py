@@ -12,14 +12,22 @@ from __future__ import annotations
 import mimetypes
 import os
 import uuid
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Sequence, Union
 
 __all__ = ["encode_multipart", "choose_boundary"]
 
+# a field or file name as requests takes it: bytes in UTF-8, a number as its text
+FieldName = Union[str, bytes, int, float]
 
-class FieldError(TypeError):
-    """A field of data (not a file) that cannot be encoded: encode_multipart raises it
-    so that the caller can tell data from files."""
+
+class FieldError(TypeError, ValueError):
+    """A field of data or a file that cannot be encoded, with its name in the message:
+    ``argument`` is "data" or "files", so that the caller can say which one. A TypeError
+    and a ValueError, as encode_multipart raised before."""
+
+    def __init__(self, message: str, argument: str) -> None:
+        super().__init__(message)
+        self.argument = argument
 
 
 def choose_boundary() -> str:
@@ -39,11 +47,12 @@ def _quotePartValue(key: str, value: str) -> str:
 
 def _text(what: str, value: Any) -> str:
     """A name or a filename as text: bytes in UTF-8 (as requests and urllib3 decode them),
-    a number as its text (as urlencode writes it; requests fails on one)."""
+    a number as its text (as urlencode writes it; requests fails on one). ``what`` names
+    it in an error ("name", "filename b'...'")."""
     if isinstance(value, str): return value
     if isinstance(value, (bytes, bytearray)):
         try: return bytes(value).decode("utf-8")
-        except UnicodeDecodeError as exc: raise TypeError(f"the {what} {value!r} is not UTF-8: {exc}") from None
+        except UnicodeDecodeError as exc: raise TypeError(f"the {what} is not UTF-8: {exc}") from None
     if isinstance(value, (int, float)): return str(value)
     raise TypeError(f"the {what} must be a str, bytes, or a number; got {type(value).__name__}")
 
@@ -57,10 +66,13 @@ def _content(content: Any) -> bytes:
                         f"{type(content).__name__}") from None
 
 
-def _guessFilename(fileobj: Any) -> str | None:
-    # like requests: basename of an open file, but not pseudo names such as "<stdin>"
+def _guessFilename(fileobj: Any) -> str | bytes | None:
+    """As requests (guess_filename): the basename of the name of an open file, str or
+    bytes, but not a name that starts with "<" or ends with ">", such as "<stdin>"."""
     name = getattr(fileobj, "name", None)
-    if isinstance(name, str) and name and not (name.startswith("<") and name.endswith(">")):
+    if isinstance(name, str) and name and not (name.startswith("<") or name.endswith(">")):
+        return os.path.basename(name)
+    if isinstance(name, bytes) and name and not (name.startswith(b"<") or name.endswith(b">")):
         return os.path.basename(name)
     return None
 
@@ -70,21 +82,21 @@ def _multipartEntries(value: Any) -> list[tuple[str, Any]]:
     return list(value.items()) if hasattr(value, "items") else list(value)
 
 
-def encode_multipart(data: Mapping[str, Any] | Sequence[tuple[str, Any]] | None,
-                     files: Mapping[str, Any] | Sequence[tuple[str, Any]] | None,
+def encode_multipart(data: Mapping[Any, Any] | Sequence[tuple[FieldName, Any]] | None,
+                     files: Mapping[Any, Any] | Sequence[tuple[FieldName, Any]] | None,
                      boundary: str | None = None) -> tuple[bytes, str]:
     """Encode multipart/form-data like requests+urllib3: file tuple len 2..4,
     mimetype guessed from filename, quoted CR/LF/quote in names, Chrome-style boundary,
-    CRLF, fields before files, order preserved."""
+    CRLF, fields before files, order preserved. Names and filenames are str, bytes (UTF-8)
+    or numbers. A field or file that cannot be encoded raises FieldError."""
     boundary = boundary or choose_boundary()
     parts: list[bytes] = []
 
-    def part(name: Any, filename: Any, content: Any,
+    def part(name: str, filename: str | None, content: Any,
              contentType: str | None = None, extraHeaders: Mapping[str, str] | None = None) -> None:
         body = _content(content)
-        disposition = f'form-data; {_quotePartValue("name", _text("name", name))}'
+        disposition = f'form-data; {_quotePartValue("name", name)}'
         if filename is not None:
-            filename = _text("filename", filename)
             disposition += f'; {_quotePartValue("filename", filename)}'
         partHeaders = {"Content-Disposition": disposition}
         if filename is not None:
@@ -107,32 +119,38 @@ def encode_multipart(data: Mapping[str, Any] | Sequence[tuple[str, Any]] | None,
             items = list(value)
         for item in items:
             if item is None: continue
-            try: part(name, None, item if isinstance(item, (bytes, bytearray)) else str(item))
-            except TypeError as exc: raise FieldError(f"the field {name!r}: {exc}") from None
+            # UnicodeError: a str with a lone surrogate, which UTF-8 cannot encode
+            try: part(_text("name", name), None, item if isinstance(item, (bytes, bytearray)) else str(item))
+            except (TypeError, UnicodeError) as exc: raise FieldError(f"the field {name!r}: {exc}", "data") from None
 
     # files: bare file objects/bytes/str or (filename, content[, content type[, extra headers]])
     for name, spec in _multipartEntries(files):
-        filename: str | None
-        contentType: str | None = None
-        extraHeaders: Mapping[str, str] | None = None
-        if isinstance(spec, (tuple, list)):
-            if len(spec) == 2:
-                filename, content = spec
-            elif len(spec) == 3:
-                filename, content, contentType = spec
-            elif len(spec) == 4:
-                filename, content, contentType, extraHeaders = spec
-            else:
-                raise ValueError(f"file spec must be (filename, content[, content type[, headers]]), got {len(spec)} items")
-        else:
-            content = spec
-            filename = _guessFilename(spec) or name
-        if content is None: continue
-        if hasattr(content, "read"): content = content.read()
-        if filename is not None: filename = _text("filename", filename)
-        if filename is not None and contentType is None:
-            contentType = _guessMimetype(filename)
-        part(name, filename, content, contentType, extraHeaders)
+        try: _filePart(part, name, spec)
+        except (TypeError, ValueError) as exc: raise FieldError(f"the file {name!r}: {exc}", "files") from None
 
     parts.append(f"--{boundary}--\r\n".encode())
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def _filePart(part: Any, name: Any, spec: Any) -> None:
+    fieldName = _text("name", name)  # before it is the filename too: an error names it
+    contentType: str | None = None
+    extraHeaders: Mapping[str, str] | None = None
+    if isinstance(spec, (tuple, list)):
+        if len(spec) == 2:
+            filename, content = spec
+        elif len(spec) == 3:
+            filename, content, contentType = spec
+        elif len(spec) == 4:
+            filename, content, contentType, extraHeaders = spec
+        else:
+            raise ValueError(f"file spec must be (filename, content[, content type[, headers]]), got {len(spec)} items")
+    else:
+        content = spec
+        filename = _guessFilename(spec) or fieldName
+    if content is None: return
+    if hasattr(content, "read"): content = content.read()
+    if filename is not None: filename = _text(f"filename {filename!r}", filename)
+    if filename is not None and contentType is None:
+        contentType = _guessMimetype(filename)
+    part(fieldName, filename, content, contentType, extraHeaders)

@@ -274,8 +274,32 @@ def test_multipart_names_and_contents_as_requests_takes_them():
         _encodeBody(data={b"\xff": "1"}, jsonBody=None, files={"f": b"x"}, headers={})
     with pytest.raises(InvalidRequestError, match=r"^data= with files=: the field <object.*must be a str"):
         _encodeBody(data={object(): "1"}, jsonBody=None, files={"f": b"x"}, headers={})
-    with pytest.raises(InvalidRequestError, match=r"^files must be .*got float"):
+    with pytest.raises(InvalidRequestError, match=r"^files=: the file 'f': the content .*got float"):
         _encodeBody(data=None, jsonBody=None, files={"f": ("a", 5.0)}, headers={})
+    # a name that cannot be the filename is an error of the name; each error names its file
+    with pytest.raises(InvalidRequestError, match=r"^files=: the file b'\\xff': the name is not UTF-8"):
+        _encodeBody(data=None, jsonBody=None, files={b"\xff": b"x"}, headers={})
+    with pytest.raises(InvalidRequestError, match=r"^files=: the file <object.*: the name must be a str"):
+        _encodeBody(data=None, jsonBody=None, files={object(): b"x"}, headers={})
+    with pytest.raises(InvalidRequestError, match=r"^files=: the file 'f': the filename b'\\xff.txt' is not UTF-8"):
+        _encodeBody(data=None, jsonBody=None, files={"f": (b"\xff.txt", b"x")}, headers={})
+    # text that UTF-8 cannot encode (a lone surrogate)
+    with pytest.raises(InvalidRequestError, match=r"^data= with files=: the field 'a': 'utf-8' codec can't encode"):
+        _encodeBody(data={"a": "\ud800"}, jsonBody=None, files={"f": b"x"}, headers={})
+    with pytest.raises(InvalidRequestError, match=r"^files=: the file 'f': 'utf-8' codec can't encode"):
+        _encodeBody(data=None, jsonBody=None, files={"f": "\ud800"}, headers={})
+
+
+def test_a_file_object_names_its_file_as_in_requests():
+    # the basename of its name, str or bytes (requests: guess_filename); not a name that
+    # starts with "<" or ends with ">" (before, only one that did both was left out)
+    import io
+    for name, filename in (("/tmp/a.txt", b'filename="a.txt"'), (b"/tmp/d\xc3\xbc.bin", b'filename="d\xc3\xbc.bin"'),
+                           ("<stdin>", b'filename="f"'), ("<x", b'filename="f"'), ("x>", b'filename="f"')):
+        handle = io.BytesIO(b"x")
+        handle.name = name
+        body, _ = encode_multipart(None, {"f": handle}, "B")
+        assert filename in body, name
 
 
 def test_invalid_http3_proxy_rejected_before_native_call():
@@ -428,9 +452,9 @@ def test_query_strings_and_bodies_take_the_forms_requests_takes(server, native):
      r"^data: the file cannot be read as text \(.*\); open it in binary mode"),
     (lambda: {"files": {"f": io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")}},
      r"^files: the file cannot be read as text \(.*\); open it in binary mode"),
-    ({"files": {"f": ("a.txt",)}}, r"^files must be a dict or a list of \(name, file\) pairs, each file .*: file spec "),
+    ({"files": {"f": ("a.txt",)}}, r"^files=: the file 'f': file spec must be \(filename, content"),
     ({"files": [("f",)]}, r"^files must be a dict or a list of \(name, file\) pairs"),
-    ({"files": {"f": 1.5}}, r"^files must be .*: the content of a file must be bytes, a str, or a file object; got float$"),
+    ({"files": {"f": 1.5}}, r"^files=: the file 'f': the content of a file must be bytes, a str, or a file object; got float$"),
 ])
 def test_bodies_and_query_strings_of_another_type_fail_before_sending(native, options, message):
     for retries in (0, 2):  # a session with retries reads the files first: the same error

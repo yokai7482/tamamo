@@ -63,7 +63,7 @@ with Session() as s:
 
 A cookie without a domain behaves as in the `requests` library: it is sent to any host. If a cookie with the same name and a matching domain exists for the host, that cookie is sent instead.
 
-The `domain` of `set()` and of the other methods is compared in the same form: case, a leading or trailing dot, a port, and the brackets of an IPv6 address do not matter, so `domain="Example.COM.:443"` is `example.com`. A domain that names no host, such as `.` or `:443`, raises `ValueError`.
+The `domain` of `set()` and of the other methods is compared in the same form: case, a leading or trailing dot, a port, and the brackets of an IPv6 address do not matter, so `domain="Example.COM.:443"` is `example.com`. An IPv6 address is in its short form, with an IPv4-mapped address as `::ffff:1.2.3.4`. A domain that names no host, such as `.`, `:443`, `a b`, `a/b`, `[::1]x`, or `example.com:http`, raises `ValueError`.
 
 `s.cookies[name] = value` changes the value of an existing cookie with this name and path `/`. If there are several, the one with the longest domain changes. If there is none, tamamo creates a cookie without a domain.
 
@@ -186,11 +186,11 @@ A response shows cookies in three places:
 |---|---|
 | `CookieJar.from_file(path, *, format=None)` | Class method. A new jar with the cookies of a JSON or `cookies.txt` file. |
 | `jar[name]` | The value. With several cookies of the same name, the one with the longest domain. Expiry is not checked, so you can read an expired cookie, although it is not sent. Raises `KeyError` if there is no such cookie. |
-| `jar.get(name, default=None, domain=None, path=None)` | Same as `jar[name]`, but returns `default` if there is no such cookie. `domain` and `path` choose among cookies of the same name, as in `RequestsCookieJar.get()`. |
+| `jar.get(name, default=None, domain=None, path=None)` | Same as `jar[name]`, but returns `default` if there is no such cookie. `domain` and `path` choose among cookies of the same name, as in `RequestsCookieJar.get()`. If several still match, the one with the longest domain is returned; requests raises `CookieConflictError` instead. |
 | `name in jar` | Whether there is a cookie with this name. |
 | `jar[name] = value` | See [Set a cookie](#set-a-cookie), earlier in this article. |
 | `jar.set(name, value, *, domain="", path="/", expires=None, secure=False, http_only=False, same_site=None, host_only=False)` | With `domain`: Adds or replaces the cookie with the same `(name, domain, path)`. Without `domain`: Changes the value of an existing cookie with this name and path (the one with the longest domain), and of the other arguments only `expires` applies. If there is none, creates a cookie without a domain. |
-| `jar.update(values, *, domain="")` | Adds several cookies with all their attributes. `values` is a `dict` (each cookie set like `set(name, value, domain=domain)`), another `CookieJar`, an `http.cookiejar.CookieJar`, or a list of dicts in an export format, `JarCookie` objects, or `http.cookiejar.Cookie` objects. A dict without `domain` gets `domain`. A `str` raises `TypeError`. A host-only cookie of a host without a dot that `http.cookiejar` stores as `localhost.local` is taken as the cookie of `localhost`. |
+| `jar.update(values, *, domain="")` | Adds several cookies with all their attributes. `values` is a `dict` (each cookie set like `set(name, value, domain=domain)`), another `CookieJar`, an `http.cookiejar.CookieJar`, or a list of dicts in an export format, `JarCookie` objects, or `http.cookiejar.Cookie` objects. A dict without `domain` gets `domain`. A `str` raises `TypeError`. A host-only cookie that `http.cookiejar` stores as `localhost.local` is taken as the cookie of `localhost`. Other names that end in `.local`, such as `printer.local`, stay as they are. |
 | `jar.load(header, *, domain="")` | Parses a `Cookie` header value such as `"a=1; b=2"`. |
 | `jar.remove(name, *, domain=None, path=None)` | Deletes cookies. Without `domain` and `path`, deletes all cookies with this name. |
 | `jar.clear_domain(domain)` | Deletes the cookies with this domain. Subdomain cookies stay. |

@@ -44,7 +44,7 @@ diff --git a/client.go b/client.go
  				resp.closeBody()
  				return nil, uerr(fmt.Errorf("failed to parse Location header %q: %v", loc, err))
  			}
-+			u.Host = lowerHost(u.Host) // tamamo: one spelling for the header copier and the jar
++			u.Host = LowerHost(u.Host) // tamamo: one spelling for the header copier and the jar
 +			ireq := reqs[0]
  			host := ""
 -			if req.Host != "" && req.Host != req.URL.Host {
@@ -98,23 +98,55 @@ diff --git a/client.go b/client.go
  				}
  			}
  			err = c.checkRedirect(req, reqs)
-@@ -785,6 +804,12 @@
+@@ -747,7 +766,12 @@
+ 		}
+ 	}
+ 
+-	preq := ireq // The previous request
++	// tamamo: once a hop leaves the domain of the first request, the credentials
++	// that the caller set (Authorization, Cookie) are not sent again, even to a
++	// later hop on that domain: Go 1.23.5 (CVE-2024-45336) and Fetch drop them for
++	// good, and okhttp builds each hop from the previous one. fhttp compared each hop
++	// with the previous one, so A -> B -> B sent them to B.
++	stripSensitive := false
+ 	return func(req *Request) {
+ 		// If Jar is present and there was some initial cookies provided
+ 		// via the request header, then we may need to alter the initial
+@@ -784,19 +808,202 @@
+ 
  		// Copy the initial request's Header Values
  		// (at least the safe ones).
++		if !stripSensitive && !shouldCopyHeaderOnRedirect("Authorization", ireq.URL, req.URL) {
++			stripSensitive = true
++		}
  		for k, vv := range ireqhdr {
+-			if shouldCopyHeaderOnRedirect(k, preq.URL, req.URL) {
+-				req.Header[k] = vv
+-			}
+-		}
+-
+-		preq = req // Update previous Request with the current request
+-	}
+-}
+-
 +			// tamamo: a Host header that the caller set goes only to the host
-+			// and port of the first request, as curl sends it; elsewhere the
-+			// hop names its own host (in Host and :authority, matching SNI)
++			// and port of the first request (httpx: the origin; curl: the host
++			// name); elsewhere the hop names its own host (in Host and
++			// :authority, matching SNI)
 +			if strings.EqualFold(k, "Host") && !SameAuthority(ireq.URL, req.URL) {
 +				continue
 +			}
- 			if shouldCopyHeaderOnRedirect(k, preq.URL, req.URL) {
- 				req.Header[k] = vv
- 			}
-@@ -794,9 +819,105 @@
- 	}
- }
- 
++			switch CanonicalHeaderKey(k) {
++			case "Authorization", "Www-Authenticate", "Cookie", "Cookie2":
++				if stripSensitive {
++					continue
++				}
++			}
++			req.Header[k] = vv
++		}
++	}
++}
++
 +// LocationReference: the reference that a Location header loc of a response to base
 +// names, in the form url.Parse reads as browsers (the WHATWG URL parser) and okhttp
 +// (HttpUrl.Builder.parse) read an http or https URL:
@@ -126,7 +158,13 @@ diff --git a/client.go b/client.go
 +//     comes after all of the slashes: "http:///get" and "///get" are http://get/, and
 +//     "https:get" from an http:// page is https://get/ (requests: /get on the same host);
 +//   - a first path segment with a colon that does not follow a scheme ("1abc:x") is a
-+//     path, which url.Parse refuses.
++//     path, which url.Parse refuses;
++//   - an escape of an ASCII character in the host name is decoded ("ex%41mple.com"),
++//     unless the character cannot be in a host name ("a%2Fb", which then fails);
++//   - control characters in the path, query, and fragment are escaped ("%0B"), and a
++//     "%" that does not start an escape in the path and fragment is "%25": browsers
++//     and okhttp send such a "%" as it is, which url.URL cannot hold, and servers
++//     read "%25" as the same "%".
 +//
 +// Tabs and newlines are removed, and spaces and control characters at the ends. Any
 +// other loc, such as one with another scheme, is returned as it is.
@@ -153,15 +191,82 @@ diff --git a/client.go b/client.go
 +	slashes := len(rest) - len(strings.TrimLeft(rest, "/"))
 +	switch {
 +	case hasScheme && (slashes >= 2 || !strings.EqualFold(scheme, base.Scheme)):
-+		return scheme + "://" + rest[slashes:]
++		return scheme + "://" + lenientAuthority(rest[slashes:])
 +	case slashes >= 2:
-+		return "//" + rest[slashes:]
++		return "//" + lenientAuthority(rest[slashes:])
 +	case slashes == 0 && rest != "" && rest[0] != '?' && rest[0] != '#':
 +		if hasScheme || strings.Contains(rest[:strings.IndexAny(rest+"/", "/?#")], ":") {
-+			return "./" + rest // "http:a:b", "1abc:x": the path, not the scheme "a"
++			return "./" + lenientPath(rest) // "http:a:b", "1abc:x": the path, not the scheme "a"
 +		}
 +	}
-+	return rest
++	return lenientPath(rest)
++}
++
++// lenientAuthority: s (an authority and what follows it) with the escapes of ASCII
++// characters in the host name decoded (the WHATWG host parser decodes the host;
++// url.Parse refuses an escaped ASCII character there), then lenientPath.
++func lenientAuthority(s string) string {
++	end := strings.IndexAny(s, "/?#")
++	if end < 0 {
++		end = len(s)
++	}
++	host := s[strings.LastIndex(s[:end], "@")+1 : end]
++	if strings.HasPrefix(host, "[") || !strings.Contains(host, "%") {
++		return s[:end] + lenientPath(s[end:])
++	}
++	var b strings.Builder
++	b.WriteString(s[:end-len(host)])
++	for i := 0; i < len(host); i++ {
++		if host[i] == '%' && i+2 < len(host) && ishex(host[i+1]) && ishex(host[i+2]) {
++			c := unhex(host[i+1])<<4 | unhex(host[i+2])
++			if c > ' ' && c < 0x7f && !strings.ContainsRune(`#%/:<>?@[\]^|`, rune(c)) {
++				b.WriteByte(c)
++				i += 2
++				continue
++			}
++		}
++		b.WriteByte(host[i])
++	}
++	return b.String() + lenientPath(s[end:])
++}
++
++// lenientPath: s (a path, query, and fragment) with control characters escaped, as the
++// WHATWG URL parser escapes them, and a "%" that does not start an escape in the path
++// and fragment as "%25" (url.Parse refuses both; the query keeps such a "%" as it is).
++func lenientPath(s string) string {
++	inQuery, inFragment := false, false
++	var b strings.Builder
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		switch {
++		case c == '?' && !inFragment:
++			inQuery = true
++		case c == '#' && !inFragment:
++			inQuery, inFragment = false, true
++		case c < ' ' || c == 0x7f:
++			fmt.Fprintf(&b, "%%%02X", c)
++			continue
++		case c == '%' && !inQuery && !(i+2 < len(s) && ishex(s[i+1]) && ishex(s[i+2])):
++			b.WriteString("%25")
++			continue
++		}
++		b.WriteByte(c)
++	}
++	return b.String()
++}
++
++func ishex(c byte) bool {
++	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
++}
++
++func unhex(c byte) byte {
++	switch {
++	case '0' <= c && c <= '9':
++		return c - '0'
++	case 'a' <= c && c <= 'f':
++		return c - 'a' + 10
++	}
++	return c - 'A' + 10
 +}
 +
 +// cutScheme: the scheme of loc (a letter, then letters, digits, "+", "-", "."; then
@@ -185,9 +290,11 @@ diff --git a/client.go b/client.go
 +	return strings.EqualFold(s, "http") || strings.EqualFold(s, "https")
 +}
 +
-+// lowerHost: host (host[:port], as url.URL.Host) with its ASCII letters in lower
-+// case, except the zone of an IPv6 address ("[fe80::1%Eth0]").
-+func lowerHost(host string) string {
++// LowerHost: host (host[:port], as url.URL.Host) with its ASCII letters in lower
++// case, except the zone of an IPv6 address ("[FE80::1%Eth0]" is "[fe80::1%Eth0]"):
++// the one spelling of a URL host for the header copier, the cookie jar, and the
++// route (tamamo's asciiURL, which then encodes a name that is not ASCII by IDNA).
++func LowerHost(host string) string {
 +	end := len(host)
 +	if strings.HasPrefix(host, "[") {
 +		if i := strings.Index(host, "%"); i >= 0 {

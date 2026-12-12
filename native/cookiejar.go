@@ -148,9 +148,7 @@ func (e *jarEntry) matchesHost(host string) bool {
 	case e.anyHost:
 		return true
 	case e.hostOnly:
-		// a host without a dot, as "localhost", is "localhost.local" too, as in
-		// http.cookiejar (requests) and the Python jar
-		return host == e.domain || !strings.Contains(e.domain, ".") && host == e.domain+".local"
+		return host == e.domain
 	default:
 		return domainMatch(host, e.domain)
 	}

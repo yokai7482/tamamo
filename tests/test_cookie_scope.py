@@ -245,9 +245,9 @@ def test_a_cookie_domain_in_any_form_of_its_host():
     assert [c.name for c in jar.for_url("http://[fe80::1%25eth0]/")] == ["z"]
     assert [c.name for c in jar.for_url("http://example.test/")] == ["t"]
     for domain in (".", ":443", "[", "[]:80", ".."):
-        with pytest.raises(ValueError, match="names no host"):
+        with pytest.raises(ValueError, match="the cookie domain"):
             jar.set("s", "x", domain=domain)
-        with pytest.raises(ValueError, match="names no host"):
+        with pytest.raises(ValueError, match="the cookie domain"):
             jar.to_dict(domain=domain)
     assert [c.name for c in jar] == ["a", "z", "t"]
 
@@ -261,9 +261,12 @@ def test_a_cookie_for_an_ipv6_address_in_another_form_is_sent(session):
     assert [(c.name, c.domain) for c in session.cookies] == [("py", "::1"), ("go", "::1")]
 
 
-def test_a_requests_cookie_of_a_host_without_a_dot_is_for_that_host(session):
+def test_a_requests_cookie_of_localhost_is_for_localhost(session):
     # http.cookiejar keeps the cookie of "localhost" for "localhost.local" (its effective
-    # host name) and sends it to both; before, it went to neither
+    # host name) and sends it to both; before, it did not go to localhost. Another
+    # "<name>.local" is an mDNS name too: it stays that name (http.cookiejar keeps the
+    # cookie of printer.local for printer.local), and a host-only cookie of a name
+    # without a dot is not sent to "<name>.local", which another machine can answer for
     import http.cookiejar
     std = http.cookiejar.CookieJar()
     std.set_cookie(http.cookiejar.Cookie(0, "lh", "1", None, False, "localhost.local", False, False, "/", True,
@@ -271,14 +274,21 @@ def test_a_requests_cookie_of_a_host_without_a_dot_is_for_that_host(session):
     std.set_cookie(http.cookiejar.Cookie(0, "pr", "2", None, False, "printer.local", False, False, "/", True,
                                          False, None, True, None, None, {}))
     jar = CookieJar(std)
-    assert [(c.name, c.domain, c.host_only) for c in jar] == [("lh", "localhost", True), ("pr", "printer", True)]
+    assert [(c.name, c.domain, c.host_only) for c in jar] == [("lh", "localhost", True),
+                                                              ("pr", "printer.local", True)]
     assert [c.name for c in jar.for_url("http://localhost/")] == ["lh"]
+    assert jar.for_url("http://localhost.local/") == []
     assert [c.name for c in jar.for_url("http://printer.local/")] == ["pr"]
-    assert jar.for_url("http://other.local/") == []
+    assert jar.for_url("http://printer/") == []
     session.cookies.update(std)
     assert sent(session.get(url("localhost"))) == ["lh=1"]
     assert sent(session.get(url("printer.local"))) == ["pr=2"]
-    assert sent(session.get(url("printer"))) == ["pr=2"]
+    assert sent(session.get(url("printer"))) == []
+    session.get(url("intranet", set="sid=1; Path=/"))
+    assert sent(session.get(url("intranet"))) == ["sid=1"]
+    assert sent(session.get(url("intranet.local"))) == []
+    session.cookies.set("own", "1", domain="intranet", host_only=True)
+    assert sent(session.get(url("intranet.local"))) == []
 
 
 def test_get_chooses_by_domain_and_path_as_requests_does():
@@ -294,6 +304,24 @@ def test_get_chooses_by_domain_and_path_as_requests_does():
     assert jar.get_cookie("t", domain=".Example.TEST").value == "parent"
 
 
+@pytest.mark.parametrize("domain", [".", ":443", "[]", "]", "a b", "a/b", "a%41b", "[v1.x]", "a:b:c",
+                                    "[::1]junk", "[::1", "example.com:http", "[::1]:x"])
+def test_a_domain_that_names_no_host_is_refused(domain):
+    # before, "a b" and "a/b" were kept as names, "[::1]junk" and "[::1" were ::1
+    with pytest.raises(ValueError, match="cookie domain"):
+        CookieJar().set("a", "1", domain=domain)
+
+
+def test_a_domain_is_stored_in_one_form():
+    forms = {" Example.COM.:443 ": "example.com", "[::1]:8080": "::1", "0:0:0:0:0:0:0:1": "::1",
+             "[fe80::1%25eth0]": "fe80::1%eth0", "fe80::1%25eth0": "fe80::1%eth0", "fe80::1%eth0": "fe80::1%eth0",
+             "[::FFFF:1.2.3.4]": "::ffff:1.2.3.4", "::ffff:102:304": "::ffff:1.2.3.4", "x_y.example": "x_y.example"}
+    for domain, stored in forms.items():
+        jar = CookieJar()
+        jar.set("a", "1", domain=domain)
+        assert [c.domain for c in jar] == [stored], domain
+
+
 def test_the_idna_form_is_not_cached_without_the_native_library(monkeypatch):
     import tamamo._proxies as proxies
     from tamamo import cookies
@@ -304,10 +332,14 @@ def test_the_idna_form_is_not_cached_without_the_native_library(monkeypatch):
         raise RuntimeError("no library")
     monkeypatch.setattr(proxies, "no_proxy_host", missing)
     name = "b\u00fccher-cache.test"
-    assert cookies._asciiHost(name) == name
-    monkeypatch.setattr(proxies, "no_proxy_host", lambda host: "xn--bcher-cache-xyz.test")
-    assert cookies._asciiHost(name) == "xn--bcher-cache-xyz.test"  # the native form once it loads
-    assert calls == [name]
+    cookies._idnaName.cache_clear()
+    try:
+        assert cookies._asciiHost(name) == name
+        monkeypatch.setattr(proxies, "no_proxy_host", lambda host: "xn--bcher-cache-xyz.test")
+        assert cookies._asciiHost(name) == "xn--bcher-cache-xyz.test"  # the native form once it loads
+        assert calls == [name]
+    finally:
+        cookies._idnaName.cache_clear()  # not the fake form for the tests after this one
 
 
 def test_for_url_matches_python_selection():

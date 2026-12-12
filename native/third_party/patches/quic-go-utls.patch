@@ -1022,7 +1022,7 @@ diff --git a/http3/client.go b/http3/client.go
  
  	rsp, err := c.doRequest(req, str)
  	if err != nil { // if any error occurred
-@@ -439,11 +673,21 @@
+@@ -439,11 +673,23 @@
  
  func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Response, error) {
  	trace := httptrace.ContextClientTrace(req.Context())
@@ -1036,6 +1036,8 @@ diff --git a/http3/client.go b/http3/client.go
 +		// tamamo: a header that cannot be encoded (an invalid Host) fails the
 +		// request, which was not sent; upstream waited for its response until the
 +		// timeout. A failed write still reads the response (0-RTT rejections).
++		// Defence in depth: tamamo refuses an invalid Host before the request gets
++		// here (asciiRequest in native/route.go).
 +		var invalid *invalidHeaderError
 +		if errors.As(err, &invalid) {
 +			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))

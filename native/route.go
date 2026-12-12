@@ -170,7 +170,8 @@ func dnsLength(name string) error {
 // :authority (as curl and httpx do), not the host of the URL. The connection, SNI, an
 // HTTP proxy and cookies keep to the host of the URL. Redirects keep the header and a
 // host_override while they stay on the host and port of the first URL (fhttp's
-// Client.do), as curl and httpx do; requests keeps the header everywhere.
+// Client.do), much as httpx keeps it within the origin; curl compares the host name
+// only, and requests and okhttp keep the header everywhere.
 func asciiRequest(req *http.Request) (*http.Request, error) {
 	u, err := asciiURL(req.URL)
 	if err != nil {
@@ -231,25 +232,13 @@ func asciiURL(u *url.URL) (*url.URL, error) {
 			return u, fmt.Errorf("invalid host name %q: %v", name, err)
 		}
 	}
-	host = lowerHost(host)
+	host = http.LowerHost(host)
 	if host == u.Host {
 		return u, nil
 	}
 	v := *u
 	v.Host = host
 	return &v, nil
-}
-
-// lowerHost: host (host[:port], as url.URL.Host) with its ASCII letters in lower
-// case, except the zone of an IPv6 address ("[FE80::1%Eth0]" is "[fe80::1%Eth0]").
-func lowerHost(host string) string {
-	end := len(host)
-	if strings.HasPrefix(host, "[") {
-		if i := strings.IndexByte(host, '%'); i >= 0 {
-			end = i
-		}
-	}
-	return strings.ToLower(host[:end]) + host[end:]
 }
 
 // asciiHostport: a host with an optional port ("name", "name:443", "name:") in the
