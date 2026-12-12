@@ -64,8 +64,8 @@ def _browserUrl(url: str) -> str:
     tabs; in an http, https, ws, or wss URL, a backslash before the query or fragment is
     a slash ("http://h.example\\a" is "http://h.example/a"), and the path has no dot
     segments (WHATWG reads ws and wss so too: a session sends neither, but
-    CookieJar.for_url reads them). So the host and path that the proxy rules and the jar see are those the request goes
-    to: urlsplit reads "http://a.example\\@b.example/" as b.example, the browsers as
+    CookieJar.for_url reads them). So the host and path that the proxy rules and the
+    jar see are those the request goes to: urlsplit reads "http://a.example\\@b.example/" as b.example, the browsers as
     a.example. A newline or a NUL is refused before (_urlProblem), as before."""
     url = url.strip(_URL_TRIM).replace("\t", "")
     scheme, colon, rest = url.partition(":")

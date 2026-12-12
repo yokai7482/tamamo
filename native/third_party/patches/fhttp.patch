@@ -83,7 +83,7 @@ diff --git a/client.go b/client.go
  		reqBodyClosed = false // have we closed the current req.Body?
  
  		// Redirect behavior:
-@@ -627,21 +649,37 @@
+@@ -627,21 +649,43 @@
  				// observed in the wild. See issues #17773 and #49281.
  				return resp, nil
  			}
@@ -112,6 +112,12 @@ diff --git a/client.go b/client.go
 +			if httpUrlHosts(req.Context()) {
 +				u.Host = HttpUrlHost(u.Host)
 +			}
++			if !keepsLocationFragment(req.Context()) && req.URL.Fragment != "" && !strings.Contains(ref, "#") {
++				// tamamo: a Location without a fragment has that of the request (RFC
++				// 9110 10.2.2), as browsers (Fetch, HTTP-redirect fetch) and requests
++				// give it; Go kept none
++				u.Fragment, u.RawFragment = req.URL.Fragment, req.URL.RawFragment
++			}
 +			ireq := reqs[0]
  			host := ""
 -			if req.Host != "" && req.Host != req.URL.Host {
@@ -133,7 +139,7 @@ diff --git a/client.go b/client.go
  			req = &Request{
  				Method:   redirectMethod,
  				Response: resp,
-@@ -660,17 +698,22 @@
+@@ -660,17 +704,22 @@
  				req.ContentLength = ireq.ContentLength
  			}
  
@@ -165,7 +171,7 @@ diff --git a/client.go b/client.go
  				}
  			}
  			err = c.checkRedirect(req, reqs)
-@@ -733,7 +776,7 @@
+@@ -733,7 +782,7 @@
  // makeHeadersCopier makes a function that copies headers from the
  // initial Request, ireq. For every redirect, this function must be called
  // so that it can copy headers into the upcoming Request.
@@ -174,7 +180,7 @@ diff --git a/client.go b/client.go
  	// The headers to copy are from the very initial request.
  	// We use a closured callback to keep a reference to these original headers.
  	var (
-@@ -747,7 +790,16 @@
+@@ -747,7 +796,16 @@
  		}
  	}
  
@@ -192,7 +198,7 @@ diff --git a/client.go b/client.go
  	return func(req *Request) {
  		// If Jar is present and there was some initial cookies provided
  		// via the request header, then we may need to alter the initial
-@@ -784,19 +836,457 @@
+@@ -784,19 +842,471 @@
  
  		// Copy the initial request's Header Values
  		// (at least the safe ones).
@@ -568,6 +574,20 @@ diff --git a/client.go b/client.go
 +}
 +
 +type httpUrlHostsKey struct{}
++
++type locationFragmentKey struct{}
++
++// WithLocationFragment: ctx for a request whose redirects have the fragment of their
++// Location only, as okhttp's HttpUrl.resolve gives it (okhttp 4, and 2.7.5 under
++// Android's HttpURLConnection), not that of the request when the Location has none.
++func WithLocationFragment(ctx context.Context) context.Context {
++	return context.WithValue(ctx, locationFragmentKey{}, true)
++}
++
++func keepsLocationFragment(ctx context.Context) bool {
++	on, _ := ctx.Value(locationFragmentKey{}).(bool)
++	return on
++}
 +
 +// WithHttpUrlHosts: ctx for a request whose URL and redirects have their host in the
 +// form of okhttp's HttpUrl (HttpUrlHost).

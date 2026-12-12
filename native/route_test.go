@@ -676,6 +676,61 @@ func TestRequestJarHttpUrlDomains(t *testing.T) {
 	}
 }
 
+// the Python cookies that seed reads as one key are all replaced or deleted with it: two
+// of them in the okhttp style (in either order), one that override took out, and one
+// whose path does not start with "/"
+func TestRequestJarAliases(t *testing.T) {
+	u, _ := url.Parse("http://127.0.0.1:8080/")
+	deleted := func(domain, path string) map[string]any {
+		return map[string]any{"domain": domain, "name": "a", "path": path, "deleted": true}
+	}
+	set := func(value string) map[string]any {
+		return map[string]any{"domain": "127.0.0.1", "name": "a", "path": "/", "value": value}
+	}
+	mapped := seedCookie{Name: "a", Value: "B", Domain: "::ffff:127.0.0.1", Path: "/", HostOnly: true}
+	v4 := seedCookie{Name: "a", Value: "A", Domain: "127.0.0.1", Path: "/", HostOnly: true}
+	odd := seedCookie{Name: "a", Value: "X", Domain: "127.0.0.1", Path: "x", HostOnly: true}
+	for i, c := range []struct {
+		seed     []seedCookie
+		override bool
+		sent     string
+		response string
+		want     []map[string]any
+	}{
+		{[]seedCookie{mapped, v4}, false, "A", "a=; Max-Age=0", []map[string]any{deleted("127.0.0.1", "/"), deleted("::ffff:127.0.0.1", "/")}},
+		{[]seedCookie{v4, mapped}, false, "B", "a=; Max-Age=0", []map[string]any{deleted("127.0.0.1", "/"), deleted("::ffff:127.0.0.1", "/")}},
+		{[]seedCookie{v4, mapped}, false, "B", "a=2", []map[string]any{set("2"), deleted("::ffff:127.0.0.1", "/")}},
+		{[]seedCookie{mapped}, true, "O", "a=2", []map[string]any{set("2"), deleted("::ffff:127.0.0.1", "/")}},
+		{[]seedCookie{mapped}, true, "O", "a=; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+			[]map[string]any{deleted("127.0.0.1", "/"), deleted("::ffff:127.0.0.1", "/")}},
+		{[]seedCookie{odd}, false, "X", "a=2", []map[string]any{set("2"), deleted("127.0.0.1", "x")}},
+	} {
+		j := newRequestJar()
+		j.httpUrl = true
+		j.seed(c.seed)
+		if c.override {
+			j.override(u, map[string]string{"a": "O"})
+		}
+		if got := j.Cookies(u); len(got) != 1 || got[0].Value != c.sent {
+			t.Errorf("%d: Cookies = %v, want a=%s", i, got, c.sent)
+		}
+		j.SetCookies(u, (&http.Response{Header: http.Header{"Set-Cookie": {c.response}}}).Cookies())
+		var got []map[string]any
+		for _, item := range j.delta() {
+			short := map[string]any{}
+			for _, k := range []string{"domain", "name", "path", "value", "deleted"} {
+				if v, ok := item[k]; ok {
+					short[k] = v
+				}
+			}
+			got = append(got, short)
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%d: delta = %v, want %v", i, got, c.want)
+		}
+	}
+}
+
 // cookie names in the asciiName form: a cookie set for the Unicode name is one for the
 // encoded name, and the other way around
 func TestRequestJarIdnHosts(t *testing.T) {

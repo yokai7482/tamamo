@@ -195,7 +195,7 @@ A response shows cookies in three places:
 | `jar.load(header, *, domain="")` | Parses a `Cookie` header value such as `"a=1; b=2"`. |
 | `jar.remove(name, *, domain=None, path=None)` | Deletes cookies. Without `domain` and `path`, deletes all cookies with this name. |
 | `jar.clear_domain(domain)` | Deletes the cookies with this domain. Subdomain cookies stay. |
-| `jar.for_url(url)` | The `list[JarCookie]` that a request to `url` sends, in header order. The URL is read as a request reads it, so `http://a.example\@b.example/` is a URL of `a.example` (see [URLs](requests.md#urls)). An IPv4-mapped address is read as browsers read it; in okhttp style, ask for `127.0.0.1` instead. |
+| `jar.for_url(url)` | The `list[JarCookie]` that a request to `url` sends, in header order. The URL is read as a request reads it, so `http://a.example\@b.example/` is a URL of `a.example` (see [URLs](requests.md#urls)). An IPv4-mapped address is read as browsers read it. In okhttp style, a request sends the cookies of both `127.0.0.1` and `::ffff:127.0.0.1`, so call `for_url()` with each form. |
 | `jar.to_dict(*, url=None, domain=None)` | Name to value. With `url`, by all the rules. With `domain`, by host only. Without arguments, all unexpired cookies. |
 | `jar.get_cookie(name, *, domain=None, path=None)` | An `http.cookiejar.Cookie`, or `None`. `domain` and `path` work as in `get()`. |
 | `jar.export(*, format="json", expired=True)` | A list of dicts for saving. With `format="netscape"`, the `cookies.txt` text. With `expired=False`, leaves out expired cookies. |

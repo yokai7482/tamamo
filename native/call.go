@@ -166,7 +166,8 @@ func runCall(rawInput []byte) map[string]any {
 	if nameErr != nil {
 		return failure("invalid_request", nameErr.Error(), ctl)
 	}
-	httpUrlHosts := decodeSessionExtras(rawInput).HeaderStyle == "okhttp"
+	headerStyle := decodeSessionExtras(rawInput).HeaderStyle
+	httpUrlHosts := headerStyle == "okhttp"
 	if httpUrlHosts {
 		req = httpUrlRequest(req) // its redirects: the client, by the context
 	}
@@ -201,6 +202,9 @@ func runCall(rawInput []byte) map[string]any {
 	}
 	if httpUrlHosts {
 		ctx = http.WithHttpUrlHosts(ctx)
+	}
+	if headerStyle == "okhttp" || headerStyle == "urlconnection" {
+		ctx = http.WithLocationFragment(ctx)
 	}
 	req = req.WithContext(withControl(ctx, ctl))
 	resp, err := wrapClient(client, sessionProxy).Do(req)

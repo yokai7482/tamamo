@@ -671,6 +671,12 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 			if httpUrlHosts(req.Context()) {
 				u.Host = HttpUrlHost(u.Host)
 			}
+			if !keepsLocationFragment(req.Context()) && req.URL.Fragment != "" && !strings.Contains(ref, "#") {
+				// tamamo: a Location without a fragment has that of the request (RFC
+				// 9110 10.2.2), as browsers (Fetch, HTTP-redirect fetch) and requests
+				// give it; Go kept none
+				u.Fragment, u.RawFragment = req.URL.Fragment, req.URL.RawFragment
+			}
 			ireq := reqs[0]
 			host := ""
 			if ireq.Host != "" && ireq.Host != ireq.URL.Host && SameAuthority(ireq.URL, u) {
@@ -1199,6 +1205,20 @@ func CanonicalHost(scheme, host string) string {
 }
 
 type httpUrlHostsKey struct{}
+
+type locationFragmentKey struct{}
+
+// WithLocationFragment: ctx for a request whose redirects have the fragment of their
+// Location only, as okhttp's HttpUrl.resolve gives it (okhttp 4, and 2.7.5 under
+// Android's HttpURLConnection), not that of the request when the Location has none.
+func WithLocationFragment(ctx context.Context) context.Context {
+	return context.WithValue(ctx, locationFragmentKey{}, true)
+}
+
+func keepsLocationFragment(ctx context.Context) bool {
+	on, _ := ctx.Value(locationFragmentKey{}).(bool)
+	return on
+}
 
 // WithHttpUrlHosts: ctx for a request whose URL and redirects have their host in the
 // form of okhttp's HttpUrl (HttpUrlHost).

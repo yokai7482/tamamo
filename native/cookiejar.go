@@ -17,6 +17,7 @@ package main
 import (
 	"net/netip"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -48,7 +49,6 @@ type jarEntry struct {
 	sameSite                  string
 	created                   time.Time
 	seq                       uint64
-	seeded                    string // the domain of the Python cookie, when domainName read it otherwise
 }
 
 // cookieKey: the identity of a cookie (RFC 6265 5.3 step 11), with the parts apart: a
@@ -63,10 +63,16 @@ type requestJar struct {
 	changed map[cookieKey]*jarEntry // nil value: deleted
 	seq     uint64
 	httpUrl bool // header_style="okhttp": domains as okhttp's Cookie holds them (domainName)
+	// aliases: the keys of the Python cookies that seed read as another key (a domain
+	// that domainName rewrites, a path that does not start with "/"). A cookie that the
+	// server sets or deletes under that key replaces or deletes all of them, even when
+	// two of them were one entry here or override took it out
+	aliases map[cookieKey][]cookieKey
 }
 
 func newRequestJar() *requestJar {
-	return &requestJar{entries: map[cookieKey]*jarEntry{}, changed: map[cookieKey]*jarEntry{}}
+	return &requestJar{entries: map[cookieKey]*jarEntry{}, changed: map[cookieKey]*jarEntry{},
+		aliases: map[cookieKey][]cookieKey{}}
 }
 
 // normalizeDomain, canonicalHost: names in the form that the connection uses (asciiName),
@@ -151,11 +157,13 @@ func (j *requestJar) seed(cookies []seedCookie) {
 		}
 		e := &jarEntry{name: c.Name, value: c.Value, domain: j.domainName(c.Domain), path: c.Path,
 			secure: c.Secure, httpOnly: c.HttpOnly, hostOnly: c.HostOnly, sameSite: c.SameSite, created: now}
-		if d := normalizeDomain(c.Domain); d != e.domain {
-			e.seeded = d // a cookie that replaces or deletes this one replaces or deletes that one
-		}
 		if e.path == "" || !strings.HasPrefix(e.path, "/") {
 			e.path = "/"
+		}
+		// two Python cookies of one key (127.0.0.1 and ::ffff:127.0.0.1 in the okhttp
+		// style): the later one in the jar, the one set last, is sent
+		if py := (cookieKey{normalizeDomain(c.Domain), c.Path, c.Name}); py != e.key() && !slices.Contains(j.aliases[e.key()], py) {
+			j.aliases[e.key()] = append(j.aliases[e.key()], py)
 		}
 		if e.domain == "" {
 			e.anyHost, e.hostOnly = true, false
@@ -368,11 +376,11 @@ func (j *requestJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 			remove = !c.Expires.After(now)
 		}
 		k := e.key()
+		for _, py := range j.aliases[k] {
+			j.changed[py] = nil // never a key of this jar: no entry has its domain or path
+		}
 		if old, ok := j.entries[k]; ok {
 			e.created, e.seq = old.created, old.seq
-			if old.seeded != "" {
-				j.changed[cookieKey{old.seeded, old.path, old.name}] = nil
-			}
 		} else {
 			j.seq++
 			e.seq = j.seq

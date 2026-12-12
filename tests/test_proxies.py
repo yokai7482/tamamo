@@ -1303,9 +1303,9 @@ def test_the_host_header_of_an_ipv4_mapped_address(native, target, identifier):
         r = s.get("http://[::ffff:7f00:1]:8080/cookie-redirect?to=/get")
         domain = "127.0.0.1" if identifier == "okhttp4_android_13" else "::ffff:127.0.0.1"
         assert (r.json()["headers"].get("cookie"), [c.domain for c in s.cookies]) == ("hop=1", [domain])
-        # a cookie of the address in the other form: okhttp's Cookie holds its domain as
-        # HttpUrl does, so in the okhttp style it is one of 127.0.0.1, and one that the
-        # server sets in its place replaces it in the jar
+    # a cookie of the address in the other form: okhttp's Cookie holds its domain as
+    # HttpUrl does, so in the okhttp style it is one of 127.0.0.1, and one that the
+    # server sets in its place replaces it in the jar
     with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
         s.cookies.set("hop", "0", domain="[::ffff:7f00:1]")
         s.cookies.set("v4", "0", domain="127.0.0.1")
@@ -1316,6 +1316,52 @@ def test_the_host_header_of_an_ipv4_mapped_address(native, target, identifier):
         else:
             assert r.json()["headers"].get("cookie") == "v4=0; hop=1"
             assert len(s.cookies) == 3
+
+
+@pytest.mark.parametrize("identifier", ["okhttp4_android_13", "chrome_133"])
+def test_a_cookie_deleted_in_the_okhttp_style_is_gone_in_either_form(native, target, identifier):
+    # the okhttp style sends the cookies of 127.0.0.1 and ::ffff:127.0.0.1 as one (the
+    # one set last), so a server that deletes it deletes both; before, the other one
+    # stayed in the jar and was sent on the next request. The other styles: only the one
+    # of the URL's own form
+    okhttp = identifier == "okhttp4_android_13"
+    delete = "/set-cookie?c=" + quote("a=; Max-Age=0")
+    for forms in (["::ffff:127.0.0.1"], ["::ffff:127.0.0.1", "127.0.0.1"], ["127.0.0.1", "::ffff:127.0.0.1"]):
+        for cookies in (None, {"a": "O"}):  # cookies= in place of the jar's for this request
+            with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
+                for value, domain in enumerate(forms):
+                    s.cookies.set("a", str(value), domain=domain)
+                s.get(f"http://127.0.0.1:8080{delete}", cookies=cookies)
+                left = sorted(c.domain for c in s.cookies)
+                assert left == ([] if okhttp else ["::ffff:127.0.0.1"]), (forms, cookies)
+                assert s.get("http://127.0.0.1:8080/get").json()["headers"].get("cookie") is None
+
+
+def test_the_okhttp_style_reads_an_ipv4_mapped_host_as_httpurl(native):
+    # as okhttp's HttpUrl holds the host; the user info, a zone, another address or a
+    # name stay as they are
+    for url, read in (("http://[::ffff:7f00:1]:81/x?q#f", "http://127.0.0.1:81/x?q#f"),
+                      ("http://[::FFFF:127.0.0.1]", "http://127.0.0.1"),
+                      ("https://[0:0:0:0:0:ffff:a00:1]/", "https://10.0.0.1/"),
+                      ("http://u:p%40@[::ffff:7f00:1]/", "http://u:p%40@127.0.0.1/"),
+                      ("http://u@x:[p@[::ffff:7f00:1]/", "http://u@x:[p@127.0.0.1/"),
+                      ("http://[::ffff:7f00:1%25eth0]/", None), ("http://[::ffff:0:7f00:1]/", None),
+                      ("http://[::1]/", None), ("http://[zz]/", None), ("http://127.0.0.1/", None)):
+        assert tamamo._httpUrl(url) == (read or url), url
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_a_location_without_a_fragment_has_that_of_the_request(native, target, identifier):
+    # RFC 9110 10.2.2, as browsers (Fetch) and requests give it; okhttp's HttpUrl.resolve
+    # keeps the fragment of the Location only, and so do the okhttp and urlconnection
+    # styles. Before, every profile kept only that of the Location. It is never sent
+    with Session(timeout=10, client_identifier=identifier) as s:
+        top = "#top" if s.header_style not in ("okhttp", "urlconnection") else ""
+        r = s.get(f"{target}/redirect?to=/redirect?to=/get#top")
+        assert ([h.url for h in r.history], r.url, r.json()["path"]) == (
+            [f"{target}/redirect?to=/redirect?to=/get#top", f"{target}/redirect?to=/get{top}"], f"{target}/get{top}", "/get")
+        r = s.get(f"{target}/raw-redirect?to=/get%23own#top")
+        assert (r.url, r.json()["path"]) == (f"{target}/get#own", "/get")
 
 
 @pytest.mark.parametrize("identifier", ["okhttp4_android_13", "chrome_133"])

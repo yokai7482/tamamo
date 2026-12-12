@@ -165,6 +165,10 @@ func TestRedirectHopURLs(t *testing.T) {
 		{"http://[fe80::1%25eth0]/", "http://[FE80:0::1]/x", "http://[fe80::1%25eth0]/x"},
 		{"http://[fe80::1%25eth0]/", "/x", "http://[fe80::1%25eth0]/x"},
 		{"http://a.example/", "http://[::ffff:7f00:1]/x", "http://[::ffff:7f00:1]/x"},
+		{"http://a.example/#f", "/x", "http://a.example/x#f"}, // the fragment of the request
+		{"http://a.example/#f", "//b.example?y", "http://b.example/?y#f"},
+		{"http://a.example/#f", "/x#g", "http://a.example/x#g"},
+		{"http://a.example/#f%20g", "/x", "http://a.example/x#f%20g"},
 	} {
 		h := followHops(t, context.Background(), c.first, nil, c.to)
 		if len(h.hops) != 2 || h.hops[1] != c.want {
@@ -177,6 +181,14 @@ func TestRedirectHopURLs(t *testing.T) {
 		h := followHops(t, ctx, "http://a.example/", nil, to)
 		if len(h.hops) != 2 || h.hops[1] != want {
 			t.Errorf("HttpUrl hosts, %s: hops %q, want %q", to, h.hops, want)
+		}
+	}
+	// okhttp's HttpUrl.resolve: the fragment of the Location only
+	ctx = http.WithLocationFragment(context.Background())
+	for to, want := range map[string]string{"/x": "http://a.example/x", "/x#g": "http://a.example/x#g"} {
+		h := followHops(t, ctx, "http://a.example/#f", nil, to)
+		if len(h.hops) != 2 || h.hops[1] != want {
+			t.Errorf("Location fragment, %s: hops %q, want %q", to, h.hops, want)
 		}
 	}
 }
