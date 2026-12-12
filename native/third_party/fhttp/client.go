@@ -590,8 +590,9 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 
 	// tamamo: the user info of the first URL is the Authorization of the request, as
 	// requests makes it (prepare_auth: none without a password, "http://u@host", or
-	// when the name and the password are both empty, "http://:@host"; none over an
-	// Authorization header that the caller set, in any spelling): kept on the redirects
+	// when the name and the password are both empty, "http://:@host"), but none over an
+	// Authorization header that the caller set, in any spelling (requests sends the
+	// Basic instead of the caller's): kept on the redirects
 	// that stay on the scheme, host, and port (a relative Location keeps the user info
 	// of its base, and the okhttp profiles read via[0]), dropped for good after another
 	// one, a subdomain too (requests' should_strip_auth), where the header copier keeps

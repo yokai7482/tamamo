@@ -35,6 +35,67 @@ def environ_proxies(environ: Mapping[str, str] | None = None) -> dict[str, tuple
     return {key: found[key] for key in ("http", "https", "all", "no") if key in found}
 
 
+_URL_TRIM = "".join(map(chr, range(0x21)))  # control characters and the space
+_DOT_SEGMENTS = {".": ".", "%2e": ".", "..": "..", ".%2e": "..", "%2e.": "..", "%2e%2e": ".."}
+
+
+def _removeDots(path: str) -> str:
+    """path (one that starts with "/") without dot segments, escaped ones ("%2e") too, as
+    browsers and okhttp remove them: "." is dropped, ".." drops the segment before it too,
+    and either one at the end leaves a "/" ("/a/b/.." is "/a/")."""
+    low = path.lower()
+    if "/." not in low and "/%2e" not in low: return path
+    segments = path[1:].split("/")
+    out: list[str] = []
+    for i, segment in enumerate(segments):
+        dots = _DOT_SEGMENTS.get(segment.lower())
+        if dots is None:
+            out.append(segment)
+            continue
+        if dots == ".." and out: out.pop()
+        if i == len(segments) - 1: out.append("")
+    return "/" + "/".join(out)
+
+
+def _browserUrl(url: str) -> str:
+    """The URL of a request as browsers (the WHATWG URL parser) and okhttp read it, before
+    urlsplit reads it here and the native library sends it (RequestReference, which reads
+    it the same way): without spaces and control characters at the ends and without
+    tabs; in an http, https, ws, or wss URL, a backslash before the query or fragment is
+    a slash ("http://h.example\\a" is "http://h.example/a"), and the path has no dot
+    segments (WHATWG reads ws and wss so too: a session sends neither, but
+    CookieJar.for_url reads them). So the host and path that the proxy rules and the jar see are those the request goes
+    to: urlsplit reads "http://a.example\\@b.example/" as b.example, the browsers as
+    a.example. A newline or a NUL is refused before (_urlProblem), as before."""
+    url = url.strip(_URL_TRIM).replace("\t", "")
+    scheme, colon, rest = url.partition(":")
+    if colon and scheme.lower() in ("http", "https", "ws", "wss"):
+        end = min((i for i in (rest.find("?"), rest.find("#")) if i >= 0), default=len(rest))
+        head = rest[:end].replace("\\", "/")
+        if head.startswith("//") and (slash := head.find("/", 2)) >= 0:
+            head = head[:slash] + _removeDots(head[slash:])
+        elif head.startswith("//"): head += "/"  # "http://h?q": the path "/", as browsers and requests write it
+        url = scheme + colon + head + rest[end:]
+    return url
+
+
+def _httpUrl(url: str) -> str:
+    """url as okhttp's HttpUrl holds it (header_style="okhttp", as native/okhttp.go
+    httpUrlRequest reads it): an IPv4-mapped address, such as [::ffff:7f00:1], is its IPv4
+    address, 127.0.0.1 (HttpUrl's toCanonicalHost); a zone keeps the address as it is."""
+    try: parts = urlsplit(url)
+    except ValueError: return url
+    netloc = parts.netloc
+    at = netloc.rfind("@") + 1
+    close = netloc.find("]", at)
+    if not netloc.startswith("[", at) or close < 0 or "%" in netloc[at:close]: return url
+    try: mapped = ipaddress.IPv6Address(netloc[at + 1:close]).ipv4_mapped
+    except ValueError: return url
+    start = url.find("//") + 2
+    if mapped is None or not url.startswith(netloc, start): return url
+    return url[:start] + netloc[:at] + str(mapped) + netloc[close + 1:] + url[start + len(netloc):]
+
+
 # the dots that IDNA reads as label separators
 _DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
 

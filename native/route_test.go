@@ -335,13 +335,15 @@ func TestSameAddressAndOkhttpRefuses(t *testing.T) {
 func TestOkhttpHostHeader(t *testing.T) {
 	for raw, want := range map[string]string{"http://[fe80::1%25Eth0]:8080/": "[fe80::1]:8080",
 		"http://[::ffff:7f00:1]/": "127.0.0.1", "https://[::FFFF:127.0.0.1]:443/": "127.0.0.1",
-		"http://[0:0::1]:80/": "[::1]", "http://A.example:81/": "a.example:81"} {
+		"http://[0:0::1]:80/": "[::1]", "http://A.example:81/": "a.example:81",
+		// HttpUrlHost leaves an address with a zone as it is, and so its URL; the Host has none
+		"http://[::ffff:7f00:1%25eth0]:81/": "127.0.0.1:81"} {
 		req, _ := http.NewRequest("GET", raw, nil)
 		req, err := asciiRequest(req)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := okhttpHostHeader(httpUrlRequest(req)); got != want {
+		if got := okhttpHostHeader(httpUrlRequest(req), true); got != want {
 			t.Errorf("okhttpHostHeader(%s) = %q, want %q", raw, got, want)
 		}
 	}
@@ -349,7 +351,7 @@ func TestOkhttpHostHeader(t *testing.T) {
 	for raw, want := range map[string]string{"http://[::ffff:127.0.0.1]/": "[::ffff:7f00:1]",
 		"http://[::ffff:7f00:1%25eth0]:81/": "[::ffff:7f00:1]:81"} {
 		u, _ := url.Parse(raw)
-		if got := okhttpHostHeader(&http.Request{URL: u, Host: u.Host}); got != want {
+		if got := okhttpHostHeader(&http.Request{URL: u, Host: u.Host}, false); got != want {
 			t.Errorf("okhttpHostHeader(%s) = %q, want %q", raw, got, want)
 		}
 	}
@@ -617,12 +619,60 @@ func TestRequestJarDomainAttributes(t *testing.T) {
 	// a Domain with a dot at the end is ignored, as okhttp ignores it: host-only; with
 	// a dot that IDNA maps to one, okhttp drops the cookie
 	j, _ = set("http://a.example/", "d1=1; Domain=a.example.", "d2=1; Domain=a.example\u3002", "d3=1; Domain=a.example\uff0e",
-		"d4=1; Domain=.a.example", "d5=1; Domain=a.example\uff61", "d6=1; Domain= a.example. ")
+		"d4=1; Domain=.a.example", "d5=1; Domain=a.example\uff61", "d6=1; Domain= a.example. ", "d7=1; Domain=.a.example\u3002")
 	if got := names(j, "http://sub.a.example/"); !reflect.DeepEqual(got, []string{"d4"}) {
 		t.Errorf("Domain with a dot at the end: the subdomain got %v", got)
 	}
 	if got := names(j, "http://a.example/"); !reflect.DeepEqual(got, []string{"d1", "d4", "d6"}) {
 		t.Errorf("Domain with a dot at the end: the host got %v", got)
+	}
+}
+
+// the okhttp style (httpUrl): an IPv4-mapped address is its IPv4 address in the domain
+// of a cookie, as okhttp's Cookie holds it; a cookie from the Python jar in the other
+// form goes to the host, and one that the server sets in its place replaces it there
+func TestRequestJarHttpUrlDomains(t *testing.T) {
+	u, _ := url.Parse("http://127.0.0.1:8080/")
+	names := func(j *requestJar) []string {
+		var out []string
+		for _, c := range j.Cookies(u) {
+			out = append(out, c.Name)
+		}
+		sort.Strings(out)
+		return out
+	}
+	for _, httpUrl := range []bool{true, false} {
+		j := newRequestJar()
+		j.httpUrl = httpUrl
+		j.seed([]seedCookie{{Name: "a", Value: "1", Domain: "[::ffff:7f00:1]", Path: "/"},
+			{Name: "b", Value: "1", Domain: "::ffff:127.0.0.1", Path: "/", HostOnly: true},
+			{Name: "z", Value: "1", Domain: "::ffff:127.0.0.1%eth0", Path: "/", HostOnly: true}})
+		j.SetCookies(u, (&http.Response{Header: http.Header{"Set-Cookie": {"c=1; Domain=::ffff:127.0.0.1",
+			"d=1; Domain=[::ffff:7f00:1]", "a=2"}}}).Cookies())
+		want, delta := []string{"a"}, []map[string]any{{"domain": "127.0.0.1", "name": "a", "path": "/", "value": "2"}}
+		if httpUrl {
+			want = []string{"a", "b", "c", "d"}
+			delta = []map[string]any{{"domain": "127.0.0.1", "name": "a", "path": "/", "value": "2"},
+				{"domain": "127.0.0.1", "name": "c", "path": "/", "value": "1"},
+				{"domain": "127.0.0.1", "name": "d", "path": "/", "value": "1"},
+				{"domain": "::ffff:127.0.0.1", "name": "a", "path": "/", "deleted": true}}
+		}
+		if got := names(j); !reflect.DeepEqual(got, want) {
+			t.Errorf("httpUrl %v: Cookies = %v, want %v", httpUrl, got, want)
+		}
+		var got []map[string]any
+		for _, item := range j.delta() {
+			short := map[string]any{}
+			for _, k := range []string{"domain", "name", "path", "value", "deleted"} {
+				if v, ok := item[k]; ok {
+					short[k] = v
+				}
+			}
+			got = append(got, short)
+		}
+		if !reflect.DeepEqual(got, delta) {
+			t.Errorf("httpUrl %v: delta = %v, want %v", httpUrl, got, delta)
+		}
 	}
 }
 

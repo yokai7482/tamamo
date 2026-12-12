@@ -353,7 +353,7 @@ func urlconnectionLayout(r *http.Request, jar http.CookieJar, userAgent string) 
 	if keys := foldKeys(h, "host"); len(keys) > 0 && len(h[keys[0]]) > 0 {
 		r.Host = h[keys[0]][0]
 	} else {
-		r.Host = okhttpHostHeader(r)
+		r.Host = okhttpHostHeader(r, false)
 		h["Host"] = []string{r.Host}
 	}
 	if !has("connection") {

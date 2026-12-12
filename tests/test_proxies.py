@@ -83,7 +83,7 @@ class Echo(BaseHTTPRequestHandler):
         Echo.seen.append(self.path)
         # as an HTTP proxy (an absolute URL), Echo is the server of every host name
         path = "/" + self.path.split("/", 3)[3] if self.path.startswith("http://") else self.path
-        if path.startswith(("/redirect?to=", "/cookie-redirect?to=", "/slow-redirect?to=", "/raw-redirect?to=")):
+        if path.startswith(("/redirect?to=", "/cookie-redirect?to=", "/slow-redirect?to=", "/raw-redirect?to=", "/?to=")):
             if path.startswith("/slow-redirect"):
                 time.sleep(1)
             self.send_response(302)
@@ -96,7 +96,10 @@ class Echo(BaseHTTPRequestHandler):
             self.end_headers()
             return
         cookie = path.startswith("/set-cookie?c=")  # the Set-Cookie as it is, in UTF-8
-        body = json.dumps({"path": path, "headers": {k.lower(): v for k, v in self.headers.items()}}).encode()
+        # every value of a header that comes more than once, whatever its case: a request
+        # with both "Authorization" and "authorization" shows both
+        headers = {k.lower(): ", ".join(self.headers.get_all(k, [])) for k in self.headers.keys()}
+        body = json.dumps({"path": path, "headers": headers}).encode()
         self.send_response(200)
         if cookie:
             self.send_header("Set-Cookie", unquote(path.split("=", 1)[1]).encode().decode("latin-1"))
@@ -1300,6 +1303,37 @@ def test_the_host_header_of_an_ipv4_mapped_address(native, target, identifier):
         r = s.get("http://[::ffff:7f00:1]:8080/cookie-redirect?to=/get")
         domain = "127.0.0.1" if identifier == "okhttp4_android_13" else "::ffff:127.0.0.1"
         assert (r.json()["headers"].get("cookie"), [c.domain for c in s.cookies]) == ("hop=1", [domain])
+        # a cookie of the address in the other form: okhttp's Cookie holds its domain as
+        # HttpUrl does, so in the okhttp style it is one of 127.0.0.1, and one that the
+        # server sets in its place replaces it in the jar
+    with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
+        s.cookies.set("hop", "0", domain="[::ffff:7f00:1]")
+        s.cookies.set("v4", "0", domain="127.0.0.1")
+        r = s.get("http://127.0.0.1:8080/cookie-redirect?to=/get")
+        if identifier == "okhttp4_android_13":
+            assert r.json()["headers"].get("cookie") == "hop=1; v4=0"
+            assert sorted((c.name, c.domain, c.value) for c in s.cookies) == [("hop", "127.0.0.1", "1"), ("v4", "127.0.0.1", "0")]
+        else:
+            assert r.json()["headers"].get("cookie") == "v4=0; hop=1"
+            assert len(s.cookies) == 3
+
+
+@pytest.mark.parametrize("identifier", ["okhttp4_android_13", "chrome_133"])
+def test_no_proxy_reads_an_ipv4_mapped_address_as_the_redirects_do(native, target, identifier):
+    # the okhttp style holds [::ffff:7f00:1] as 127.0.0.1 (HttpUrl), its redirects too, so
+    # the first request takes the route of 127.0.0.1 as well; before, it took that of the
+    # address and its redirects that of 127.0.0.1. The other styles: the address
+    port = int(target.rsplit(":", 1)[1])
+    okhttp = identifier == "okhttp4_android_13"
+    host = "127.0.0.1" if okhttp else "[::ffff:7f00:1]"
+    for noProxy in ("127.0.0.1", "::ffff:127.0.0.1"):
+        before = len(Echo.seen)
+        with Session(proxy=target, no_proxy=noProxy, timeout=10, client_identifier=identifier) as s:
+            r = s.get(f"http://[::ffff:7f00:1]:{port}/redirect?to=/get")
+        direct = (noProxy == "127.0.0.1") == okhttp
+        hops = ["/redirect?to=/get", "/get"]
+        assert Echo.seen[before:] == (hops if direct else [f"http://{host}:{port}{p}" for p in hops]), noProxy
+        assert r.url == f"http://{host}:{port}/get"
 
 
 def test_a_backslash_in_the_authority_of_a_request_url_is_a_slash(native, target):
@@ -1379,8 +1413,11 @@ def test_for_url_reads_the_url_as_the_request_does():
     jar.set("b", "1", domain="b.example")
     for url, names in (("http://a.example\\@b.example/p", ["a"]), ("http://a.example\\p\\x", ["c", "a"]),
                        ("http://a.example/q/../p", ["c", "a"]), (" http://a.ex\tample/p ", ["c", "a"]),
-                       ("http://b.example\\@a.example/", ["b"])):
+                       ("http://b.example\\@a.example/", ["b"]), ("wss://b.example\\@a.example/", ["b"]),
+                       ("ws://a.example\\p", ["c", "a"])):  # WHATWG reads ws and wss as http and https
         assert [c.name for c in jar.for_url(url)] == names, url
+    with pytest.raises(TypeError, match="url must be a str"):
+        jar.for_url(None)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
@@ -1394,8 +1431,10 @@ def test_a_location_without_a_path_has_the_path_slash(native, target, identifier
                         (f"http://127.0.0.1:{port}", f"http://127.0.0.1:{port}/")):
             r = s.get(f"{target}/redirect?to={to}")
             assert (r.json()["path"], r.url) == (url.split(str(port), 1)[1], url), to
-            r = s.get(f"{target}/redirect?to=/redirect?to={to}")
-            assert [h.url for h in r.history][1:] + [r.url] == [f"{target}/redirect?to={to}", url], to
+        for to in (f"http://127.0.0.1:{port}?to=/get", f"//127.0.0.1:{port}?to=/get"):  # a hop in between
+            r = s.get(f"{target}/redirect?to={to}")
+            assert ([h.url for h in r.history], r.url) == ([f"{target}/redirect?to={to}", f"{target}/?to=/get"],
+                                                          f"{target}/get"), to
 
 
 @pytest.mark.parametrize("identifier", ALL_PROFILES)

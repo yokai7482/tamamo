@@ -48,14 +48,15 @@ diff --git a/client.go b/client.go
  		}
  	case 307, 308:
  		redirectMethod = reqMethod
-@@ -588,11 +588,32 @@
+@@ -588,11 +588,33 @@
  		}
  	}
  
 +	// tamamo: the user info of the first URL is the Authorization of the request, as
 +	// requests makes it (prepare_auth: none without a password, "http://u@host", or
-+	// when the name and the password are both empty, "http://:@host"; none over an
-+	// Authorization header that the caller set, in any spelling): kept on the redirects
++	// when the name and the password are both empty, "http://:@host"), but none over an
++	// Authorization header that the caller set, in any spelling (requests sends the
++	// Basic instead of the caller's): kept on the redirects
 +	// that stay on the scheme, host, and port (a relative Location keeps the user info
 +	// of its base, and the okhttp profiles read via[0]), dropped for good after another
 +	// one, a subdomain too (requests' should_strip_auth), where the header copier keeps
@@ -82,7 +83,7 @@ diff --git a/client.go b/client.go
  		reqBodyClosed = false // have we closed the current req.Body?
  
  		// Redirect behavior:
-@@ -627,21 +648,37 @@
+@@ -627,21 +649,37 @@
  				// observed in the wild. See issues #17773 and #49281.
  				return resp, nil
  			}
@@ -132,7 +133,7 @@ diff --git a/client.go b/client.go
  			req = &Request{
  				Method:   redirectMethod,
  				Response: resp,
-@@ -660,17 +697,22 @@
+@@ -660,17 +698,22 @@
  				req.ContentLength = ireq.ContentLength
  			}
  
@@ -164,7 +165,7 @@ diff --git a/client.go b/client.go
  				}
  			}
  			err = c.checkRedirect(req, reqs)
-@@ -733,7 +775,7 @@
+@@ -733,7 +776,7 @@
  // makeHeadersCopier makes a function that copies headers from the
  // initial Request, ireq. For every redirect, this function must be called
  // so that it can copy headers into the upcoming Request.
@@ -173,7 +174,7 @@ diff --git a/client.go b/client.go
  	// The headers to copy are from the very initial request.
  	// We use a closured callback to keep a reference to these original headers.
  	var (
-@@ -747,7 +789,16 @@
+@@ -747,7 +790,16 @@
  		}
  	}
  
@@ -191,7 +192,7 @@ diff --git a/client.go b/client.go
  	return func(req *Request) {
  		// If Jar is present and there was some initial cookies provided
  		// via the request header, then we may need to alter the initial
-@@ -784,19 +835,457 @@
+@@ -784,19 +836,457 @@
  
  		// Copy the initial request's Header Values
  		// (at least the safe ones).

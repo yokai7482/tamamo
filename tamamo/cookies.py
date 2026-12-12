@@ -15,7 +15,7 @@ from time import time
 from typing import Any, Iterator, Mapping
 from urllib.parse import unquote, urlsplit
 
-from ._proxies import _host
+from ._proxies import _browserUrl, _host
 
 
 # what no host name has: the forbidden domain code points of the WHATWG URL standard
@@ -510,8 +510,9 @@ class CookieJar:
     def for_url(self, url: str) -> list[JarCookie]:
         """Cookies a request to ``url`` sends, in RFC 6265 order (longer path first, then older):
         domain / host-only match, path match, Secure only over https, not expired. The URL
-        is read as the request reads it (backslashes, tabs, dot segments)."""
-        from . import _browserUrl  # tamamo imports this module first
+        is read as the request reads it (backslashes, tabs, dot segments), in the browser
+        form: the okhttp style holds an IPv4-mapped address as its IPv4 address."""
+        if not isinstance(url, str): raise TypeError(f"url must be a str, not {type(url).__name__}")
         parts = urlsplit(_browserUrl(url))
         host = parts.hostname or ""
         if not host.isascii() or "%" in host or ":" in host: host = _asciiHost(_host(parts.netloc))  # as the request goes

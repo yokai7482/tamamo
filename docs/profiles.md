@@ -249,7 +249,7 @@ To send headers exactly as passed on an okhttp profile, set `header_style="raw"`
 The okhttp style follows these rules:
 
 * `Host`, `Connection`, `Accept-Encoding`, and `User-Agent` that you set stay in your position and in your spelling. okhttp adds only the missing ones. `None` removes them as well.
-* The host of the URL is as `HttpUrl` holds it: an IPv4-mapped address, such as `[::ffff:127.0.0.1]`, is the IPv4 address, `127.0.0.1`, in the `Host` that okhttp adds, the cookies, the redirects, and `Response.url`; the other profiles have `[::ffff:7f00:1]`. The `Host` of an IPv6 address has no zone, as with every profile.
+* The host of the URL is as `HttpUrl` holds it. An IPv4-mapped address, such as `[::ffff:127.0.0.1]`, becomes `127.0.0.1`. This applies to the `Host` that okhttp adds, the proxy rules, the cookies, the redirects, and `Response.url`. A cookie in the jar for `::ffff:127.0.0.1` goes to `127.0.0.1`, as okhttp's `Cookie` holds its domain in that form. `CookieJar.for_url()` reads the address as browsers do, so ask it for `http://127.0.0.1/`. Other styles write `[::ffff:7f00:1]`, and so does the urlconnection style, though Android's `HttpURLConnection` fails on such an address. The `Host` of an IPv6 address has no zone, as with every profile.
 * `json=` sends `Content-Type: application/json`, and `data=dict` sends `application/x-www-form-urlencoded`. `data=bytes` has no implicit `Content-Type`, like a `RequestBody` without a `MediaType`. If the app sends `application/json; charset=utf-8`, pass it explicitly.
 * Connections are reused as in the okhttp `ConnectionPool`: up to 5 idle connections for 5 minutes.
 * A request of up to 8 KiB, headers and body together, goes out in one write, as one TLS record, like Conscrypt does.

@@ -36,6 +36,14 @@ func (h *hopLog) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func followHops(t *testing.T, ctx context.Context, first string, header http.Header, to ...string) *hopLog {
 	t.Helper()
+	return followHopsWith(t, ctx, nil, first, header, to...)
+}
+
+// followHopsWith: followHops with a CheckRedirect policy (okhttpRedirect,
+// urlconnectionRedirect)
+func followHopsWith(t *testing.T, ctx context.Context, check func(*http.Request, []*http.Request) error,
+	first string, header http.Header, to ...string) *hopLog {
+	t.Helper()
 	h := &hopLog{to: to}
 	req, err := http.NewRequestWithContext(ctx, "GET", first, nil)
 	if err != nil {
@@ -44,7 +52,7 @@ func followHops(t *testing.T, ctx context.Context, first string, header http.Hea
 	for k, v := range header {
 		req.Header[k] = v
 	}
-	resp, err := (&http.Client{Transport: h}).Do(req)
+	resp, err := (&http.Client{Transport: h, CheckRedirect: check}).Do(req)
 	if err != nil {
 		t.Fatalf("%s: %v", first, err)
 	}
@@ -100,6 +108,43 @@ func TestRedirectAuthorizationOfTheCaller(t *testing.T) {
 	}
 }
 
+// the policies of the okhttp and urlconnection profiles: the Authorization of the user
+// info and the caller's go to none of the hops after another host, port, or scheme;
+// urlconnection, which puts the first request's headers back on every hop, does not
+// follow a redirect to another scheme at all
+func TestRedirectAuthorizationOfTheProfiles(t *testing.T) {
+	basic, bearer := []string{"Basic dTpw"}, []string{"Bearer t"}
+	for _, c := range []struct {
+		name   string
+		check  func(*http.Request, []*http.Request) error
+		header http.Header
+		first  string
+		to     []string
+		want   [][]string
+	}{
+		{"okhttp", okhttpRedirect, nil, "http://u:p@a.example/", []string{"/x", "https://a.example/y", "http://a.example/z"},
+			[][]string{basic, basic, nil, nil}},
+		{"okhttp", okhttpRedirect, nil, "https://u:p@a.example:8443/", []string{"http://a.example:8443/"}, [][]string{basic, nil}},
+		{"okhttp", okhttpRedirect, http.Header{"authorization": bearer}, "http://u:p@a.example/",
+			[]string{"/x", "https://a.example/y", "http://a.example/z"}, [][]string{bearer, bearer, nil, nil}},
+		{"okhttp", okhttpRedirect, http.Header{"Authorization": bearer}, "https://a.example:8443/",
+			[]string{"http://a.example:8443/"}, [][]string{bearer, nil}},
+		{"urlconnection", urlconnectionRedirect, nil, "http://u:p@a.example/", []string{"/x", "http://b.example/", "http://a.example/"},
+			[][]string{basic, basic, nil, nil}},
+		{"urlconnection", urlconnectionRedirect, http.Header{"authorization": bearer}, "http://u:p@a.example/",
+			[]string{"http://b.example/", "http://a.example/"}, [][]string{bearer, nil, nil}},
+		{"urlconnection", urlconnectionRedirect, nil, "https://u:p@a.example:8443/", []string{"http://a.example:8443/"},
+			[][]string{basic}},
+		{"urlconnection", urlconnectionRedirect, http.Header{"Authorization": bearer}, "http://a.example/",
+			[]string{"https://a.example/"}, [][]string{bearer}},
+	} {
+		h := followHopsWith(t, context.Background(), c.check, c.first, c.header, c.to...)
+		if !reflect.DeepEqual(h.auth, c.want) {
+			t.Errorf("%s, %s -> %v: Authorization %q, want %q", c.name, c.first, c.to, h.auth, c.want)
+		}
+	}
+}
+
 // the URL of a hop: "/" for an empty path, as for the first URL; the zone of the
 // address of the URL before it; with HttpUrl hosts (okhttp), an IPv4-mapped address as
 // the IPv4 address
@@ -112,6 +157,9 @@ func TestRedirectHopURLs(t *testing.T) {
 		{"http://a.example/", "http://b.example?x", "http://b.example/?x"},
 		{"http://a.example/", "//b.example#f", "http://b.example/#f"},
 		{"http://a.example/", "http://b.example:81", "http://b.example:81/"},
+		{"http://a.example/", "HTTP://b.example", "http://b.example/"},
+		{"http://a.example/", "https://b.example:443", "https://b.example/"},
+		{"http://a.example/", "ws://b.example", "ws://b.example"}, // not http or https: as it is
 		{"http://a.example/x", "?y", "http://a.example/x?y"},
 		{"http://[fe80::1%25eth0]:8080/", "http://[fe80::1]:8080/x", "http://[fe80::1%25eth0]:8080/x"},
 		{"http://[fe80::1%25eth0]/", "http://[FE80:0::1]/x", "http://[fe80::1%25eth0]/x"},

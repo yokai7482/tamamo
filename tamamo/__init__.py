@@ -43,7 +43,7 @@ from typing import (TYPE_CHECKING, Any, AsyncIterator, Collection, Iterable, Ite
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from ._headers import Headers
-from ._proxies import NoProxy, environ_proxies, with_scheme
+from ._proxies import NoProxy, _browserUrl, _httpUrl, environ_proxies, with_scheme
 from .cookies import CookieJar, JarCookie, _stdlibJar
 from .multipart import FieldError, choose_boundary, encode_multipart
 from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, APPLE_H2_PRIORITY, FIREFOX_H2_EXTRA, HTTP3_FINGERPRINTS, NO_HTTP2, NO_HTTP3,
@@ -271,49 +271,6 @@ def _environProxies() -> tuple[dict[str, tuple[str, str]], NoProxy]:
         except SessionConfigurationError as exc:
             raise SessionConfigurationError(f"{exc} (an environment variable; trust_env=False ignores it)") from None
     return proxies, noProxy
-
-
-_URL_TRIM = "".join(map(chr, range(0x21)))  # control characters and the space
-_DOTS = {".": ".", "%2e": ".", "..": "..", ".%2e": "..", "%2e.": "..", "%2e%2e": ".."}
-
-
-def _removeDots(path: str) -> str:
-    """path (one that starts with "/") without dot segments, escaped ones ("%2e") too, as
-    browsers and okhttp remove them: "." is dropped, ".." drops the segment before it too,
-    and either one at the end leaves a "/" ("/a/b/.." is "/a/")."""
-    low = path.lower()
-    if "/." not in low and "/%2e" not in low: return path
-    segments = path[1:].split("/")
-    out: list[str] = []
-    for i, segment in enumerate(segments):
-        dots = _DOTS.get(segment.lower())
-        if dots is None:
-            out.append(segment)
-            continue
-        if dots == ".." and out: out.pop()
-        if i == len(segments) - 1: out.append("")
-    return "/" + "/".join(out)
-
-
-def _browserUrl(url: str) -> str:
-    """The URL of a request as browsers (the WHATWG URL parser) and okhttp read it, before
-    urlsplit reads it here and the native library sends it (RequestReference, which reads
-    it the same way): without spaces and control characters at the ends and without
-    tabs; in an http or https URL, a backslash before the query or fragment is a slash
-    ("http://h.example\\a" is "http://h.example/a"), and the path has no dot segments.
-    So the host and path that the proxy rules and the jar see are those the request goes
-    to: urlsplit reads "http://a.example\\@b.example/" as b.example, the browsers as
-    a.example. A newline or a NUL is refused before (_urlProblem), as before."""
-    url = url.strip(_URL_TRIM).replace("\t", "")
-    scheme, colon, rest = url.partition(":")
-    if colon and scheme.lower() in ("http", "https"):
-        end = min((i for i in (rest.find("?"), rest.find("#")) if i >= 0), default=len(rest))
-        head = rest[:end].replace("\\", "/")
-        if head.startswith("//") and (slash := head.find("/", 2)) >= 0:
-            head = head[:slash] + _removeDots(head[slash:])
-        elif head.startswith("//"): head += "/"  # "http://h?q": the path "/", as browsers and requests write it
-        url = scheme + colon + head + rest[end:]
-    return url
 
 
 def _urlProblem(url: Any) -> str | None:
@@ -1724,8 +1681,10 @@ class _Core:
     def _route(self, url: str, proxy: str | None) -> tuple[str | None, str | None]:
         """The proxy of a request to ``url`` and the environment variable it comes from:
         the request's proxy= ("" = direct), else the session's proxy= or the environment's
-        proxy for the URL's scheme, unless no_proxy (NO_PROXY) names the host."""
+        proxy for the URL's scheme, unless no_proxy (NO_PROXY) names the host. The okhttp
+        style reads the host as HttpUrl does (_httpUrl), as its redirects do (native/route.go)."""
         if proxy is not None: return _proxyUrl(proxy), None
+        if self.header_style == "okhttp" and isinstance(url, str): url = _httpUrl(url)
         chosen, source = self.proxy, None
         if chosen is None and self._envProxies:
             try: scheme = urlsplit(url).scheme.lower() if isinstance(url, str) else ""

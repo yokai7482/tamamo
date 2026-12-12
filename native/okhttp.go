@@ -149,7 +149,7 @@ func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool 
 // host, and another spelling of the host or port is the same one. fhttp keeps it on a
 // subdomain and drops it for another spelling, so it is set here. okhttp keeps a Cookie
 // header that you set on every host; the profile does not, for tamamo's rule (fhttp's
-// makeHeadersCopier) keeps it off other hosts.
+// makeHeadersCopier) keeps it off other hosts and schemes.
 func okhttpRedirect(req *http.Request, via []*http.Request) error {
 	if okhttpRefuses(via[len(via)-1].URL, req.URL) {
 		return http.ErrUseLastResponse
@@ -374,7 +374,7 @@ func httpUrlRequest(req *http.Request) *http.Request {
 // HttpUrl holds it; the urlconnection profiles keep the form of the URL, as browsers
 // write it ("[::ffff:7f00:1]"): the HttpUrl of Android's HttpURLConnection (okhttp
 // 2.7.5) fails on such an address.
-func okhttpHostHeader(r *http.Request) string {
+func okhttpHostHeader(r *http.Request, httpUrl bool) string {
 	if r.URL == nil {
 		return r.Host
 	}
@@ -383,7 +383,13 @@ func okhttpHostHeader(r *http.Request) string {
 	}
 	host := strings.ToLower(r.URL.Hostname())
 	if a, err := netip.ParseAddr(host); err == nil {
-		host = strings.Trim(http.CanonicalHost("", "["+a.WithZone("").String()+"]"), "[]")
+		if a = a.WithZone(""); httpUrl {
+			a = a.Unmap() // as HttpUrlHost, which leaves an address with a zone as it is
+		}
+		host = a.String()
+		if a.Is6() {
+			host = strings.Trim(http.CanonicalHost("", "["+host+"]"), "[]")
+		}
 	}
 	if a, err := idna.Lookup.ToASCII(host); err == nil && a != "" {
 		host = a
@@ -519,7 +525,7 @@ func okhttpLayout(r *http.Request, jar http.CookieJar) {
 	if keys := foldKeys(h, "host"); len(keys) > 0 && len(h[keys[0]]) > 0 {
 		r.Host = h[keys[0]][0] // application Host header: stays in place, also :authority
 	} else {
-		r.Host = okhttpHostHeader(r)
+		r.Host = okhttpHostHeader(r, true)
 		h["Host"] = []string{r.Host}
 	}
 	if !has("connection") {

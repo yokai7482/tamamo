@@ -173,6 +173,7 @@ func runCall(rawInput []byte) map[string]any {
 	// cookies: a fresh RFC 6265 jar per call, seeded from the Python jar; explicit
 	// per-request cookies (requestCookies) override same-name jar cookies for this URL
 	ctl.jar = newRequestJar()
+	ctl.jar.httpUrl = httpUrlHosts
 	ctl.jar.seed(opts.Jar)
 	if len(in.RequestCookies) > 0 && req.URL != nil {
 		pairs := map[string]string{}

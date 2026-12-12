@@ -48,6 +48,7 @@ type jarEntry struct {
 	sameSite                  string
 	created                   time.Time
 	seq                       uint64
+	seeded                    string // the domain of the Python cookie, when domainName read it otherwise
 }
 
 // cookieKey: the identity of a cookie (RFC 6265 5.3 step 11), with the parts apart: a
@@ -61,6 +62,7 @@ type requestJar struct {
 	entries map[cookieKey]*jarEntry
 	changed map[cookieKey]*jarEntry // nil value: deleted
 	seq     uint64
+	httpUrl bool // header_style="okhttp": domains as okhttp's Cookie holds them (domainName)
 }
 
 func newRequestJar() *requestJar {
@@ -83,6 +85,21 @@ func normalizeDomain(d string) string {
 		}
 	}
 	return canonicalName(d)
+}
+
+// domainName: normalizeDomain, and in the okhttp style an IPv4-mapped address as its IPv4
+// address, as okhttp's Cookie holds the domain (Cookie.parse and Builder.domain:
+// toCanonicalHost) and as the URL of such a request has it (httpUrlRequest): there a
+// cookie of "::ffff:127.0.0.1" is one of "127.0.0.1", and so is Domain=[::ffff:7f00:1].
+// An address with a zone stays as it is, as in HttpUrlHost.
+func (j *requestJar) domainName(d string) string {
+	d = normalizeDomain(d)
+	if j.httpUrl {
+		if a, err := netip.ParseAddr(d); err == nil && a.Is4In6() && a.Zone() == "" {
+			return a.Unmap().String()
+		}
+	}
+	return d
 }
 
 // isAddress: host is an IP address (an IPv6 one with a zone too).
@@ -117,7 +134,7 @@ func endsInDot(d string) (dot, idn bool) {
 	if strings.HasSuffix(d, ".") {
 		return true, false
 	}
-	if strings.HasSuffix(asciiName(d), ".") {
+	if strings.HasSuffix(asciiName(strings.TrimPrefix(d, ".")), ".") { // ".a.example。" too
 		return true, true
 	}
 	return false, false
@@ -132,8 +149,11 @@ func (j *requestJar) seed(cookies []seedCookie) {
 		if c.Name == "" {
 			continue
 		}
-		e := &jarEntry{name: c.Name, value: c.Value, domain: normalizeDomain(c.Domain), path: c.Path,
+		e := &jarEntry{name: c.Name, value: c.Value, domain: j.domainName(c.Domain), path: c.Path,
 			secure: c.Secure, httpOnly: c.HttpOnly, hostOnly: c.HostOnly, sameSite: c.SameSite, created: now}
+		if d := normalizeDomain(c.Domain); d != e.domain {
+			e.seeded = d // a cookie that replaces or deletes this one replaces or deletes that one
+		}
 		if e.path == "" || !strings.HasPrefix(e.path, "/") {
 			e.path = "/"
 		}
@@ -308,7 +328,7 @@ func (j *requestJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		if idnDot {
 			continue
 		}
-		if d := normalizeDomain(c.Domain); d != "" && !dot {
+		if d := j.domainName(c.Domain); d != "" && !dot {
 			if !domainMatch(host, d) {
 				continue // a host may not set cookies for an unrelated domain
 			}
@@ -350,6 +370,9 @@ func (j *requestJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		k := e.key()
 		if old, ok := j.entries[k]; ok {
 			e.created, e.seq = old.created, old.seq
+			if old.seeded != "" {
+				j.changed[cookieKey{old.seeded, old.path, old.name}] = nil
+			}
 		} else {
 			j.seq++
 			e.seq = j.seq
