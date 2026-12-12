@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net/netip"
 	"net/url"
 	"reflect"
 	"sort"
@@ -235,15 +236,7 @@ func send(ireq *Request, rt RoundTripper, deadline time.Time) (resp *Response, d
 		req.Header = make(Header)
 	}
 
-	// the user info of the URL of a request, not of a Location: browsers and okhttp
-	// send none of it, and requests only the user info of the first URL
-	if u := req.URL.User; u != nil && req.Response == nil && req.Header.Get("Authorization") == "" {
-		username := u.Username()
-		password, _ := u.Password()
-		forkReq()
-		req.Header = cloneOrMakeHeader(ireq.Header)
-		req.Header.Set("Authorization", "Basic "+basicAuth(username, password))
-	}
+	// tamamo: the user info of a URL is sent by Client.do, for the first URL only
 
 	if !deadline.IsZero() {
 		forkReq()
@@ -595,6 +588,21 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 		}
 	}
 
+	// tamamo: the user info of the first URL is the Authorization of the request, as
+	// requests makes it (prepare_auth), so the header copier treats it as an
+	// Authorization header that the caller set: kept on the redirects that stay on the
+	// host and port (a relative Location keeps the user info of its base, and the
+	// okhttp profiles read via[0]), dropped for good after another one. The user info
+	// of a Location is not sent: browsers and okhttp send none, requests only that of
+	// the first URL. Go made Basic from the URL of every hop.
+	if u := req.URL.User; u != nil && req.Header.Get("Authorization") == "" {
+		password, _ := u.Password()
+		withAuth := *req
+		withAuth.Header = cloneOrMakeHeader(req.Header)
+		withAuth.Header.Set("Authorization", "Basic "+basicAuth(u.Username(), password))
+		req = &withAuth
+	}
+
 	var (
 		deadline      = c.deadline()
 		reqs          []*Request
@@ -646,9 +654,9 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 					return resp, nil
 				}
 				resp.closeBody()
-				return nil, uerr(fmt.Errorf("failed to parse Location header %q: %v", loc, err))
+				return nil, uerr(&LocationError{Location: loc, Err: err})
 			}
-			u.Host = LowerHost(u.Host) // tamamo: one spelling for the header copier and the jar
+			u.Host = CanonicalHost(u.Scheme, u.Host) // tamamo: one spelling for the header copier and the jar
 			ireq := reqs[0]
 			host := ""
 			if ireq.Host != "" && ireq.Host != ireq.URL.Host && SameAuthority(ireq.URL, u) {
@@ -855,22 +863,12 @@ func LocationReference(base *url.URL, loc string) string {
 	if base == nil || !specialScheme(base.Scheme) {
 		return loc
 	}
-	loc = strings.Map(func(r rune) rune {
-		if r == '\t' || r == '\n' || r == '\r' {
-			return -1
-		}
-		return r
-	}, loc)
-	loc = strings.TrimFunc(loc, func(r rune) bool { return r <= ' ' })
+	loc = trimURL(loc)
 	scheme, rest, hasScheme := cutScheme(loc)
 	if hasScheme && !specialScheme(scheme) {
 		return loc
 	}
-	if end := strings.IndexAny(rest, "?#"); end >= 0 {
-		rest = strings.ReplaceAll(rest[:end], `\`, "/") + rest[end:]
-	} else {
-		rest = strings.ReplaceAll(rest, `\`, "/")
-	}
+	rest = backslashes(rest)
 	slashes := len(rest) - len(strings.TrimLeft(rest, "/"))
 	switch {
 	case hasScheme && (slashes >= 2 || !strings.EqualFold(scheme, base.Scheme)):
@@ -883,6 +881,89 @@ func LocationReference(base *url.URL, loc string) string {
 		}
 	}
 	return lenientPath(rest)
+}
+
+// LocationError: the Location of a redirect is not a URL that url.Parse reads (after
+// LocationReference), such as one with a port that is not digits or a host in brackets
+// that is not an IPv6 address; browsers refuse these URLs too.
+type LocationError struct {
+	Location string
+	Err      error
+}
+
+func (e *LocationError) Error() string {
+	return fmt.Sprintf("failed to parse Location header %q: %v", e.Location, e.Err)
+}
+
+func (e *LocationError) Unwrap() error { return e.Err }
+
+// trimURL: s without tabs and newlines, and without spaces and control characters at
+// the ends, as the WHATWG URL parser and okhttp (HttpUrl.Builder.parse) read a URL.
+func trimURL(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if r == '\t' || r == '\n' || r == '\r' {
+			return -1
+		}
+		return r
+	}, s)
+	return strings.TrimFunc(s, func(r rune) bool { return r <= ' ' })
+}
+
+// backslashes: s (what follows the scheme of an http or https URL) with a backslash
+// before the query or fragment as a slash, as browsers and okhttp read it.
+func backslashes(s string) string {
+	if end := strings.IndexAny(s, "?#"); end >= 0 {
+		return strings.ReplaceAll(s[:end], `\`, "/") + s[end:]
+	}
+	return strings.ReplaceAll(s, `\`, "/")
+}
+
+// dotNames: path (of a URL; a reference too) with a segment that is an escaped dot
+// segment ("%2e", ".%2E", "%2e%2e") as "." or "..", which browsers (the WHATWG URL
+// parser) and okhttp (HttpUrl.Builder) take as "." and "..", and url.URL then removes
+// as it resolves a reference.
+func dotNames(path string) string {
+	if !strings.Contains(path, "%2e") && !strings.Contains(path, "%2E") {
+		return path
+	}
+	segments := strings.Split(path, "/")
+	for i, s := range segments {
+		switch strings.ToLower(s) {
+		case "%2e":
+			segments[i] = "."
+		case ".%2e", "%2e.", "%2e%2e":
+			segments[i] = ".."
+		}
+	}
+	return strings.Join(segments, "/")
+}
+
+// removeDots: path (a path that starts with "/") without its dot segments, as browsers
+// and okhttp remove them: "." is dropped, ".." drops the segment before it too, and
+// either one at the end leaves a "/" ("/a/b/.." is "/a/").
+func removeDots(path string) string {
+	if !strings.Contains(path, "/.") {
+		return path
+	}
+	segments := strings.Split(path[1:], "/")
+	out := make([]string, 0, len(segments))
+	for i, s := range segments {
+		last := i == len(segments)-1
+		switch s {
+		case "..":
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+			fallthrough
+		case ".":
+			if last {
+				out = append(out, "")
+			}
+		default:
+			out = append(out, s)
+		}
+	}
+	return "/" + strings.Join(out, "/")
 }
 
 // lenientAuthority: s (an authority and what follows it) with a "%" that does not start
@@ -951,6 +1032,11 @@ func strayPercents(s string) string {
 // sends the decoded path escaped again, and "a%2Fb" goes as "a/b". Browsers escape these
 // too, except "\\" (a slash to them) and some of "^" and "|", which url.URL cannot send.
 func lenientPath(s string) string {
+	if end := strings.IndexAny(s, "?#"); end >= 0 {
+		s = dotNames(s[:end]) + s[end:]
+	} else {
+		s = dotNames(s)
+	}
 	inQuery, inFragment := false, false
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {
@@ -987,22 +1073,35 @@ func unhex(c byte) byte {
 	return c - 'A' + 10
 }
 
-// RequestReference: the URL of a request (an http or https URL with an authority) in the
-// form that url.Parse reads and url.URL sends as it is written: its path, query, and
-// fragment escaped as lenientPath escapes them, as browsers and requests (requote_uri)
-// escape them, so a space in the query is not sent raw and "a%2Fb c" goes as "a%2Fb%20c";
-// its authority as it is. Any other URL is returned as it is.
+// RequestReference: the URL of a request (an http or https URL with an authority) as
+// browsers (the WHATWG URL parser) and okhttp (HttpUrl) read it, in the form that
+// url.Parse reads and url.URL sends as it is written:
+//   - tabs and newlines are removed, and spaces and control characters at the ends;
+//   - a backslash before the query or fragment is a slash ("http://h\a" is "http://h/a");
+//   - the path has no dot segments (removeDots; "/a/../b" and "/a/%2e%2e/b" are "/b");
+//   - the path, query, and fragment are escaped as lenientPath escapes them, so a space
+//     in the query is not sent raw and "a%2Fb c" goes as "a%2Fb%20c".
+//
+// Its authority is as it is: asciiURL and CanonicalHost then give its host one form.
+// Any other URL is returned as it is.
 func RequestReference(raw string) string {
-	scheme, rest, ok := cutScheme(raw)
-	if !ok || !specialScheme(scheme) || !strings.HasPrefix(rest, "//") {
+	scheme, rest, ok := cutScheme(trimURL(raw))
+	if !ok || !specialScheme(scheme) {
+		return raw
+	}
+	if rest = backslashes(rest); !strings.HasPrefix(rest, "//") {
 		return raw
 	}
 	end := strings.IndexAny(rest[2:], "/?#")
 	if end < 0 {
-		return raw
+		return scheme + ":" + rest
 	}
-	end += 2
-	return raw[:len(raw)-len(rest)] + rest[:end] + lenientPath(rest[end:])
+	tail := lenientPath(rest[end+2:])
+	path := strings.IndexAny(tail, "?#")
+	if path < 0 {
+		path = len(tail)
+	}
+	return scheme + ":" + rest[:end+2] + removeDots(tail[:path]) + tail[path:]
 }
 
 // cutScheme: the scheme of loc (a letter, then letters, digits, "+", "-", "."; then
@@ -1026,11 +1125,63 @@ func specialScheme(s string) bool {
 	return strings.EqualFold(s, "http") || strings.EqualFold(s, "https")
 }
 
-// LowerHost: host (host[:port], as url.URL.Host) with its ASCII letters in lower
-// case, except the zone of an IPv6 address ("[FE80::1%Eth0]" is "[fe80::1%Eth0]"):
-// the one spelling of a URL host for the header copier, the cookie jar, and the
-// route (tamamo's asciiURL, which then encodes a name that is not ASCII by IDNA).
-func LowerHost(host string) string {
+// CanonicalHost: host (host[:port], as url.URL.Host) of a URL with scheme in the form
+// that browsers (the WHATWG URL serializer) and okhttp (HttpUrl) give it, the one
+// spelling of a URL host for the header copier, the cookie jar, the Host header, and
+// the route (tamamo's asciiURL, which then encodes a name that is not ASCII by IDNA):
+//   - its ASCII letters in lower case, except the zone of an IPv6 address;
+//   - an IPv6 address in its short form (RFC 5952: "[0:0:0:0:0:0:0:1]" is "[::1]"), an
+//     IPv4-mapped one in hexadecimal ("[::ffff:7f00:1]"), as browsers write it;
+//   - a port as a number ("080" is "80"), and none for the default port of the scheme
+//     or an empty one ("http://h:80/" and "http://h:/" are "http://h/").
+//
+// A port that is not digits is left as it is, for the checks of the route.
+func CanonicalHost(scheme, host string) string {
+	name, port := host, ""
+	if strings.HasPrefix(host, "[") {
+		if i := strings.LastIndexByte(host, ']'); i >= 0 {
+			name, port = host[:i+1], host[i+1:]
+		}
+	} else if i := strings.LastIndexByte(host, ':'); i >= 0 {
+		name, port = host[:i], host[i:]
+	}
+	if a, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(name, "["), "]")); err == nil &&
+		a.Is6() && strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
+		name = "[" + ipv6Text(a) + "]"
+	} else {
+		name = lowerHost(name)
+	}
+	if digits := strings.TrimPrefix(port, ":"); port == ":" {
+		port = ""
+	} else if len(digits) < len(port) && digits != "" && strings.Trim(digits, "0123456789") == "" {
+		if digits = strings.TrimLeft(digits, "0"); digits == "" {
+			digits = "0" // refused by the route
+		}
+		port = ":" + digits
+		if digits == "80" && strings.EqualFold(scheme, "http") || digits == "443" && strings.EqualFold(scheme, "https") {
+			port = ""
+		}
+	}
+	return name + port
+}
+
+// ipv6Text: a in the form of the WHATWG IPv6 serializer, its zone as it is: netip's
+// short form, but an IPv4-mapped address in hexadecimal.
+func ipv6Text(a netip.Addr) string {
+	if !a.Is4In6() {
+		return a.String()
+	}
+	b := a.As16()
+	text := fmt.Sprintf("::ffff:%x:%x", uint16(b[12])<<8|uint16(b[13]), uint16(b[14])<<8|uint16(b[15]))
+	if zone := a.Zone(); zone != "" {
+		text += "%" + zone
+	}
+	return text
+}
+
+// lowerHost: host with its ASCII letters in lower case, except the zone of an IPv6
+// address ("[FE80::1%Eth0]" is "[fe80::1%Eth0]").
+func lowerHost(host string) string {
 	end := len(host)
 	if strings.HasPrefix(host, "[") {
 		if i := strings.Index(host, "%"); i >= 0 {

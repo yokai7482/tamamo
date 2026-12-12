@@ -417,6 +417,11 @@ def test_query_strings_and_bodies_take_the_forms_requests_takes(server, native):
         # as in requests: None values are left out; any iterable of pairs is taken
         assert path({"a": None, "b": "1", "c": [1, None]}) == "/echo?b=1&c=1"
         assert path(pair for pair in [("a", "1")]) == path({"a": "1"}.items()) == "/echo?a=1"
+        # before the fragment of the URL, as requests puts them: before, after it, and they
+        # were not sent; after an empty query without "&"
+        assert session.get(f"{server}/echo?q=1#frag", params={"k": "v w"}).json()["path"] == "/echo?q=1&k=v+w"
+        assert session.get(f"{server}/echo#frag", params={"k": "v"}).json()["path"] == "/echo?k=v"
+        assert session.get(f"{server}/echo?", params={"k": "v"}).json()["path"] == "/echo?k=v"
 
         def sent(data, **kwargs):
             echo = session.post(f"{server}/echo", data=data, **kwargs).json()

@@ -273,13 +273,55 @@ def _environProxies() -> tuple[dict[str, tuple[str, str]], NoProxy]:
     return proxies, noProxy
 
 
+_URL_TRIM = "".join(map(chr, range(0x21)))  # control characters and the space
+_DOTS = {".": ".", "%2e": ".", "..": "..", ".%2e": "..", "%2e.": "..", "%2e%2e": ".."}
+
+
+def _removeDots(path: str) -> str:
+    """path (one that starts with "/") without dot segments, escaped ones ("%2e") too, as
+    browsers and okhttp remove them: "." is dropped, ".." drops the segment before it too,
+    and either one at the end leaves a "/" ("/a/b/.." is "/a/")."""
+    low = path.lower()
+    if "/." not in low and "/%2e" not in low: return path
+    segments = path[1:].split("/")
+    out: list[str] = []
+    for i, segment in enumerate(segments):
+        dots = _DOTS.get(segment.lower())
+        if dots is None:
+            out.append(segment)
+            continue
+        if dots == ".." and out: out.pop()
+        if i == len(segments) - 1: out.append("")
+    return "/" + "/".join(out)
+
+
+def _browserUrl(url: str) -> str:
+    """The URL of a request as browsers (the WHATWG URL parser) and okhttp read it, before
+    urlsplit reads it here and the native library sends it (RequestReference, which reads
+    it the same way): without spaces and control characters at the ends and without
+    tabs; in an http or https URL, a backslash before the query or fragment is a slash
+    ("http://h.example\\a" is "http://h.example/a"), and the path has no dot segments.
+    So the host and path that the proxy rules and the jar see are those the request goes
+    to: urlsplit reads "http://a.example\\@b.example/" as b.example, the browsers as
+    a.example. A newline or a NUL is refused before (_urlProblem), as before."""
+    url = url.strip(_URL_TRIM).replace("\t", "")
+    scheme, colon, rest = url.partition(":")
+    if colon and scheme.lower() in ("http", "https"):
+        end = min((i for i in (rest.find("?"), rest.find("#")) if i >= 0), default=len(rest))
+        head = rest[:end].replace("\\", "/")
+        if head.startswith("//") and (slash := head.find("/", 2)) >= 0:
+            head = head[:slash] + _removeDots(head[slash:])
+        url = scheme + colon + head + rest[end:]
+    return url
+
+
 def _urlProblem(url: Any) -> str | None:
     """Why a request URL cannot be sent, or None. Checked before the native call, so such
     a URL raises InvalidRequestError rather than a retryable ConnectError."""
     if not isinstance(url, str): return f"URL must be a str, not {type(url).__name__}"
     if any(ch in url for ch in "\r\n\x00"): return "URL contains control characters"
     try:
-        parts = urlsplit(url)
+        parts = urlsplit(_browserUrl(url))
         port = parts.port
     except ValueError as exc:
         return f"invalid URL: {exc}"
@@ -1179,8 +1221,10 @@ def _buildPayload(sessionId: str, *, method: str, url: str, params: Any, headers
                   keep_alpn: bool = False) -> dict[str, Any]:
     requestUrl = url
     query = _query(params) if params else ""  # as before, and as requests: an empty or false value adds nothing
-    if query:
-        requestUrl += ("&" if "?" in requestUrl else "?") + query
+    if query:  # before the fragment, which is not sent, as requests puts it
+        base, hash, fragment = url.partition("#")
+        joint = "" if base.endswith("?") else "&" if "?" in base else "?"  # "?" alone: an empty query
+        requestUrl = base + joint + query + hash + fragment
     order = list(request_header_order) if request_header_order is not None else (list(header_order) if header_order is not None else list(headers))
     # HTTP/1.1: Host first, as every browser and client sends it (the transport put it
     # last when the order did not name it); HTTP/2 and HTTP/3 carry it as :authority
@@ -1785,6 +1829,7 @@ class _Core:
         if problem:
             raise InvalidRequestError(problem, kind="invalid_request", stage="request", method=str(method).upper(),
                                       url=_safeUrl(url) if isinstance(url, str) else None)
+        url = _browserUrl(url)
         handle = _handle or _RequestHandle()
         timeouts = _timeoutConfig(timeout) if timeout is not None else self.timeout
         limit = max_content_size if max_content_size is not None else self.max_content_size

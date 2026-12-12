@@ -95,8 +95,11 @@ class Echo(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        cookie = path.startswith("/set-cookie?c=")  # the Set-Cookie as it is, in UTF-8
         body = json.dumps({"path": path, "headers": {k.lower(): v for k, v in self.headers.items()}}).encode()
         self.send_response(200)
+        if cookie:
+            self.send_header("Set-Cookie", unquote(path.split("=", 1)[1]).encode().decode("latin-1"))
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -1117,7 +1120,11 @@ def test_a_host_that_is_not_a_host_is_an_invalid_request(native, target, identif
         for options, message in (({"headers": {"Host": "a b"}}, 'invalid Host header "a b"'),
                                  ({"headers": {"Host": "a.example/x"}}, 'invalid Host header "a.example/x"'),
                                  ({"host_override": "a/b"}, 'invalid host_override "a/b"'),
-                                 ({"host_override": "a@b"}, 'invalid host_override "a@b"')):
+                                 ({"host_override": "a@b"}, 'invalid host_override "a@b"'),
+                                 # what url.Parse takes in a Location and no URL has
+                                 ({"headers": {"Host": "[foo]"}}, 'invalid Host header "[foo]"'),
+                                 ({"headers": {"Host": "[::1]x"}}, 'invalid Host header "[::1]x"'),
+                                 ({"host_override": ":80"}, 'invalid host_override ":80"')):
             with pytest.raises(InvalidRequestError, match=re.escape(message)):
                 s.get(f"{target}/get", **options)
         assert len(Echo.seen) == before
@@ -1201,16 +1208,88 @@ def test_authorization_stays_off_once_okhttp_changes_the_connection(native, targ
         assert (len(r.history), r.json()["headers"].get("authorization")) == (2, kept)
 
 
-@pytest.mark.parametrize("identifier", ["okhttp4_android_13", "urlconnection_android_14"])
-def test_okhttp_keeps_authorization_on_the_same_host_in_another_spelling(native, target, identifier):
-    # HttpUrl holds the host in its IDNA form in lower case, an IPv6 address in its short
-    # form and the port as a number: these are one connection, and Authorization stays
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_a_redirect_to_the_same_host_in_another_spelling_keeps_the_credentials(native, target, identifier):
+    # browsers and okhttp's HttpUrl hold the host in its IDNA form in lower case, an IPv6
+    # address in its short form and the port as a number, with no default port: these are
+    # one host (one origin, one connection), and Authorization and the cookies stay; the
+    # URL is in that form (before, the browser profiles dropped both for "[0:0::1]" and
+    # ":080", and the okhttp profiles the cookies)
     with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
-        for first, then in (("http://xn--bcher-kva.example", quote("http://b\u00fccher.example")),
-                            ("http://example.com", quote("http://\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45.com")),
-                            ("http://[::1]", "http://[0:0:0:0:0:0:0:1]"), ("http://a.example", "http://a.example:080")):
-            r = s.get(f"{first}/redirect?to={then}/get", headers={"Authorization": "Bearer S"})
-            assert (len(r.history), r.json()["headers"].get("authorization")) == (1, "Bearer S"), then
+        for first, then in (("http://xn--bcher-kva.example", quote("http://b\u00fccher.example", safe=":/")),
+                            ("http://example.com", quote("http://\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45.com", safe=":/")),
+                            ("http://[::1]", "http://[0:0:0:0:0:0:0:1]"), ("http://a.example", "http://a.example:080"),
+                            ("http://[::ffff:7f00:1]:8080", "http://[::FFFF:127.0.0.1]:08080")):
+            r = s.get(f"{first}/cookie-redirect?to={then}/get", headers={"Authorization": "Bearer S"})
+            headers = r.json()["headers"]
+            assert (len(r.history), headers.get("authorization"), headers.get("cookie"), r.url) == (
+                1, "Bearer S", "hop=1", f"{first}/get"), then
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_the_user_info_of_the_first_url_stays_on_the_same_host(native, target, identifier):
+    # as requests sends it: its Basic goes to the first URL and, as any Authorization, to
+    # a redirect to the same host (before, a relative redirect dropped it), not to another
+    port = int(target.rsplit(":", 1)[1])
+    with Session(timeout=10, client_identifier=identifier) as s:
+        for to in ("/get", f"http://127.0.0.1:{port}/get", f"http://127.0.0.1:0{port}/get"):
+            r = s.get(f"http://u:p@127.0.0.1:{port}/redirect?to={to}")
+            assert (len(r.history), r.json()["headers"].get("authorization")) == (1, "Basic dTpw"), to
+        r = s.get(f"http://u:p@127.0.0.1:{port}/redirect?to=http://localhost:{port}/get")
+        assert (len(r.history), r.json()["headers"].get("authorization")) == (1, None)
+        r = s.get(f"http://u:p@127.0.0.1:{port}/get", headers={"Authorization": "Bearer S"})
+        assert r.json()["headers"].get("authorization") == "Bearer S"  # yours first
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_a_redirect_from_an_address_with_a_zone_keeps_the_zone(native, target, identifier):
+    # a Location of the same address takes the zone of the URL before it (a relative one
+    # too): followed (before, every redirect from such a URL failed); another address
+    # with a zone is refused, as before: an error in a browser profile, and the redirect
+    # is the response in the okhttp ones (HttpUrl takes no zone)
+    with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
+        for to in ("/get", "http://[fe80::1%25eth0]/get", "http://[FE80:0::1%25eth0]:80/get"):
+            r = s.get(f"http://[fe80::1%25eth0]/redirect?to={to}")
+            assert (r.status_code, r.json()["path"], r.url) == (200, "/get", "http://[fe80::1%25eth0]/get"), to
+        other = "http://[fe80::1%25eth0]/redirect?to=http://[fe80::2%25eth0]/get"
+        if identifier == "chrome_133":
+            with pytest.raises(InvalidRequestError, match="an IPv6 address with a zone cannot be in a redirect"):
+                s.get(other)
+        else:
+            r = s.get(other)
+            assert (r.status_code, r.history) == (302, [])
+
+
+def test_a_backslash_in_the_authority_of_a_request_url_is_a_slash(native, target):
+    # as browsers and okhttp read it, here (the proxy rules, the jar) as in the request:
+    # urlsplit took the host of "http://a.example\\@b.example/" as b.example
+    assert tamamo._browserUrl(" http://a.example\\@b.example/x\\y?q\\r#f\\g\t") == "http://a.example/@b.example/x/y?q\\r#f\\g"
+    assert tamamo._browserUrl("ftp://a\\b") == "ftp://a\\b"
+    for url, read in (("http://h/a/../b/%2E%2e/c?x/../y#z/..", "http://h/c?x/../y#z/.."), ("http://h/a/./b/.", "http://h/a/b/"),
+                      ("http://h/..", "http://h/"), ("http://h/a/.%2e", "http://h/"), ("http://h/.a/..b/a.", "http://h/.a/..b/a."),
+                      ("HTTP://h/a//../b", "HTTP://h/a/b"), ("http://h", "http://h"), ("http:/h/../x", "http:/h/../x")):
+        assert tamamo._browserUrl(url) == read, url
+    with Session(proxy=target, timeout=10, no_proxy="b.example") as s:
+        before = len(Echo.seen)
+        r = s.get("http://a.example\\@b.example/get")
+        assert (r.json()["path"], r.json()["headers"]["host"], r.url) == ("/@b.example/get", "a.example", "http://a.example/@b.example/get")
+        assert Echo.seen[before:] == ["http://a.example/@b.example/get"]  # through the proxy: a.example is not b.example
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_a_cookie_domain_takes_the_form_browsers_give_it(native, target, identifier):
+    # Chrome and okhttp take a Domain that is not ASCII in its IDNA form (a domain cookie;
+    # before, the attribute was dropped and the cookie was host-only), and an IPv6 address
+    # in brackets (before, the cookie was dropped)
+    with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
+        s.get("http://xn--bcher-kva.example/set-cookie?c=" + quote("c1=1; Domain=B\u00dcCHER.example; Path=/"))
+        s.get("http://a.test/set-cookie?c=" + quote("c2=1; Domain=\uff41.test; Path=/"))
+        s.get("http://[::1]/set-cookie?c=" + quote("c3=1; Domain=[::1]; Path=/"))
+        assert sorted((c.name, c.domain, c.host_only) for c in s.cookies) == [
+            ("c1", "xn--bcher-kva.example", False), ("c2", "a.test", False), ("c3", "::1", True)]
+        assert s.get("http://sub.b\u00fccher.example/get").json()["headers"].get("cookie") == "c1=1"
+        assert s.get("http://sub.a.test/get").json()["headers"].get("cookie") == "c2=1"
+        assert s.get("http://[0:0::1]/get").json()["headers"].get("cookie") == "c3=1"
 
 
 @pytest.mark.parametrize("identifier", ALL_PROFILES)
@@ -1320,12 +1399,16 @@ def test_okhttp_returns_a_redirect_it_cannot_follow(native, target, identifier, 
 
 def test_a_location_that_cannot_be_parsed_without_following(native, target):
     # the redirect is the response, as requests returns it (allow_redirects=False); a
-    # browser profile that follows it fails as before
-    with Session(timeout=10, client_identifier="chrome_133") as s:
+    # browser profile that follows it fails, as a request to a URL that names no host
+    # (InvalidRequestError; before, a plain RequestError), and is not retried
+    with Session(timeout=10, retries=2, client_identifier="chrome_133") as s:
         r = s.get(f"{target}/redirect?to=http://a%20b/", allow_redirects=False)
         assert (r.status_code, r.headers["Location"]) == (302, ["http://a%20b/"])
-        with pytest.raises(tamamo.RequestError, match="failed to parse Location header"):
-            s.get(f"{target}/redirect?to=http://a%20b/")
+        for location in ("http://a%20b/", "http://127.0.0.1:x/", "http://[foo]/"):
+            before = len(Echo.seen)
+            with pytest.raises(InvalidRequestError, match="failed to parse Location header"):
+                s.get(f"{target}/redirect?to={location}")
+            assert len(Echo.seen) == before + 1, location
 
 
 @pytest.mark.parametrize("identifier", ["chrome_133", "okhttp4_android_13", "urlconnection_android_14"])
@@ -1339,7 +1422,8 @@ def test_a_location_resolves_as_browsers_and_okhttp_resolve_it(native, target, i
         for location, path in ((f"http:///{authority}/get?a=1", "/get?a=1"), (f"///{authority}/get", "/get"),
                                (f"\\\\{authority}\\get", "/get"), (f"/\\{authority}/get", "/get"),
                                (f"http:\\\\{authority}\\get", "/get"), ("1abc:x", "/1abc:x"),
-                               ("/g%09et", "/g%09et")):
+                               ("/g%09et", "/g%09et"), ("/a/%2e%2E/get", "/get"), ("/a/./b/../get?x/../y", "/a/get?x/../y"),
+                               ("/a/.%2e", "/")):
             r = s.get(f"{target}/redirect?to={location}")
             assert (r.status_code, r.json()["path"], len(r.history)) == (200, path, 1), location
 
@@ -1375,6 +1459,14 @@ def test_a_request_url_is_escaped_as_browsers_escape_it(native, target, identifi
                            ("/x/a%2Fb c", "/x/a%2Fb%20c"), ("/100%", "/100%25"), ("/get?a=%41", "/get?a=%41")):
             r = s.get(target + path)
             assert (r.status_code, r.json()["path"]) == (200, sent), path
+        # read as a Location is read: a backslash is a slash, tabs and newlines are
+        # removed, and spaces at the ends; no dot segments (before, "\\" and the dots
+        # went as they were, and a tab failed)
+        for url, sent in ((target + "/a\\b?c\\d", "/a/b?c\\d"), (target + "/g\tet\t", "/get"),
+                          (f" {target}/get ", "/get"), (target + "/a/../b/%2e%2E/c", "/c"),
+                          (target + "/a/./b/.", "/a/b/"), (target.replace("http", "HTTP") + "\\get", "/get")):
+            r = s.get(url)
+            assert (r.status_code, r.json()["path"], r.url) == (200, sent, target + sent), url
 
 
 @pytest.mark.parametrize("location, message", [

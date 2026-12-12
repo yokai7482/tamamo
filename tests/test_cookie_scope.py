@@ -319,7 +319,10 @@ def test_a_domain_that_names_no_host_is_refused(domain):
 
 def test_a_domain_is_stored_in_one_form():
     forms = {" Example.COM.:443 ": "example.com", "[::1]:8080": "::1", "0:0:0:0:0:0:0:1": "::1",
-             "[fe80::1%25eth0]": "fe80::1%eth0", "fe80::1%25eth0": "fe80::1%eth0", "fe80::1%eth0": "fe80::1%eth0",
+             "[fe80::1%25eth0]": "fe80::1%eth0", "fe80::1%eth0": "fe80::1%eth0",
+             # the zone is escaped in brackets (as in a URL) only: the native jar reports
+             # the domain of http://[fe80::1%25251]/ as "fe80::1%251"
+             "fe80::1%25eth0": "fe80::1%25eth0", "fe80::1%251": "fe80::1%251", "[fe80::1%25251]": "fe80::1%251",
              "[::FFFF:1.2.3.4]": "::ffff:1.2.3.4", "::ffff:102:304": "::ffff:1.2.3.4", "x_y.example": "x_y.example",
              # the spaces that the native jar trims (Go's TrimSpace), the zone in lower case
              # as Go writes it, a trailing dot after an address
@@ -394,16 +397,42 @@ def test_a_requests_cookie_of_an_ipv6_address_is_for_that_address():
     assert [(c.name, c.domain, c.host_only) for c in jar] == [("v6", "::1", True)]
     assert [c.name for c in jar.for_url("http://[::1]:8080/")] == ["v6"]
     # with Domain=[::1].local or Domain=localhost.local (".<name>.local"), which
-    # http.cookiejar sends to [::1] and localhost: before, the first raised ValueError, and
-    # the second was a cookie of localhost.local only
+    # http.cookiejar sends to [::1] and localhost but not to a.localhost: host-only cookies
+    # of the address and localhost; before, the first raised ValueError, and the second
+    # was a cookie of localhost.local only
     std = http.cookiejar.CookieJar()
     for name, domain in (("d6", ".[::1].local"), ("dl", ".localhost.local")):
         std.set_cookie(http.cookiejar.Cookie(0, name, "1", None, False, domain, True, True, "/", True,
                                              False, None, False, None, None, {}))
     jar = CookieJar(std)
-    assert sorted((c.name, c.domain, c.host_only) for c in jar) == [("d6", "::1", False), ("dl", "localhost", False)]
+    assert sorted((c.name, c.domain, c.host_only) for c in jar) == [("d6", "::1", True), ("dl", "localhost", True)]
     assert [c.name for c in jar.for_url("http://[::1]:8080/")] == ["d6"]
     assert [c.name for c in jar.for_url("http://localhost:8080/")] == ["dl"]
+    assert jar.for_url("http://a.localhost:8080/") == []
+
+
+def test_a_pickled_jar_of_an_older_version_gets_the_form_of_the_jar():
+    # a jar pickled by v0.4.0 could hold domains as the responses gave them: each one in
+    # the form of the jar, and a cookie whose domain names no host left out; before,
+    # CookieJar(old), update(old) and Session(cookies=old) raised ValueError
+    import pickle
+    old = CookieJar()
+    old._items = [JarCookie("v6", "1", "[", "/"), JarCookie("u", "1", "B\u00dcCHER.example", "/"),
+                  JarCookie("a", "1", "0:0:0:0:0:0:0:1", "/", host_only=True),
+                  JarCookie("a", "2", "[::1]", "/", host_only=True)]
+    jar = pickle.loads(pickle.dumps(old))
+    assert [(c.name, c.value, c.domain, c.host_only) for c in jar] == [
+        ("u", "1", "xn--bcher-kva.example", False), ("a", "2", "::1", True)]
+    assert [c.name for c in CookieJar(jar)] == ["u", "a"]
+
+
+def test_update_names_the_cookie_whose_domain_is_not_a_str():
+    with pytest.raises(TypeError, match="the cookie 'x': the cookie domain must be a str, not bytes"):
+        CookieJar().update([JarCookie("x", "1", b"a.example")])  # type: ignore[arg-type]
+    jar = CookieJar()
+    jar.update([JarCookie("x", "1", None)], domain="a.example")  # type: ignore[arg-type]
+    jar.update([JarCookie("y", "1", None)])  # type: ignore[arg-type]
+    assert [(c.name, c.domain) for c in jar] == [("x", "a.example"), ("y", "")]
 
 
 def test_the_idna_form_is_not_cached_without_the_native_library(monkeypatch):

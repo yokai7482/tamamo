@@ -235,7 +235,7 @@ func asciiURL(u *url.URL) (*url.URL, error) {
 	if err := hostError(u.Host, true); err != nil { // url.Parse takes these; a redirect has no other check
 		return u, err
 	}
-	host = http.LowerHost(host)
+	host = http.CanonicalHost(u.Scheme, host)
 	if host == u.Host {
 		return u, nil
 	}
@@ -246,6 +246,10 @@ func asciiURL(u *url.URL) (*url.URL, error) {
 
 // hostError: why host (of a URL, a host_override, or a Host header: "name", "name:443",
 // "[::1]:8080") names no host that a request can go to, or nil:
+//   - in brackets, anything but an IPv6 address ("[foo]", "[127.0.0.1]"), and after
+//     them anything but a port ("[::1]x", "[::1]:80:80"), which url.Parse takes in a
+//     Location and the header and the host_override would carry as they are;
+//   - a port without a name (":80");
 //   - a port that is not a number from 1 to 65535 (url.Parse takes any digits; okhttp's
 //     HttpUrl and a request URL in Python take no other);
 //   - a name with "<", ">", or an escaped "%" ("a%25b"), which url.Parse takes and no host
@@ -254,12 +258,30 @@ func asciiURL(u *url.URL) (*url.URL, error) {
 //     resolver, that of a Host header or a host_override only to the server, as it is
 //     (as curl and requests send it).
 func hostError(host string, dns bool) error {
+	if strings.HasPrefix(host, "[") {
+		end := strings.IndexByte(host, ']')
+		if end < 0 {
+			return fmt.Errorf("invalid host %q: no ] after the IPv6 address", host)
+		}
+		if a, err := netip.ParseAddr(host[1:end]); err != nil || !a.Is6() {
+			return fmt.Errorf("invalid host %q: not an IPv6 address in brackets", host)
+		}
+		if rest := host[end+1:]; rest != "" && (rest[0] != ':' || strings.Trim(rest[1:], "0123456789") != "") {
+			return fmt.Errorf("invalid host %q: only a port can follow an IPv6 address", host)
+		} else if rest != "" && !validPort(rest[1:]) {
+			return fmt.Errorf("invalid port %q: out of range 1-65535", rest[1:])
+		}
+		return nil
+	}
 	h := &url.URL{Host: host}
 	if port := h.Port(); !validPort(port) {
 		return fmt.Errorf("invalid port %q: out of range 1-65535", port)
 	}
 	name := h.Hostname()
-	if name == "" || strings.HasPrefix(host, "[") {
+	if name == "" {
+		if host != "" {
+			return fmt.Errorf("invalid host %q: no host name before the port", host)
+		}
 		return nil
 	}
 	if strings.Contains(name, ":") { // "name:http": Port() takes only digits
@@ -272,6 +294,16 @@ func hostError(host string, dns bool) error {
 		return fmt.Errorf("invalid host name %q: %v", name, err)
 	}
 	return nil
+}
+
+// sameAddress: to has the IP address (with its zone) of from, the URL before it.
+func sameAddress(from, to *url.URL) bool {
+	if from == nil || to == nil {
+		return false
+	}
+	a, errA := netip.ParseAddr(from.Hostname())
+	b, errB := netip.ParseAddr(to.Hostname())
+	return errA == nil && errB == nil && a == b
 }
 
 // validPort: "" (no port, or "name:") or a number from 1 to 65535.

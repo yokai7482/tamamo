@@ -126,7 +126,7 @@ const urlconnectionMaxFollowUps = 20
 // a Location that it cannot read), and never between http:// and https://
 // (HttpHandler and HttpsHandler set followSslRedirects to false).
 func urlconnectionRefuses(method string, from, to *url.URL, status int) bool {
-	if okhttpRefuses(to) || from != nil && !strings.EqualFold(from.Scheme, to.Scheme) {
+	if okhttpRefuses(from, to) || from != nil && !strings.EqualFold(from.Scheme, to.Scheme) {
 		return true
 	}
 	if status == http.StatusTemporaryRedirect || status == http.StatusPermanentRedirect {

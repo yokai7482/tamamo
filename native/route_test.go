@@ -2,6 +2,8 @@ package main
 
 import (
 	"net/url"
+	"reflect"
+	"sort"
 	"strings"
 	"testing"
 
@@ -160,10 +162,17 @@ func TestAsciiURL(t *testing.T) {
 		{"http://\uff11\uff12\uff17.0.0.1:81/", "http://127.0.0.1:81/"},
 		{"https://Example.COM/", "https://example.com/"}, // in lower case, as browsers and requests send it
 		{"https://[FE80::1]/", "https://[fe80::1]/"},
-		{"https://[fe80::1%25eth0]:443/", "https://[fe80::1%25eth0]:443/"},
+		{"https://[fe80::1%25eth0]:8443/", "https://[fe80::1%25eth0]:8443/"},
 		{"https://[FE80::A%25Eth0]/", "https://[fe80::a%25Eth0]/"}, // the zone as it is
 		{"https://a.example./", "https://a.example./"},
-		{"http://b\u00fccher.example:/", "http://xn--bcher-kva.example:/"},
+		// one form of an address and a port, as browsers and okhttp write them: the
+		// short form, a port as a number, no default port
+		{"http://b\u00fccher.example:/", "http://xn--bcher-kva.example/"},
+		{"https://[fe80::1%25eth0]:443/", "https://[fe80::1%25eth0]/"},
+		{"http://[0:0:0:0:0:0:0:1]:080/", "http://[::1]/"},
+		{"http://[::FFFF:127.0.0.1]:08080/", "http://[::ffff:7f00:1]:8080/"},
+		{"http://a.example:443/", "http://a.example:443/"}, {"https://a.example:0443/", "https://a.example/"},
+		{"http://a.example:000081/x", "http://a.example:81/x"},
 	}
 	for _, c := range cases {
 		u, err := url.Parse(c.raw)
@@ -241,12 +250,27 @@ func TestRequestReference(t *testing.T) {
 		"https://u:p@h.example:8443/a%zz":              "/a%25zz",
 		"http://h.example?q=1 2":                       "/?q=1%202",
 		"http://h.example/(a)!*'b\"c;d=e@f:g$h&i+j,k":  "/(a)!*'b%22c;d=e@f:g$h&i+j,k",
+		// as browsers and okhttp read a URL: a backslash is a slash, tabs and newlines
+		// are removed, and spaces at the ends; no dot segments, escaped ones too
+		"http://h.example/a\\b?c\\d":       "/a/b?c\\d",
+		"http://h.example/a\tb?c\nd ":      "/ab?cd",
+		" \x01http://h.example/a b ":       "/a%20b",
+		"http://h.example/a/../b/%2e%2E/c": "/c",
+		"http://h.example/a/./b/.":         "/a/b/",
+		"http://h.example/a/%2E?x/../y":    "/a/?x/../y",
+		"http://h.example/..":              "/",
+		"http://h.example/a/.%2e#/..":      "/",
+		"http://h.example/.a/..b/a.":       "/.a/..b/a.",
+		"http://h.example/a//../b":         "/a/b",
 	}
 	for raw, want := range cases {
 		req, err := http.NewRequest("GET", http.RequestReference(raw), nil)
-		if err != nil || req.URL.RequestURI() != want {
+		if err != nil || req.URL.RequestURI() != want || req.URL.Hostname() != "h.example" {
 			t.Errorf("RequestReference(%q): %v, %v; want %q", raw, req, err, want)
 		}
+	}
+	if got := http.RequestReference("http://h.example\\a/b"); got != "http://h.example/a/b" {
+		t.Errorf("RequestReference(backslash after the host) = %q", got)
 	}
 	for _, raw := range []string{"http://h.example", "ftp://h/a b", "h.example/a b"} {
 		if got := http.RequestReference(raw); got != raw {
@@ -303,7 +327,9 @@ func TestAsciiRequest(t *testing.T) {
 	}
 	// a Host header or a host_override that no URL can have
 	for value, want := range map[string]string{"a%b.example": "cannot be in a host name", "a.example:99999": "out of range",
-		"a.example:0": "out of range", "a.example:http": "invalid port in", "a<b.example": `"a<b.example"`} {
+		"a.example:0": "out of range", "a.example:http": "invalid port in", "a<b.example": `"a<b.example"`,
+		"[foo]": "not an IPv6 address", "[127.0.0.1]": "not an IPv6 address", "[::1]x": "only a port",
+		"[::1": "no ]", "[::1]:80:80": "only a port", "[::1]:0": "out of range", ":80": "no host name", ":": "no host name"} {
 		named.Header["host"] = []string{value}
 		if _, err := asciiRequest(named); err == nil || !strings.Contains(err.Error(), "invalid Host header") ||
 			!strings.Contains(err.Error(), want) {
@@ -320,6 +346,13 @@ func TestAsciiRequest(t *testing.T) {
 	named.Header["host"] = []string{"a..example"}
 	if got, err := asciiRequest(named); err != nil || got.Host != "a..example" {
 		t.Errorf("asciiRequest(Host header a..example): %v", err)
+	}
+	for _, value := range []string{"[::1]:8080", "[::1]", "[::1]:", "localhost:80", "example.com.", "example.com:",
+		"a.example:080", "[fe80::1%eth0]"} {
+		named.Header["host"] = []string{value}
+		if got, err := asciiRequest(named); err != nil || got.Host != value {
+			t.Errorf("asciiRequest(Host header %q): Host %q, %v", value, got.Host, err)
+		}
 	}
 	named.Header["host"] = []string{"b\u00fccher.example:81"}
 	// an override that differs from the URL only in case stays as it is
@@ -433,6 +466,50 @@ func TestRequestJarIPv6Forms(t *testing.T) {
 	}
 	if got := canonicalName("::FFFF:1.2.3.4"); got != "::ffff:1.2.3.4" {
 		t.Errorf("canonicalName = %q", got)
+	}
+}
+
+// a Domain attribute that is not ASCII, in its IDNA form (as Chrome 158 and okhttp take
+// it: a domain cookie), and one with an address in brackets (Chrome takes "[::1]" from
+// [::1], as a host-only cookie; okhttp any form of the address)
+func TestRequestJarDomainAttributes(t *testing.T) {
+	set := func(raw string, lines ...string) (*requestJar, *url.URL) {
+		u, _ := url.Parse(raw)
+		j := newRequestJar()
+		j.SetCookies(u, (&http.Response{Header: http.Header{"Set-Cookie": lines}}).Cookies())
+		return j, u
+	}
+	names := func(j *requestJar, raw string) []string {
+		u, _ := url.Parse(raw)
+		var out []string
+		for _, c := range j.Cookies(u) {
+			out = append(out, c.Name)
+		}
+		sort.Strings(out)
+		return out
+	}
+	j, _ := set("http://xn--bcher-kva.example/", "c1=1; Domain=B\u00dcCHER.example", "c2=1; Domain=b\u00fccher.example",
+		"c3=1; Domain=xn--bcher-kva.example", "c4=1; Domain=b\u00fccher\u3002example", "bad=1; Domain=a\u200db.example")
+	if got := names(j, "http://sub.xn--bcher-kva.example/"); !reflect.DeepEqual(got, []string{"c1", "c2", "c3", "c4"}) {
+		t.Errorf("non-ASCII Domain: the subdomain got %v", got)
+	}
+	j, _ = set("http://a.test/", "c=1; Domain=\uff41.test")
+	if got := names(j, "http://sub.a.test/"); !reflect.DeepEqual(got, []string{"c"}) {
+		t.Errorf("Domain=\uff41.test: the subdomain got %v", got)
+	}
+	j, _ = set("http://[::1]:8080/", "c5=1; Domain=[::1]", "c6=1; Domain=::1", "c7=1; Domain=[0:0:0:0:0:0:0:1]",
+		"bad=1; Domain=[foo]", "bad2=1; Domain=[::2]")
+	if got := names(j, "http://[::1]/"); !reflect.DeepEqual(got, []string{"c5", "c6", "c7"}) {
+		t.Errorf("Domain=[::1]: [::1] got %v", got)
+	}
+	for _, e := range j.entries {
+		if !e.hostOnly || e.domain != "::1" {
+			t.Errorf("Domain=[::1]: %+v, want a host-only cookie of ::1", e)
+		}
+	}
+	j, _ = set("http://[fe80::1%25eth0]/", "z=1; Domain=[FE80::1%25eth0]")
+	if got := names(j, "http://[fe80::1%25eth0]/"); !reflect.DeepEqual(got, []string{"z"}) {
+		t.Errorf("Domain=[fe80::1%%25eth0]: got %v", got)
 	}
 }
 

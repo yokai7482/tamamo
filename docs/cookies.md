@@ -24,7 +24,7 @@ A `CookieJar` can be used from several threads and from several `AsyncSession` t
 
 A cookie is sent to a URL only if it meets all of these conditions:
 
-* Domain: A cookie without a `Domain` attribute (host-only) is sent only to the host that set it. A cookie with `Domain=example.com` is sent to `example.com` and all its subdomains. Domains are compared without case, in the form that the connection uses: a name that is not ASCII is encoded by IDNA, so a cookie for `bücher.example` is stored with the domain `xn--bcher-kva.example` and is sent to both spellings of the name. An IPv6 address matches in any of its forms: a cookie for `::1` is sent to `[0:0:0:0:0:0:0:1]`. The host is the one in the URL, even if the request sets a `Host` header; the `requests` library and curl use the `Host` header instead.
+* Domain: A cookie without a `Domain` attribute (host-only) is sent only to the host that set it. A cookie with `Domain=example.com` is sent to `example.com` and all its subdomains. Domains are compared without case, in the form that the connection uses: a name that is not ASCII is encoded by IDNA, so a cookie for `bücher.example` is stored with the domain `xn--bcher-kva.example` and is sent to both spellings of the name. A `Domain` attribute that is not ASCII, such as `Domain=bücher.example`, is encoded in the same way, as Chrome and okhttp encode it. An IPv6 address matches in any of its forms: a cookie for `::1` is sent to `[0:0:0:0:0:0:0:1]`. The host is the one in the URL, even if the request sets a `Host` header; the `requests` library and curl use the `Host` header instead.
 * Path: The request path starts with the cookie's `Path`, compared by segments. `/a` matches `/a/b`, but not `/ab`.
 * Secure: A cookie with `Secure` is sent only over `https://`. If it was set over `http://`, it is stored but not sent over `http://`.
 * Expiry: The cookie has not expired. A cookie without `Expires` or `Max-Age` lives until the end of the session.
@@ -37,7 +37,7 @@ tamamo applies browser rules to the cookies that a server sets:
 
 * A cookie for another domain is dropped. For example, a response from `a.com` with `Domain=b.com` is dropped.
 * A cookie for a public suffix, such as `Domain=com`, `co.uk`, or `github.io` in the Mozilla Public Suffix List, is dropped, as in browsers. For the suffix host itself, the cookie becomes host-only.
-* A cookie with `Domain=` on an IP address becomes host-only.
+* A cookie with `Domain=` on an IP address becomes host-only. The address can be written in brackets, as in `Domain=[::1]`, and in any of its forms, as okhttp takes it; Chrome takes it only in the form of the URL, such as `[::1]`.
 * A cookie with `Max-Age=0` or an `Expires` date in the past is removed from the jar.
 
 ## Set a cookie
@@ -190,7 +190,7 @@ A response shows cookies in three places:
 | `name in jar` | Whether there is a cookie with this name. |
 | `jar[name] = value` | See [Set a cookie](#set-a-cookie), earlier in this article. |
 | `jar.set(name, value, *, domain="", path="/", expires=None, secure=False, http_only=False, same_site=None, host_only=False)` | With `domain`: Adds or replaces the cookie with the same `(name, domain, path)`. Without `domain`: Changes the value of an existing cookie with this name and path (the one with the longest domain), and of the other arguments only `expires` applies. If there is none, creates a cookie without a domain. |
-| `jar.update(values, *, domain="")` | Adds several cookies with all their attributes. `values` is a `dict` (each cookie set like `set(name, value, domain=domain)`), another `CookieJar`, an `http.cookiejar.CookieJar`, or a list of dicts in an export format, `JarCookie` objects, or `http.cookiejar.Cookie` objects. A dict without `domain` gets `domain`. A `str` raises `TypeError`. A domain that names no host raises `ValueError`, and then no cookie is added. A host-only cookie that `http.cookiejar` stores as `localhost.local` is taken as the cookie of `localhost`, and one stored as `[::1].local` as the cookie of `::1`. Other names that end in `.local`, such as `printer.local`, stay as they are. |
+| `jar.update(values, *, domain="")` | Adds several cookies with all their attributes. `values` is a `dict` (each cookie set like `set(name, value, domain=domain)`), another `CookieJar`, an `http.cookiejar.CookieJar`, or a list of dicts in an export format, `JarCookie` objects, or `http.cookiejar.Cookie` objects. A dict without `domain` gets `domain`. A `str` raises `TypeError`. A domain that names no host raises `ValueError`, and then no cookie is added. A host-only cookie that `http.cookiejar` stores as `localhost.local` is taken as the cookie of `localhost`, and one stored as `[::1].local` as the cookie of `::1`. A cookie with `Domain=localhost.local` or `Domain=[::1].local`, which `http.cookiejar` sends to the host but not to its subdomains, is taken as a host-only cookie of the host too. Other names that end in `.local`, such as `printer.local`, stay as they are. |
 | `jar.load(header, *, domain="")` | Parses a `Cookie` header value such as `"a=1; b=2"`. |
 | `jar.remove(name, *, domain=None, path=None)` | Deletes cookies. Without `domain` and `path`, deletes all cookies with this name. |
 | `jar.clear_domain(domain)` | Deletes the cookies with this domain. Subdomain cookies stay. |

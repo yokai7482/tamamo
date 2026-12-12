@@ -709,9 +709,12 @@ func (h *hopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, newRouteError(req.URL, "invalid_request", "no host name in the URL")
 		}
 		// a zone names an interface of this machine; browsers (the WHATWG URL standard)
-		// and okhttp take none in a URL, and the okhttp profiles return such a redirect
-		if strings.HasPrefix(req.URL.Host, "[") && strings.Contains(req.URL.Host, "%") {
-			return nil, newRouteError(req.URL, "invalid_request", "an IPv6 address with a zone cannot be in a redirect")
+		// and okhttp take none in a URL, and the okhttp profiles return such a redirect.
+		// tamamo takes one in the first URL (as requests does), and so in a redirect to
+		// that address (a relative Location keeps it), not to another one
+		if strings.HasPrefix(req.URL.Host, "[") && strings.Contains(req.URL.Host, "%") &&
+			(req.Response.Request == nil || !sameAddress(req.Response.Request.URL, req.URL)) {
+			return nil, newRouteError(req.URL, "invalid_request", "an IPv6 address with a zone cannot be in a redirect to another address")
 		}
 	}
 	// a name that is not ASCII: the form of the first URL (call.go)
@@ -725,6 +728,9 @@ func (h *hopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	h.use.begin()
 	resp, err := h.roundTrip(req)
+	if resp != nil && resp.Request == nil {
+		resp.Request = req // the hop before a redirect (sameAddress)
+	}
 	if err != nil || resp == nil || resp.Body == nil {
 		h.use.end()
 		return resp, err
@@ -1240,6 +1246,10 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	var routeErr *routeError
 	if errors.As(err, &routeErr) {
 		return routeErr.kind, "request"
+	}
+	var locationErr *http.LocationError // a Location that is not a URL: as one that names no host
+	if errors.As(err, &locationErr) {
+		return "invalid_request", "request"
 	}
 	// fhttp's default redirect policy: "stopped after 20 redirects"
 	if msg := err.Error(); strings.Contains(msg, "stopped after ") && strings.HasSuffix(msg, " redirects") {

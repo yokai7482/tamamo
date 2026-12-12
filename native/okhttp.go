@@ -131,7 +131,7 @@ func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool 
 	if l.style == "urlconnection" {
 		return urlconnectionRefuses(req.Method, req.URL, to, resp.StatusCode)
 	}
-	return okhttpRefuses(to)
+	return okhttpRefuses(req.URL, to)
 }
 
 // okhttpRedirect: CheckRedirect of header_style="okhttp" sessions: fhttp's policy (at
@@ -150,7 +150,7 @@ func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool 
 // header that you set on every host; the profile does not, for tamamo's rule (fhttp's
 // makeHeadersCopier) keeps it off other hosts.
 func okhttpRedirect(req *http.Request, via []*http.Request) error {
-	if okhttpRefuses(req.URL) {
+	if okhttpRefuses(via[len(via)-1].URL, req.URL) {
 		return http.ErrUseLastResponse
 	}
 	if len(via) > 20 {
@@ -176,15 +176,19 @@ func okhttpRedirect(req *http.Request, via []*http.Request) error {
 
 // okhttpRefuses: HttpUrl has only http:// and https:// URLs, each with a host
 // without the characters that HttpUrl refuses in a name (an escaped "%" is one), and
-// an IPv6 address without a zone (decodeIpv6 refuses the "%"), and a port from 1 to
-// 65535. HttpUrl takes "<" and ">" in a name: okhttp follows such a redirect and fails to
+// an IPv6 address without a zone (decodeIpv6 refuses the "%"; tamamo takes the zone of
+// the first URL, from, which the redirect keeps), and a port from 1 to 65535. HttpUrl takes "<" and ">" in a name: okhttp follows such a redirect and fails to
 // resolve the name, and the profile raises InvalidRequestError, as the others do.
-func okhttpRefuses(to *url.URL) bool {
+func okhttpRefuses(from, to *url.URL) bool {
 	if to == nil {
 		return true
 	}
 	s := strings.ToLower(to.Scheme)
-	return s != "http" && s != "https" || to.Hostname() == "" || strings.ContainsAny(to.Hostname(), " #%/?@[\\]") ||
+	name := to.Hostname()
+	if i := strings.IndexByte(name, '%'); i >= 0 && strings.HasPrefix(to.Host, "[") && sameAddress(from, to) {
+		name = name[:i]
+	}
+	return s != "http" && s != "https" || name == "" || strings.ContainsAny(name, " #%/?@[\\]") ||
 		!validPort(to.Port())
 }
 

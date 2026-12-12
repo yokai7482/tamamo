@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // A Cookie represents an HTTP cookie as sent in the Set-Cookie header of an
@@ -96,7 +97,13 @@ func readSetCookies(h Header) []*Cookie {
 				attr, val = attr[:j], attr[j+1:]
 			}
 			lowerAttr := strings.ToLower(attr)
+			raw := val
 			val, _, ok = parseCookieValue(val, false)
+			if !ok && lowerAttr == "domain" && cookieDomainBytes(raw) {
+				// tamamo: a name that is not ASCII ("Domain=bücher.example"), which
+				// Chrome and okhttp take in its IDNA form, as the jar does
+				val, ok = raw, true
+			}
 			if !ok {
 				c.Unparsed = append(c.Unparsed, parts[i])
 				continue
@@ -421,6 +428,17 @@ func sanitizeOrWarn(fieldName string, valid func(byte) bool, v string) string {
 }
 
 // parseCookieValue parses a cookie value according to RFC 6265.
+// cookieDomainBytes: raw (the value of a Domain attribute) has only bytes that a cookie
+// value can have, and bytes that are not ASCII.
+func cookieDomainBytes(raw string) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < utf8.RuneSelf && !validCookieValueByte(raw[i]) {
+			return false
+		}
+	}
+	return true
+}
+
 func parseCookieValue(raw string, allowDoubleQuote bool) (value string, quoted, ok bool) {
 	// Strip the quotes, if present.
 	if allowDoubleQuote && len(raw) > 1 && raw[0] == '"' && raw[len(raw)-1] == '"' {

@@ -15,7 +15,6 @@ package main
 // session from overwriting each other's cookie state.
 
 import (
-	"net"
 	"net/netip"
 	"net/url"
 	"sort"
@@ -51,25 +50,45 @@ type jarEntry struct {
 	seq                       uint64
 }
 
-func (e *jarEntry) key() string { return e.domain + ";" + e.path + ";" + e.name }
+// cookieKey: the identity of a cookie (RFC 6265 5.3 step 11), with the parts apart: a
+// path or name can have ";" in it ("/a;b"), so no separator can join them.
+type cookieKey struct{ domain, path, name string }
+
+func (e *jarEntry) key() cookieKey { return cookieKey{e.domain, e.path, e.name} }
 
 type requestJar struct {
 	mu      sync.Mutex
-	entries map[string]*jarEntry
-	changed map[string]*jarEntry // nil value: deleted
+	entries map[cookieKey]*jarEntry
+	changed map[cookieKey]*jarEntry // nil value: deleted
 	seq     uint64
 }
 
 func newRequestJar() *requestJar {
-	return &requestJar{entries: map[string]*jarEntry{}, changed: map[string]*jarEntry{}}
+	return &requestJar{entries: map[cookieKey]*jarEntry{}, changed: map[cookieKey]*jarEntry{}}
 }
 
 // normalizeDomain, canonicalHost: names in the form that the connection uses (asciiName),
-// so a cookie for "bücher.example" is one for "xn--bcher-kva.example" (as in Go's cookiejar),
-// and an IPv6 address in its short form, so one for "0:0:0:0:0:0:0:1" is one for "::1" (as
-// the Python jar stores it)
+// so a cookie for "bücher.example" (or "BÜCHER.example" in a Domain attribute, as Chrome
+// and okhttp take it) is one for "xn--bcher-kva.example" (as in Go's cookiejar), and an
+// IPv6 address in its short form, so one for "0:0:0:0:0:0:0:1" is one for "::1" (as the
+// Python jar stores it). A domain can have the address in brackets, as a URL has it
+// ("Domain=[::1]", which Chrome and okhttp take; "[fe80::1%25eth0]" with the zone escaped);
+// one that is not an address ("[foo]") stays as it is and so matches no host.
 func normalizeDomain(d string) string {
-	return canonicalName(strings.TrimPrefix(strings.TrimSpace(d), "."))
+	d = strings.TrimPrefix(strings.TrimSpace(d), ".")
+	if strings.HasPrefix(d, "[") && strings.HasSuffix(d, "]") {
+		u, err := url.Parse("http://" + d + "/")
+		if err == nil && u.User == nil && u.Port() == "" && u.Path == "/" && u.RawQuery == "" && u.Fragment == "" {
+			d = u.Hostname()
+		}
+	}
+	return canonicalName(d)
+}
+
+// isAddress: host is an IP address (an IPv6 one with a zone too).
+func isAddress(host string) bool {
+	_, err := netip.ParseAddr(host)
+	return err == nil
 }
 
 func canonicalHost(u *url.URL) string {
@@ -159,7 +178,7 @@ func domainMatch(host, domain string) bool {
 	if host == domain {
 		return true
 	}
-	if net.ParseIP(host) != nil {
+	if isAddress(host) {
 		return false
 	}
 	return strings.HasSuffix(host, "."+domain)
@@ -271,8 +290,11 @@ func (j *requestJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 			if !domainMatch(host, d) {
 				continue // a host may not set cookies for an unrelated domain
 			}
-			if net.ParseIP(host) != nil {
-				e.domain, e.hostOnly = host, true // Domain=<own IP>: still host-only
+			if isAddress(host) {
+				// Domain=<own IP>: still host-only. Chrome takes only the form of the
+				// URL ("127.0.0.1", "[::1]"); okhttp, and so the jar, any form of the
+				// address ("::1", "[0:0:0:0:0:0:0:1]")
+				e.domain, e.hostOnly = host, true
 			} else if isPublicSuffix(d) {
 				// RFC 6265 5.3 step 5: Domain=com / co.uk / github.io would reach every
 				// site under that suffix; only the suffix host itself keeps it, host-only
@@ -324,17 +346,25 @@ func (j *requestJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 func (j *requestJar) delta() []map[string]any {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	keys := make([]string, 0, len(j.changed))
+	keys := make([]cookieKey, 0, len(j.changed))
 	for k := range j.changed {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	sort.Slice(keys, func(a, b int) bool {
+		x, y := keys[a], keys[b]
+		if x.domain != y.domain {
+			return x.domain < y.domain
+		}
+		if x.path != y.path {
+			return x.path < y.path
+		}
+		return x.name < y.name
+	})
 	out := make([]map[string]any, 0, len(keys))
 	for _, k := range keys {
 		e := j.changed[k]
 		if e == nil {
-			parts := strings.SplitN(k, ";", 3)
-			out = append(out, map[string]any{"domain": parts[0], "path": parts[1], "name": parts[2], "deleted": true})
+			out = append(out, map[string]any{"domain": k.domain, "path": k.path, "name": k.name, "deleted": true})
 			continue
 		}
 		item := map[string]any{"name": e.name, "value": e.value, "domain": e.domain, "path": e.path,

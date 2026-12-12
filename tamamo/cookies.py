@@ -43,9 +43,9 @@ def _normalize_domain(domain: str) -> str:
         name, close, port = name[1:].partition("]")
         if not close: raise ValueError(f"the cookie domain {domain!r} has no closing bracket")
         if port: port = port[1:] if port[0] == ":" else "x"
-        name = _ipv6(name, domain)
+        name = _ipv6(name, domain, escaped=True)
     elif name.count(":") == 1: name, port = name.split(":")  # name:port; an IPv6 address has more
-    elif ":" in name: name = _ipv6(name.rstrip("."), domain)  # ::1, fe80::1%25eth0
+    elif ":" in name: name = _ipv6(name.rstrip("."), domain, escaped=False)  # ::1, fe80::1%eth0
     if port and not (port.isascii() and port.isdigit()):
         raise ValueError(f"the cookie domain {domain!r} has a port that is not a number")
     if ":" not in name:
@@ -69,14 +69,18 @@ def _lookupDomain(domain: Any) -> str | None:
     """The domain of a lookup (get, remove, clear_domain, to_dict) in the form of the jar, or
     None for a domain that names no host (or is not a str), which no cookie has: a lookup
     finds nothing, as RequestsCookieJar.get() does, instead of raising as set() does."""
+    if not isinstance(domain, str): return None
     try: return _normalize_domain(domain)
-    except (ValueError, TypeError): return None
+    except ValueError: return None
 
 
-def _ipv6(address: str, domain: str) -> str:
-    """An IPv6 address (with a zone, escaped as in a URL or not) in its short form."""
+def _ipv6(address: str, domain: str, escaped: bool) -> str:
+    """An IPv6 address (with a zone) in its short form. In brackets (``escaped``), the
+    zone is escaped as in a URL ("[fe80::1%25eth0]", RFC 6874); without them it is as it
+    is ("fe80::1%eth0"), as the native jar reports the domain of a request to an address
+    with a zone, and a zone of "251" stays "251"."""
     head, sep, zone = address.partition("%")
-    if zone.startswith("25") and len(zone) > 2: zone = unquote(zone[2:])  # fe80::1%25eth0 (RFC 6874)
+    if escaped and zone.startswith("25") and len(zone) > 2: zone = unquote(zone[2:])
     try: return _ipv6Text(ipaddress.IPv6Address(head + sep + zone))
     except ValueError: raise ValueError(f"the cookie domain {domain!r} is not an IPv6 address") from None
 
@@ -198,20 +202,22 @@ def _fromStdlib(c: http.cookiejar.Cookie) -> dict[str, Any]:
     without the leading dot that was not set by a Domain attribute is host-only.
     http.cookiejar keeps the cookies of a host without a dot for "<host>.local" (its
     effective host name, RFC 2965) and sends them to both names, and so it sends a cookie
-    with "Domain=<host>.local" (".<host>.local") to the host; a "localhost.local" cookie is
-    "localhost"'s (RFC 6761: localhost is this machine), and so is a "[<IPv6 address>].local"
-    cookie the address's, host-only or for the domain as it was. Any other "<host>.local"
-    stays as it is: it is also an mDNS name, which another machine can answer for."""
+    with "Domain=<host>.local" (".<host>.local") to the host too, but not to its
+    subdomains. A "localhost.local" cookie is a host-only cookie of "localhost" (RFC 6761:
+    localhost is this machine), with the Domain attribute or without, and so is a
+    "[<IPv6 address>].local" cookie the address's. Any other "<host>.local" stays as it
+    is: it is also an mDNS name, which another machine can answer for."""
     httpOnly = any(c.has_nonstandard_attr(k) for k in ("HttpOnly", "httponly"))
     sameSite = next((c.get_nonstandard_attr(k) for k in ("SameSite", "samesite") if c.has_nonstandard_attr(k)), None)
     domain = c.domain or ""
+    hostOnly = bool(domain) and not domain.startswith(".") and not c.domain_specified
     base = domain.lower().lstrip(".")
     if base.endswith(".local") and (base == "localhost.local" or base.startswith("[")):
-        domain = domain[:-6]
+        domain, hostOnly = base[:-6], True
     return {"name": c.name, "value": c.value or "", "domain": domain, "path": c.path or "/",
             "expires": _expiry(c.expires), "secure": bool(c.secure), "http_only": httpOnly,
             "same_site": _SAME_SITE.get(str(sameSite).lower()) if sameSite else None,
-            "host_only": bool(domain) and not domain.startswith(".") and not c.domain_specified}
+            "host_only": hostOnly}
 
 
 def _stdlibJar(value: Any) -> http.cookiejar.CookieJar | None:
@@ -317,7 +323,18 @@ class CookieJar:
         with self._lock: return {"_items": [replace(c) for c in self._items]}
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        self._items = list(state.get("_items", []))
+        # a jar pickled by an older version can hold a domain in another form (a name
+        # that is not ASCII, "[::1]" or "0:0:0:0:0:0:0:1") or one that names no host:
+        # each in the form of the jar, as update() would store it, and a cookie whose
+        # domain names no host, which no request can send, left out
+        items: dict[tuple[str, str, str], JarCookie] = {}
+        for c in state.get("_items", []):
+            domain = _lookupDomain(c.domain or "")
+            if domain is None: continue
+            c.domain, c.host_only = domain, bool(c.host_only and domain)
+            items.pop((c.name, domain, c.path), None)
+            items[(c.name, domain, c.path)] = c
+        self._items = list(items.values())
         self._lock = threading.RLock()
 
     def set(self, name: str, value: str, *, domain: str = "", path: str = "/", expires: float | None = None, secure: bool = False, http_only: bool = False, same_site: str | None = None, host_only: bool = False) -> None:
@@ -361,10 +378,11 @@ class CookieJar:
                 elif isinstance(item, Mapping): items.append(_fromMapping(item, domain))
                 else: raise TypeError(f"cannot read a cookie from {type(item).__name__}")
         for item in items:  # every domain first: a domain that names no host adds no cookie
-            if domain and not item.get("domain"): item["domain"] = domain
-            if item.get("domain"):
+            if item.get("domain") is None or item.get("domain") == "": item["domain"] = domain or ""
+            if item["domain"] or not isinstance(item["domain"], str):
                 try: item["domain"] = _normalize_domain(item["domain"])
-                except ValueError as exc: raise ValueError(f"the cookie {item.get('name')!r}: {exc}") from None
+                except (ValueError, TypeError) as exc:
+                    raise type(exc)(f"the cookie {item.get('name')!r}: {exc}") from None
         with self._lock:
             for item in items: self._set(**{**_COOKIE_DEFAULTS, **item}, normalized=True)
 
