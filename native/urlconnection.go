@@ -176,6 +176,8 @@ func urlconnectionSameConnection(a, b *url.URL) bool {
 //     Content-Length and Transfer-Encoding; PROPFIND keeps its method, and
 //     HttpURLConnectionImpl sends its buffered body again, with the form Content-Type
 //     (the application's was dropped);
+//   - any other method but GET and HEAD, such as TRACE, keeps its method, body and
+//     headers on every redirect status (fhttp turns it into GET on 303);
 //   - the application headers are those of the first request (fhttp drops Cookie and
 //     Authorization to other domains), Authorization while every hop stays on the same
 //     host, port and scheme (HttpEngine.sameConnection drops it for good).
@@ -205,6 +207,13 @@ func urlconnectionRedirect(req *http.Request, via []*http.Request) error {
 		} else {
 			followUpWithoutBody(req)
 		}
+	} else if method != "GET" && method != "HEAD" {
+		// a method that permits no body, such as TRACE or one of its own, keeps its
+		// method, body and headers on 303 too (fhttp turns it into GET)
+		if err := followUpWithBody(req, prev.Method, first); err != nil {
+			return err
+		}
+		restoreHeaders(req, first, methodChangeHeaders...)
 	}
 	// the other headers stay, as the first request has them (fhttp's rule for a changed
 	// method, Chromium's, takes Origin and the other Content- headers too)
@@ -268,9 +277,6 @@ func urlconnectionLayout(r *http.Request, jar http.CookieJar, userAgent string) 
 	// the transport writes the length of the buffered body at the end
 	take("content-length")
 	take("transfer-encoding")
-	if hop && !permitsBody {
-		take("content-type") // a redirect that became a GET drops the body headers
-	}
 	if hop && !listed["referer"] {
 		take("referer") // no Referer on follow-ups (an app-set one is kept)
 	}

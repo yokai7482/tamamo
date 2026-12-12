@@ -708,20 +708,33 @@ def test_redirect_method_like_browsers(server, native, code, method, sent, body)
         httpd.shutdown()
 
 
-@pytest.mark.parametrize("style, method, codes, sent, body, kept", [
-    ("raw", "POST", "303,307", "GET", "", set()),
-    ("raw", "PUT", "302,303,302", "GET", "", set()),
-    ("raw", "PROPFIND", "301,308", "PROPFIND", "payload", {"content-type", "content-language", "origin"}),
-    ("okhttp", "PUT", "301", "GET", "", {"content-language", "origin"}),
-    ("okhttp", "POST", "303,307", "GET", "", {"content-language", "origin"}),
-    ("okhttp", "PROPFIND", "303,302", "PROPFIND", "payload", {"content-type", "content-language", "origin"}),
-    ("urlconnection", "DELETE", "302,302", "GET", "", {"content-language", "origin"}),
+_ALL_SENT = {"content-type", "content-encoding", "content-language", "content-location", "origin"}
+_KEPT = _ALL_SENT - {"content-type"}
+
+
+@pytest.mark.parametrize("style, method, data, codes, sent, body, kept", [
+    ("raw", "POST", True, "303,307", "GET", "", set()),
+    ("raw", "PUT", True, "302,303,302", "GET", "", set()),
+    ("raw", "PROPFIND", True, "301,308", "PROPFIND", "payload", _ALL_SENT),
+    ("raw", "GET", False, "302", "GET", "", _ALL_SENT),
+    ("okhttp", "PUT", True, "301", "GET", "", _KEPT),
+    ("okhttp", "POST", True, "303,307", "GET", "", _KEPT),
+    ("okhttp", "POST", True, "302,307,302", "GET", "", _KEPT),
+    ("okhttp", "PUT", True, "307,302", "GET", "", _KEPT),
+    ("okhttp", "PROPFIND", True, "303,302", "PROPFIND", "payload", _ALL_SENT),
+    ("okhttp", "GET", False, "302", "GET", "", _ALL_SENT),
+    ("okhttp", "DELETE", False, "307", "DELETE", "", _ALL_SENT),
+    ("urlconnection", "DELETE", True, "302,302", "GET", "", _KEPT),
+    ("urlconnection", "PROPFIND", True, "303", "PROPFIND", "payload", _ALL_SENT),
+    ("urlconnection", "TRACE", True, "302,303", "TRACE", "payload", _ALL_SENT),
+    ("urlconnection", "GET", False, "302", "GET", "", _ALL_SENT),
 ])
-def test_redirect_method_and_headers_of_each_style(native, style, method, codes, sent, body, kept):
+def test_redirect_method_and_headers_of_each_style(native, style, method, data, codes, sent, body, kept):
     # browsers: a method changed to GET loses its body, the body headers, and Origin,
     # also on the redirects after it, and a 307 after it sends no body; okhttp and
-    # HttpURLConnection turn every method but PROPFIND into GET on 301, 302, and 303 and
-    # drop only Content-Type with the body
+    # HttpURLConnection turn every method that permits a body but PROPFIND into GET on
+    # 301, 302, and 303 and drop only Content-Type with the body; HttpURLConnection keeps
+    # TRACE on 303 too, and a request without a body keeps its headers
     class Redirect(Handler):
         def do_POST(self):
             length = int(self.headers.get("Content-Length") or 0)
@@ -730,17 +743,19 @@ def test_redirect_method_and_headers_of_each_style(native, style, method, codes,
                 rest = self.path[4:].split(",", 1)
                 to = "/go/" + rest[1] if len(rest) > 1 else "/to"
                 return self._send(int(rest[0]), headers=[("Location", to)])
-            headers = {k.lower() for k in self.headers.keys()} & {"content-type", "content-language", "origin"}
+            headers = {k.lower() for k in self.headers.keys()} & _ALL_SENT
             return self._send(body=json.dumps({"method": self.command, "body": data.decode(),
                                                "kept": sorted(headers)}).encode())
-        do_GET = do_PUT = do_DELETE = do_PROPFIND = do_POST
+        do_GET = do_PUT = do_DELETE = do_PROPFIND = do_TRACE = do_POST
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
         with Session(timeout=10, header_style=style) as s:
-            r = s.request(method, f"http://127.0.0.1:{httpd.server_address[1]}/go/{codes}", data=b"payload",
-                          headers={"Content-Type": "text/plain", "Content-Language": "en", "Origin": "https://a.example"})
+            r = s.request(method, f"http://127.0.0.1:{httpd.server_address[1]}/go/{codes}",
+                          data=b"payload" if data else None,
+                          headers={"content-type": "text/plain", "Content-Encoding": "identity", "Content-Language": "en",
+                                   "CONTENT-LOCATION": "/c", "Origin": "https://a.example"})
         assert r.json() == {"method": sent, "body": body, "kept": sorted(kept)}
         assert [h.status_code for h in r.history] == [int(c) for c in codes.split(",")]
     finally:

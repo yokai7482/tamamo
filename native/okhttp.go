@@ -195,9 +195,6 @@ func okhttpRedirect(req *http.Request, via []*http.Request) error {
 		delete(req.Header, k)
 	}
 	if sameConnection { // fhttp drops it for the host in another spelling ("[0:0:0:0:0:0:0:1]", port "080")
-		if req.Header == nil {
-			req.Header = http.Header{}
-		}
 		for _, k := range foldKeys(via[0].Header, "authorization") {
 			req.Header[k] = append([]string(nil), via[0].Header[k]...)
 		}
@@ -366,8 +363,8 @@ var okhttpTail = []string{"content-type", "content-length", "transfer-encoding",
 var methodChangeHeaders = []string{"content-type", "content-encoding", "content-language", "content-location",
 	"content-length", "transfer-encoding", "origin"}
 
-// restoreHeaders: the headers name of req are those of from (none for a nil from), in
-// any letter case
+// restoreHeaders: the headers of req with the names (in any letter case) become copies
+// of those of from, or are removed for a nil from
 func restoreHeaders(req *http.Request, from *http.Request, names ...string) {
 	for _, name := range names {
 		for _, k := range foldKeys(req.Header, name) {
@@ -524,8 +521,8 @@ func okhttpLayout(r *http.Request, jar http.CookieJar) {
 		take("content-length")
 		take("transfer-encoding")
 	} else if hop {
-		// a redirect that became a GET: okhttp drops the body headers
-		take("content-type")
+		// a redirect without a body: okhttpRedirect dropped Content-Type with the body,
+		// and keeps an application's on a GET that stays a GET
 		take("content-length")
 		take("transfer-encoding")
 	}

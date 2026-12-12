@@ -211,7 +211,7 @@ func TestRedirectHopURLs(t *testing.T) {
 
 // methodLog: a RoundTripper that answers with the statuses of codes (each a redirect to
 // the next path) and then a 200, and records the method, the body, and the headers of
-// every hop that a redirect may drop
+// every hop that a redirect may drop (and Authorization)
 type methodLog struct {
 	codes []int
 	hops  []string
@@ -224,7 +224,7 @@ func (m *methodLog) RoundTrip(req *http.Request) (*http.Response, error) {
 		body = string(b)
 	}
 	var names []string
-	for _, name := range methodChangeHeaders {
+	for _, name := range append(methodChangeHeaders[:len(methodChangeHeaders):len(methodChangeHeaders)], "authorization") {
 		if len(foldKeys(req.Header, name)) > 0 {
 			names = append(names, name)
 		}
@@ -244,33 +244,51 @@ func (m *methodLog) RoundTrip(req *http.Request) (*http.Response, error) {
 func TestRedirectMethodAndHeaders(t *testing.T) {
 	const all = "content-type,content-encoding,content-language,content-location,origin"
 	const kept = "content-encoding,content-language,content-location,origin"
+	mixedCase := http.Header{"content-type": {"text/plain"}, "ORIGIN": {"http://o.example"}, "authorization": {"Basic YTpi"}}
 	for _, c := range []struct {
 		name   string
 		check  func(*http.Request, []*http.Request) error
 		method string
 		codes  []int
 		want   []string
+		header http.Header // the headers of the first request, when not the usual ones
 	}{
-		{"browser", nil, "POST", []int{302, 302}, []string{"POST B " + all, "GET  ", "GET  "}},
-		{"browser", nil, "POST", []int{303, 307}, []string{"POST B " + all, "GET  ", "GET  "}},
-		{"browser", nil, "PUT", []int{301, 302, 307}, []string{"PUT B " + all, "PUT B " + all, "PUT B " + all, "PUT B " + all}},
-		{"browser", nil, "PROPFIND", []int{303}, []string{"PROPFIND B " + all, "GET  "}},
-		{"okhttp", okhttpRedirect, "POST", []int{302, 302}, []string{"POST B " + all, "GET  " + kept, "GET  " + kept}},
-		{"okhttp", okhttpRedirect, "PUT", []int{301}, []string{"PUT B " + all, "GET  " + kept}},
-		{"okhttp", okhttpRedirect, "DELETE", []int{307, 302}, []string{"DELETE B " + all, "DELETE B " + all, "GET  " + kept}},
-		{"okhttp", okhttpRedirect, "PROPFIND", []int{303, 302}, []string{"PROPFIND B " + all, "PROPFIND B " + all, "PROPFIND B " + all}},
-		{"okhttp", okhttpRedirect, "POST", []int{303, 307}, []string{"POST B " + all, "GET  " + kept, "GET  " + kept}},
-		{"urlconnection", urlconnectionRedirect, "DELETE", []int{302, 302}, []string{"DELETE B " + all, "GET  " + kept, "GET  " + kept}},
-		{"urlconnection", urlconnectionRedirect, "PROPFIND", []int{303}, []string{"PROPFIND B " + all, "PROPFIND B " + kept}},
-		{"urlconnection", urlconnectionRedirect, "POST", []int{307}, []string{"POST B " + all}},
+		{"browser", nil, "POST", []int{302, 302}, []string{"POST B " + all, "GET  ", "GET  "}, nil},
+		{"browser", nil, "POST", []int{303, 307}, []string{"POST B " + all, "GET  ", "GET  "}, nil},
+		{"browser", nil, "PUT", []int{301, 302, 307}, []string{"PUT B " + all, "PUT B " + all, "PUT B " + all, "PUT B " + all}, nil},
+		{"browser", nil, "PROPFIND", []int{303}, []string{"PROPFIND B " + all, "GET  "}, nil},
+		{"okhttp", okhttpRedirect, "POST", []int{302, 302}, []string{"POST B " + all, "GET  " + kept, "GET  " + kept}, nil},
+		{"okhttp", okhttpRedirect, "PUT", []int{301}, []string{"PUT B " + all, "GET  " + kept}, nil},
+		{"okhttp", okhttpRedirect, "DELETE", []int{307, 302}, []string{"DELETE B " + all, "DELETE B " + all, "GET  " + kept}, nil},
+		{"okhttp", okhttpRedirect, "PROPFIND", []int{303, 302}, []string{"PROPFIND B " + all, "PROPFIND B " + all, "PROPFIND B " + all}, nil},
+		{"okhttp", okhttpRedirect, "POST", []int{303, 307}, []string{"POST B " + all, "GET  " + kept, "GET  " + kept}, nil},
+		{"urlconnection", urlconnectionRedirect, "DELETE", []int{302, 302}, []string{"DELETE B " + all, "GET  " + kept, "GET  " + kept}, nil},
+		{"urlconnection", urlconnectionRedirect, "PROPFIND", []int{303}, []string{"PROPFIND B " + all, "PROPFIND B " + kept}, nil},
+		{"urlconnection", urlconnectionRedirect, "POST", []int{307}, []string{"POST B " + all}, nil},
+		{"okhttp", okhttpRedirect, "POST", []int{302, 307, 302}, []string{"POST B " + all, "GET  " + kept, "GET  " + kept, "GET  " + kept}, nil},
+		{"okhttp", okhttpRedirect, "PUT", []int{307, 302}, []string{"PUT B " + all, "PUT B " + all, "GET  " + kept}, nil},
+		{"urlconnection", urlconnectionRedirect, "TRACE", []int{302, 303}, []string{"TRACE B " + all, "TRACE B " + all, "TRACE B " + all}, nil},
+		{"urlconnection", urlconnectionRedirect, "OPTIONS", []int{301}, []string{"OPTIONS B " + all, "GET  " + kept}, nil},
+		// headers in other letter cases, and Authorization on the same host
+		{"okhttp", okhttpRedirect, "POST", []int{302, 307}, []string{"POST B content-type,origin,authorization",
+			"GET  origin,authorization", "GET  origin,authorization"}, mixedCase},
+		{"okhttp", okhttpRedirect, "PROPFIND", []int{303}, []string{"PROPFIND B content-type,origin,authorization",
+			"PROPFIND B content-type,origin,authorization"}, mixedCase},
+		{"urlconnection", urlconnectionRedirect, "PUT", []int{302}, []string{"PUT B content-type,origin,authorization",
+			"GET  origin,authorization"}, mixedCase},
+		{"browser", nil, "POST", []int{301, 307}, []string{"POST B content-type,origin,authorization",
+			"GET  authorization", "GET  authorization"}, mixedCase},
 	} {
 		m := &methodLog{codes: c.codes}
 		req, err := http.NewRequest(c.method, "http://a.example/", strings.NewReader("B"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.Header = http.Header{"Content-Type": {"text/plain"}, "Content-Encoding": {"identity"},
-			"Content-Language": {"de"}, "Content-Location": {"/c"}, "Origin": {"http://o.example"}}
+		req.Header = c.header.Clone()
+		if c.header == nil {
+			req.Header = http.Header{"Content-Type": {"text/plain"}, "Content-Encoding": {"identity"},
+				"Content-Language": {"de"}, "Content-Location": {"/c"}, "Origin": {"http://o.example"}}
+		}
 		resp, err := (&http.Client{Transport: m, CheckRedirect: c.check}).Do(req)
 		if err != nil {
 			t.Fatalf("%s %s %v: %v", c.name, c.method, c.codes, err)
