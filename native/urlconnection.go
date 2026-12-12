@@ -177,7 +177,7 @@ func urlconnectionSameConnection(a, b *url.URL) bool {
 //     HttpURLConnectionImpl sends its buffered body again, with the form Content-Type
 //     (the application's was dropped);
 //   - any other method but GET and HEAD, such as TRACE, keeps its method, body and
-//     headers on 301, 302 and 303 (fhttp turns it into GET on 303);
+//     headers on 300 to 303 (fhttp turns it into GET on 303);
 //   - the application headers are those of the first request (fhttp drops Cookie and
 //     Authorization to other domains), Authorization while every hop stays on the same
 //     host, port and scheme (HttpEngine.sameConnection drops it for good).

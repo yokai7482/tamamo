@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
 	"testing"
+
+	src "github.com/bogdanfinn/tls-client/cffi_src"
 
 	http "github.com/bogdanfinn/fhttp"
 )
@@ -382,5 +386,68 @@ func TestFollowsRedirectAndCheckRedirect(t *testing.T) {
 	}
 	if err := checkRedirect(nil)(req, via(1)); err != nil {
 		t.Errorf("a request without a control: %v", err)
+	}
+}
+
+// loopTransport answers every request with a 302 to the same URL
+type loopTransport struct{ n int }
+
+func (l *loopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	l.n++
+	return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {"/"}},
+		Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+}
+
+// checkRedirect(nil) stops where fhttp's defaultCheckRedirect does, with its message
+// (errorPayload maps it to TooManyRedirects)
+func TestCheckRedirectIsFhttpsDefault(t *testing.T) {
+	run := func(check func(*http.Request, []*http.Request) error) (int, string) {
+		req, err := http.NewRequest("GET", "http://a.example/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req = req.WithContext(withControl(context.Background(), &reqControl{follow: true}))
+		l := &loopTransport{}
+		_, err = (&http.Client{Transport: l, CheckRedirect: check}).Do(req)
+		if err == nil {
+			t.Fatal("a redirect loop did not stop")
+		}
+		return l.n, err.Error()
+	}
+	wantN, wantErr := run(nil)
+	if n, err := run(checkRedirect(nil)); n != wantN || err != wantErr {
+		t.Errorf("checkRedirect(nil): %d requests, %q; fhttp: %d, %q", n, err, wantN, wantErr)
+	}
+}
+
+// a session client decides redirects by checkRedirect, and follows a 300 in okhttp
+// and urlconnection style only
+func TestSessionClientRedirectFields(t *testing.T) {
+	for _, c := range []struct {
+		style, ja3 string
+		multiple   bool
+	}{{"", "", false}, {"okhttp", "", true}, {"urlconnection", "", true}, {"okhttp", testJa3, true}} {
+		in := map[string]any{"requestMethod": "GET", "requestUrl": "http://a.example/", "tlsClientIdentifier": "chrome_152",
+			"sessionId": fmt.Sprintf("redirect-fields-%s-%v", c.style, c.ja3 != ""), "headers": map[string]string{},
+			"headerOrder": []string{}, "timeoutMilliseconds": 5000, "followRedirects": false, "headerStyle": c.style}
+		if c.ja3 != "" {
+			in["tlsClientIdentifier"] = ""
+			in["customTlsClient"] = map[string]any{"ja3String": c.ja3, "chromeDefaultsProfile": "chrome_152"}
+		}
+		raw, _ := json.Marshal(in)
+		var req src.RequestInput
+		if err := json.Unmarshal(raw, &req); err != nil {
+			t.Fatal(err)
+		}
+		client, id, _, cerr := createPatchedClient(req, raw)
+		if cerr != nil {
+			t.Fatalf("%q: %v", c.style, cerr)
+		}
+		hc := reflect.ValueOf(client).Elem().FieldByName("Client")
+		if hc.FieldByName("CheckRedirect").IsNil() || hc.FieldByName("FollowMultipleChoices").Bool() != c.multiple {
+			t.Errorf("%q ja3=%v: CheckRedirect nil %v, FollowMultipleChoices %v", c.style, c.ja3 != "",
+				hc.FieldByName("CheckRedirect").IsNil(), hc.FieldByName("FollowMultipleChoices").Bool())
+		}
+		removePatchedSession(id)
 	}
 }

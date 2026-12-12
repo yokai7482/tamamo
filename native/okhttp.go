@@ -115,6 +115,10 @@ func (l httpLayer) redirectPolicy() func(*http.Request, []*http.Request) error {
 	return nil
 }
 
+// followsMultipleChoices: the client follows a 300 with a Location as a 302, as
+// okhttp and HttpURLConnection do (http.Client.FollowMultipleChoices)
+func (l httpLayer) followsMultipleChoices() bool { return l.redirectPolicy() != nil }
+
 // refusesRedirect: the layer's redirect policy will not follow resp, a redirect
 // fhttp follows (followsRedirect). hopTransport then leaves the response alone: it
 // is the final one, with its body.

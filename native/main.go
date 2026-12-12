@@ -1212,6 +1212,8 @@ func upstreamClient(in src.RequestInput, rawPayload []byte, proxyUrl string) (tl
  if cerr != nil { return client, sessionId, withSession, cerr }
  upstreamLayerMu.Lock()
  defer upstreamLayerMu.Unlock()
+ // a session whose proxy upstream code changed (SetProxy builds a new transport) gets
+ // the layer again; the Python side never sends an empty identifier without ja3_string
  if _, done := clientTransport(client).(*hopTransport); done { return client, sessionId, withSession, nil }
  var localAddr *net.TCPAddr
  if in.LocalAddress != nil {

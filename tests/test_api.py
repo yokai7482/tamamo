@@ -842,6 +842,50 @@ def test_your_referer_goes_to_every_redirect(native, style, order):
         httpd.shutdown()
 
 
+@pytest.mark.parametrize("style", ["raw", "okhttp"])
+def test_your_referer_goes_from_https_to_http(native, style):
+    # a Referer that you set goes as is from https:// to http://, as in requests and
+    # okhttp (HttpURLConnection does not follow that redirect)
+    import os
+    import ssl
+    import tempfile
+    from test_wire import _PEM
+
+    seen = []
+
+    class Plain(Handler):
+        def do_GET(self):
+            seen.append(("http", self.headers.get_all("Referer") or []))
+            return self._send(body=b"plain")
+
+    plain = ThreadingHTTPServer(("127.0.0.1", 0), Plain)
+
+    class Secure(Handler):
+        def do_GET(self):
+            seen.append(("https", self.headers.get_all("Referer") or []))
+            return self._send(302, headers=[("Location", f"http://127.0.0.1:{plain.server_address[1]}/to")])
+
+    fd, pem = tempfile.mkstemp(suffix=".pem")
+    os.write(fd, _PEM.encode() if isinstance(_PEM, str) else _PEM)
+    os.close(fd)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(pem)
+    secure = ThreadingHTTPServer(("127.0.0.1", 0), Secure)
+    secure.socket = ctx.wrap_socket(secure.socket, server_side=True)
+    for srv in (plain, secure):
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        with Session(timeout=10, header_style=style, verify=False) as s:
+            r = s.get(f"https://127.0.0.1:{secure.server_address[1]}/go",
+                      headers={"Referer": "https://r.example/page"})
+        assert r.content == b"plain" and [h.status_code for h in r.history] == [302]
+        assert seen == [("https", ["https://r.example/page"]), ("http", ["https://r.example/page"])]
+    finally:
+        plain.shutdown()
+        secure.shutdown()
+        os.unlink(pem)
+
+
 @pytest.mark.parametrize("style", ["raw", "okhttp", "urlconnection"])
 def test_too_many_redirects(server, native, style):
     # 20 redirects are followed, the 21st is an error (Fetch, Chromium, okhttp's

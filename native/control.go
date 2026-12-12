@@ -762,7 +762,8 @@ func (h *hopTransport) roundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if c != nil {
 		// the request was a POST (or another method) and a 301, 302 or 303 (a 300 in
-		// okhttp and urlconnection style) made this hop a GET: the order of the client's GET, not of its request with a body
+		// okhttp and urlconnection style) made this hop a GET: the order of the
+		// client's GET, not of its request with a body
 		toGet := c.bodyMethod && (req.Method == http.MethodGet || req.Method == http.MethodHead)
 		order, h1Order := []string(nil), []string(nil)
 		if toGet {
@@ -838,7 +839,7 @@ func (h *hopTransport) roundTrip(req *http.Request) (*http.Response, error) {
 				c.jar.SetCookies(req.URL, rc)
 			}
 		}
-		if c.follow && followsRedirect(req, resp, h.layer.active()) && !h.layer.refusesRedirect(req, resp) {
+		if c.follow && followsRedirect(req, resp, h.layer.followsMultipleChoices()) && !h.layer.refusesRedirect(req, resp) {
 			c.recordHop(req, resp)
 		}
 	}
@@ -1028,7 +1029,9 @@ func (c *reqControl) historyPayload(final *http.Response) []map[string]any {
 
 // installRequestControl: deadlines come from the request context rather than
 // http.Client.Timeout (fixed at session creation, so it would silently ignore a
-// per-request timeout), and the hop hook goes in front of the transport.
+// per-request timeout), CheckRedirect reads allow_redirects from the control of each
+// request (checkRedirect), FollowMultipleChoices follows the layer, and the hop hook
+// goes in front of the transport.
 func installRequestControl(client tls_client.HttpClient, plain *plainConfig, layer httpLayer) error {
 	v := reflect.ValueOf(client)
 	if v.Kind() != reflect.Ptr || v.IsNil() || v.Elem().Kind() != reflect.Struct {
@@ -1053,9 +1056,8 @@ func installRequestControl(client tls_client.HttpClient, plain *plainConfig, lay
 	if !check.CanSet() || !multiple.CanSet() {
 		return errors.New("tls-client: http.Client redirect fields are not settable")
 	}
-	policy := layer.redirectPolicy()
-	check.Set(reflect.ValueOf(checkRedirect(policy)))
-	multiple.SetBool(policy != nil) // okhttp and HttpURLConnection follow a 300 as a 302
+	check.Set(reflect.ValueOf(checkRedirect(layer.redirectPolicy())))
+	multiple.SetBool(layer.followsMultipleChoices())
 	return swapTransport(client, func(rt http.RoundTripper) http.RoundTripper {
 		h := &hopTransport{inner: rt, layer: layer}
 		if plain != nil {
@@ -1068,7 +1070,7 @@ func installRequestControl(client tls_client.HttpClient, plain *plainConfig, lay
 // checkRedirect: CheckRedirect of every session client. The requests of a session
 // share its client, so allow_redirects is not set on the client: each redirect reads
 // it from the control of its own request. policy is the layer's redirect policy, nil
-// for fhttp's default (defaultCheckRedirect: 20 redirects).
+// for fhttp's default (defaultCheckRedirect: 20 redirects; TestCheckRedirectIsFhttpsDefault).
 func checkRedirect(policy func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
 		if c := controlFrom(req.Context()); c != nil && !c.follow {

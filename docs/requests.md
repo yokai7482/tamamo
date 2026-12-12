@@ -344,7 +344,7 @@ A request follows at most 20 redirects, like a browser that follows the Fetch st
 
 Some rules below depend on the header style. With `header_style="okhttp"`, a request follows the okhttp rules. With `header_style="urlconnection"`, it follows the urlconnection rules. With `header_style="raw"`, the default of the other profiles, it follows the browser rules. The okhttp and urlconnection profiles use their own style by default.
 
-Every header style follows 301, 302, 303, 307, and 308, except that the urlconnection rules follow 307 and 308 only after `GET` and `HEAD`. The okhttp and urlconnection rules also follow a 300 response with a `Location` as a 302, as okhttp and HttpURLConnection do. With the browser rules, a 300 is the response, as in browsers and requests. Other 3xx responses, such as 304, and a 3xx response without a `Location` are the response with every header style.
+Every header style follows 301, 302, 303, 307, and 308 with a `Location`, with these exceptions: the urlconnection rules follow 307 and 308 only after `GET` and `HEAD` and do not follow a redirect between `http://` and `https://`, and the okhttp and urlconnection rules return a redirect that okhttp cannot follow, such as one to `ftp://`, as the response. The okhttp and urlconnection rules also follow a 300 response with a `Location` as a 302, as okhttp and HttpURLConnection do. With the browser rules, a 300 is the response, as in browsers and requests. Other 3xx responses, such as 304, and a 3xx response without a `Location` are the response with every header style.
 
 With the browser rules, the method of the next request is chosen as in browsers:
 
