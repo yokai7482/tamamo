@@ -18,6 +18,8 @@ import contextvars
 import ctypes
 import functools
 import hashlib
+import difflib
+import http.cookiejar
 import inspect
 import json
 import mimetypes
@@ -28,6 +30,7 @@ import re
 import sys
 import threading
 import time
+import types
 import uuid
 import warnings
 import weakref
@@ -35,12 +38,13 @@ from concurrent.futures import ThreadPoolExecutor, wait as _waitFutures
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, AsyncIterator, Iterator, Mapping, Sequence
+from typing import (IO, TYPE_CHECKING, Any, AsyncIterator, Collection, Iterable, Iterator, Literal, Mapping, Sequence,
+                    TypeAlias, TypedDict, Unpack)
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from ._headers import Headers
 from ._proxies import NoProxy, environ_proxies, with_scheme
-from .cookies import CookieJar
+from .cookies import CookieJar, JarCookie
 from .multipart import choose_boundary, encode_multipart
 from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, APPLE_H2_PRIORITY, FIREFOX_H2_EXTRA, HTTP3_FINGERPRINTS, NO_HTTP2, NO_HTTP3,
                        ClientIdentifier, ClientOs, HeaderStyle, Profiles, chromium_major, default_headers, find,
@@ -55,7 +59,7 @@ __all__ = ["Session", "AsyncSession", "Response", "CookieJar", "Headers", "Profi
            "TimeoutConfig", "Retry", "InvalidRequestError", "RequestCancelled", "ConnectError", "ProxyError", "TLSError",
            "ConnectionClosed", "Timeout", "ConnectTimeout", "ReadTimeout", "WriteTimeout", "ResponseTooLarge",
            "StreamClosed", "HTTPStatusError", "ProtocolError", "TooManyRedirects", "fingerprint_diff", "describe",
-           "__version__"]
+           "SessionOptions", "RequestOptions", "__version__"]
 
 __version__ = "0.4.0"
 
@@ -85,7 +89,10 @@ class RequestError(TLSClientError):
         self._sent: bool | None = None
 
 
-class SessionConfigurationError(TLSClientError, ValueError): pass
+class SessionConfigurationError(TLSClientError, ValueError):
+    """An invalid or conflicting option, raised by the constructor, or before a request
+    its options cannot carry is sent (for a redirect, before that hop was sent:
+    "redirect to URL: ...")."""
 class InvalidRequestError(RequestError, ValueError):
     """The request or its transport configuration was rejected before it was sent (for a
     redirect, before that hop was sent: "redirect to URL: ...")."""
@@ -301,12 +308,17 @@ class _NativeError(Exception):
     """Native (Go) error text, attached as ``__cause__`` of the public exception."""
 
 
-def _errorFromResult(result: Mapping[str, Any], method: str | None = None, url: str | None = None) -> RequestError:
+def _errorFromResult(result: Mapping[str, Any], method: str | None = None,
+                     url: str | None = None) -> RequestError | SessionConfigurationError:
     kind = str(result.get("errorKind") or "request")
     detail = _redact(str(result.get("body") or "request failed"))
-    cls = _ERROR_KINDS.get(kind, RequestError)
     safe = _safeUrl(url)
     message = f"{detail} [{method} {safe}]" if method and safe else detail
+    if kind == "session_configuration":
+        # a redirect hop that its route cannot carry (native/route.go): the error of the
+        # same request to that URL, raised before the hop was sent
+        return SessionConfigurationError(message)
+    cls = _ERROR_KINDS.get(kind, RequestError)
     error = cls(message, kind=kind, stage=result.get("errorStage"), method=method, url=safe,
                 elapsed=result.get("elapsed"), request_id=result.get("requestId"),
                 retryable=kind in _RETRYABLE and result.get("errorFinal") is not True, detail=detail)
@@ -342,6 +354,20 @@ class TimeoutConfig:
             if value is None: continue
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
                 raise SessionConfigurationError(f"timeout {name} must be a positive number or None, got {value!r}")
+
+
+# the forms of options that the session and a request take, for type checkers (SessionOptions,
+# RequestOptions and the signature of Session)
+_TimeoutArg: TypeAlias = float | tuple[float | None, float | None] | list[float | None] | TimeoutConfig | None
+_HeadersArg: TypeAlias = Mapping[str, str | None] | Sequence[tuple[str, str | None]] | None
+_CookiesArg: TypeAlias = (Mapping[str, str] | CookieJar | http.cookiejar.CookieJar
+                          | Iterable[Mapping[str, Any] | JarCookie | http.cookiejar.Cookie] | None)
+_HttpVersionArg: TypeAlias = Literal["auto", "1", "1.1", "h1", "2", "h2", "3", "h3", "quic", 1, 2, 3] | str | int | None
+_ProxyAuthArg: TypeAlias = Literal["basic", "digest", "ntlm", "auto"] | str
+_ParamsArg: TypeAlias = Mapping[str, Any] | Sequence[tuple[str, Any]] | str | bytes | None
+_DataArg: TypeAlias = (Mapping[str, Any] | Sequence[tuple[str, Any]] | bytes | bytearray | memoryview | str
+                       | IO[bytes] | IO[str] | None)
+_FilesArg: TypeAlias = Mapping[str, Any] | Sequence[tuple[str, Any]] | None
 
 
 def _timeoutConfig(value: Any) -> TimeoutConfig:
@@ -382,6 +408,11 @@ class Retry:
     methods: frozenset[str] | None = _IDEMPOTENT_METHODS
     statuses: frozenset[int] = frozenset()
     respect_retry_after: bool = True
+
+    if TYPE_CHECKING:  # any collection is taken, and stored as a frozenset (__post_init__)
+        def __init__(self, total: int = 3, backoff: float = 0.5, max_backoff: float = 30.0,
+                     methods: Collection[str] | None = _IDEMPOTENT_METHODS, statuses: Collection[int] = frozenset(),
+                     respect_retry_after: bool = True) -> None: ...
 
     def __post_init__(self) -> None:
         if isinstance(self.total, bool) or not isinstance(self.total, int) or self.total < 0:
@@ -502,6 +533,7 @@ def _native() -> ctypes.CDLL:
             lib.tamamo_stream_read.restype = ctypes.c_void_p
             lib.tamamo_stream_close.argtypes = [ctypes.c_char_p]; lib.tamamo_stream_close.restype = None
             lib.tamamo_ca_add.argtypes = [ctypes.c_char_p, ctypes.c_int]; lib.tamamo_ca_add.restype = ctypes.c_void_p
+            lib.tamamo_host.argtypes = [ctypes.c_char_p]; lib.tamamo_host.restype = ctypes.c_void_p
             _library = lib
         return _library
 
@@ -540,6 +572,16 @@ def _cancelNative(requestId: str) -> None:
     _native().tamamo_cancel(requestId.encode())
 
 
+def _nativeHost(host: str) -> str:
+    """native/route.go noProxyHost: a host name in the form that no_proxy compares (see
+    tamamo/_proxies.py no_proxy_host)."""
+    lib = _native()
+    result = _decodeNative(lib, lib.tamamo_host(json.dumps(host).encode()))
+    if "host" not in result:
+        raise TLSClientError(f"native library: {result.get('error') or result.get('body')}")
+    return str(result["host"])
+
+
 def _debugStats() -> dict[str, Any]:
     """Native bookkeeping (in-flight requests, open streams, goroutines) - for leak tests."""
     lib = _native()
@@ -565,7 +607,8 @@ _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 def _warn(message: str, category: type[Warning] = UserWarning) -> None:
     """warnings.warn attributed to the first caller outside this package."""
-    frame, level = sys._getframe(0), 1
+    frame: types.FrameType | None = sys._getframe(0)
+    level = 1
     while frame is not None and os.path.dirname(os.path.abspath(frame.f_code.co_filename)) == _PACKAGE_DIR:
         frame, level = frame.f_back, level + 1
     warnings.warn(message, category, stacklevel=level)
@@ -858,10 +901,37 @@ def _applyJarDelta(jar: CookieJar, delta: Any) -> None:
                 host_only=bool(item.get("hostOnly")))
 
 
+def _carriesQuic(proxy: str | None, udp_proxy: str | None) -> bool:
+    """Whether QUIC can take this route: direct, a SOCKS5 proxy (UDP ASSOCIATE), or
+    udp_proxy. An HTTP, HTTPS or SOCKS4 proxy tunnels TCP only."""
+    return not proxy or bool(udp_proxy) or proxy.lower().startswith(("socks5://", "socks5h://"))
+
+
+def _tlsUrl(url: Any) -> bool:
+    """Whether a request to url would use TLS. A URL that cannot be sent is not: the request
+    raises InvalidRequestError for it, as in a session without these checks."""
+    try: return isinstance(url, str) and urlsplit(url).scheme.lower() in ("https", "wss")
+    except ValueError: return False
+
+
+def _transportFlags(httpVer: str, *, force_http1: bool, disable_http3: bool, header_style: str,
+                    quic: bool) -> dict[str, bool]:
+    """The protocol flags of a native session. quic=False (a proxy that tunnels TCP only):
+    a session without HTTP/3, which carries the http:// requests of an HTTP/3 session."""
+    if header_style == "urlconnection":
+        # an HTTP/1.1 layer: also on a profile whose ALPN offers h2 (which it then
+        # leaves out, unless keep_alpn), as HttpURLConnection does
+        force_http1 = disable_http3 = True
+    return {"forceHttp1": force_http1 or httpVer == "1.1",
+            "disableHttp3": disable_http3 or httpVer == "2" or (httpVer == "3" and not quic),
+            "withProtocolRacing": httpVer == "3" and quic}
+
+
 def _checkProtocol(*, http_version: str, force_http1: bool, disable_http3: bool, keep_alpn: bool,
                    udp_proxy: str | None, proxy: str | None, alpn: Sequence[str] | None) -> None:
     """Conflicting protocol options: rejected before any network I/O (constructor and
-    every request, since session attributes may be reassigned)."""
+    every request, since session attributes may be reassigned). proxy: the route of an
+    https:// request (None at construction and for http://, which HTTP/3 never carries)."""
     httpVer = _version(http_version)
     forced = force_http1 or httpVer == "1.1"
     if force_http1 and httpVer in ("2", "3"):
@@ -871,10 +941,10 @@ def _checkProtocol(*, http_version: str, force_http1: bool, disable_http3: bool,
         raise SessionConfigurationError("keep_alpn=True needs http_version='1.1' (or force_http1=True); "
                                         "with http_version='auto' the profile's ALPN is already sent unchanged")
     if keep_alpn and udp_proxy: raise SessionConfigurationError("keep_alpn cannot be combined with udp_proxy")
-    if httpVer == "3" and proxy and not proxy.lower().startswith(("socks5://", "socks5h://")) and not udp_proxy:
-        raise SessionConfigurationError(f"HTTP/3 with a {proxy.split(':', 1)[0]}:// proxy: QUIC needs UDP, which only "
-                                        "SOCKS5 tunnels. Use a socks5:// proxy, add udp_proxy='socks5://...' for "
-                                        "QUIC, or disable HTTP/3")
+    if httpVer == "3" and proxy and not _carriesQuic(proxy, udp_proxy):
+        raise SessionConfigurationError(f"HTTP/3 with a {proxy.split(':', 1)[0]}:// proxy for an https:// URL: QUIC "
+                                        "needs UDP, which only SOCKS5 tunnels. Use a socks5:// proxy, add "
+                                        "udp_proxy='socks5://...' for QUIC, or disable HTTP/3")
     if alpn is None: return
     offer = list(alpn)
     if not offer or not all(isinstance(p, str) and p for p in offer):
@@ -932,21 +1002,19 @@ def _checkClientProtocol(httpVer: str, client_identifier: str, header_style: str
 def _validateTransport(*, http_version: str, force_http1: bool, disable_http3: bool,
                        proxy: str | None, client_identifier: str, keep_alpn: bool = False,
                        udp_proxy: str | None = None, alpn: Sequence[str] | None = None,
-                       header_style: str = "raw") -> dict[str, bool]:
+                       header_style: str = "raw", tls: bool = True) -> dict[str, bool]:
+    """The flags of a request through proxy; tls=False: an http:// request, which HTTP/3
+    never carries, so that a proxy without UDP is no conflict."""
     httpVer = _version(http_version)
     _checkProtocol(http_version=httpVer, force_http1=force_http1, disable_http3=disable_http3, keep_alpn=keep_alpn,
-                   udp_proxy=udp_proxy, proxy=proxy, alpn=alpn)
-    racing = httpVer == "3"
+                   udp_proxy=udp_proxy, proxy=proxy if tls else None, alpn=alpn)
     _checkClientProtocol(httpVer, client_identifier, header_style)
-    if header_style == "urlconnection":
-        # an HTTP/1.1 layer: also on a profile whose ALPN offers h2 (which it then
-        # leaves out, unless keep_alpn), as HttpURLConnection does
-        force_http1 = disable_http3 = True
-    if racing and client_identifier not in _HTTP3_PROFILES:
+    flags = _transportFlags(httpVer, force_http1=force_http1, disable_http3=disable_http3, header_style=header_style,
+                            quic=_carriesQuic(proxy, udp_proxy))
+    if flags["withProtocolRacing"] and client_identifier not in _HTTP3_PROFILES:
         _warn("no captured HTTP/3 fingerprint for this profile: the QUIC handshake and HTTP/3 "
               "settings are the library's defaults, not this client's")
-    return {"forceHttp1": force_http1 or httpVer == "1.1", "disableHttp3": disable_http3 or httpVer == "2",
-            "withProtocolRacing": racing}
+    return flags
 
 
 _NEVER_OMITTED = frozenset({"host", "content-length", "transfer-encoding", "cookie"})
@@ -967,22 +1035,51 @@ def _encodeBody(*, data: Any, jsonBody: Any, files: Any, headers: dict[str, str]
     pass Content-Type to match the app. rawType=False
     (Content-Type: None) drops the octet-stream default, which requests never adds."""
     if files is not None:
-        bodyBytes, contentType = encode_multipart(data if isinstance(data, (dict, list, tuple)) else None, files)
+        if data is not None and not _isForm(data):
+            raise InvalidRequestError(f"data= with files= must be a dict or a list of (name, value) pairs, the "
+                                      f"fields of the multipart body; got {type(data).__name__}", kind="invalid_request")
+        bodyBytes, contentType = encode_multipart(data, files)
         headers.setdefault("Content-Type", contentType)
         return base64.b64encode(bodyBytes).decode("ascii"), True
     if jsonBody is not None:
         headers.setdefault("Content-Type", "application/json")
         return json.dumps(jsonBody, separators=(",", ":")), False
-    if data is not None:
-        if isinstance(data, bytes):
-            if not layer and rawType: headers.setdefault("Content-Type", "application/octet-stream")
-            return base64.b64encode(data).decode(), True
-        if isinstance(data, (dict, list, tuple)):
-            headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
-            return urlencode(data, doseq=True), False
-        return str(data), False
-    return None, False
+    if data is None: return None, False
+    if hasattr(data, "read"): data = data.read()  # a file object: its content
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        if not layer and rawType: headers.setdefault("Content-Type", "application/octet-stream")
+        return base64.b64encode(data).decode(), True
+    if isinstance(data, str): return data, False
+    if _isForm(data):
+        headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+        return _urlencode("data", data), False
+    raise InvalidRequestError(f"data must be a dict or a list of (name, value) pairs (a form), bytes, a str, or a "
+                              f"file object; got {type(data).__name__}", kind="invalid_request")
 
+
+def _isForm(value: Any) -> bool:
+    return isinstance(value, (Mapping, list, tuple))
+
+
+def _urlencode(name: str, value: Any) -> str:
+    """A form or a query string from a mapping or (name, value) pairs; a list value repeats the name."""
+    try: return urlencode(list(value.items()) if isinstance(value, Mapping) else value, doseq=True)
+    except (TypeError, ValueError):
+        raise InvalidRequestError(f"{name} must be a dict or a list of (name, value) pairs", kind="invalid_request") from None
+
+
+def _query(params: Any) -> str:
+    """The query string of params=: a mapping or pairs, encoded, or a str or bytes as it is,
+    as requests takes them."""
+    if isinstance(params, bytes):
+        try: return params.decode("ascii")
+        except UnicodeDecodeError:
+            raise InvalidRequestError("params as bytes must be ASCII; pass a str or a dict", kind="invalid_request") from None
+    if isinstance(params, str): return params
+    if not _isForm(params):
+        raise InvalidRequestError(f"params must be a dict, a list of (name, value) pairs, or a str; got "
+                                  f"{type(params).__name__}", kind="invalid_request")
+    return _urlencode("params", params)
 
 
 class _ProfileValue(str):
@@ -1010,8 +1107,8 @@ def _buildPayload(sessionId: str, *, method: str, url: str, params: Any, headers
                   want_fingerprint: bool = False, header_style: str = "raw",
                   keep_alpn: bool = False) -> dict[str, Any]:
     requestUrl = url
-    if params:
-        query = urlencode(params, doseq=True)
+    query = _query(params) if params is not None else ""
+    if query:
         requestUrl += ("&" if "?" in requestUrl else "?") + query
     order = list(request_header_order) if request_header_order is not None else (list(header_order) if header_order is not None else list(headers))
     # HTTP/1.1: Host first, as every browser and client sends it (the transport put it
@@ -1238,8 +1335,8 @@ def _pseudoOrder(order: Sequence[str] | None) -> list[str] | None:
     """The four request pseudo-headers in the wire order (":method", "method" or "m").
     A partial or misspelled list raises SessionConfigurationError."""
     if order is None: return None
-    resolved = [_PSEUDO.get(str(name).strip().lower()) for name in order]
-    if None in resolved or sorted(set(resolved)) != sorted(set(_PSEUDO.values())) or len(resolved) != 4:
+    resolved = [_PSEUDO.get(str(name).strip().lower(), "") for name in order]
+    if "" in resolved or sorted(set(resolved)) != sorted(set(_PSEUDO.values())) or len(resolved) != 4:
         raise SessionConfigurationError(f"pseudo_header_order {list(order)!r}: list all four of "
                                         f":method, :authority, :scheme, :path once")
     return resolved
@@ -1298,18 +1395,19 @@ def _discardLate(future: Any) -> None:
 
 class _Core:
     """Transport + cookie state shared by Session and AsyncSession."""
-    def __init__(self, *, client_identifier: str | None = None, client_os: ClientOs | str | None = None,
-                 random_tls_extension_order: bool = True, http_version: Any = "auto",
-                 proxy: str | None = None, timeout: float = 30, header_order: Sequence[str] | None = None,
-                 headers: Mapping[str, str] | None = None, cookies: Any = None,
+    def __init__(self, *, client_identifier: ClientIdentifier | str | None = None, client_os: ClientOs | str | None = None,
+                 random_tls_extension_order: bool = True, http_version: _HttpVersionArg = "auto",
+                 proxy: str | None = None, timeout: _TimeoutArg = 30,
+                 header_order: Sequence[str] | None = None, headers: _HeadersArg = None,
+                 cookies: _CookiesArg = None,
                  verify: bool | str | os.PathLike[str] = True,
                  force_http1: bool = False, disable_http3: bool = False, disable_session_tickets: bool = False,
                  tls_resumption: bool | None = None, server_name_overwrite: str | None = None, local_address: str | None = None,
-                 ja3_string: str | None = None, supported_signature_algorithms: Sequence[str] | None = None,
-                 key_share_curves: Sequence[str] | None = None, supported_versions: Sequence[str] | None = None,
+                 ja3_string: str | None = None, supported_signature_algorithms: Sequence[str | int] | None = None,
+                 key_share_curves: Sequence[str | int] | None = None, supported_versions: Sequence[str | int] | None = None,
                  alpn_protocols: Sequence[str] | None = None, alps_protocols: Sequence[str] | None = None,
-                 cert_compression_algos: Sequence[str] | None = None, trust_anchors_payload: bytes | str | None = None,
-                 h2_settings: Mapping[str, int] | None = None, h2_settings_order: Sequence[str] | None = None,
+                 cert_compression_algos: Sequence[str | int] | None = None, trust_anchors_payload: bytes | str | None = None,
+                 h2_settings: Mapping[str | int, int] | None = None, h2_settings_order: Sequence[str | int] | None = None,
                  connection_flow: int = 0, pseudo_header_order: Sequence[str] | None = None,
                  priority_frames: Sequence[Mapping[str, Any]] | None = None,
                  header_priority: Mapping[str, Any] | None = None,
@@ -1317,9 +1415,9 @@ class _Core:
                  tls_extension_order: Sequence[int] | None = None,
                  ech_config_list: bytes | None = None,
                  grease: bool | None = None,
-                 psk_mode: str | None = None,
+                 psk_mode: Literal["psk", "no_psk"] | None = None,
                  udp_proxy: str | None = None,
-                 proxy_auth: str = "basic", proxy_verify: bool | str | os.PathLike[str] | None = None,
+                 proxy_auth: _ProxyAuthArg = "basic", proxy_verify: bool | str | os.PathLike[str] | None = None,
                  trust_env: bool = True, no_proxy: str | Sequence[str] | None = None,
                  key_share_data: Mapping[int, bytes] | None = None,
                  header_style: HeaderStyle | str | None = None,
@@ -1342,8 +1440,10 @@ class _Core:
         proxy = _proxyUrl(proxy) or None
         udp_proxy = _proxyUrl(udp_proxy, "udp_proxy") or None
         if isinstance(alpn_protocols, str): alpn_protocols = [alpn_protocols]
+        # the proxy is checked per request: through a proxy without UDP, an HTTP/3 session
+        # still sends its http:// requests
         _checkProtocol(http_version=_version(http_version), force_http1=force_http1, disable_http3=disable_http3,
-                       keep_alpn=self.keep_alpn, udp_proxy=udp_proxy, proxy=proxy,
+                       keep_alpn=self.keep_alpn, udp_proxy=udp_proxy, proxy=None,
                        alpn=list(alpn_protocols) if alpn_protocols is not None else None)
         _checkClientProtocol(_version(http_version), self.client_identifier if ja3_string is None else "", self.header_style)
         self.random_tls_extension_order = random_tls_extension_order
@@ -1406,7 +1506,7 @@ class _Core:
         # mimic path: pre-captured key share bytes per curve id (int group -> raw bytes)
         if key_share_data is not None:
             if ja3_string is None: raise SessionConfigurationError("key_share_data requires ja3_string")
-            self.key_share_data = {int(group): bytes(data) for group, data in key_share_data.items()}
+            self.key_share_data: dict[int, bytes] | None = {int(group): bytes(data) for group, data in key_share_data.items()}
         else:
             self.key_share_data = None
         self.last_fingerprint: dict[str, Any] | None = None
@@ -1519,36 +1619,45 @@ class _Core:
         if chosen and self._noProxy and isinstance(url, str) and self._noProxy.matches(url): return None, None
         return chosen or None, source
 
-    def _redirectRoutes(self) -> dict[str, Any] | None:
+    def _redirectRoutes(self, proxy: str | None = None) -> dict[str, Any] | None:
         """The rules of _route() for the native side, which routes every redirect hop by
         its URL, as requests, httpx and curl do (native/route.go): the proxies, no_proxy,
-        and the session of each route the rules can choose, with the reason a route
-        cannot carry the request. None when every URL takes the same route."""
-        if self._noProxy.everything: return None  # no_proxy="*": every URL goes direct
-        sources: dict[str, list[str]] = {}
-        if self.proxy is not None:
+        and of each route the rules can choose its session, the flags of that session, and
+        the reason the route cannot carry an https:// hop. None when every URL takes the
+        same route and that route carries every hop. proxy: the request's proxy=, which
+        carries every hop."""
+        tlsSource: tuple[str, str] | None = None  # (proxy, variable) that https:// hops take
+        noProxy = self._noProxy.payload()
+        if proxy is not None:
+            proxies = {"all": _proxyUrl(proxy)} if proxy else {}
+            noProxy = {"everything": False, "rules": []}
+        elif self._noProxy.everything:
+            proxies = {}  # no_proxy="*": every URL goes direct
+        elif self.proxy is not None:
             proxies = {"all": self.proxy}
         else:
             proxies = {scheme: url for scheme, (url, _) in self._envProxies.items() if url}
-            for url, name in self._envProxies.values():
-                if url and name not in sources.setdefault(url, []): sources[url].append(name)
-        if not proxies: return None
+            tlsSource = self._envProxies.get("https") or self._envProxies.get("all")
+        if not proxies: return None  # direct: QUIC goes everywhere
         routes: set[str | None] = set(proxies.values())
-        if self._noProxy or ("all" not in proxies and not {"http", "https"} <= proxies.keys()):
+        if proxy is None and (self._noProxy or ("all" not in proxies and not {"http", "https"} <= proxies.keys())):
             routes.add(None)
-        if len(routes) == 1: return None
+        httpVer = _version(self.http_version)
         table: dict[str, Any] = {}
         for route in routes:
-            entry: dict[str, str] = {"sessionId": self._sessionIdFor(route)}
+            entry: dict[str, Any] = {"sessionId": self._sessionIdFor(route), "flags": _transportFlags(
+                httpVer, force_http1=self.force_http1, disable_http3=self.disable_http3,
+                header_style=self.header_style, quic=_carriesQuic(route, self.udp_proxy))}
             try:
-                _checkProtocol(http_version=self.http_version, force_http1=self.force_http1,
+                _checkProtocol(http_version=httpVer, force_http1=self.force_http1,
                                disable_http3=self.disable_http3, keep_alpn=self.keep_alpn,
                                udp_proxy=self.udp_proxy, proxy=route, alpn=None)
-            except SessionConfigurationError as exc:
-                source = " and ".join(sources.get(route or "", []))
+            except SessionConfigurationError as exc:  # the hops that meet it are https:// ones
+                source = tlsSource[1] if tlsSource is not None and tlsSource[0] == route else None
                 entry["error"] = f"{exc} (the proxy comes from {source}; trust_env=False ignores it)" if source else str(exc)
             table[route or ""] = entry
-        return {"proxies": proxies, "noProxy": self._noProxy.payload(), "routes": table}
+        if len(routes) == 1 and "error" not in next(iter(table.values())): return None
+        return {"proxies": proxies, "noProxy": noProxy, "routes": table}
 
     def _sessionIdFor(self, proxy: str | None) -> str:
         # a Go session keeps the proxy it was built with: a per-request proxy override gets its
@@ -1593,9 +1702,9 @@ class _Core:
         known = set(slots)
         return [*slots, *(name for name in headers if name.lower() not in known)]
 
-    def _request(self, method: str, url: str, *, params: Any = None, data: Any = None, json: Any = None,
-                 files: Any = None, headers: Mapping[str, str] | None = None, cookies: Any = None,
-                 timeout: Any = None, proxy: str | None = None, allow_redirects: bool = True,
+    def _request(self, method: str, url: str, *, params: _ParamsArg = None, data: _DataArg = None,
+                 json: Any = None, files: _FilesArg = None, headers: _HeadersArg = None,
+                 cookies: _CookiesArg = None, timeout: _TimeoutArg = None, proxy: str | None = None, allow_redirects: bool = True,
                  header_order: Sequence[str] | None = None, host_override: str | None = None,
                  stream: bool = False, max_content_size: int | None = None,
                  _handle: _RequestHandle | None = None, _flags: dict[str, bool] | None = None,
@@ -1648,7 +1757,12 @@ class _Core:
         if cookies:
             if isinstance(cookies, Mapping): explicitCookies = {str(k): str(v) for k, v in cookies.items()}
             elif isinstance(cookies, CookieJar): explicitCookies = cookies.to_dict(url=url)
-            else: explicitCookies = {c["name"]: c["value"] for c in cookies}
+            else:
+                items: Any = cookies if isinstance(cookies, (str, bytes, http.cookiejar.CookieJar)) else list(cookies)
+                if isinstance(items, list) and all(isinstance(c, Mapping) for c in items):
+                    explicitCookies = {c["name"]: c["value"] for c in items}
+                else:  # a jar of requests / httpx / curl_cffi, or cookie objects: the ones for this URL
+                    explicitCookies = CookieJar(items).to_dict(url=url)
         flags = _flags if _flags is not None else self._flags(proxy, url)
         requestOrder = self._headerOrder(header_order, merged, method)
         # Safari 16 and 17 order by the set of headers, a Cookie included: the orders of
@@ -1670,7 +1784,7 @@ class _Core:
                                 custom=self.custom, request_header_order=requestOrder,
                                 udp_proxy=self.udp_proxy, want_fingerprint=True,
                                 header_style=self.header_style, keep_alpn=self.keep_alpn)
-        routes = self._redirectRoutes() if proxy is None and allow_redirects else None
+        routes = self._redirectRoutes(proxy) if allow_redirects else None
         if routes is not None: payload["redirectRoutes"] = routes
         if any(route.lower().startswith(("http://", "https://"))
                for route in ([requestProxy] if requestProxy else []) + list(routes["routes"] if routes else [])):
@@ -1775,7 +1889,7 @@ class _Core:
                                       disable_http3=self.disable_http3, proxy=routed,
                                       client_identifier=self._h3Identity(), keep_alpn=self.keep_alpn,
                                       udp_proxy=self.udp_proxy, alpn=(self.custom or {}).get("alpnProtocols"),
-                                      header_style=self.header_style)
+                                      header_style=self.header_style, tls=_tlsUrl(url))
         except SessionConfigurationError as exc:
             if source is None: raise
             raise SessionConfigurationError(f"{exc} (the proxy comes from {source}; trust_env=False ignores it)") from None
@@ -1814,6 +1928,7 @@ class _Core:
         are read once so every attempt sends the same body."""
         policy = _retryPolicy(kwargs.pop("retries")) if "retries" in kwargs else self.retries
         if policy.total and kwargs.get("files") is not None: kwargs["files"] = _rewindableFiles(kwargs["files"])
+        if policy.total and hasattr(kwargs.get("data"), "read"): kwargs["data"] = kwargs["data"].read()
         keyed = "idempotency-key" in self.headers
         headers = kwargs.get("headers")
         if headers:
@@ -1854,13 +1969,133 @@ _CORE_DEFAULTS = {name: param.default for name, param in inspect.signature(_Core
                   if param.default is not inspect.Parameter.empty}
 
 
+class _SharedOptions(TypedDict, total=False):
+    timeout: _TimeoutArg
+    headers: _HeadersArg
+    cookies: _CookiesArg
+    proxy: str | None
+    header_order: Sequence[str] | None
+    max_content_size: int | None
+    retries: int | Retry | None
+
+
+class SessionOptions(_SharedOptions, total=False):
+    """Keyword arguments of :class:`Session` and :class:`AsyncSession`, for type checkers and
+    editors. See the session parameters in docs/sessions.md."""
+    client_identifier: ClientIdentifier | str | None
+    client_os: ClientOs | str | None
+    header_style: HeaderStyle | str | None
+    random_tls_extension_order: bool
+    http_version: _HttpVersionArg
+    verify: bool | str | os.PathLike[str]
+    force_http1: bool
+    disable_http3: bool
+    disable_session_tickets: bool
+    tls_resumption: bool | None
+    server_name_overwrite: str | None
+    local_address: str | None
+    ja3_string: str | None
+    supported_signature_algorithms: Sequence[str | int] | None
+    key_share_curves: Sequence[str | int] | None
+    supported_versions: Sequence[str | int] | None
+    alpn_protocols: Sequence[str] | None
+    alps_protocols: Sequence[str] | None
+    cert_compression_algos: Sequence[str | int] | None
+    trust_anchors_payload: bytes | str | None
+    h2_settings: Mapping[str | int, int] | None
+    h2_settings_order: Sequence[str | int] | None
+    connection_flow: int
+    pseudo_header_order: Sequence[str] | None
+    priority_frames: Sequence[Mapping[str, Any]] | None
+    header_priority: Mapping[str, Any] | None
+    fill_custom_with_chrome_defaults: bool
+    tls_extension_order: Sequence[int] | None
+    ech_config_list: bytes | None
+    grease: bool | None
+    psk_mode: Literal["psk", "no_psk"] | None
+    udp_proxy: str | None
+    proxy_auth: _ProxyAuthArg
+    proxy_verify: bool | str | os.PathLike[str] | None
+    trust_env: bool
+    no_proxy: str | Sequence[str] | None
+    key_share_data: Mapping[int, bytes] | None
+    keep_alpn: bool
+
+
+class RequestOptions(_SharedOptions, total=False):
+    """Keyword arguments of ``Session.request()`` and its wrappers (``get()``, ``post()``, ...),
+    for type checkers and editors. See the request parameters in docs/requests.md."""
+    params: _ParamsArg
+    data: _DataArg
+    json: Any
+    files: _FilesArg
+    allow_redirects: bool
+    host_override: str | None
+    stream: bool
+
+
+class _OneShotOptions(SessionOptions, RequestOptions, total=False):
+    """Keyword arguments of the module-level functions: session and request options."""
+
+
+def _optionNames(options: Any) -> frozenset[str]:
+    return frozenset(options.__required_keys__ | options.__optional_keys__)
+
+
+_SESSION_OPTIONS = _optionNames(SessionOptions)
+_REQUEST_OPTIONS = _optionNames(RequestOptions)
+
+# requests' names that tamamo spells differently or does not have
+_FOREIGN_OPTIONS = {
+    "proxies": "tamamo takes one proxy URL for every scheme: proxy='http://host:port'",
+    "auth": "set the Authorization header instead: headers={'Authorization': ...}",
+    "cert": "client certificates are not supported",
+    "hooks": "hooks are not supported",
+    "max_redirects": "the redirect limit cannot be changed; allow_redirects=False turns redirects off",
+    # curl_cffi and httpx
+    "impersonate": "choose the client with client_identifier=, for example client_identifier='chrome_152'",
+    "ja3": "pass ja3_string=",
+    "http2": "choose the protocol with http_version='2' (or '1.1', '3', 'auto')",
+    "follow_redirects": "pass allow_redirects=",
+}
+
+
+def _checkOptions(where: str, given: Mapping[str, Any], allowed: frozenset[str], owner: str = "Session") -> None:
+    """TypeError for an unknown keyword argument, with a hint: the option belongs to the session
+    or to a request, requests (or curl_cffi, httpx) spells it differently, or a close match (a
+    typo), first among the options that this call takes."""
+    def place(name: str) -> str:
+        if name in _SESSION_OPTIONS:
+            return f"{name} is a session option, fixed for the lifetime of a session: pass it to {owner}()"
+        return f"{name} is a request option: pass it to request(), get(), post(), ..."
+    for name in given:
+        if name in allowed: continue
+        if name in _FOREIGN_OPTIONS: hint = _FOREIGN_OPTIONS[name]
+        elif name in _SESSION_OPTIONS or name in _REQUEST_OPTIONS: hint = place(name)
+        elif close := difflib.get_close_matches(name, sorted(allowed), n=1): hint = f"did you mean {close[0]!r}?"
+        elif close := difflib.get_close_matches(name, sorted((_SESSION_OPTIONS | _REQUEST_OPTIONS) - allowed), n=1):
+            hint = f"did you mean {close[0]!r}? {place(close[0])}"
+        else: hint = ""
+        raise TypeError(f"{where} got an unexpected keyword argument {name!r}" + (f": {hint}" if hint else ""))
+
+
 # Transport options pick the native session (profile, protocol, proxy, TLS); they are fixed for
 # the lifetime of a Session. Assigning one on the facade raises AttributeError.
 _FIXED_OPTIONS = frozenset(inspect.signature(_Core.__init__).parameters) - {"self", "headers", "cookies"}
 
+# requests.Session attributes that would be set without effect here
+_FOREIGN_ATTRIBUTES = {
+    **_FOREIGN_OPTIONS,
+    "proxies": "tamamo takes one proxy URL: pass proxy='http://host:port' to the session or to a request",
+    "auth": "set the Authorization header instead: session.headers['Authorization'] = ...",
+    "params": "pass params= to each request",
+    "stream": "pass stream=True to each request",
+}
+
 
 class _FixedTransport:
     __slots__ = ()
+    _core: _Core
 
     @classmethod
     def from_profile(cls, profile: Mapping[str, Any], **overrides: Any) -> Any:
@@ -1889,12 +2124,23 @@ class _FixedTransport:
             raise AttributeError(f"{name!r} is fixed for the lifetime of a session: create a new session. "
                                  "Per request you can pass proxy=, timeout=, headers=, cookies=, header_order=, "
                                  "allow_redirects=, stream=, max_content_size=, retries=")
+        if name in _FOREIGN_ATTRIBUTES and type(self) in (Session, AsyncSession):  # subclasses may use the names
+            raise AttributeError(f"{type(self).__name__} has no {name!r} setting: {_FOREIGN_ATTRIBUTES[name]}")
         object.__setattr__(self, name, value)
+
+    if not TYPE_CHECKING:  # type checkers keep flagging unknown attributes
+        def __getattr__(self, name: str) -> Any:
+            """Only for a name that the session does not have: s.proxies.update(...) gets the hint too."""
+            if name in _FOREIGN_ATTRIBUTES:
+                raise AttributeError(f"{type(self).__name__} has no {name!r} setting: {_FOREIGN_ATTRIBUTES[name]}",
+                                     name=name, obj=self)
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}", name=name, obj=self)
 
 
 class Session(_FixedTransport):
     """Blocking requests-style TLS session (cookies + default headers per profile)."""
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, **kwargs: Unpack[SessionOptions]) -> None:
+        _checkOptions(f"{type(self).__name__}()", kwargs, _SESSION_OPTIONS)
         self._core = _Core(**kwargs)
 
     def __enter__(self) -> "Session": self._core._checkOpen(); return self
@@ -1922,19 +2168,22 @@ class Session(_FixedTransport):
         (None = wait for them), then they are cancelled; open response streams are closed."""
         self._core.close(grace)
 
-    def request(self, method: str, url: str, **kwargs: Any) -> Response: return self._core._syncRequest(method, url, **kwargs)
-    def get(self, url: str, **kwargs: Any) -> Response: return self.request("GET", url, **kwargs)
-    def head(self, url: str, **kwargs: Any) -> Response: return self.request("HEAD", url, **kwargs)
-    def post(self, url: str, **kwargs: Any) -> Response: return self.request("POST", url, **kwargs)
-    def put(self, url: str, **kwargs: Any) -> Response: return self.request("PUT", url, **kwargs)
-    def patch(self, url: str, **kwargs: Any) -> Response: return self.request("PATCH", url, **kwargs)
-    def delete(self, url: str, **kwargs: Any) -> Response: return self.request("DELETE", url, **kwargs)
-    def options(self, url: str, **kwargs: Any) -> Response: return self.request("OPTIONS", url, **kwargs)
+    def request(self, method: str, url: str, **kwargs: Unpack[RequestOptions]) -> Response:
+        _checkOptions(f"{type(self).__name__}.request()", kwargs, _REQUEST_OPTIONS, type(self).__name__)
+        return self._core._syncRequest(method, url, **kwargs)
+    def get(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return self.request("GET", url, **kwargs)
+    def head(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return self.request("HEAD", url, **kwargs)
+    def post(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return self.request("POST", url, **kwargs)
+    def put(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return self.request("PUT", url, **kwargs)
+    def patch(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return self.request("PATCH", url, **kwargs)
+    def delete(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return self.request("DELETE", url, **kwargs)
+    def options(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return self.request("OPTIONS", url, **kwargs)
 
 
 class AsyncSession(_FixedTransport):
     """Async facade: same engine, every method awaitable, shared executor pool."""
-    def __init__(self, **kwargs: Any) -> None:
+    def __init__(self, **kwargs: Unpack[SessionOptions]) -> None:
+        _checkOptions(f"{type(self).__name__}()", kwargs, _SESSION_OPTIONS)
         self._core = _Core(**kwargs)
         self._lock = asyncio.Lock()
         self._active: set[asyncio.Task[Any]] = set()
@@ -1992,15 +2241,17 @@ class AsyncSession(_FixedTransport):
             if task:
                 async with self._lock: self._active.discard(task)
 
-    async def request(self, method: str, url: str, **kwargs: Any) -> Response:
+    async def request(self, method: str, url: str, **kwargs: Unpack[RequestOptions]) -> Response:
+        _checkOptions(f"{type(self).__name__}.request()", kwargs, _REQUEST_OPTIONS, type(self).__name__)
         core = self._core
-        policy, keyed = core._retryFor(kwargs)
-        kwargs["_flags"] = core._flags(kwargs.get("proxy"), url)
+        options: dict[str, Any] = dict(kwargs)
+        policy, keyed = core._retryFor(options)
+        options["_flags"] = core._flags(options.get("proxy"), url)
         attempt = 0
         while True:
             attempt += 1
             try:
-                response = await self._run(core._request, method, url, **kwargs)
+                response = await self._run(core._request, method, url, **options)
             except RequestError as error:
                 pause = policy._afterError(method, error, attempt, keyed)
                 error.attempts = attempt
@@ -2015,13 +2266,13 @@ class AsyncSession(_FixedTransport):
             await response.aclose()
             await asyncio.sleep(pause)
 
-    async def get(self, url: str, **kwargs: Any) -> Response: return await self.request("GET", url, **kwargs)
-    async def head(self, url: str, **kwargs: Any) -> Response: return await self.request("HEAD", url, **kwargs)
-    async def post(self, url: str, **kwargs: Any) -> Response: return await self.request("POST", url, **kwargs)
-    async def put(self, url: str, **kwargs: Any) -> Response: return await self.request("PUT", url, **kwargs)
-    async def patch(self, url: str, **kwargs: Any) -> Response: return await self.request("PATCH", url, **kwargs)
-    async def delete(self, url: str, **kwargs: Any) -> Response: return await self.request("DELETE", url, **kwargs)
-    async def options(self, url: str, **kwargs: Any) -> Response: return await self.request("OPTIONS", url, **kwargs)
+    async def get(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return await self.request("GET", url, **kwargs)
+    async def head(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return await self.request("HEAD", url, **kwargs)
+    async def post(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return await self.request("POST", url, **kwargs)
+    async def put(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return await self.request("PUT", url, **kwargs)
+    async def patch(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return await self.request("PATCH", url, **kwargs)
+    async def delete(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return await self.request("DELETE", url, **kwargs)
+    async def options(self, url: str, **kwargs: Unpack[RequestOptions]) -> Response: return await self.request("OPTIONS", url, **kwargs)
 
     async def reset_connection(self) -> None:
         loop = asyncio.get_running_loop()
@@ -2054,19 +2305,23 @@ async def close_runtime() -> None:
     await asyncio.get_running_loop().run_in_executor(None, lambda: pool.shutdown(wait=True, cancel_futures=False))
 
 
+# the constructors take **kwargs (typed by SessionOptions); help() and runtime introspection show
+# the named options with their defaults
+Session.__init__.__signature__ = AsyncSession.__init__.__signature__ = inspect.signature(_Core.__init__)  # type: ignore[attr-defined]
+
+
 # ---------------------------------------------------------------------------
 # module-level one-shot API (requests-style): tamamo.get(...), tamamo.aget(...)
 # ---------------------------------------------------------------------------
 
-_SESSION_KEYS = frozenset(inspect.signature(_Core.__init__).parameters) - {"self"}
-
-def _splitKwargs(kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    session_kwargs = {key: kwargs.pop(key) for key in list(kwargs) if key in _SESSION_KEYS}
+def _splitKwargs(where: str, kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    _checkOptions(where, kwargs, _SESSION_OPTIONS | _REQUEST_OPTIONS)
+    session_kwargs = {key: kwargs.pop(key) for key in list(kwargs) if key in _SESSION_OPTIONS}
     return session_kwargs, kwargs
 
-def request(method: str, url: str, **kwargs: Any) -> Response:
+def request(method: str, url: str, **kwargs: Unpack[_OneShotOptions]) -> Response:
     """One-shot blocking request; session kwargs (client_identifier, client_os, proxy, ...) accepted too."""
-    session_kwargs, request_kwargs = _splitKwargs(kwargs)
+    session_kwargs, request_kwargs = _splitKwargs("tamamo.request()", dict(kwargs))
     if not request_kwargs.get("stream"):
         with Session(**session_kwargs) as session:
             return session.request(method, url, **request_kwargs)
@@ -2077,17 +2332,17 @@ def request(method: str, url: str, **kwargs: Any) -> Response:
     response._owner = session._core  # closed together with the stream
     return response
 
-def get(url: str, **kwargs: Any) -> Response: return request("GET", url, **kwargs)
-def head(url: str, **kwargs: Any) -> Response: return request("HEAD", url, **kwargs)
-def post(url: str, **kwargs: Any) -> Response: return request("POST", url, **kwargs)
-def put(url: str, **kwargs: Any) -> Response: return request("PUT", url, **kwargs)
-def patch(url: str, **kwargs: Any) -> Response: return request("PATCH", url, **kwargs)
-def delete(url: str, **kwargs: Any) -> Response: return request("DELETE", url, **kwargs)
-def options(url: str, **kwargs: Any) -> Response: return request("OPTIONS", url, **kwargs)
+def get(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return request("GET", url, **kwargs)
+def head(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return request("HEAD", url, **kwargs)
+def post(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return request("POST", url, **kwargs)
+def put(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return request("PUT", url, **kwargs)
+def patch(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return request("PATCH", url, **kwargs)
+def delete(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return request("DELETE", url, **kwargs)
+def options(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return request("OPTIONS", url, **kwargs)
 
-async def arequest(method: str, url: str, **kwargs: Any) -> Response:
+async def arequest(method: str, url: str, **kwargs: Unpack[_OneShotOptions]) -> Response:
     """One-shot awaitable request; same kwargs as :func:`request`."""
-    session_kwargs, request_kwargs = _splitKwargs(kwargs)
+    session_kwargs, request_kwargs = _splitKwargs("tamamo.arequest()", dict(kwargs))
     if not request_kwargs.get("stream"):
         async with AsyncSession(**session_kwargs) as session:
             return await session.request(method, url, **request_kwargs)
@@ -2098,13 +2353,13 @@ async def arequest(method: str, url: str, **kwargs: Any) -> Response:
     response._owner = session._core  # closed together with the stream
     return response
 
-async def aget(url: str, **kwargs: Any) -> Response: return await arequest("GET", url, **kwargs)
-async def ahead(url: str, **kwargs: Any) -> Response: return await arequest("HEAD", url, **kwargs)
-async def apost(url: str, **kwargs: Any) -> Response: return await arequest("POST", url, **kwargs)
-async def aput(url: str, **kwargs: Any) -> Response: return await arequest("PUT", url, **kwargs)
-async def apatch(url: str, **kwargs: Any) -> Response: return await arequest("PATCH", url, **kwargs)
-async def adelete(url: str, **kwargs: Any) -> Response: return await arequest("DELETE", url, **kwargs)
-async def aoptions(url: str, **kwargs: Any) -> Response: return await arequest("OPTIONS", url, **kwargs)
+async def aget(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return await arequest("GET", url, **kwargs)
+async def ahead(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return await arequest("HEAD", url, **kwargs)
+async def apost(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return await arequest("POST", url, **kwargs)
+async def aput(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return await arequest("PUT", url, **kwargs)
+async def apatch(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return await arequest("PATCH", url, **kwargs)
+async def adelete(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return await arequest("DELETE", url, **kwargs)
+async def aoptions(url: str, **kwargs: Unpack[_OneShotOptions]) -> Response: return await arequest("OPTIONS", url, **kwargs)
 
 __all__ += ["request", "get", "head", "post", "put", "patch", "delete", "options",
             "arequest", "aget", "ahead", "apost", "aput", "apatch", "adelete", "aoptions"]

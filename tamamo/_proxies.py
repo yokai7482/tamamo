@@ -11,7 +11,7 @@ from __future__ import annotations
 import ipaddress
 import os
 from typing import Any, Mapping, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
 
@@ -34,6 +34,32 @@ def environ_proxies(environ: Mapping[str, str] | None = None) -> dict[str, tuple
     return {key: found[key] for key in ("http", "https", "all", "no") if key in found}
 
 
+# the dots that IDNA reads as label separators
+_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+
+
+def no_proxy_host(host: str) -> str:
+    """A host name as ``no_proxy`` compares it: the name the transport connects to, in lower
+    case and without trailing dots. An ASCII name is that name; any other is mapped and encoded
+    to ASCII by IDNA (UTS #46), so ``BÜCHER.example`` and ``xn--bcher-kva.example`` are one
+    name, and ``ｅｘａｍｐｌｅ.com`` is ``example.com``. A name that is not ASCII goes to the
+    native library (native/route.go noProxyHost, which also matches the redirect hops), so
+    that both sides compare one form, made by the code that connects."""
+    if host.isascii():
+        return host.lower().rstrip(".")
+    from tamamo import _nativeHost  # the package imports this module first
+    return _nativeHost(host)
+
+
+def _host(netloc: str) -> str:
+    """The host of a URL's netloc as Go's url.Parse reads it: neither lowered (urlsplit's
+    hostname is, with Python's full case mapping) nor percent-encoded."""
+    hostinfo = netloc.rpartition("@")[2]
+    _, bracket, bracketed = hostinfo.partition("[")
+    host = bracketed.partition("]")[0] if bracket else hostinfo.partition(":")[0]
+    return unquote(host)
+
+
 def with_scheme(value: str) -> str:
     """A proxy variable without a scheme names an HTTP proxy, as curl reads it."""
     return value if "://" in value else "http://" + value
@@ -43,7 +69,7 @@ class NoProxy:
     """Hosts that bypass the proxy: a comma- or space-separated string or a list.
 
     ``*`` matches every host; ``example.com`` (also ``.example.com`` and
-    ``*.example.com``) the domain and its subdomains; an IP address or a CIDR block
+    ``*.example.com``) the domain and its subdomains, in Unicode or ``xn--`` form; an IP address or a CIDR block
     (``10.0.0.0/8``, ``::1``, ``[fe80::]/10``) addresses inside it; ``:port`` after an
     entry limits it to that port.
     """
@@ -60,7 +86,7 @@ class NoProxy:
                     raise ValueError(f"no_proxy entries must be strings, got {type(rule).__name__}")
                 entries += rule.replace(",", " ").split()
         self.everything = False
-        self.rules: list[tuple[str, object, int | None]] = []  # (kind, value, port)
+        self.rules: list[tuple[str, Any, int | None]] = []  # (kind, ip_network or domain, port)
         for entry in entries:
             if entry == "*":
                 self.everything = True
@@ -74,8 +100,8 @@ class NoProxy:
         """The rules for the native side, which routes redirect hops (native/route.go)."""
         def net(value: Any) -> str:  # without a zone: matches() ignores it, Go cannot parse it
             return f"{str(value.network_address).split('%', 1)[0]}/{value.prefixlen}"
-        rules = [{"net": net(value)} if kind == "net" else {"domain": str(value)} for kind, value, _ in self.rules]
-        for rule, (_, _, port) in zip(rules, self.rules): rule["port"] = port or 0
+        rules = [{"net": net(value), "port": port or 0} if kind == "net" else {"domain": value, "port": port or 0}
+                 for kind, value, port in self.rules]
         return {"everything": self.everything, "rules": rules}
 
     @staticmethod
@@ -98,7 +124,7 @@ class NoProxy:
             if "/" in host:  # no host name has one: a network that does not parse
                 raise ValueError(f"no_proxy entry {entry!r}: invalid network; write it as "
                                  "address/prefix, such as 10.0.0.0/8") from None
-        domain = host.lower().lstrip("*").lstrip(".").rstrip(".")
+        domain = no_proxy_host(host.translate(_DOTS).lstrip("*").lstrip("."))
         if not domain:
             raise ValueError(f"no_proxy entry {entry!r}: no host")
         return "domain", domain, port
@@ -110,22 +136,23 @@ class NoProxy:
             return False
         try:
             parts = urlsplit(url)
-            host = (parts.hostname or "").rstrip(".")
+            name = _host(parts.netloc)
+            host = no_proxy_host(name)
         except ValueError:  # not a URL: the request itself fails
             return False
         try:
             port = parts.port or _DEFAULT_PORTS.get(parts.scheme.lower())
         except ValueError:
             port = None
-        try:
-            address = ipaddress.ip_address(host.split("%", 1)[0])
+        try:  # the zone apart first: it may hold any characters, and the address none of them
+            address = ipaddress.ip_address(no_proxy_host(name.split("%", 1)[0]))
         except ValueError:
             address = None
         for kind, value, rulePort in self.rules:
             if rulePort is not None and rulePort != port:
                 continue
             if kind == "net":
-                if address is not None and address.version == value.version and address in value:  # type: ignore[attr-defined]
+                if address is not None and address.version == value.version and address in value:
                     return True
             elif address is None and (host == value or host.endswith("." + str(value))):
                 return True

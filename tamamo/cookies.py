@@ -106,6 +106,23 @@ def _fromStdlib(c: http.cookiejar.Cookie) -> dict[str, Any]:
             "host_only": bool(c.domain) and not c.domain.startswith(".") and not c.domain_specified}
 
 
+def _toStdlib(c: JarCookie) -> http.cookiejar.Cookie:
+    """The inverse of _fromStdlib: HttpOnly and SameSite go into the nonstandard attributes,
+    a host-only cookie has no Domain attribute (domain_specified=False), and a domain cookie
+    has the leading dot that http.cookiejar gives it, so MozillaCookieJar and LWPCookieJar
+    save it for the subdomains too."""
+    rest: dict[str, str | None] = {}
+    if c.http_only: rest["HttpOnly"] = None
+    if c.same_site: rest["SameSite"] = c.same_site
+    specified = bool(c.domain) and not c.host_only
+    domain = "." + c.domain if specified and not c.domain.startswith(".") else c.domain
+    return Cookie(version=0, name=c.name, value=c.value, port=None, port_specified=False,
+                  domain=domain, domain_specified=specified, domain_initial_dot=False,
+                  path=c.path, path_specified=True,
+                  secure=c.secure, expires=c.expires, discard=c.expires is None,  # type: ignore[arg-type]  # float seconds
+                  comment=None, comment_url=None, rest=rest)  # type: ignore[arg-type]  # HttpOnly has no value
+
+
 _COOKIE_DEFAULTS: dict[str, Any] = {"domain": "", "path": "/", "expires": None, "secure": False,
                                     "http_only": False, "same_site": None, "host_only": False}
 
@@ -282,8 +299,7 @@ class CookieJar:
     def get_cookie(self, name: str) -> Cookie | None:
         with self._lock: found = [c for c in self._items if c.name == name]
         if not found: return None
-        c = max(found, key=lambda x: len(x.domain))
-        return Cookie(0, c.name, c.value, None, False, c.domain, bool(c.domain), c.path, True, c.expires, c.expires is not None, None, None, {"HttpOnly": c.http_only}, False, None)
+        return _toStdlib(max(found, key=lambda x: len(x.domain)))
 
     def get(self, name: str, default: Any = None) -> Any:
         item = self.get_cookie(name)

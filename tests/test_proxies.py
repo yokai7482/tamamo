@@ -22,7 +22,7 @@ import pytest
 
 import tamamo
 from tamamo import InvalidRequestError, ProxyError, Session, SessionConfigurationError
-from tamamo._proxies import NoProxy, environ_proxies, with_scheme
+from tamamo._proxies import NoProxy, environ_proxies, no_proxy_host, with_scheme
 from test_wire import _PEM
 
 
@@ -588,9 +588,50 @@ def test_environ_proxies():
     ("", "http://example.com/", False),
     ("localhost:", "http://localhost:8080/", True),
     ("example.com", "http://[::1/x", False),
+    # an internationalized name matches in either form (native/route_test.go has the same cases)
+    ("b\u00fccher.example", "http://xn--bcher-kva.example/", True),
+    ("xn--bcher-kva.example", "http://B\u00dcCHER.example/", True),
+    ("xn--bcher-kva.example", "http://www.bu\u0308cher.example./", True),
+    ("xn--bcher-kva.example", "http://b%C3%BCcher.example/", True),
+    ("b\u00fccher.example", "http://bucher.example/", False),
+    # the name the transport connects to: IDNA maps the compatibility forms (UTS #46)
+    ("\u0130stanbul.example", "http://\u0130STANBUL.example/", True),
+    ("\u0130stanbul.example", "http://istanbul.example/", False),  # xn--istanbul-o0e is another domain
+    ("example.com", "http://\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45.com/", True),
+    ("\u3002example.com", "http://a.example.com/", True),
+    ("*\uff0eexample.com", "http://example.com/", True),
+    ("10.0.0.0/8", "http://10\uff0e0\uff0e0\uff0e1/", True),
+    ("[fe80::]/10", "http://[fe80::1%25eth\u00fc]/", True),
 ])
 def test_no_proxy_rules(rules, url, bypass):
     assert NoProxy(rules).matches(url) is bypass
+
+
+# the same table is in native/route_test.go (TestNoProxyHost): a name that is not ASCII goes
+# through the native library, so this checks that path too
+@pytest.mark.parametrize("host, canonical", [
+    ("B\u00fccher.Example.", "xn--bcher-kva.example"),
+    ("xn--bcher-kva.example", "xn--bcher-kva.example"),
+    ("XN--BCHER-KVA.example", "xn--bcher-kva.example"),
+    ("STRA\u1e9eE.de", "xn--strae-oqa.de"),
+    ("\u00df.de", "xn--zca.de"),
+    ("\u0130stanbul.example", "xn--istanbul-o0e.example"),
+    ("\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45.com", "example.com"),
+    ("10\uff0e0\uff0e0\uff0e1", "10.0.0.1"),
+    ("b\u00fccher\u3002example", "xn--bcher-kva.example"),
+    ("\u4f8b\u3048.\u30c6\u30b9\u30c8", "xn--r8jz45g.xn--zckzah"),
+    ("bu\u0308cher.example", "xn--bcher-kva.example"),
+    ("ascii.EXAMPLE..", "ascii.example"),
+    ("a.b\u00fccher.xn--abc", "a.b\u00fccher.xn--abc"),  # IDNA rejects xn--abc: the name as it is
+    ("\u00c4\u00d6\u00dc.\u00fc", "xn--4ca0bs.xn--tda"),
+])
+def test_no_proxy_host(host, canonical):
+    assert no_proxy_host(host) == canonical
+
+
+def test_no_proxy_host_reads_the_name_as_the_payload_does():
+    # a lone surrogate reaches the native side as U+FFFD, in this call and in a request's URL
+    assert no_proxy_host("\ud800x.example") == "\ufffdx.example"
 
 
 def test_no_proxy_rules_are_checked():
@@ -721,24 +762,68 @@ def test_a_redirect_to_another_scheme_takes_its_proxy(native, proxies, monkeypat
         assert _sent(secure.log) == [("CONNECT", "")] and plain.log == []
 
 
-def test_a_redirect_to_a_route_that_cannot_carry_the_request(native, proxies, monkeypatch, target):
-    # HTTP/3 needs UDP, which an HTTP proxy does not tunnel: the hop fails as the same
-    # request to that URL fails, before anything is sent
+def test_a_redirect_to_a_route_that_cannot_carry_the_request(native, proxies, monkeypatch, target, tls_target):
+    # HTTP/3 needs UDP, which an HTTP proxy does not tunnel: a redirect to an https:// URL
+    # through one raises SessionConfigurationError, as the same request to that URL
+    # does, before anything is sent
     p = proxies(None)
     port = urlsplit(target).port
-    monkeypatch.setenv("HTTP_PROXY", f"http://{p.address}")
+    monkeypatch.setenv("HTTPS_PROXY", f"http://{p.address}")
     monkeypatch.setenv("NO_PROXY", "localhost")
-    with Session(http_version="3", timeout=10) as s:
-        with pytest.raises(InvalidRequestError, match=r"redirect to http://127\.0\.0\.1:\d+/get: HTTP/3 with a http:// proxy.*comes from HTTP_PROXY"):
-            s.get(f"http://localhost:{port}/redirect?to=http://127.0.0.1:{port}/get")
+    with Session(http_version="3", verify=False, timeout=10) as s:
+        with pytest.raises(SessionConfigurationError, match=r"redirect to https://127\.0\.0\.1:\d+/get: HTTP/3 with a "
+                           r"http:// proxy for an https:// URL.*comes from HTTPS_PROXY;"):
+            s.get(f"http://localhost:{port}/redirect?to={tls_target}/get")
+    assert p.log == []
+    # the same URL in HTTP_PROXY: an http:// hop goes through it (HTTP/3 never carries
+    # http://), and the hint names the variable that https:// URLs take
+    monkeypatch.setenv("HTTP_PROXY", f"http://{p.address}")
+    with Session(http_version="3", verify=False, timeout=10) as s:
+        r = s.get(f"http://localhost:{port}/redirect?to=http://127.0.0.1:{port}/get")
+        assert r.status_code == 200 and r.json()["path"] == "/get" and _sent(p.log) == [("GET", "")]
+        p.log.clear()
+        with pytest.raises(SessionConfigurationError, match=r"\(the proxy comes from HTTPS_PROXY;"):
+            s.get(f"http://localhost:{port}/redirect?to={tls_target}/get")
+    assert p.log == []
+    # ALL_PROXY when HTTPS_PROXY is not set
+    monkeypatch.delenv("HTTPS_PROXY")
+    monkeypatch.setenv("ALL_PROXY", f"http://{p.address}")
+    with Session(http_version="3", verify=False, timeout=10) as s:
+        with pytest.raises(SessionConfigurationError, match=r"\(the proxy comes from ALL_PROXY;"):
+            s.get(f"http://localhost:{port}/redirect?to={tls_target}/get")
     assert p.log == []
 
 
-    # the same URL in HTTP_PROXY and HTTPS_PROXY: the hint names both
-    monkeypatch.setenv("HTTPS_PROXY", f"http://{p.address}")
-    with Session(http_version="3", timeout=10) as s:
-        with pytest.raises(InvalidRequestError, match="comes from HTTP_PROXY and HTTPS_PROXY;"):
-            s.get(f"http://localhost:{port}/redirect?to=http://127.0.0.1:{port}/get")
+def test_an_http3_session_sends_http_requests_through_a_proxy_without_udp(native, proxies, target, tls_target):
+    # HTTP/3 never carries http://: through an HTTP proxy, which tunnels TCP only, an
+    # HTTP/3 session sends its http:// requests as it does without a proxy, over
+    # HTTP/1.1; an https:// request, or a redirect to one, raises before it is sent
+    p = proxies(None)
+    with Session(http_version="3", proxy=f"http://{p.address}", verify=False, timeout=10) as s:
+        r = s.get(f"{target}/get")
+        assert r.status_code == 200 and r.used_protocol.startswith("HTTP/1.") and _sent(p.log) == [("GET", "")]
+        p.log.clear()
+        with pytest.raises(SessionConfigurationError, match=r"^HTTP/3 with a http:// proxy for an https:// URL: "
+                                                            r"QUIC needs UDP"):
+            s.get(f"{tls_target}/get")
+        with pytest.raises(SessionConfigurationError, match=r"^redirect to https://127\.0\.0\.1:\d+/get: HTTP/3 "
+                                                            r"with a http:// proxy"):
+            s.get(f"{target}/redirect?to={tls_target}/get")
+        assert _sent(p.log) == [("GET", "")]  # the first hop only
+    p.log.clear()
+    # the request's proxy= carries every hop: the same
+    with Session(http_version="3", verify=False, timeout=10) as s:
+        assert s.get(f"{target}/get", proxy=f"http://{p.address}").status_code == 200
+        with pytest.raises(SessionConfigurationError, match="QUIC needs UDP"):
+            s.get(f"{tls_target}/get", proxy=f"http://{p.address}")
+        with pytest.raises(SessionConfigurationError, match=r"^redirect to https://"):
+            s.get(f"{target}/redirect?to={tls_target}/get", proxy=f"http://{p.address}")
+        assert _sent(p.log) == [("GET", ""), ("GET", "")]
+    # a SOCKS4 or an https:// proxy tunnels TCP only too; the session is created
+    for scheme in ("socks4", "socks4a", "https"):
+        with Session(http_version="3", proxy=f"{scheme}://127.0.0.1:1") as s:
+            with pytest.raises(SessionConfigurationError, match=f"HTTP/3 with a {scheme}:// proxy for an https:// URL"):
+                s.get("https://127.0.0.1:1/")
 
 
 @pytest.mark.parametrize("name", ["Proxy-Authorization", "proxy-authorization", "PROXY-AUTHORIZATION"])
@@ -803,6 +888,8 @@ def test_redirect_route_details():
     # a zone id is left out: matches() ignores it, and the native side cannot parse it
     assert NoProxy("fe80::1%eth0 example.com:8080").payload() == {
         "everything": False, "rules": [{"net": "fe80::1/128", "port": 0}, {"domain": "example.com", "port": 8080}]}
+    assert NoProxy("*.B\u00dcCHER.example")._parse("b\u00fccher.example") == ("domain", "xn--bcher-kva.example", None)
+    assert NoProxy("B\u00fccher.example").payload()["rules"] == [{"domain": "xn--bcher-kva.example", "port": 0}]
     with pytest.raises(SessionConfigurationError, match="invalid percent-escape") as caught:
         Session(proxy="http://user:p%zz@127.0.0.1:3128")
     assert "p%zz" not in str(caught.value)

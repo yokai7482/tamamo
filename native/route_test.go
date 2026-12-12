@@ -16,6 +16,7 @@ func TestNoProxyRulesMatch(t *testing.T) {
 		{Net: "fe80::/10"},
 		{Net: "fe80::1%eth0/128", Port: 0},
 		{Net: "192.168.1.5/32", Port: 81},
+		{Domain: "xn--bcher-kva.example"},
 	}}
 	cases := map[string]bool{
 		"http://example.com/":           true,
@@ -41,6 +42,17 @@ func TestNoProxyRulesMatch(t *testing.T) {
 		"https://secure.test:0/":        true, // port 0: the default
 		"https://secure.test:99999/":    false,
 		"http://[fe80::1]/":             true,
+		// an internationalized name: Python sends the rule in its xn-- form
+		"http://b\u00fccher.example/":      true,
+		"http://WWW.B\u00dcCHER.example./": true,
+		"http://b%C3%BCcher.example/":      true,
+		"http://xn--bcher-kva.example/":    true,
+		"http://bu\u0308cher.example/":     true,
+		"http://bucher.example/":           false,
+		// the name the transport connects to: IDNA maps the compatibility forms
+		"http://\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45.com/": true,
+		"http://10\uff0e20\uff0e30\uff0e40/":                     true,
+		"http://[fe80::1%25eth\u00fc]/":                          true,
 	}
 	for raw, want := range cases {
 		u, err := url.Parse(raw)
@@ -89,7 +101,7 @@ func TestRedirectRoutesProxyFor(t *testing.T) {
 
 func TestRouteErrorIsConfiguration(t *testing.T) {
 	u, _ := url.Parse("http://user:secret@x/path?q=1#f")
-	for _, kind := range []string{"configuration", "request"} {
+	for _, kind := range []string{"session_configuration", "configuration", "request"} {
 		re := newRouteError(u, kind, "no")
 		if re.Error() != "redirect to http://x/path: no" {
 			t.Fatalf("message %q", re.Error())
@@ -101,5 +113,31 @@ func TestRouteErrorIsConfiguration(t *testing.T) {
 	}
 	if got := stripZone("fe80::1%eth0/128"); got != "fe80::1/128" {
 		t.Fatalf("stripZone %q", got)
+	}
+}
+
+// the same table as tests/test_proxies.py test_no_proxy_host, which reaches this function
+// through tamamo_host for the names that are not ASCII
+func TestNoProxyHost(t *testing.T) {
+	cases := []struct{ host, want string }{
+		{"B\u00fccher.Example.", "xn--bcher-kva.example"},
+		{"xn--bcher-kva.example", "xn--bcher-kva.example"},
+		{"XN--BCHER-KVA.example", "xn--bcher-kva.example"},
+		{"STRA\u1e9eE.de", "xn--strae-oqa.de"},
+		{"\u00df.de", "xn--zca.de"},
+		{"\u0130stanbul.example", "xn--istanbul-o0e.example"},
+		{"\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45.com", "example.com"},
+		{"10\uff0e0\uff0e0\uff0e1", "10.0.0.1"},
+		{"b\u00fccher\u3002example", "xn--bcher-kva.example"},
+		{"\u4f8b\u3048.\u30c6\u30b9\u30c8", "xn--r8jz45g.xn--zckzah"},
+		{"bu\u0308cher.example", "xn--bcher-kva.example"},
+		{"ascii.EXAMPLE..", "ascii.example"},
+		{"a.b\u00fccher.xn--abc", "a.b\u00fccher.xn--abc"}, // IDNA rejects xn--abc
+		{"\u00c4\u00d6\u00dc.\u00fc", "xn--4ca0bs.xn--tda"},
+	}
+	for _, c := range cases {
+		if got := noProxyHost(c.host); got != c.want {
+			t.Errorf("noProxyHost(%q) = %q, want %q", c.host, got, c.want)
+		}
 	}
 }

@@ -74,6 +74,22 @@ func tamamo_ca_add(pem *C.char, length C.int) *C.char {
 	return jsonOut(out)
 }
 
+// tamamo_host: noProxyHost for tamamo/_proxies.py no_proxy_host, so that the first hop
+// (matched in Python) and the redirect hops (matched here) compare one form of a name.
+// The input is a JSON string, read as the request payloads are; {"host"} is the result.
+//
+//export tamamo_host
+func tamamo_host(input *C.char) *C.char {
+	raw := []byte(C.GoString(input))
+	return jsonOut(safeCall(func() map[string]any {
+		var host string
+		if err := json.Unmarshal(raw, &host); err != nil {
+			return map[string]any{"error": err.Error()}
+		}
+		return map[string]any{"host": noProxyHost(host)}
+	}))
+}
+
 // safeDo: safeCall for entry points without a result; the panic goes to stderr.
 func safeDo(name string, work func()) {
 	defer func() {

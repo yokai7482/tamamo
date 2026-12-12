@@ -3,9 +3,15 @@ native DLL smoke tests when the shared library is present."""
 from __future__ import annotations
 
 import asyncio
+import http.cookiejar
 import inspect
+import io
 import json
+import re
 import threading
+import types
+import typing
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -33,10 +39,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD": self.wfile.write(body)
 
-    def _echo(self):
+    def _echo(self, data: bytes = b""):
         body = json.dumps({"method": self.command, "path": self.path,
                            "headers": {k.lower(): v for k, v in self.headers.items()},
-                           "cookies": self._cookies()}).encode()
+                           "cookies": self._cookies(), "body": data.decode("latin-1")}).encode()
         self._send(body=body)
 
     def _cookies(self) -> dict[str, str]:
@@ -73,10 +79,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
-        if length: self.rfile.read(length)
+        data = self.rfile.read(length) if length else b""
         if self.path.startswith("/r/"):  # /r/<code>: redirect to /echo
             return self._send(int(self.path[3:]), headers=[("Location", "/echo")])
-        return self._echo()
+        return self._echo(data)
     def do_HEAD(self): return self._send()
     def do_DELETE(self): return self._echo()
     def do_OPTIONS(self): return self._send()
@@ -346,6 +352,55 @@ def test_methods_and_shapes(server, native):
         assert session.head(f"{server}/echo").status_code == 200
         assert session.delete(f"{server}/echo").json()["method"] == "DELETE"
         assert session.options(f"{server}/echo").status_code == 200
+
+
+def test_query_strings_and_bodies_take_the_forms_requests_takes(server, native):
+    with Session() as session:
+        def path(params):
+            return session.get(f"{server}/echo", params=params).json()["path"]
+        assert path("a=1&b=%20") == "/echo?a=1&b=%20"
+        assert path(b"a=1") == "/echo?a=1"
+        assert path([("a", 1), ("a", 2)]) == path({"a": [1, 2]}) == "/echo?a=1&a=2"
+        assert path(types.MappingProxyType({"a": "x y"})) == "/echo?a=x+y"
+
+        def sent(data, **kwargs):
+            echo = session.post(f"{server}/echo", data=data, **kwargs).json()
+            return echo["body"], echo["headers"].get("content-type")
+        form = "application/x-www-form-urlencoded"
+        assert sent(types.MappingProxyType({"f": "1"})) == sent([("f", "1")]) == sent((("f", "1"),)) == ("f=1", form)
+        assert sent(bytearray(b"\x00\xff")) == sent(memoryview(b"\x00\xff")) == ("\x00\xff", "application/octet-stream")
+        assert sent(io.BytesIO(b"raw")) == ("raw", "application/octet-stream")
+        assert sent(io.StringIO("text"))[0] == sent("text")[0] == "text"
+        # a file is read once, so a retry sends the same body
+        assert sent(io.BytesIO(b"again"), retries=tamamo.Retry(total=1, statuses={200}))[0] == "again"
+
+
+@pytest.mark.parametrize("options, message", [
+    ({"params": 5}, r"^params must be a dict, a list of \(name, value\) pairs, or a str; got int$"),
+    ({"params": [1, 2]}, r"^params must be a dict or a list of \(name, value\) pairs$"),
+    ({"params": b"\xff"}, r"^params as bytes must be ASCII"),
+    ({"data": 5}, r"^data must be a dict or a list of \(name, value\) pairs \(a form\), bytes, a str, or a file object; got int$"),
+    ({"data": ["x"]}, r"^data must be a dict or a list of \(name, value\) pairs$"),
+    ({"data": b"x", "files": {"f": b"1"}}, r"^data= with files= must be a dict or a list of \(name, value\) pairs, .*; got bytes$"),
+])
+def test_bodies_and_query_strings_of_another_type_fail_before_sending(native, options, message):
+    with Session() as session:
+        with pytest.raises(tamamo.InvalidRequestError, match=message):
+            session.post("http://127.0.0.1:9/", **options)
+
+
+def test_request_cookies_from_a_stdlib_jar_or_cookie_objects(server, native):
+    def cookie(name, domain):
+        return http.cookiejar.Cookie(0, name, "v", None, False, domain, False, False, "/", True, False, None, True,
+                                     None, None, {})
+    stdlib = http.cookiejar.CookieJar()
+    stdlib.set_cookie(cookie("here", "127.0.0.1"))
+    stdlib.set_cookie(cookie("elsewhere", "example.com"))
+    with Session() as session:
+        assert session.get(f"{server}/echo", cookies=stdlib).json()["cookies"] == {"here": "v"}
+        assert session.get(f"{server}/echo", cookies=list(stdlib)).json()["cookies"] == {"here": "v"}
+        assert session.get(f"{server}/echo", cookies=[{"name": "a", "value": "1"}]).json()["cookies"] == {"a": "1"}
+        assert not session.cookies
 
 
 def test_top_level_sync_api(server, native):
@@ -693,3 +748,95 @@ def test_default_headers_are_always_headers(identifier):
     assert isinstance(headers, tamamo.Headers)
     if headers:
         assert headers.get("USER-AGENT") == headers.get("user-agent") is not None
+
+
+def test_typed_options_match_the_signatures():
+    core = set(inspect.signature(tamamo._Core.__init__).parameters) - {"self"}
+    assert set(tamamo.SessionOptions.__optional_keys__) == core
+    request = set(inspect.signature(tamamo._Core._request).parameters) - {"self", "method", "url"}
+    request = {name for name in request if not name.startswith("_")} | {"retries"}  # retries: _retryFor
+    assert set(tamamo.RequestOptions.__optional_keys__) == request
+    for options in (tamamo.SessionOptions, tamamo.RequestOptions, tamamo._OneShotOptions):
+        typing.get_type_hints(options)  # every annotation resolves
+    # and they are the types that the signatures take
+    hints = typing.get_type_hints(tamamo._Core.__init__)
+    assert {name: hints[name] for name in core} == typing.get_type_hints(tamamo.SessionOptions)
+    hints = typing.get_type_hints(tamamo._Core._request)
+    options = typing.get_type_hints(tamamo.RequestOptions)
+    assert {name: hints[name] for name in request - {"retries"}} == {name: options[name] for name in request - {"retries"}}
+    # help() and editors without a type checker see the named options
+    for cls in (Session, AsyncSession):
+        parameters = inspect.signature(cls).parameters
+        assert list(parameters)[:2] == ["client_identifier", "client_os"] and parameters["timeout"].default == 30
+    assert typing.get_args(tamamo.ClientIdentifier) == ALL_IDENTIFIERS
+    # a Literal drops a repeated value silently: the source lists each identifier once
+    source = (Path(tamamo.__file__).parent / "profiles.py").read_text(encoding="utf-8")
+    listed = re.findall(r'"([^"]+)"', source.split("ClientIdentifier: TypeAlias = Literal[", 1)[1].split("]", 1)[0])
+    assert len(listed) == len(set(listed)) == len(ALL_IDENTIFIERS)
+
+
+@pytest.mark.parametrize("call, message", [
+    (lambda: Session(proxies={"https": "http://p:1"}),
+     r"^Session\(\) got an unexpected keyword argument 'proxies': tamamo takes one proxy URL for every scheme"),
+    (lambda: AsyncSession(proxi="http://p:1"), r"^AsyncSession\(\) got an unexpected keyword argument 'proxi': did you mean 'proxy'\?$"),
+    (lambda: Session(allow_redirects=False), r"'allow_redirects': allow_redirects is a request option: pass it to request\(\)"),
+    (lambda: Session(bogus=1), r"^Session\(\) got an unexpected keyword argument 'bogus'$"),
+    (lambda: tamamo.get("http://127.0.0.1:9/", auth=("u", "p")), r"^tamamo.request\(\) got .* 'auth': set the Authorization header"),
+    (lambda: tamamo.get("http://127.0.0.1:9/", cert="client.pem"), r"'cert': client certificates are not supported"),
+    # curl_cffi and httpx names
+    (lambda: Session(impersonate="chrome"), r"'impersonate': choose the client with client_identifier=, for example"),
+    (lambda: Session(http2=True), r"'http2': choose the protocol with http_version='2'"),
+    (lambda: tamamo.get("http://127.0.0.1:9/", follow_redirects=False), r"'follow_redirects': pass allow_redirects=$"),
+    # a typo of an option that belongs to the other call
+    (lambda: Session(alow_redirects=False),
+     r"'alow_redirects': did you mean 'allow_redirects'\? allow_redirects is a request option: pass it to request\(\)"),
+])
+def test_unknown_options_raise_type_error_with_a_hint(call, message):
+    with pytest.raises(TypeError, match=message):
+        call()
+
+
+def test_unknown_request_options_raise_before_the_request():
+    with Session() as s:
+        with pytest.raises(TypeError, match=r"^Session.request\(\) got an unexpected keyword argument 'verify': verify is a "
+                                            r"session option, fixed for the lifetime of a session: pass it to Session\(\)$"):
+            s.get("http://127.0.0.1:9/", verify=False)
+        with pytest.raises(TypeError, match=r"'alow_redirects': did you mean 'allow_redirects'\?$"):
+            s.request("GET", "http://127.0.0.1:9/", alow_redirects=False)
+        with pytest.raises(TypeError, match=r"'verfy': did you mean 'verify'\? verify is a session option, .*Session\(\)$"):
+            s.get("http://127.0.0.1:9/", verfy=False)
+
+    class Client(Session): pass
+    with Client() as client:  # the message names the class the caller has
+        with pytest.raises(TypeError, match=r"^Client.request\(\) got .* 'verify': .* pass it to Client\(\)$"):
+            client.get("http://127.0.0.1:9/", verify=False)
+
+    async def main() -> None:
+        async with AsyncSession() as s:
+            with pytest.raises(TypeError, match=r"^AsyncSession.request\(\) got .* 'verify': .* pass it to AsyncSession\(\)$"):
+                await s.get("http://127.0.0.1:9/", verify=False)
+            with pytest.raises(TypeError, match=r"'proxies': tamamo takes one proxy URL"):
+                await s.get("http://127.0.0.1:9/", proxies={})
+    asyncio.run(main())
+
+
+def test_requests_session_attributes_are_refused():
+    with Session() as s:
+        for name, hint in (("proxies", "pass proxy='http://host:port' to the session or to a request"),
+                           ("auth", r"session.headers\['Authorization'\]"), ("params", "pass params= to each request"),
+                           ("stream", "pass stream=True to each request"), ("cert", "client certificates are not supported")):
+            with pytest.raises(AttributeError, match=f"^Session has no '{name}' setting: .*{hint}"):
+                setattr(s, name, None)
+            with pytest.raises(AttributeError, match=f"^Session has no '{name}' setting: .*{hint}"):
+                getattr(s, name)  # s.proxies.update(...) as with requests
+            assert not hasattr(s, name)
+        with pytest.raises(AttributeError, match=r"^'Session' object has no attribute 'nothing'$"):
+            s.nothing  # noqa: B018
+
+    class Client(Session):  # a subclass may use the names for itself
+        def __init__(self) -> None:
+            super().__init__()
+            self.auth = ("user", "secret")
+    with Client() as client:
+        assert client.auth == ("user", "secret")
+

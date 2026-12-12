@@ -1155,6 +1155,10 @@ func (b *controlledBody) Read(p []byte) (int, error) {
 func errorPayload(err error, ctl *reqControl) map[string]any {
 	kind, stage := classifyError(err, ctl)
 	msg := err.Error()
+	var routeErr *routeError
+	if errors.As(err, &routeErr) {
+		msg = routeErr.msg // without the `Get "URL": ` of http.Client, which names the hop again
+	}
 	if ctl != nil {
 		if cause := context.Cause(ctl.ctx); cause != nil && kind != "request" {
 			var st *stageTimeout

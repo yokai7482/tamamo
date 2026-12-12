@@ -272,7 +272,7 @@ The built-in retries repeat a request that may have reached the server only if i
 Every exception is a subclass of `TLSClientError`. Where a class also inherits from a built-in exception, the built-in class is shown in parentheses.
 
 * `TLSClientError` (`RuntimeError`): Base class of every library error
-  * `SessionConfigurationError` (`ValueError`): Invalid session parameters, raised before any network access; also by a request whose route conflicts with the session
+  * `SessionConfigurationError` (`ValueError`): Invalid session parameters, raised before any network access; also by a request, or a redirect hop, whose route conflicts with the session
   * `RequestError`: A specific request failed
     * `InvalidRequestError` (`ValueError`): The request was rejected before it was sent, or a redirect before that hop was sent
     * `ConnectError` (`ConnectionError`): The connection was not established
@@ -309,7 +309,7 @@ The `kind` attribute of a `RequestError` names the failure. Each kind maps to on
 | `RequestCancelled` | `cancelled` | `close(grace=...)` closed the session while the request was in flight. A cancelled asyncio task gets `asyncio.CancelledError` instead. |
 | `ResponseTooLarge` | `body_too_large` | The decompressed body is larger than `max_content_size`. |
 | `TooManyRedirects` | `too_many_redirects` | The request was redirected more than 20 times in a row, the limit of the Fetch standard. |
-| `InvalidRequestError` | `invalid_request`, `configuration` | The URL, method, or a header is invalid, or the native session cannot be built, for example for a JA3 string with an unsupported extension. Also raised when a redirect leads to a URL whose route cannot carry the request, with the message `redirect to URL: ...`. |
+| `InvalidRequestError` | `invalid_request`, `configuration` | The URL, method, or a header is invalid, or the native session cannot be built, for example for a JA3 string with an unsupported extension. For a redirect, the message starts with `redirect to URL: ...`. |
 | `StreamClosed` | `stream_closed`, `stream_not_read` | You read a stream that is already closed, or read `r.content` of an async stream before `await r.aread()`. |
 | `HTTPStatusError` | `http_status` | `r.raise_for_status()` found a status code outside 200-399. |
 
@@ -335,7 +335,7 @@ Usernames, passwords, and `Basic`, `Bearer`, `NTLM`, and `Negotiate` tokens are 
 
 ## Configuration errors
 
-`SessionConfigurationError` is a subclass of `ValueError`. The session constructor raises it, before any network access, for an unknown profile or OS, conflicting protocol settings, a malformed `ja3_string`, invalid TLS parameter values, an invalid proxy environment variable, or a `verify` file that cannot be read. A request raises it when its route conflicts with the session, for example `http_version="3"` with an HTTP proxy from `HTTPS_PROXY`. The message names the parameter and suggests a fix:
+`SessionConfigurationError` is a subclass of `ValueError`. The session constructor raises it, before any network access, for an unknown profile or OS, conflicting protocol settings, a malformed `ja3_string`, invalid TLS parameter values, an invalid proxy environment variable, or a `verify` file that cannot be read. A request raises it when its route conflicts with the session, for example an `https://` request of an `http_version="3"` session through an HTTP proxy from `HTTPS_PROXY`, and so does a redirect to such a URL, with the message `redirect to URL: ...`. The message names the parameter and suggests a fix:
 
 * Unknown profile: `unknown client_identifier 'chrome_999'; did you mean: chrome_109, chrome_160, chrome_152`
 * Conflicting protocol settings: `force_http1=True conflicts with http_version='2'`

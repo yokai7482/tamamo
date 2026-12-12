@@ -97,6 +97,8 @@ s.proxy = "socks5://127.0.0.1:1080"
 # AttributeError: 'proxy' is fixed for the lifetime of a session
 ```
 
+The settings of `requests.Session` that tamamo does not have raise `AttributeError` too, instead of being stored without effect: `proxies` (pass `proxy=` instead), `auth` (set the `Authorization` header), `params` and `stream` (pass them to each request), `cert`, `hooks`, and `max_redirects`. A subclass of `Session` can use these names for its own attributes.
+
 You can change the session headers and the contents of the cookie jar at any time:
 
 * `s.headers`: Change it with `s.headers.update(...)`, `s.headers["X"] = ...`, or `del s.headers["X"]`, or replace the whole set with `s.headers = {...}`.
@@ -213,13 +215,24 @@ Cancelling an asyncio task, or pressing Ctrl+C in the main thread during a sync 
 The constructor validates every parameter before any network activity. These problems raise `SessionConfigurationError`, a subclass of `ValueError`, with an explanation:
 
 * An unknown profile or OS
-* Conflicting protocol settings, such as `force_http1=True` with `http_version="2"`, or `http_version="3"` with a proxy other than SOCKS5
+* Conflicting protocol settings, such as `force_http1=True` with `http_version="2"`
 * Custom TLS fingerprint parameters without `ja3_string`, or a malformed `ja3_string`
 * An invalid proxy environment variable, such as `HTTPS_PROXY` or `NO_PROXY`; `proxy=` or `trust_env=False` skips the environment
 * A `verify` or `proxy_verify` file that cannot be read or holds no PEM certificate
 * Invalid values
 
-A request raises `SessionConfigurationError` too when its route conflicts with the session: for example, with `http_version="3"`, when the request goes through an HTTP proxy from `HTTPS_PROXY` or from its own `proxy=`. For a proxy from the environment, the message names the variable.
+An unknown keyword argument raises `TypeError`, as with any Python function, before any network activity. The message names a close match for a typo, tells a request option passed to the constructor from a session option passed to a request, and names the tamamo way for a `requests` argument such as `proxies` or `auth`:
+
+```python
+from tamamo import Session
+
+with Session() as s:
+    s.get("https://example.com/", verify=False)
+# TypeError: Session.request() got an unexpected keyword argument 'verify': verify is a session option,
+# fixed for the lifetime of a session: pass it to Session()
+```
+
+A request raises `SessionConfigurationError` too when its route conflicts with the session: for example, with `http_version="3"`, when an `https://` request goes through an HTTP proxy, from the session's `proxy=`, `HTTPS_PROXY` or `ALL_PROXY`, or the request's own `proxy=`. A redirect to such a URL raises it before that hop is sent. For a proxy from the environment, the message names the variable.
 
 ```python
 from tamamo import Session, SessionConfigurationError
@@ -233,7 +246,7 @@ except SessionConfigurationError as e:
 
 ## Constructor parameters
 
-`Session` and `AsyncSession` take the same parameters. All parameters are keyword-only. The defaults make the session look like a current Chrome on Windows.
+`Session` and `AsyncSession` take the same parameters. All parameters are keyword-only. The defaults make the session look like a current Chrome on Windows. For type checkers and editors, the `SessionOptions` typed dictionary describes them, and `RequestOptions` describes the [request parameters](requests.md#request-parameters).
 
 ### Profile and header parameters
 
@@ -244,9 +257,9 @@ These parameters choose the client to impersonate and the headers it sends.
 | `client_identifier` | `str` | `"chrome_160"` | Client profile: TLS ClientHello, HTTP/2, HTTP/3, and default headers. For the list, see [Browser and app profiles](profiles.md). |
 | `client_os` | `str` | From the profile | `"windows"`, `"macos"`, `"android"`, or `"ios"`. Changes only the default headers (`User-Agent` and client hints), not TLS. |
 | `header_style` | `str` | From the profile | `"okhttp"`: The okhttp 4.x HTTP layer, the default for `okhttp4_*` and Conscrypt profiles. `"urlconnection"`: The HTTP layer of Android's `HttpURLConnection`, the default for `urlconnection_android_*`. `"raw"`: Headers exactly as you pass them. |
-| `headers` | `dict` | `None` | Session headers, merged into the profile's default headers with `update()`. To replace the whole set, assign `s.headers = {...}` after you create the session. |
+| `headers` | `dict` or list of pairs | `None` | Session headers, merged into the profile's default headers with `update()`. To replace the whole set, assign `s.headers = {...}` after you create the session. |
 | `header_order` | `list[str]` | `None` | Header order on the wire. By default, the insertion order of `s.headers`, except for profiles with an order of their own: Firefox, Tor Browser, Safari 16 and 17 on iOS, Safari 18 and later, Chrome on iOS, and URLSession. For more information, see [Making requests](requests.md#header-order). |
-| `cookies` | `dict`, `list[dict]`, or `CookieJar` | `None` | Initial cookies: a `dict`, a list of dicts (a browser export), or anything else `CookieJar` accepts. A `CookieJar` is used as is, so the session shares it. |
+| `cookies` | `dict`, `list[dict]`, `CookieJar`, or `http.cookiejar.CookieJar` | `None` | Initial cookies: a `dict`, a list of dicts (a browser export), a jar of `requests`, `httpx`, or `curl_cffi`, or anything else `CookieJar` accepts. A `CookieJar` is used as is, so the session shares it. |
 | `random_tls_extension_order` | `bool` | `True` | Shuffle the ClientHello extensions for each connection, like Chromium. Has no effect on non-Chromium profiles. Applies to `ja3_string` sessions too. |
 
 ### Protocol parameters
@@ -274,7 +287,7 @@ These parameters control proxies, timeouts, certificates, and limits.
 | `trust_env` | `bool` | `True` | Use the proxy from `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` when `proxy` is not given. Lowercase names are read too. The variables are read when the session is created, and an invalid value raises `SessionConfigurationError`. |
 | `no_proxy` | `str`, list, or `None` | `None` | Hosts that bypass the session's proxy, from `proxy` or the environment, such as `"localhost,10.0.0.0/8"`. Replaces `NO_PROXY`. A request's own `proxy=` ignores it. |
 | `udp_proxy` | `str` or `None` | `None` | A separate proxy for QUIC: `socks5://` or `socks5h://`. Cannot be combined with `keep_alpn`. |
-| `timeout` | `float`, `tuple`, `TimeoutConfig`, or `None` | `30` | A number limits the whole exchange. A `(connect, read)` tuple or a `TimeoutConfig` sets limits per stage. `None` sets no limits. |
+| `timeout` | `float`, `tuple` or list of two, `TimeoutConfig`, or `None` | `30` | A number limits the whole exchange. A `(connect, read)` tuple or a `TimeoutConfig` sets limits per stage. `None` sets no limits. |
 | `verify` | `bool`, `str`, or path | `True` | Verify the server certificate: `True`, `False`, or a PEM file of CA certificates to trust instead of the system roots. See [Trust a private CA](#trust-a-private-ca). |
 | `server_name_overwrite` | `str` | `None` | Name to send in the Server Name Indication (SNI) instead of the host from the URL. The certificate is verified for this name. |
 | `local_address` | `str` | `None` | Local address for outgoing TCP connections, `"IP:port"`. Port `0` means any port. QUIC is not bound. |

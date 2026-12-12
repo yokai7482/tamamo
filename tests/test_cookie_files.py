@@ -159,6 +159,39 @@ def test_update_from_jars():
     assert cookies["dom"] == JarCookie("dom", "w", "example", "/p", None, False, False, None, False)
 
 
+def test_get_cookie_is_a_stdlib_cookie(tmp_path):
+    jar = CookieJar()
+    jar.set("sid", "s1", domain="example.com", path="/app", expires=2000000000, secure=True, http_only=True,
+            same_site="Lax")
+    jar.set("host", "v", domain="h.example", host_only=True)
+    sid = jar.get_cookie("sid")
+    assert (sid.name, sid.value, sid.domain, sid.path, sid.secure, sid.expires, sid.discard) == (
+        "sid", "s1", ".example.com", "/app", True, 2000000000, False)
+    assert sid.domain_specified and not sid.domain_initial_dot and sid.path_specified
+    assert sid.has_nonstandard_attr("HttpOnly") and sid.get_nonstandard_attr("SameSite") == "Lax"
+    host = jar.get_cookie("host")
+    assert not host.domain_specified and host.discard and host.expires is None and not host.secure
+    assert not host.has_nonstandard_attr("HttpOnly") and not host.has_nonstandard_attr("SameSite")
+    assert jar.get_cookie("missing") is None
+    # into a stdlib jar and back (as cookies from requests or httpx come in): nothing changes
+    stdlib = http.cookiejar.CookieJar()
+    stdlib.set_cookie(sid)
+    stdlib.set_cookie(host)
+    assert {c.name: c for c in CookieJar(stdlib)} == {c.name: c for c in jar}
+    # saved by MozillaCookieJar, a domain cookie keeps its subdomains (TRUE in the second field)
+    mozilla = http.cookiejar.MozillaCookieJar(str(tmp_path / "cookies.txt"))
+    mozilla.set_cookie(sid)
+    mozilla.set_cookie(host)
+    mozilla.save(ignore_discard=True, ignore_expires=True)
+    lines = [line.split("\t") for line in (tmp_path / "cookies.txt").read_text().splitlines() if line and not line.startswith("#")]
+    assert sorted((f[0], f[1], f[5]) for f in lines) == [(".example.com", "TRUE", "sid"), ("h.example", "FALSE", "host")]
+    loaded = http.cookiejar.MozillaCookieJar()
+    loaded.load(str(tmp_path / "cookies.txt"), ignore_discard=True, ignore_expires=True)
+    back = {c.name: c for c in CookieJar(loaded)}  # the stdlib format has no HttpOnly and SameSite
+    assert (back["sid"].domain, back["sid"].host_only, back["host"].domain, back["host"].host_only) == (
+        "example.com", False, "h.example", True)
+
+
 def test_saved_cookies_reach_the_server_from_a_new_session(tmp_path):
     seen: list[str] = []
 

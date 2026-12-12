@@ -23,7 +23,7 @@ The method can be any token, such as `"PROPFIND"` or `"PURGE"`. tamamo sends it 
 
 ## Add query parameters
 
-Pass `params` as a `dict` or a list of pairs. A list of values expands into repeated parameters, and the query is appended to any query string already in the URL.
+Pass `params` as a `dict` or a list of pairs. A list of values expands into repeated parameters, and the query is appended to any query string already in the URL. A `str`, or ASCII `bytes`, is appended as it is, already encoded.
 
 ```python
 from tamamo import Session
@@ -222,17 +222,17 @@ For how tamamo follows redirects, see [Redirect behavior](#redirect-behavior), l
 
 ## Request parameters
 
-`request()`, the wrapper methods, and the module-level functions accept these keyword parameters. The module-level functions also accept the session parameters; for more information, see [Send a single request without a session](sessions.md#send-a-single-request-without-a-session). An unknown parameter raises `TypeError`, as with any function.
+`request()`, the wrapper methods, and the module-level functions accept these keyword parameters, which the `RequestOptions` typed dictionary describes for type checkers. An unknown parameter raises `TypeError` with a hint, for example `verify is a session option ... pass it to Session()`. The module-level functions also accept the session parameters; for more information, see [Send a single request without a session](sessions.md#send-a-single-request-without-a-session).
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `params` | `dict` or list of pairs | `None` | Query string. Lists of values expand (`{"a": [1, 2]}` becomes `a=1&a=2`) and are appended to an existing `?`. |
-| `data` | `dict`, list of pairs, `bytes`, or `str` | `None` | Body: a form, raw bytes, or text. |
+| `params` | `dict` or other mapping, list of pairs, `str`, or `bytes` | `None` | Query string. Lists of values expand (`{"a": [1, 2]}` becomes `a=1&a=2`) and are appended to an existing `?`. A `str` or `bytes` is appended as it is. |
+| `data` | `dict` or other mapping, list of pairs, `bytes`, `bytearray`, `memoryview`, `str`, or an open file | `None` | Body: a form, raw bytes, text, or the content of a file. See [Request body encoding](#request-body-encoding). |
 | `json` | Any JSON-serializable object | `None` | JSON body with `Content-Type: application/json`. Takes precedence over `data`. |
 | `files` | `dict` or list of pairs | `None` | Files for a `multipart/form-data` body. |
-| `headers` | `dict` | `None` | Headers for this request on top of the session headers. `None` as a value removes a header. |
-| `cookies` | `dict`, list of dicts, or `CookieJar` | `None` | Cookies for this request only. They do not go into the session jar. |
-| `timeout` | `float`, `tuple`, `TimeoutConfig`, or `None` | Session timeout | Replaces the session timeout. See [Timeouts, retries, and errors](timeouts-and-errors.md). |
+| `headers` | `dict` or list of pairs | `None` | Headers for this request on top of the session headers. `None` as a value removes a header. |
+| `cookies` | `dict`, list of dicts, `CookieJar`, `http.cookiejar.CookieJar`, or list of cookies | `None` | Cookies for this request only. They do not go into the session jar. From a jar (yours, or the one of `requests`, `httpx`, or `curl_cffi`) or a list of `http.cookiejar.Cookie` and `JarCookie` objects, the request gets the cookies for its URL. |
+| `timeout` | `float`, `tuple` or list of two, `TimeoutConfig`, or `None` | Session timeout | Replaces the session timeout. See [Timeouts, retries, and errors](timeouts-and-errors.md). |
 | `proxy` | `str` | The session's route | A proxy for this request and all its redirects; `no_proxy` does not apply to it. `""` sends the request directly, even when the session or the environment has a proxy. See [Using proxies](proxies.md). |
 | `allow_redirects` | `bool` | `True` | Follow redirects. |
 | `header_order` | `list[str]` | Session header order | Header order for this request. |
@@ -251,9 +251,12 @@ The type of `data` or `json` sets the default `Content-Type` and the encoding of
 |---|---|---|
 | `json=` | `application/json` | `json.dumps` without spaces, like `JSON.stringify` |
 | `data=` as a `dict` or list of pairs | `application/x-www-form-urlencoded` | `urlencode(doseq=True)` |
-| `data=` as `bytes` | `application/octet-stream`, none in okhttp style | As is |
+| `data=` as `bytes`, `bytearray`, or `memoryview` | `application/octet-stream`, none in okhttp style | As is |
 | `data=` as `str` | None | UTF-8 |
+| `data=` as an open file | As for its content: `bytes` or `str` | Its content, read once before the request, so a retry sends it again |
 | `files=` | `multipart/form-data` with the boundary | Multipart parts |
+
+A `data` of another type raises `InvalidRequestError` before any network access, as does a `data` that is not a form in a request with `files`.
 
 A `Content-Type` that you set always takes precedence over the default. `headers={"Content-Type": None}` removes the default for `bytes`. A form, JSON, and multipart always get their type, because without it the server cannot parse the body. The `requests` library behaves the same way.
 
@@ -329,7 +332,7 @@ The method of the next request is chosen as in browsers.
 * `Referer` is not added on redirects. The browser keeps the original referrer, and so does the `requests` library. Your own `Referer` is carried over as is.
 * On a move to another host or port, `Authorization` and your `Cookie` header are dropped. A subdomain of the original host with the same port counts as the same host. Ports are compared with defaults applied, so a move from `http://host/` to `https://host/` (port 80 to 443) drops them too. Cookies from the jar are selected again for the new address.
 * Every redirect uses the profile's TLS and HTTP/2 parameters, including moves between `http://` and `https://`.
-* Each redirect takes the route of its own URL: `no_proxy`, `NO_PROXY`, and the `HTTP_PROXY` or `HTTPS_PROXY` of its scheme apply again, unless the request has its own `proxy=`. A redirect to a URL whose route cannot carry the request raises `InvalidRequestError`. For more information, see [Bypass the proxy for some hosts](proxies.md#bypass-the-proxy-for-some-hosts).
+* Each redirect takes the route of its own URL: `no_proxy`, `NO_PROXY`, and the `HTTP_PROXY` or `HTTPS_PROXY` of its scheme apply again, unless the request has its own `proxy=`. A redirect to a URL whose route cannot carry the request, such as an `https://` URL through an HTTP proxy with `http_version="3"`, raises `SessionConfigurationError`, as the same request to that URL does. For more information, see [Bypass the proxy for some hosts](proxies.md#bypass-the-proxy-for-some-hosts).
 * Your `Proxy-Authorization` header is dropped on every redirect.
 * Cookies set on any redirect go into the jar.
 * The redirects that were followed are in `r.history`.

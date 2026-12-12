@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Final, Literal, TypeAlias
+from typing import Final, Literal, TypeAlias, get_args
 
 from ._headers import Headers
 from difflib import get_close_matches
 from urllib.parse import urlsplit
 
-ALL_IDENTIFIERS: Final[tuple[str, ...]] = (
+# every profile name; type checkers read the Literal, code uses ALL_IDENTIFIERS
+ClientIdentifier: TypeAlias = Literal[
     "chrome_103", "chrome_104", "chrome_105", "chrome_106", "chrome_107", "chrome_108", "chrome_109", "chrome_110", "chrome_111", "chrome_112", "chrome_116_PSK", "chrome_116_PSK_PQ", "chrome_117", "chrome_120", "chrome_124", "chrome_130_PSK", "chrome_131", "chrome_131_PSK", "chrome_133", "chrome_133_PSK", "chrome_144", "chrome_144_PSK", "chrome_146", "chrome_146_PSK", "chrome_150", "chrome_150_PSK", "chrome_152", "chrome_152_PSK", "brave_146", "brave_146_PSK", "safari_15_6_1", "safari_16_0", "safari_ipad_15_6", "safari_ios_15_5", "safari_ios_15_6", "safari_ios_16_0", "safari_ios_17_0", "safari_ios_18_0", "safari_ios_18_5", "safari_ios_26_0", "firefox_102", "firefox_104", "firefox_105", "firefox_106", "firefox_108", "firefox_110", "firefox_117", "firefox_120", "firefox_123", "firefox_132", "firefox_133", "firefox_135", "firefox_146_PSK", "firefox_147", "firefox_147_PSK", "firefox_148", "opera_89", "opera_90", "opera_91", "zalando_android_mobile", "zalando_ios_mobile", "nike_ios_mobile", "nike_android_mobile", "cloudscraper", "mms_ios", "mms_ios_1", "mms_ios_2", "mms_ios_3", "mesh_ios", "mesh_ios_1", "mesh_ios_2", "mesh_android", "mesh_android_1", "mesh_android_2", "confirmed_ios", "confirmed_android", "okhttp4_android_7", "okhttp4_android_8", "okhttp4_android_9", "okhttp4_android_10", "okhttp4_android_11", "okhttp4_android_12", "okhttp4_android_13",
     # extra profiles implemented in the native adapter (not upstream v1.16.0)
     "edge_99", "edge_101", "edge_131", "edge_latest",
@@ -31,8 +32,8 @@ ALL_IDENTIFIERS: Final[tuple[str, ...]] = (
     "urlconnection_android_7", "urlconnection_android_8", "urlconnection_android_9", "urlconnection_android_10",
     "urlconnection_android_11", "urlconnection_android_12", "urlconnection_android_13", "urlconnection_android_14",
     "urlconnection_android_15", "urlconnection_android_16",
-)
-ClientIdentifier: TypeAlias = Literal[tuple(ALL_IDENTIFIERS)]
+]
+ALL_IDENTIFIERS: Final[tuple[str, ...]] = get_args(ClientIdentifier)
 
 ClientOs: TypeAlias = Literal["windows", "android", "ios", "macos"]
 ALL_CLIENT_OS: Final[tuple[str, ...]] = ("windows", "android", "ios", "macos")

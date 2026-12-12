@@ -6,6 +6,9 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 
 	http "github.com/bogdanfinn/fhttp"
 	tls_client "github.com/bogdanfinn/tls-client"
@@ -29,9 +32,25 @@ type redirectRoutes struct {
 
 type routeEntry struct {
 	SessionId string `json:"sessionId"`
-	// Error: the route cannot carry this request (HTTP/3 through an HTTP proxy); the
-	// hop fails with it, as the same request to that URL fails in Python
+	// Error: the route cannot carry an https:// or wss:// hop (HTTP/3 through a proxy
+	// that tunnels TCP only); such a hop fails with it, as the same request to that URL
+	// fails in Python. Its http:// hops go through a session without HTTP/3.
 	Error string `json:"error"`
+	// Flags: the protocol flags of the route's session (Python _transportFlags); nil:
+	// those of the first hop
+	Flags *routeFlags `json:"flags"`
+}
+
+type routeFlags struct {
+	ForceHttp1         bool `json:"forceHttp1"`
+	DisableHttp3       bool `json:"disableHttp3"`
+	WithProtocolRacing bool `json:"withProtocolRacing"`
+}
+
+// tlsHop: a hop to an https:// or wss:// URL.
+func tlsHop(u *url.URL) bool {
+	scheme := strings.ToLower(u.Scheme)
+	return scheme == "https" || scheme == "wss"
 }
 
 // noProxyRules: tamamo/_proxies.py NoProxy, its rules parsed in Python.
@@ -42,7 +61,7 @@ type noProxyRules struct {
 
 type noProxyRule struct {
 	Net    string `json:"net"`    // a network ("10.0.0.0/8", "::1/128")
-	Domain string `json:"domain"` // a domain and its subdomains, lower case
+	Domain string `json:"domain"` // a domain and its subdomains, noProxyHost form
 	Port   int    `json:"port"`   // 0: any port
 }
 
@@ -56,7 +75,8 @@ func (n *noProxyRules) matches(u *url.URL) bool {
 	if len(n.Rules) == 0 {
 		return false
 	}
-	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	name := u.Hostname()
+	host := noProxyHost(name)
 	port := defaultPorts[strings.ToLower(u.Scheme)]
 	if p := u.Port(); p != "" {
 		// as Python's `parts.port or default`: port 0 is the default one, an invalid
@@ -68,7 +88,8 @@ func (n *noProxyRules) matches(u *url.URL) bool {
 			port = v
 		}
 	}
-	addr, addrErr := netip.ParseAddr(strings.SplitN(host, "%", 2)[0])
+	// the zone apart first: it may hold any characters, and the address none of them
+	addr, addrErr := netip.ParseAddr(noProxyHost(strings.SplitN(name, "%", 2)[0]))
 	for _, rule := range n.Rules {
 		if rule.Port != 0 && rule.Port != port {
 			continue
@@ -83,6 +104,26 @@ func (n *noProxyRules) matches(u *url.URL) bool {
 		}
 	}
 	return false
+}
+
+// noProxyHost: the form in which no_proxy compares host names, here and in
+// tamamo/_proxies.py (no_proxy_host, which calls it through tamamo_host for a name that
+// is not ASCII): the name the transport connects to (fhttp's canonicalAddr: an ASCII
+// name as it is, any other mapped and encoded by idna.Lookup, kept as it is when that
+// fails), in lower case and without trailing dots. So "BÜCHER.example" and
+// "xn--bcher-kva.example" are one name, "ｅｘａｍｐｌｅ.com" is "example.com", and
+// "İstanbul.example" is "xn--istanbul-o0e.example", another domain than "istanbul.example".
+func noProxyHost(host string) string {
+	host = strings.TrimRight(host, ".")
+	for i := 0; i < len(host); i++ {
+		if host[i] >= utf8.RuneSelf {
+			if a, err := idna.Lookup.ToASCII(host); err == nil {
+				host = a
+			}
+			break
+		}
+	}
+	return strings.TrimRight(strings.ToLower(host), ".")
 }
 
 // stripZone: "fe80::1%eth0/128" -> "fe80::1/128"; a rule ignores the zone, as an
@@ -115,9 +156,11 @@ func (r *redirectRoutes) proxyFor(u *url.URL) string {
 	return p
 }
 
-// routeError: a redirect hop that its route cannot carry (kind "configuration"),
-// or whose session could not be had (kind "request"); the request fails without a
-// network error, and no session is broken.
+// routeError: a redirect hop that its route cannot carry (kind
+// "session_configuration", SessionConfigurationError in Python, as the same request
+// to that URL raises), whose session could not be built (kind "configuration"), or
+// could not be had (kind "request"); the request fails without a network error, and
+// no session is broken.
 type routeError struct{ msg, kind string }
 
 func (e *routeError) Error() string { return e.msg }
@@ -162,6 +205,12 @@ func (r *hopRouter) transportFor(u *url.URL) (*hopTransport, error) {
 		return nil, nil // ftp:// and the like: the first session refuses the scheme
 	}
 	proxy := r.table.proxyFor(u)
+	entry, ok := r.table.Routes[proxy]
+	if ok && entry.Error != "" && tlsHop(u) {
+		// the route of the first hop too: an http:// request through it may be
+		// redirected to https://
+		return nil, newRouteError(u, "session_configuration", entry.Error)
+	}
 	if proxy == r.first {
 		r.last = nil
 		return nil, nil
@@ -170,12 +219,8 @@ func (r *hopRouter) transportFor(u *url.URL) (*hopTransport, error) {
 		r.last = s
 		return s.hop, nil
 	}
-	entry, ok := r.table.Routes[proxy]
 	if !ok || entry.SessionId == "" {
 		return nil, newRouteError(u, "configuration", "no session for its route")
-	}
-	if entry.Error != "" {
-		return nil, newRouteError(u, "configuration", entry.Error)
 	}
 	// a request cancelled (close(), a timeout) builds no session: Python may have
 	// closed its id already, and a session built after that would never be closed
@@ -188,6 +233,11 @@ func (r *hopRouter) transportFor(u *url.URL) (*hopTransport, error) {
 	in.ProxyUrl = nil
 	if proxy != "" {
 		in.ProxyUrl = &proxy
+	}
+	if f := entry.Flags; f != nil {
+		// a route without UDP has a session without HTTP/3, and the direct route has
+		// HTTP/3 after a first hop through such a proxy
+		in.ForceHttp1, in.DisableHttp3, in.WithProtocolRacing = f.ForceHttp1, f.DisableHttp3, f.WithProtocolRacing
 	}
 	// a session removed (by a failed request) right after the lookup is closing:
 	// its replacement is built on the next lookup

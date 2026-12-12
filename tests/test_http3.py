@@ -33,6 +33,7 @@ from tamamo import Session  # noqa: E402
 
 from test_protocol import H2Server, native  # noqa: E402,F401
 from test_wire import _PEM  # noqa: E402
+from test_proxies import proxies, target  # noqa: E402,F401
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "chrome_157_wire.json"
 _GREASE = lambda v: v >= 0x21 and (v - 0x21) % 0x1F == 0  # noqa: E731
@@ -919,7 +920,26 @@ def test_udp_proxy_carries_quic_and_proxy_tcp(native):
         assert not [entry for entry in udp.log if entry[0] == "connect"]
         with pytest.raises(tamamo.SessionConfigurationError, match="udp_proxy"):
             Session(udp_proxy="udp://127.0.0.1:1")
-        with pytest.raises(tamamo.SessionConfigurationError, match="QUIC needs UDP"):
-            Session(http_version="3", proxy="http://127.0.0.1:1")
+        with Session(http_version="3", proxy="http://127.0.0.1:1") as s:  # the https:// request raises
+            with pytest.raises(tamamo.SessionConfigurationError, match="QUIC needs UDP"):
+                s.get("https://127.0.0.1:1/")
     finally:
         tcp.sock.close(); udp.close(); h2.close(); h3.close()
+
+
+def test_a_redirect_from_a_proxy_without_udp_to_the_direct_route_keeps_http3(native, proxies, target):
+    # the first hop goes through an HTTP proxy, in a session without HTTP/3; the hop to
+    # the direct route gets a session of its own, with HTTP/3
+    h2, h3 = _servers_on_one_port()
+    p = proxies(None)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with Session(verify=False, timeout=8, http_version="3", proxy=f"http://{p.address}",
+                         no_proxy="localhost") as s:
+                r = s.get(f"{target}/redirect?to=https://localhost:{h3.port}/")
+        assert r.status_code == 200 and r.used_protocol == "HTTP/3.0" and len(r.history) == 1
+        assert [entry[0] for entry in p.log] == ["GET"]
+    finally:
+        h2.close()
+        h3.close()

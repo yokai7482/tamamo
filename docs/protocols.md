@@ -137,9 +137,10 @@ The session constructor raises `SessionConfigurationError` for these combination
 * `alpn_protocols` from a custom JA3 with forced HTTP/1.1, if the list is not `["http/1.1"]`, because the ClientHello would offer something else. To keep the list, pass `keep_alpn=True`
 * `http_version="2"` with `alpn_protocols` that lack `h2`
 * An empty `alpn_protocols` list, with any `http_version`: `alpn_protocols must be a non-empty list of protocol names`
-* `http_version="3"` with a proxy that is not `socks5://` or `socks5h://`, unless you also pass a SOCKS5 `udp_proxy`
 * `http_version="3"` with a client that has no HTTP/3 (`profiles.NO_HTTP3`), for example `http_version='3' with client_identifier='okhttp4_android_13': OkHttp 4 has no HTTP/3; this client never sends HTTP/3`
 * `http_version="2"` with a client that has no HTTP/2 (`profiles.NO_HTTP2`, the `urlconnection_android_*` profiles), for example `http_version='2' with client_identifier='urlconnection_android_16': HttpURLConnection offers only http/1.1 in ALPN (HttpsHandler); this client never sends HTTP/2`
+
+`http_version="3"` with a proxy that is not `socks5://` or `socks5h://`, such as an HTTP proxy, makes a session: `http://` requests go through the proxy over HTTP/1.1, because HTTP/3 carries only `https://`. An `https://` request through such a proxy, or a redirect to an `https://` URL through it, raises `SessionConfigurationError`, because QUIC needs UDP, which only SOCKS5 tunnels. To send it over HTTP/3, add a SOCKS5 `udp_proxy`. For more information, see [HTTP/3 routing](proxies.md#http3-routing).
 
 ## HTTP/2 fingerprint
 

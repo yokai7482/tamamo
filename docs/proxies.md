@@ -113,7 +113,7 @@ with Session(proxy="http://PROXY-HOST:3128", no_proxy=["localhost", "10.0.0.0/8"
     s.get("https://git.corp.example/")  # direct
 ```
 
-A request with its own `proxy=` ignores `no_proxy`, and its redirects go through the same proxy. The redirects of other requests are checked against `no_proxy` one by one: a redirect from a bypassed host to another host goes through the proxy, and a redirect to a bypassed host goes direct. Each route has its own connection pool. The cookies of the request carry over from hop to hop. A redirect to a route that cannot carry the request, such as `http_version="3"` through an HTTP proxy, raises `InvalidRequestError` before anything is sent on that route. On the first hop, the same conflict raises `SessionConfigurationError`, because nothing has been sent yet.
+A request with its own `proxy=` ignores `no_proxy`, and its redirects go through the same proxy. The redirects of other requests are checked against `no_proxy` one by one: a redirect from a bypassed host to another host goes through the proxy, and a redirect to a bypassed host goes direct. Each route has its own connection pool. The cookies of the request carry over from hop to hop. A redirect to a route that cannot carry the request, such as an `https://` URL through an HTTP proxy with `http_version="3"`, raises `SessionConfigurationError` before anything is sent on that route, as the same request to that URL does.
 
 ## Verify the certificate of an HTTPS proxy
 
@@ -162,7 +162,7 @@ with Session(client_identifier="chrome_144", http_version="3",
     print(r.http_version)
 ```
 
-Without `udp_proxy`, `http_version="3"` with an HTTP, HTTPS, or SOCKS4 proxy raises `SessionConfigurationError`. For all combinations, see [HTTP/3 routing](#http3-routing), later in this article.
+Without `udp_proxy`, an `https://` request of an `http_version="3"` session through an HTTP, HTTPS, or SOCKS4 proxy raises `SessionConfigurationError`. Its `http://` requests go through the proxy over HTTP/1.1, as they do without a proxy. For all combinations, see [HTTP/3 routing](#http3-routing), later in this article.
 
 ## Bind connections to a local address
 
@@ -267,7 +267,7 @@ The `proxy=` parameter of a request accepts these values.
 | `10.0.0.0/8` or `[fe80::]/10` | The IP addresses in the block |
 | `example.com:8443` or `[::1]:8080` | The host on that port only |
 
-Names are compared without case and without a trailing dot. A name does not match an IP address: `localhost` does not cover `127.0.0.1`, so list both if you need both. An invalid entry, such as a port that is not a number or the network `10.0.0.0/33`, raises `SessionConfigurationError`.
+Names are compared without case and without a trailing dot. An internationalized name is compared in the form that the connection uses, mapped and encoded by IDNA (UTS #46), so it matches in its Unicode form and in its `xn--` (Punycode) form: `bücher.example` covers `xn--bcher-kva.example`, and the other way around, and `ｅｘａｍｐｌｅ.com` is `example.com`. A name does not match an IP address: `localhost` does not cover `127.0.0.1`, so list both if you need both. An invalid entry, such as a port that is not a number or the network `10.0.0.0/33`, raises `SessionConfigurationError`.
 
 ## HTTP/3 routing
 
@@ -276,7 +276,7 @@ The proxy settings decide where TCP connections and QUIC connections go.
 | Settings | TCP (HTTP/1.1, HTTP/2) | QUIC (HTTP/3) |
 | --- | --- | --- |
 | `proxy="socks5://..."` | Through the proxy | Through the same proxy's UDP relay |
-| `proxy="http://..."`, `"https://..."`, `"socks4://..."`, or `"socks4a://..."` | Through the proxy | `SessionConfigurationError` with `http_version="3"` |
+| `proxy="http://..."`, `"https://..."`, `"socks4://..."`, or `"socks4a://..."` | Through the proxy | With `http_version="3"`, an `https://` request raises `SessionConfigurationError` |
 | `proxy="http://..."` and `udp_proxy="socks5://..."` | Through `proxy` | Through `udp_proxy` |
 | `udp_proxy="socks5://..."` without `proxy` | Direct, or through the proxy from the environment | Through `udp_proxy` |
 
@@ -284,9 +284,10 @@ These rules also apply:
 
 * Local DNS for QUIC: The SOCKS5 UDP relay takes a destination address, not a name, so for QUIC the host name is resolved on your machine and the proxy gets the IP address. TCP connections of the same session still send the name to the proxy.
 * Clients without HTTP/3: Profiles in `profiles.NO_HTTP3` (OkHttp, Conscrypt, cloudscraper, and Tor Browser) do not use QUIC, with or without a proxy.
-* A proxy from the environment or from a request's `proxy=` follows the same rules. With `http_version="3"`, an HTTP proxy from `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY` makes the request raise `SessionConfigurationError`, and the message names the variable. This happens for an `http://` URL too, which does not use QUIC, because one native client carries all the URLs of a route.
+* HTTP/3 never carries `http://` URLs, so an `http_version="3"` session sends them over HTTP/1.1, through any proxy. Through a proxy without UDP, its native client for that proxy has no HTTP/3.
+* A proxy from the environment or from a request's `proxy=` follows the same rules. With `http_version="3"`, an HTTP proxy from `HTTPS_PROXY` or `ALL_PROXY` makes an `https://` request raise `SessionConfigurationError`, and the message names the variable. A redirect to an `https://` URL through such a proxy raises it too, before that hop is sent, with the message `redirect to URL: ...`.
 
-With an HTTP proxy and no `udp_proxy`, the error message explains the options: `HTTP/3 with a http:// proxy: QUIC needs UDP, which only SOCKS5 tunnels. Use a socks5:// proxy, add udp_proxy='socks5://...' for QUIC, or disable HTTP/3`.
+With an HTTP proxy and no `udp_proxy`, the error message explains the options: `HTTP/3 with a http:// proxy for an https:// URL: QUIC needs UDP, which only SOCKS5 tunnels. Use a socks5:// proxy, add udp_proxy='socks5://...' for QUIC, or disable HTTP/3`.
 
 ## Proxy URL errors
 
