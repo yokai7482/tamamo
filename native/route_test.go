@@ -2,7 +2,10 @@ package main
 
 import (
 	"net/url"
+	"strings"
 	"testing"
+
+	http "github.com/bogdanfinn/fhttp"
 )
 
 // the cases of tamamo/_proxies.py NoProxy.matches, with its rules as Python sends them
@@ -155,23 +158,52 @@ func TestAsciiURL(t *testing.T) {
 		{"http://\uff11\uff12\uff17.0.0.1:81/", "http://127.0.0.1:81/"},
 		{"https://Example.COM/", "https://Example.COM/"}, // ASCII: as it is
 		{"https://[fe80::1%25eth0]:443/", "https://[fe80::1%25eth0]:443/"},
-		{"https://a.b\u00fccher.xn--abc/", "https://a.b%C3%BCcher.xn--abc/"}, // IDNA refuses it: as it is
+		{"http://b\u00fccher.example:/", "http://xn--bcher-kva.example:/"},
 	}
 	for _, c := range cases {
 		u, err := url.Parse(c.raw)
 		if err != nil {
 			t.Fatalf("url.Parse(%q): %v", c.raw, err)
 		}
-		got := asciiURL(u)
-		if got.String() != c.want {
-			t.Errorf("asciiURL(%q) = %q, want %q", c.raw, got.String(), c.want)
+		got, err := asciiURL(u)
+		if err != nil || got.String() != c.want {
+			t.Errorf("asciiURL(%q) = %q, %v; want %q", c.raw, got.String(), err, c.want)
 		}
 		if got.String() == u.String() && got != u {
 			t.Errorf("asciiURL(%q) copied a URL that did not change", c.raw)
 		}
 	}
-	if asciiURL(nil) != nil {
+	if u, err := asciiURL(nil); u != nil || err != nil {
 		t.Error("asciiURL(nil) != nil")
+	}
+	// names that IDNA refuses fail, as requests raises InvalidURL for them
+	for _, raw := range []string{"https://a.b\u00fccher.xn--abc/", "https://a\u200db.example/"} {
+		u, _ := url.Parse(raw)
+		if _, err := asciiURL(u); err == nil || !strings.Contains(err.Error(), "invalid host name") {
+			t.Errorf("asciiURL(%q): err = %v, want an invalid host name", raw, err)
+		}
+	}
+}
+
+// the Host of a request (the :authority of HTTP/2 and HTTP/3, a host_override) gets the
+// form of its URL; a request that has nothing to change is not copied
+func TestAsciiRequest(t *testing.T) {
+	req, _ := http.NewRequest("GET", "https://B\u00dcCHER.example:8443/x", nil)
+	got, err := asciiRequest(req)
+	if err != nil || got.URL.Host != "xn--bcher-kva.example:8443" || got.Host != "xn--bcher-kva.example:8443" {
+		t.Fatalf("asciiRequest: URL host %q, Host %q, %v", got.URL.Host, got.Host, err)
+	}
+	if req.Host != "B\u00dcCHER.example:8443" {
+		t.Errorf("asciiRequest changed the request it copied: Host %q", req.Host)
+	}
+	over, _ := http.NewRequest("GET", "http://127.0.0.1/", nil)
+	over.Host = "\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54"
+	if got, _ := asciiRequest(over); got.Host != "localhost" || got.URL != over.URL {
+		t.Errorf("asciiRequest(host override): Host %q", got.Host)
+	}
+	plain, _ := http.NewRequest("GET", "http://example.com/", nil)
+	if got, _ := asciiRequest(plain); got != plain {
+		t.Error("asciiRequest copied a request that did not change")
 	}
 }
 

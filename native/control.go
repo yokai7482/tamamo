@@ -701,11 +701,17 @@ func (h *hopTransport) Close() {
 }
 
 func (h *hopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// a redirect to a name that is not ASCII: the form of the first URL (call.go)
-	if u := asciiURL(req.URL); u != req.URL {
-		req = req.WithContext(req.Context())
-		req.URL = u
+	if req.Response != nil { // a redirect hop; Python checks the first URL
+		if s := strings.ToLower(req.URL.Scheme); s != "http" && s != "https" {
+			return nil, newRouteError(req.URL, "invalid_request", "unsupported URL scheme '"+s+"'; use http:// or https://")
+		}
 	}
+	// a name that is not ASCII: the form of the first URL (call.go)
+	ascii, err := asciiRequest(req)
+	if err != nil {
+		return nil, newRouteError(req.URL, "invalid_request", err.Error())
+	}
+	req = ascii
 	if resp, routed, err := h.routeHop(req); routed {
 		return resp, err
 	}

@@ -369,14 +369,19 @@ class _H2SettingsArg(Protocol):
     def items(self) -> Iterable[tuple[str | int, int]]: ...
 
 
-_TimeoutArg: TypeAlias = float | tuple[float | None, float | None] | Sequence[float | None] | TimeoutConfig | None
-_HeadersArg: TypeAlias = Mapping[str, str | None] | Sequence[tuple[str, str | None]] | None
+_TimeoutArg: TypeAlias = (float | tuple[float | None, float | None] | list[float | None] | list[float] | list[int]
+                          | TimeoutConfig | None)
+# a header as a (name, value) tuple or a [name, value] list, as dict() takes them
+_HeaderPair: TypeAlias = tuple[str, str | None] | list[str] | list[str | None]
+_HeadersValue: TypeAlias = Mapping[str, str | None] | Iterable[_HeaderPair]
+_HeadersArg: TypeAlias = _HeadersValue | None
 _CookiesArg: TypeAlias = (Mapping[str, str] | CookieJar | http.cookiejar.CookieJar
                           | Iterable[Mapping[str, Any] | JarCookie | http.cookiejar.Cookie] | None)
 _HttpVersionArg: TypeAlias = Literal["auto", "1", "1.1", "h1", "2", "h2", "3", "h3", "quic", 1, 2, 3] | str | int | None
 _ProxyAuthArg: TypeAlias = Literal["basic", "digest", "ntlm", "auto"] | str
-_ParamsArg: TypeAlias = Mapping[str, Any] | Sequence[tuple[str, Any]] | str | bytes | None
-_DataArg: TypeAlias = (Mapping[str, Any] | Sequence[tuple[str, Any]] | bytes | bytearray | memoryview | str
+_FormPair: TypeAlias = tuple[str, Any] | list[Any]
+_ParamsArg: TypeAlias = Mapping[str, Any] | Iterable[_FormPair] | str | bytes | None
+_DataArg: TypeAlias = (Mapping[str, Any] | Sequence[_FormPair] | bytes | bytearray | memoryview | str
                        | _Readable | None)
 _FilesArg: TypeAlias = Mapping[str, Any] | Sequence[tuple[str, Any]] | None
 
@@ -500,9 +505,10 @@ def _rewindableFiles(files: Any) -> Any:
     out = []
     for name, spec in entries:
         if isinstance(spec, (tuple, list)):
-            spec = tuple(item.read() if index == 1 and hasattr(item, "read") else item for index, item in enumerate(spec))
+            spec = tuple(_readData(item, "files") if index == 1 and hasattr(item, "read") else item
+                         for index, item in enumerate(spec))
         elif hasattr(spec, "read"):
-            spec = (_guessFilename(spec) or name, spec.read())
+            spec = (_guessFilename(spec) or name, _readData(spec, "files"))
         out.append((name, spec))
     return out
 
@@ -1053,15 +1059,21 @@ def _encodeBody(*, data: Any, jsonBody: Any, files: Any, headers: dict[str, str]
         if data is not None and not _isForm(data):
             raise InvalidRequestError(f"data= with files= must be a dict or a list of (name, value) pairs, the "
                                       f"fields of the multipart body; got {type(data).__name__}", kind="invalid_request")
-        bodyBytes, contentType = encode_multipart(data, files)
+        try: bodyBytes, contentType = encode_multipart(data, _rewindableFiles(files))
+        except InvalidRequestError: raise  # a text file that cannot be decoded
+        except (TypeError, ValueError) as exc:
+            raise InvalidRequestError(f"files must be a dict or a list of (name, file) pairs, each file a file object, "
+                                      f"bytes, a str, or a (filename, content[, content type[, headers]]) tuple: {exc}",
+                                      kind="invalid_request") from None
         headers.setdefault("Content-Type", contentType)
         return base64.b64encode(bodyBytes).decode("ascii"), True
     if jsonBody is not None:
         headers.setdefault("Content-Type", "application/json")
         return json.dumps(jsonBody, separators=(",", ":")), False
-    if data is None: return None, False
     if hasattr(data, "read"): data = _readData(data)  # a file object: its content
     if isinstance(data, memoryview): data = data.tobytes()  # any layout
+    if data is None or (not data and isinstance(data, (bytes, bytearray, str, list, tuple, Mapping))):
+        return None, False  # as in requests, an empty body is none: no Content-Type
     if isinstance(data, (bytes, bytearray)):
         if not layer and rawType: headers.setdefault("Content-Type", "application/octet-stream")
         return base64.b64encode(data).decode(), True
@@ -1083,24 +1095,26 @@ def _isForm(value: Any) -> bool:
 
 
 def _urlencode(name: str, value: Any) -> str:
-    """A form or a query string from a mapping or (name, value) pairs (tuples or lists, as
-    requests takes them); a list value repeats the name."""
+    """A form or a query string from a mapping or (name, value) pairs (tuples or lists), as
+    requests encodes them: a list value repeats the name, and a None value is left out."""
     try:
         pairs: list[tuple[Any, Any]] = []
         for pair in (value.items() if hasattr(value, "items") else value):
             if not isinstance(pair, (tuple, list)) or len(pair) != 2: raise TypeError
-            pairs.append((pair[0], pair[1]))
-        return urlencode(pairs, doseq=True)
+            key, values = pair
+            if isinstance(values, (str, bytes)) or not hasattr(values, "__iter__"): values = [values]
+            pairs.extend((key, item) for item in values if item is not None)
+        return urlencode(pairs)
     except (TypeError, ValueError):
         raise InvalidRequestError(f"{name} must be a dict or a list of (name, value) pairs", kind="invalid_request") from None
 
 
-def _readData(file: Any) -> Any:
-    """The content of a file in data=; a text file that its encoding cannot decode raises
-    InvalidRequestError, which tells to open it in binary mode."""
+def _readData(file: Any, option: str = "data") -> Any:
+    """The content of a file in data= or files=; a text file that its encoding cannot decode
+    raises InvalidRequestError, which tells to open it in binary mode."""
     try: return file.read()
     except UnicodeDecodeError as exc:
-        raise InvalidRequestError(f"data: the file cannot be read as text ({exc}); open it in binary mode "
+        raise InvalidRequestError(f"{option}: the file cannot be read as text ({exc}); open it in binary mode "
                                   "('rb') to send its bytes as they are", kind="invalid_request") from None
 
 
@@ -1123,7 +1137,7 @@ def _query(params: Any) -> str:
         except UnicodeDecodeError:
             raise InvalidRequestError("params as bytes must be ASCII; pass a str or a dict", kind="invalid_request") from None
     if isinstance(params, str): return params
-    if not _isForm(params):
+    if not hasattr(params, "items") and not hasattr(params, "__iter__"):  # requests takes any pairs
         raise InvalidRequestError(f"params must be a dict, a list of (name, value) pairs, or a str; got "
                                   f"{type(params).__name__}", kind="invalid_request")
     return _urlencode("params", params)
@@ -1944,7 +1958,9 @@ class _Core:
 
     def _syncRequest(self, method: str, url: str, **kwargs: Any) -> Response:
         policy, keyed = self._retryFor(kwargs)
-        if self._bodiesToRead(kwargs, policy): self._readBodies(kwargs)
+        if self._bodiesToRead(kwargs, policy):
+            self._checkOpen()
+            self._readBodies(kwargs)
         kwargs["_flags"] = self._flags(kwargs.get("proxy"), url)
         attempt = 0
         while True:
@@ -1970,9 +1986,10 @@ class _Core:
     def _retryFor(self, kwargs: dict[str, Any]) -> tuple[Retry, bool]:
         """The request's Retry (``retries=`` or the session's) and whether the request carries an
         ``Idempotency-Key`` header (then any method may be repeated). Iterators in ``headers=``
-        and ``cookies=`` become lists, so that every attempt has them; see _readBodies for files."""
+        ``cookies=`` and ``params=`` become lists, so that every attempt has them (and the header
+        scan below does not use them up); see _readBodies for files."""
         policy = _retryPolicy(kwargs.pop("retries")) if "retries" in kwargs else self.retries
-        for name in ("headers", "cookies"):
+        for name in ("headers", "cookies", "params"):
             if isinstance(kwargs.get(name), Iterator): kwargs[name] = list(kwargs[name])
         keyed = "idempotency-key" in self.headers
         headers = kwargs.get("headers")
@@ -1988,7 +2005,7 @@ class _Core:
     @staticmethod
     def _readBodies(kwargs: dict[str, Any]) -> None:
         """File objects in ``files=`` and ``data=`` are read once, so every attempt sends the
-        same body (the async session calls this in a worker thread)."""
+        same body (the async session calls this in an executor thread)."""
         if kwargs.get("files"): kwargs["files"] = _rewindableFiles(kwargs["files"])
         if hasattr(kwargs.get("data"), "read"): kwargs["data"] = _readData(kwargs["data"])
 
@@ -2192,9 +2209,10 @@ class _FixedTransport:
             raise AttributeError(f"{type(self).__name__} has no {name!r} setting: {_FOREIGN_ATTRIBUTES[name]}")
         object.__setattr__(self, name, value)
 
-    def __dir__(self) -> list[str]:  # the _Refused names are not attributes
+    def __dir__(self) -> list[str]:  # the _Refused names are not attributes, unless a subclass has its own
         own = getattr(self, "__dict__", {})
-        return [name for name in super().__dir__() if name not in _FOREIGN_ATTRIBUTES or name in own]
+        return [name for name in super().__dir__() if name not in _FOREIGN_ATTRIBUTES or name in own
+                or not isinstance(inspect.getattr_static(type(self), name, None), _Refused)]
 
 
 class _Refused:
@@ -2207,9 +2225,11 @@ class _Refused:
     def __init__(self, name: str) -> None: self.name = name
 
     def __get__(self, obj: Any, owner: Any = None) -> Any:
-        if obj is None: return self
-        raise AttributeError(f"{type(obj).__name__} has no {self.name!r} setting: {_FOREIGN_ATTRIBUTES[self.name]}",
-                             name=self.name, obj=obj)
+        # on the class too (Session.proxies): hasattr() and mock autospec see no attribute
+        target = owner if obj is None else obj
+        name = target.__name__ if obj is None else type(obj).__name__
+        raise AttributeError(f"{name} has no {self.name!r} setting: {_FOREIGN_ATTRIBUTES[self.name]}",
+                             name=self.name, obj=target)
 
     def __repr__(self) -> str: return f"<not supported: {_FOREIGN_ATTRIBUTES[self.name]}>"
 
@@ -2239,7 +2259,7 @@ class Session(_FixedTransport):
     @property
     def headers(self) -> dict[str, str]: return self._core.headers
     @headers.setter
-    def headers(self, value: _HeadersArg) -> None: self._core.headers = Headers(value)
+    def headers(self, value: _HeadersValue) -> None: self._core.headers = Headers(value)
 
     def reset_connection(self) -> None:
         """Force a fresh Go session (new TLS connection) on the next request."""
@@ -2285,7 +2305,7 @@ class AsyncSession(_FixedTransport):
     @property
     def headers(self) -> dict[str, str]: return self._core.headers
     @headers.setter
-    def headers(self, value: _HeadersArg) -> None: self._core.headers = Headers(value)
+    def headers(self, value: _HeadersValue) -> None: self._core.headers = Headers(value)
 
     @classmethod
     def configure_executor(cls, workers: int = 64) -> None:
@@ -2328,7 +2348,9 @@ class AsyncSession(_FixedTransport):
         core = self._core
         options: dict[str, Any] = dict(kwargs)
         policy, keyed = core._retryFor(options)
-        if core._bodiesToRead(options, policy): await asyncio.to_thread(core._readBodies, options)
+        if core._bodiesToRead(options, policy):
+            core._checkOpen()
+            await asyncio.get_running_loop().run_in_executor(_executor, core._readBodies, options)
         options["_flags"] = core._flags(options.get("proxy"), url)
         attempt = 0
         while True:

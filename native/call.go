@@ -160,7 +160,10 @@ func runCall(rawInput []byte) map[string]any {
 	if clientErr != nil {
 		return failure("invalid_request", clientErr.Error(), ctl)
 	}
-	req.URL = asciiURL(req.URL) // redirect hops: hopTransport.RoundTrip
+	req, nameErr := asciiRequest(req) // redirect hops: hopTransport.RoundTrip
+	if nameErr != nil {
+		return failure("invalid_request", nameErr.Error(), ctl)
+	}
 	// cookies: a fresh RFC 6265 jar per call, seeded from the Python jar; explicit
 	// per-request cookies (requestCookies) override same-name jar cookies for this URL
 	ctl.jar = newRequestJar()

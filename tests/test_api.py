@@ -368,6 +368,9 @@ def test_query_strings_and_bodies_take_the_forms_requests_takes(server, native):
             def items(self):
                 return [("a", "1")]
         assert path(Items()) == "/echo?a=1"
+        # as in requests: None values are left out; any iterable of pairs is taken
+        assert path({"a": None, "b": "1", "c": [1, None]}) == "/echo?b=1&c=1"
+        assert path(pair for pair in [("a", "1")]) == path({"a": "1"}.items()) == "/echo?a=1"
 
         def sent(data, **kwargs):
             echo = session.post(f"{server}/echo", data=data, **kwargs).json()
@@ -378,6 +381,9 @@ def test_query_strings_and_bodies_take_the_forms_requests_takes(server, native):
         assert sent(bytearray(b"\x00\xff")) == sent(memoryview(b"\x00\xff")) == ("\x00\xff", "application/octet-stream")
         assert sent(memoryview(b"\x00a\xffb")[::2])[0] == "\x00\xff"  # not contiguous
         assert sent(b"raw", files={}) == ("raw", "application/octet-stream")  # empty files: none, as in requests
+        assert sent({"a": None, "b": "2"}) == ("b=2", form) and sent({"a": None}) == ("", form)
+        # an empty body is none, as in requests: no Content-Type
+        assert sent({}) == sent([]) == sent(b"") == sent("") == sent(io.BytesIO()) == ("", None)
         assert sent(io.BytesIO(b"raw")) == ("raw", "application/octet-stream")
         assert sent(io.StringIO("text"))[0] == sent("text")[0] == "text"
         # a file is read once, so a retry sends the same body
@@ -398,6 +404,10 @@ def test_query_strings_and_bodies_take_the_forms_requests_takes(server, native):
     ({"cookies": [5]}, r"^cookies must be a dict, a cookie jar, or a list of cookies: cannot read a cookie from int$"),
     ({"data": io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")},
      r"^data: the file cannot be read as text \(.*\); open it in binary mode"),
+    ({"files": {"f": io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")}},
+     r"^files: the file cannot be read as text \(.*\); open it in binary mode"),
+    ({"files": {"f": ("a.txt",)}}, r"^files must be a dict or a list of \(name, file\) pairs, each file .*: file spec "),
+    ({"files": [("f",)]}, r"^files must be a dict or a list of \(name, file\) pairs"),
 ])
 def test_bodies_and_query_strings_of_another_type_fail_before_sending(native, options, message):
     with Session() as session:
@@ -880,7 +890,10 @@ def test_requests_session_attributes_are_refused():
             assert not hasattr(s, name) and name not in dir(s)
         with pytest.raises(AttributeError, match=r"^'Session' object has no attribute 'nothing'$"):
             s.nothing  # noqa: B018
-    assert "not supported" in repr(Session.proxies)  # help(Session) shows the hint
+    for cls in (Session, AsyncSession):  # on the class too: hasattr(Session, "proxies") is False
+        with pytest.raises(AttributeError, match=f"^{cls.__name__} has no 'proxies' setting: .*pass proxy="):
+            cls.proxies  # noqa: B018
+        assert not hasattr(cls, "auth")
 
     class Client(Session):  # a subclass may use the names for itself
         def __init__(self) -> None:
@@ -896,7 +909,7 @@ def test_requests_session_attributes_are_refused():
         def status(self) -> str:  # an AttributeError inside a property keeps its own message
             return self.missing_part
     with Other() as other:
-        assert other.params == {"key": "1"}
+        assert other.params == {"key": "1"} and "params" in dir(other)
         with pytest.raises(AttributeError, match="'missing_part'"):
             other.status  # noqa: B018
 

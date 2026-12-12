@@ -24,7 +24,7 @@ A `CookieJar` can be used from several threads and from several `AsyncSession` t
 
 A cookie is sent to a URL only if it meets all of these conditions:
 
-* Domain: A cookie without a `Domain` attribute (host-only) is sent only to the host that set it. A cookie with `Domain=example.com` is sent to `example.com` and all its subdomains.
+* Domain: A cookie without a `Domain` attribute (host-only) is sent only to the host that set it. A cookie with `Domain=example.com` is sent to `example.com` and all its subdomains. Domains are compared without case, in the form that the connection uses: a name that is not ASCII is encoded by IDNA, so a cookie for `bücher.example` is stored with the domain `xn--bcher-kva.example` and is sent to both spellings of the name.
 * Path: The request path starts with the cookie's `Path`, compared by segments. `/a` matches `/a/b`, but not `/ab`.
 * Secure: A cookie with `Secure` is sent only over `https://`. If it was set over `http://`, it is stored but not sent over `http://`.
 * Expiry: The cookie has not expired. A cookie without `Expires` or `Max-Age` lives until the end of the session.
@@ -78,7 +78,7 @@ with Session() as s:
     s.get("https://httpbin.org/cookies", cookies={"temp": "1"})
 ```
 
-`cookies` accepts a `dict`, a `CookieJar` (the cookies for this URL are taken), or a list of dicts such as `{"name": ..., "value": ...}`.
+`cookies` accepts a `dict`, a cookie jar of tamamo, requests, httpx, or curl_cffi, or a list of cookies: dicts such as `{"name": ..., "value": ...}`, `http.cookiejar.Cookie` objects, or `JarCookie` objects. From a jar or a list, tamamo sends the cookies that a jar sends to the request URL, by domain, path, `Secure`, and expiry; a cookie without a domain goes to any host.
 
 A `Cookie` header that you set yourself, such as `headers={"Cookie": "a=1"}`, is sent as is, and cookies from the jar are appended to the same header: `Cookie: a=1; sid=...`. On a redirect to another host, tamamo removes your header and selects cookies from the jar again for the new host. In most cases, `cookies=` or `s.cookies.set(...)` is more convenient.
 
@@ -211,7 +211,7 @@ A response shows cookies in three places:
 |---|---|---|---|
 | `name` | `str` | Required | Cookie name. |
 | `value` | `str` | Required | Cookie value. |
-| `domain` | `str` | `""` | Cookie domain. `""` means the cookie is sent to any host. |
+| `domain` | `str` | `""` | Cookie domain, in lower case and, for a name that is not ASCII, in its IDNA form (`xn--...`). `""` means the cookie is sent to any host. |
 | `path` | `str` | `"/"` | Cookie path. |
 | `expires` | `float` or `None` | `None` | Expiry as Unix time in seconds. `None` means a session cookie. |
 | `secure` | `bool` | `False` | Send only over `https://`. |

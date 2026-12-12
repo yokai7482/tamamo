@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -112,35 +113,81 @@ func (n *noProxyRules) matches(u *url.URL) bool {
 // "xn--bcher-kva.example", "ｅｘａｍｐｌｅ.com" is "example.com" and "例え。test" is
 // "xn--r8jz45g.test".
 func asciiName(name string) string {
-	for i := 0; i < len(name); i++ {
-		if name[i] >= utf8.RuneSelf {
-			if a, err := idna.Lookup.ToASCII(name); err == nil {
-				return a
-			}
-			return name
-		}
+	if a, err := toASCII(name); err == nil {
+		return a
 	}
 	return name
 }
 
-// asciiURL: u with its host in the asciiName form, so the connection, SNI, the
-// connection pools, HTTP/3, cookies and no_proxy all see one name (the transports would
-// otherwise encode it each in their own way, or not at all); u itself when nothing changes.
-func asciiURL(u *url.URL) *url.URL {
-	if u == nil || strings.HasPrefix(u.Host, "[") {
-		return u
+// toASCII: asciiName, or an error for a name that IDNA refuses (as requests raises
+// InvalidURL for it), such as one with a zero-width joiner between two letters.
+func toASCII(name string) (string, error) {
+	for i := 0; i < len(name); i++ {
+		if name[i] >= utf8.RuneSelf {
+			a, err := idna.Lookup.ToASCII(name)
+			if err != nil {
+				return name, fmt.Errorf("invalid host name %q: %v", name, err)
+			}
+			return a, nil
+		}
 	}
-	name := u.Hostname()
-	a := asciiName(name)
-	if a == name {
-		return u
+	return name, nil
+}
+
+// asciiRequest: req with the host of its URL and its Host (the :authority of HTTP/2 and
+// HTTP/3, the Host header of the okhttp and urlconnection styles, a host_override) in
+// the asciiName form, so the connection, SNI, the connection pools, every protocol,
+// cookies and no_proxy all see one name (the transports would otherwise encode it each
+// in their own way, or not at all); req itself when nothing changes, else a shallow copy.
+func asciiRequest(req *http.Request) (*http.Request, error) {
+	u, err := asciiURL(req.URL)
+	if err != nil {
+		return nil, err
+	}
+	host, err := asciiHostport(req.Host)
+	if err != nil {
+		return nil, err
+	}
+	if u == req.URL && host == req.Host {
+		return req, nil
+	}
+	out := req.WithContext(req.Context())
+	out.URL, out.Host = u, host
+	return out, nil
+}
+
+// asciiURL: u with its host in the asciiName form; u itself when nothing changes.
+func asciiURL(u *url.URL) (*url.URL, error) {
+	if u == nil {
+		return u, nil
+	}
+	host, err := asciiHostport(u.Host)
+	if err != nil || host == u.Host {
+		return u, err
 	}
 	v := *u
-	v.Host = a
-	if port := u.Port(); port != "" || strings.HasSuffix(u.Host, ":") {
-		v.Host = a + ":" + port
+	v.Host = host
+	return &v, nil
+}
+
+// asciiHostport: a host with an optional port ("name", "name:443", "name:") in the
+// asciiName form; "" and an IPv6 literal as they are.
+func asciiHostport(hostport string) (string, error) {
+	if hostport == "" || strings.HasPrefix(hostport, "[") {
+		return hostport, nil
 	}
-	return &v
+	name, port, hasPort := hostport, "", false
+	if i := strings.LastIndexByte(hostport, ':'); i >= 0 {
+		name, port, hasPort = hostport[:i], hostport[i+1:], true
+	}
+	a, err := toASCII(name)
+	if err != nil || a == name {
+		return hostport, err
+	}
+	if hasPort {
+		return a + ":" + port, nil
+	}
+	return a, nil
 }
 
 // noProxyHost: the form in which no_proxy compares host names, here and in

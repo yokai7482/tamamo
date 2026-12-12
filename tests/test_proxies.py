@@ -75,9 +75,12 @@ def _tlsContext(pem: str) -> ssl.SSLContext:
 # ---------------------------------------------------------------------------
 
 class Echo(BaseHTTPRequestHandler):
+    seen: list[str] = []  # the paths of every request, in order
+
     def log_message(self, *args): pass
 
     def do_GET(self):
+        Echo.seen.append(self.path)
         if self.path.startswith(("/redirect?to=", "/cookie-redirect?to=", "/slow-redirect?to=")):
             if self.path.startswith("/slow-redirect"):
                 time.sleep(1)
@@ -1028,6 +1031,76 @@ def test_a_host_name_that_is_not_ascii_is_dialed_in_one_form(native, target, tls
         assert [host for _, host, _ in p.log] == ["localhost", "localhost"]
     finally:
         p.close()
+
+
+def _authorities(srv) -> list[str]:
+    """The :authority of every request that an H2Server got on its one connection."""
+    import hpack
+    decoder, out = hpack.Decoder(), []
+    for kind, flags, _, payload in srv.frames:
+        if kind == 1:  # HEADERS: without its padding (PADDED) and priority (PRIORITY)
+            if flags & 0x8:
+                payload = payload[1:len(payload) - payload[0]]
+            if flags & 0x20:
+                payload = payload[5:]
+            out.append(dict(decoder.decode(payload))[":authority"])
+    return out
+
+
+@pytest.mark.parametrize("tls", [True, False])
+def test_http2_sends_the_host_name_in_one_form(native, tls):
+    # the :authority of HTTP/2 (and of h2c) is the name that the connection uses, a
+    # host_override too: not the Unicode name, and not one that Go's own encoding makes
+    # (xn--BCHER-2pa: without the mapping of UTS #46)
+    from test_protocol import H2Server
+    scheme = "https" if tls else "http"
+    wide = "\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54"
+    for url, options, want in ((f"{scheme}://{wide}:%d/", {}, "localhost:%d"),
+                               (f"{scheme}://127.0.0.1:%d/", {"host_override": "B\u00dcCHER.example"},
+                                "xn--bcher-kva.example")):
+        srv = H2Server(tls=tls)
+        try:
+            with Session(verify=False, timeout=10, http_version="2", client_identifier="chrome_131") as s:
+                assert s.get(url % srv.port, **options).status_code == 200
+            assert _authorities(srv) == [want.replace("%d", str(srv.port))]
+        finally:
+            srv.close()
+
+
+@pytest.mark.parametrize("identifier", ["chrome_133", "okhttp4_android_13"])
+def test_the_host_header_has_the_name_in_one_form(native, target, identifier):
+    # HTTP/1.1, the okhttp profiles (which write Host themselves) included
+    port = int(target.rsplit(":", 1)[1])
+    wide = "\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54"
+    with Session(client_identifier=identifier, timeout=10) as s:
+        assert s.get(f"http://{wide}:{port}/get").json()["headers"]["host"] == f"localhost:{port}"
+        r = s.get(f"{target}/get", host_override="B\u00dcCHER.example")
+        assert r.json()["headers"]["host"] == "xn--bcher-kva.example"
+
+
+def test_a_host_name_that_idna_refuses_is_an_invalid_request(native, target):
+    # requests raises InvalidURL for these: the name is not sent to a resolver or a server
+    # in some other form; a redirect to one, or a host_override, fails the same way
+    for name in ("a\u200db.example", "a.b\u00fccher.xn--abc"):
+        with Session(timeout=10, retries=2) as s:
+            with pytest.raises(InvalidRequestError, match="invalid host name"):
+                s.get(f"http://{name}/")
+            before = len(Echo.seen)
+            with pytest.raises(InvalidRequestError, match=r"^redirect to http://.*: invalid host name"):
+                s.get(f"{target}/redirect?to=http://{quote(name)}/")
+            assert len(Echo.seen) == before + 1  # not retried
+            with pytest.raises(InvalidRequestError, match="invalid host name"):
+                s.get(f"{target}/get", host_override=name)
+
+
+@pytest.mark.parametrize("scheme", ["wss", "ws", "ftp"])
+def test_a_redirect_to_another_scheme_is_an_invalid_request(native, target, scheme):
+    # as the same request to that URL: not a connection error, and not retried
+    with Session(timeout=10, retries=2) as s:
+        before = len(Echo.seen)
+        with pytest.raises(InvalidRequestError, match=f"unsupported URL scheme '{scheme}'"):
+            s.get(f"{target}/redirect?to={scheme}://127.0.0.1/x")
+        assert len(Echo.seen) == before + 1
 
 
 def test_a_library_older_than_the_package_says_so(monkeypatch):

@@ -158,6 +158,17 @@ def test_update_from_jars():
     assert cookies["host"] == JarCookie("host", "v", "h.example", "/", 2000000000.0, True, True, None, True)
     assert cookies["dom"] == JarCookie("dom", "w", "example", "/p", None, False, False, None, False)
 
+    # cookies without a domain (httpx.Cookies.set, curl_cffi) get the domain= of update()
+    bare = http.cookiejar.CookieJar()
+    bare.set_cookie(http.cookiejar.Cookie(0, "bare", "1", None, False, "", False, False, "/", True, False, None,
+                                          True, None, None, {}))
+    nowhere = CookieJar()
+    nowhere.set("loose", "2")
+    for source in (bare, list(bare), nowhere, list(nowhere)):
+        jar = CookieJar()
+        jar.update(source, domain="example.com")
+        assert [c.domain for c in jar] == ["example.com"], source
+
 
 def test_get_cookie_is_a_stdlib_cookie(tmp_path):
     jar = CookieJar()

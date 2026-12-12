@@ -166,6 +166,17 @@ def test_chromium_profiles_send_chrome_http3_settings(h3, identifier):
     assert [k for k, _ in ordered if k.startswith(":")] == [k for k in real["header_order"] if k.startswith(":")]
 
 
+def test_http3_sends_the_host_name_in_one_form(h3):
+    # the :authority of HTTP/3 is the name that the connection uses, a host_override too
+    wide = "\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with Session(verify=False, timeout=8, http_version="3") as s:
+            assert s.get(f"https://{wide}:{h3.port}/").used_protocol == "HTTP/3.0"
+            s.get(f"https://localhost:{h3.port}/", host_override="B\u00dcCHER.example")
+    assert [dict(r)[":authority"] for r in h3.requests] == [f"localhost:{h3.port}", "xn--bcher-kva.example"]
+
+
 def test_verify_ca_file_covers_quic(h3):
     # verify='ca.pem' reaches the QUIC handshake too (the server has no TCP side, so the race
     # can only be won by QUIC); without the CA the QUIC handshake fails and so does the request

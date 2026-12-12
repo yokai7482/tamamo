@@ -14,8 +14,22 @@ from time import time
 from typing import Any, Iterator, Mapping
 from urllib.parse import urlsplit
 
+from ._proxies import _host
+
+
 def _normalize_domain(domain: str) -> str:
-    return domain.lstrip(".").lower().split(":", 1)[0]
+    return _asciiHost(domain.lstrip(".").split(":", 1)[0])
+
+
+def _asciiHost(host: str) -> str:
+    """A host name in lower case and in the form that the connection uses: a name that is not
+    ASCII mapped and encoded by IDNA (UTS #46) in the native library, which stores the cookies
+    of a response for that form (native/cookiejar.go), so "bücher.example" and
+    "xn--bcher-kva.example" are one name. Without the native library, the name as it is."""
+    if host.isascii(): return host.lower()
+    from ._proxies import no_proxy_host
+    try: return no_proxy_host(host)
+    except RuntimeError: return host.lower()  # TLSClientError: no native library
 
 
 def _is_ip(host: str) -> bool:
@@ -233,8 +247,8 @@ class CookieJar:
         """Add cookies with all their attributes. ``values``: a ``dict`` name -> value (each
         cookie gets ``domain``), another :class:`CookieJar`, an ``http.cookiejar.CookieJar``
         (requests, curl_cffi, httpx), or a list of :class:`JarCookie`, ``http.cookiejar.Cookie``
-        or dicts in a browser / Playwright / Selenium export format (see :func:`_fromMapping`);
-        a dict without ``domain`` gets ``domain``."""
+        or dicts in a browser / Playwright / Selenium export format (see :func:`_fromMapping`).
+        Every cookie without a domain gets ``domain``."""
         if isinstance(values, (str, bytes)):
             raise TypeError("CookieJar.update() takes cookies, not text: use load() for a Cookie header "
                             "or load_file() for a cookies.json / cookies.txt file")
@@ -250,6 +264,9 @@ class CookieJar:
                 elif isinstance(item, http.cookiejar.Cookie): items.append(_fromStdlib(item))
                 elif isinstance(item, Mapping): items.append(_fromMapping(item, domain))
                 else: raise TypeError(f"cannot read a cookie from {type(item).__name__}")
+        if domain:
+            for item in items:
+                if not item.get("domain"): item["domain"] = domain
         with self._lock:
             for item in items: self._set(**{**_COOKIE_DEFAULTS, **item})
 
@@ -319,7 +336,7 @@ class CookieJar:
         with self._lock: self._items = [c for c in self._items if not (c.name == name and (domain is None or c.domain == _normalize_domain(domain)) and (path is None or c.path == path))]
 
     def clear_domain(self, domain: str) -> None:
-        domain = domain.lstrip(".").lower()
+        domain = _normalize_domain(domain)
         with self._lock: self._items = [c for c in self._items if c.domain != domain]
 
     def to_dict(self, *, domain: str | None = None, url: str | None = None) -> dict[str, str]:
@@ -342,7 +359,9 @@ class CookieJar:
         """Cookies a request to ``url`` sends, in RFC 6265 order (longer path first, then older):
         domain / host-only match, path match, Secure only over https, not expired."""
         parts = urlsplit(url)
-        host = (parts.hostname or "").rstrip(".").lower()
+        host = parts.hostname or ""
+        if not host.isascii() or "%" in host: host = _asciiHost(_host(parts.netloc))  # as the request goes
+        host = host.rstrip(".")
         path = parts.path or "/"
         secure = parts.scheme.lower() in ("https", "wss")
         now = time()

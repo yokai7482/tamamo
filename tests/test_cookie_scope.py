@@ -178,6 +178,28 @@ def test_domainless_cookie_is_global_but_does_not_shadow_scoped(session):
     assert sent(session.get(url("b.test"))) == ["g=scoped"]
 
 
+def test_a_host_name_that_is_not_ascii_is_one_name_in_both_jars(session):
+    # the request goes to the IDNA form, so the cookies of its response are stored for that form,
+    # and the Python jar compares names in that form too
+    r = session.get(url("www.BÜCHER.test", set=["d=1; Domain=xn--bcher-kva.test; Path=/", "h=2; Path=/"]))
+    assert r.json()["host"] == "www.xn--bcher-kva.test"
+    assert sorted(sent(session.get(url("www.bücher.test")))) == ["d=1", "h=2"]
+    assert sent(session.get(url("api.xn--bcher-kva.test"))) == ["d=1"]
+    jar = session.cookies
+    assert jar.to_dict(url="http://www.Bücher.test/") == jar.to_dict(url="http://www.b%C3%BCcher.test/") == {"d": "1", "h": "2"}
+    assert jar.to_dict(domain="api.bücher.test") == {"d": "1"}
+    jar.set("p", "3", domain="BÜCHER.test")
+    assert next(c for c in jar if c.name == "p").domain == "xn--bcher-kva.test"
+    assert "p=3" in sent(session.get(url("www.xn--bcher-kva.test")))
+    jar.remove("p", domain="bücher.test")
+    assert "p" not in jar
+    own = CookieJar()
+    own.set("r", "4", domain="bücher.test")
+    assert "r=4" in sent(session.get(url("www.BÜCHER.test"), cookies=own))
+    jar.clear_domain("www.ＢÜＣＨＥＲ.test")  # full-width letters are the same name
+    assert sorted(c.name for c in jar) == ["d"]
+
+
 def test_concurrent_requests_keep_both_cookies(proxy):
     async def main() -> dict[str, str]:
         async with AsyncSession(proxy=proxy, timeout=10) as s:

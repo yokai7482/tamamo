@@ -236,7 +236,7 @@ For how tamamo follows redirects, see [Redirect behavior](#redirect-behavior), l
 | `proxy` | `str` | The session's route | A proxy for this request and all its redirects; `no_proxy` does not apply to it. `""` sends the request directly, even when the session or the environment has a proxy. See [Using proxies](proxies.md). |
 | `allow_redirects` | `bool` | `True` | Follow redirects. |
 | `header_order` | `list[str]` | Session header order | Header order for this request. |
-| `host_override` | `str` | `None` | Value of the `Host` header (`:authority` for HTTP/2 and HTTP/3). The connection, Server Name Indication (SNI), and certificate verification use the host from the URL. |
+| `host_override` | `str` | `None` | Value of the `Host` header (`:authority` for HTTP/2 and HTTP/3); a name that is not ASCII is sent in its IDNA form (`xn--...`). The connection, Server Name Indication (SNI), and certificate verification use the host from the URL. |
 | `stream` | `bool` | `False` | Return the response when the headers arrive, and read the body later. |
 | `max_content_size` | `int` | Session limit | Limit on the decompressed body for this request. |
 | `retries` | `int` or `Retry` | Session retries | Replaces the session's retries for this request. |

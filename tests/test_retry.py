@@ -276,6 +276,50 @@ def test_bodies_headers_and_cookies_of_one_pass_are_sent_again(scripted):
     assert asyncio.run(main()).attempts == 2 and srv.bodies == [b"async-content"] * 2
 
 
+def test_files_are_read_where_they_should_be(scripted):
+    class Body(io.BytesIO):  # records the threads that read it
+        def __init__(self, data):
+            super().__init__(data)
+            self.threads = []
+
+        def read(self, *args):
+            self.threads.append(threading.current_thread())
+            return super().read(*args)
+
+    # a closed session raises before it reads anything
+    closed = Session(timeout=5, retries=Retry(total=1, backoff=0, methods=None))
+    closed.close()
+    body = Body(b"x")
+    with pytest.raises(SessionConfigurationError, match="session is closed"):
+        closed.post("http://127.0.0.1:9/", data=body, files={"f": body})
+    assert body.threads == []
+
+    # the async session reads them off the event loop
+    srv = scripted("eof", "ok")
+
+    async def main():
+        async with AsyncSession(timeout=5, retries=Retry(total=1, backoff=0, methods=None)) as s:
+            return await s.post(srv.url, files={"f": ("a.txt", body)})
+
+    body = Body(b"async-file")
+    loop = None
+
+    def run():
+        nonlocal loop
+        loop = threading.current_thread()
+        return asyncio.run(main())
+    assert run().attempts == 2 and all(b"async-file" in b for b in srv.bodies)
+    assert body.threads and loop not in body.threads
+
+
+def test_headers_from_an_iterator_are_sent_without_retries(scripted):
+    # the scan for an Idempotency-Key once used them up: no header of theirs was sent
+    srv = scripted("ok")
+    with Session(timeout=5) as s:
+        s.get(srv.url, headers=iter([("X-Once", "1")]))
+    assert "x-once: 1" in srv.heads[0]
+
+
 def test_async_session_retries(scripted):
     srv = scripted("eof", "eof", "ok")
 
