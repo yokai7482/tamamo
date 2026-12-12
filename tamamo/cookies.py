@@ -8,6 +8,7 @@ import os
 import tempfile
 import threading
 from dataclasses import dataclass, replace
+from functools import lru_cache
 from datetime import datetime
 from http.cookiejar import Cookie
 from time import time
@@ -18,7 +19,12 @@ from ._proxies import _host
 
 
 def _normalize_domain(domain: str) -> str:
-    return _asciiHost(domain.lstrip(".").split(":", 1)[0])
+    """A cookie domain as the jar stores it: without a leading or trailing dot and a port, an
+    IPv6 address without brackets, a name in the form of _asciiHost."""
+    name = domain.strip(".")
+    if name.startswith("["): name = name[1:].split("]", 1)[0]  # [::1] or [::1]:8080
+    elif name.count(":") == 1: name = name.split(":", 1)[0]  # name:port; an IPv6 address has more
+    return _asciiHost(name)
 
 
 def _asciiHost(host: str) -> str:
@@ -27,8 +33,13 @@ def _asciiHost(host: str) -> str:
     of a response for that form (native/cookiejar.go), so "bücher.example" and
     "xn--bcher-kva.example" are one name. Without the native library, the name as it is."""
     if host.isascii(): return host.lower()
+    return _idnaHost(host)
+
+
+@lru_cache(maxsize=512)
+def _idnaHost(host: str) -> str:  # one native call per name, not per cookie
     from ._proxies import no_proxy_host
-    try: return no_proxy_host(host)
+    try: return no_proxy_host(host).rstrip(".")
     except RuntimeError: return host.lower()  # TLSClientError: no native library
 
 
@@ -333,7 +344,8 @@ class CookieJar:
         return item.value if item else default
 
     def remove(self, name: str, *, domain: str | None = None, path: str | None = None) -> None:
-        with self._lock: self._items = [c for c in self._items if not (c.name == name and (domain is None or c.domain == _normalize_domain(domain)) and (path is None or c.path == path))]
+        domain = None if domain is None else _normalize_domain(domain)
+        with self._lock: self._items = [c for c in self._items if not (c.name == name and (domain is None or c.domain == domain) and (path is None or c.path == path))]
 
     def clear_domain(self, domain: str) -> None:
         domain = _normalize_domain(domain)

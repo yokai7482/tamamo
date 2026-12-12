@@ -81,9 +81,7 @@ func TestRedirectRoutesProxyFor(t *testing.T) {
 	cases := map[string]string{
 		"http://example.com/":       "http://a:1",
 		"https://example.com/":      "http://b:2",
-		"ws://example.com/":         "http://a:1",
-		"wss://example.com/":        "http://b:2",
-		"ftp://example.com/":        "",
+		"ftp://example.com/":        "", // RoundTrip refuses it before a route is chosen
 		"https://intranet.test/":    "",
 		"http://www.intranet.test/": "",
 	}
@@ -113,6 +111,10 @@ func TestRouteErrorIsConfiguration(t *testing.T) {
 		if got, _ := classifyError(err, nil); got != kind || !isRouteError(err) {
 			t.Fatalf("kind %q, want %q", got, kind)
 		}
+	}
+	// a URL without a host and a path: quoted, not "javascript::"
+	if js, _ := url.Parse("javascript:alert(1)"); newRouteError(js, "invalid_request", "no").Error() != `redirect to "javascript:": no` {
+		t.Fatalf("message %q", newRouteError(js, "invalid_request", "no").Error())
 	}
 	if got := stripZone("fe80::1%eth0/128"); got != "fe80::1/128" {
 		t.Fatalf("stripZone %q", got)
@@ -156,7 +158,8 @@ func TestAsciiURL(t *testing.T) {
 		{"https://b\u00fccher.example./", "https://xn--bcher-kva.example./"},
 		{"http://user:pw@b\u00fccher.example/", "http://user:pw@xn--bcher-kva.example/"},
 		{"http://\uff11\uff12\uff17.0.0.1:81/", "http://127.0.0.1:81/"},
-		{"https://Example.COM/", "https://Example.COM/"}, // ASCII: as it is
+		{"https://Example.COM/", "https://example.com/"}, // in lower case, as browsers and requests send it
+		{"https://[FE80::1]/", "https://[FE80::1]/"},
 		{"https://[fe80::1%25eth0]:443/", "https://[fe80::1%25eth0]:443/"},
 		{"http://b\u00fccher.example:/", "http://xn--bcher-kva.example:/"},
 	}
@@ -176,8 +179,11 @@ func TestAsciiURL(t *testing.T) {
 	if u, err := asciiURL(nil); u != nil || err != nil {
 		t.Error("asciiURL(nil) != nil")
 	}
-	// names that IDNA refuses fail, as requests raises InvalidURL for them
-	for _, raw := range []string{"https://a.b\u00fccher.xn--abc/", "https://a\u200db.example/"} {
+	// names that IDNA refuses or DNS cannot carry fail, as requests raises InvalidURL for them
+	long := strings.Repeat("x", 60) + "\u00fc" // 64 bytes encoded
+	for _, raw := range []string{"https://a.b\u00fccher.xn--abc/", "https://a\u200db.example/",
+		"https://b\u00fccher..example/", "https://.b\u00fccher.example/", "https://" + long + ".example/",
+		"https://" + strings.Repeat("a.", 125) + "b\u00fccher.example/"} {
 		u, _ := url.Parse(raw)
 		if _, err := asciiURL(u); err == nil || !strings.Contains(err.Error(), "invalid host name") {
 			t.Errorf("asciiURL(%q): err = %v, want an invalid host name", raw, err)
@@ -204,6 +210,62 @@ func TestAsciiRequest(t *testing.T) {
 	plain, _ := http.NewRequest("GET", "http://example.com/", nil)
 	if got, _ := asciiRequest(plain); got != plain {
 		t.Error("asciiRequest copied a request that did not change")
+	}
+	// a Host header of the application (an ASCII one as it is) is the Host (:authority)
+	plain.Header = http.Header{"Host": {"Other.example"}}
+	if got, _ := asciiRequest(plain); got.Host != "Other.example" || got.Header["Host"][0] != "Other.example" {
+		t.Errorf("asciiRequest(Host header): Host %q", got.Host)
+	}
+	// in the asciiName form, in a copy of the headers
+	named, _ := http.NewRequest("GET", "http://example.com/", nil)
+	named.Header = http.Header{"host": {"b\u00fccher.example:81"}, "Accept": {"*/*"}}
+	got, err = asciiRequest(named)
+	if err != nil || got.Header["host"][0] != "xn--bcher-kva.example:81" || got.Header["Accept"][0] != "*/*" ||
+		got.Host != "xn--bcher-kva.example:81" {
+		t.Errorf("asciiRequest(Host header): %v, Host %q, %v", got.Header, got.Host, err)
+	}
+	// over a host_override too
+	named.Host = "over.example"
+	if got, _ := asciiRequest(named); got.Host != "xn--bcher-kva.example:81" {
+		t.Errorf("asciiRequest(Host header, host_override): Host %q", got.Host)
+	}
+	named.Host = named.URL.Host
+	if named.Header["host"][0] != "b\u00fccher.example:81" {
+		t.Errorf("asciiRequest changed the headers of the request it copied: %v", named.Header)
+	}
+	named.Header["host"] = []string{"a\u200db.example"}
+	if _, err := asciiRequest(named); err == nil || !strings.Contains(err.Error(), "invalid host name") {
+		t.Errorf("asciiRequest(refused Host header): err = %v", err)
+	}
+	// an override that differs from the URL only in case stays as it is
+	odd, _ := http.NewRequest("GET", "http://Example.com/", nil)
+	odd.Host = "EXAMPLE.com"
+	if got, _ := asciiRequest(odd); got.Host != "EXAMPLE.com" || got.URL.Host != "example.com" {
+		t.Errorf("asciiRequest(host override): Host %q, URL host %q", got.Host, got.URL.Host)
+	}
+}
+
+// a Location with the scheme of the request and no host is relative to it, as requests
+// (urljoin) and browsers resolve it; any other as it is
+func TestLocationReference(t *testing.T) {
+	base, _ := url.Parse("http://h.example/r/x?q=1")
+	cases := map[string]string{
+		"http:foo":            "http://h.example/r/foo",
+		"HTTP:/get":           "http://h.example/get",
+		"http:a:b":            "http://h.example/r/a:b",
+		"http:?z=2":           "http://h.example/r/x?z=2",
+		"http://other/p":      "http://other/p",
+		"http:///get":         "http:///get",
+		"https:foo":           "https:foo",
+		"/abs":                "http://h.example/abs",
+		"rel":                 "http://h.example/r/rel",
+		"javascript:alert(1)": "javascript:alert(1)",
+	}
+	for loc, want := range cases {
+		u, err := base.Parse(http.LocationReference(base, loc))
+		if err != nil || u.String() != want {
+			t.Errorf("%q: %v, %v; want %q", loc, u, err, want)
+		}
 	}
 }
 

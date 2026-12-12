@@ -33,7 +33,7 @@ type redirectRoutes struct {
 
 type routeEntry struct {
 	SessionId string `json:"sessionId"`
-	// Error: the route cannot carry an https:// or wss:// hop (HTTP/3 through a proxy
+	// Error: the route cannot carry an https:// hop (HTTP/3 through a proxy
 	// that tunnels TCP only); such a hop fails with it, as the same request to that URL
 	// fails in Python. Its http:// hops go through a session without HTTP/3.
 	Error string `json:"error"`
@@ -48,8 +48,8 @@ type routeFlags struct {
 	WithProtocolRacing bool `json:"withProtocolRacing"`
 }
 
-// tlsHop: a hop to an https:// URL (wss:// is no URL that a session sends: the hop
-// fails on its scheme, not on the route).
+// tlsHop: a hop to an https:// URL (hopTransport.RoundTrip refuses any scheme but
+// http and https before a route is chosen).
 func tlsHop(u *url.URL) bool {
 	return strings.EqualFold(u.Scheme, "https")
 }
@@ -66,7 +66,7 @@ type noProxyRule struct {
 	Port   int    `json:"port"`   // 0: any port
 }
 
-var defaultPorts = map[string]int{"http": 80, "https": 443, "ws": 80, "wss": 443}
+var defaultPorts = map[string]int{"http": 80, "https": 443}
 
 // matches: NoProxy.matches for a hop's URL.
 func (n *noProxyRules) matches(u *url.URL) bool {
@@ -111,7 +111,8 @@ func (n *noProxyRules) matches(u *url.URL) bool {
 // other mapped and encoded by idna.Lookup (UTS #46, as requests encodes it), kept as it is
 // when that fails (the connection then reports the name). So "BÜCHER.example" is
 // "xn--bcher-kva.example", "ｅｘａｍｐｌｅ.com" is "example.com" and "例え。test" is
-// "xn--r8jz45g.test".
+// "xn--r8jz45g.test". The URL of a request also has its ASCII name in lower case
+// (asciiURL).
 func asciiName(name string) string {
 	if a, err := toASCII(name); err == nil {
 		return a
@@ -119,12 +120,19 @@ func asciiName(name string) string {
 	return name
 }
 
-// toASCII: asciiName, or an error for a name that IDNA refuses (as requests raises
-// InvalidURL for it), such as one with a zero-width joiner between two letters.
+// toASCII: asciiName, or an error for a name that IDNA refuses, such as one with a
+// zero-width joiner between two letters, or that DNS cannot carry: an empty label
+// ("bücher..example"), a label longer than 63 bytes or a name longer than 253 in the
+// encoded form (VerifyDnsLength of UTS #46, which the idna package of Unicode 16 would
+// also apply to the dot of the root, "bücher.example."). requests raises InvalidURL for
+// these names; its idna package (IDNA 2008) refuses some more, such as "☃.net".
 func toASCII(name string) (string, error) {
 	for i := 0; i < len(name); i++ {
 		if name[i] >= utf8.RuneSelf {
 			a, err := idna.Lookup.ToASCII(name)
+			if err == nil {
+				err = dnsLength(a)
+			}
 			if err != nil {
 				return name, fmt.Errorf("invalid host name %q: %v", name, err)
 			}
@@ -134,36 +142,84 @@ func toASCII(name string) (string, error) {
 	return name, nil
 }
 
-// asciiRequest: req with the host of its URL and its Host (the :authority of HTTP/2 and
-// HTTP/3, the Host header of the okhttp and urlconnection styles, a host_override) in
-// the asciiName form, so the connection, SNI, the connection pools, every protocol,
-// cookies and no_proxy all see one name (the transports would otherwise encode it each
-// in their own way, or not at all); req itself when nothing changes, else a shallow copy.
+// dnsLength: an error for an ASCII name that DNS cannot carry; a dot at the end is the
+// root.
+func dnsLength(name string) error {
+	name = strings.TrimSuffix(name, ".")
+	if name == "" || len(name) > 253 {
+		return fmt.Errorf("the name is empty or longer than 253 bytes")
+	}
+	for _, label := range strings.Split(name, ".") {
+		if label == "" || len(label) > 63 {
+			return fmt.Errorf("the label %q is empty or longer than 63 bytes", label)
+		}
+	}
+	return nil
+}
+
+// asciiRequest: req with the host of its URL, its Host (the :authority of HTTP/2 and
+// HTTP/3, a host_override) and a Host header of the application in the asciiName form,
+// so the connection, SNI, the connection pools, every protocol, cookies and no_proxy all
+// see one name (the transports would otherwise encode it each in their own way, or not
+// at all); req itself when nothing changes, else a shallow copy (with a copy of its
+// headers when a Host header changes).
+//
+// A Host header of the application is also the Host of the request, over a
+// host_override too: HTTP/1.1 sends the header, and HTTP/2 and HTTP/3 send its value as
+// :authority (as curl and httpx do), not the host of the URL. A redirect keeps the
+// header, as requests keeps it.
 func asciiRequest(req *http.Request) (*http.Request, error) {
 	u, err := asciiURL(req.URL)
 	if err != nil {
 		return nil, err
 	}
-	host, err := asciiHostport(req.Host)
-	if err != nil {
+	host := req.Host
+	if req.URL != nil && host == req.URL.Host {
+		host = u.Host // the name of the URL (http.NewRequest), in lower case too
+	} else if host, err = asciiHostport(host); err != nil {
 		return nil, err
 	}
-	if u == req.URL && host == req.Host {
+	header, cloned := req.Header, false
+	for _, k := range foldKeys(req.Header, "host") {
+		for i, v := range req.Header[k] {
+			a, err := asciiHostport(v)
+			if err != nil {
+				return nil, err
+			}
+			if a != v {
+				if !cloned {
+					header, cloned = req.Header.Clone(), true
+				}
+				header[k][i] = a
+			}
+		}
+	}
+	if keys := foldKeys(header, "host"); len(keys) > 0 && len(header[keys[0]]) > 0 {
+		host = header[keys[0]][0]
+	}
+	if u == req.URL && host == req.Host && !cloned {
 		return req, nil
 	}
 	out := req.WithContext(req.Context())
-	out.URL, out.Host = u, host
+	out.URL, out.Host, out.Header = u, host, header
 	return out, nil
 }
 
-// asciiURL: u with its host in the asciiName form; u itself when nothing changes.
+// asciiURL: u with its host in the asciiName form and an ASCII name in lower case, as
+// browsers and requests send it; u itself when nothing changes.
 func asciiURL(u *url.URL) (*url.URL, error) {
 	if u == nil {
 		return u, nil
 	}
 	host, err := asciiHostport(u.Host)
-	if err != nil || host == u.Host {
+	if err != nil {
 		return u, err
+	}
+	if !strings.HasPrefix(host, "[") {
+		host = strings.ToLower(host)
+	}
+	if host == u.Host {
+		return u, nil
 	}
 	v := *u
 	v.Host = host
@@ -171,7 +227,7 @@ func asciiURL(u *url.URL) (*url.URL, error) {
 }
 
 // asciiHostport: a host with an optional port ("name", "name:443", "name:") in the
-// asciiName form; "" and an IPv6 literal as they are.
+// asciiName form; "", an ASCII name and an IPv6 literal as they are.
 func asciiHostport(hostport string) (string, error) {
 	if hostport == "" || strings.HasPrefix(hostport, "[") {
 		return hostport, nil
@@ -213,14 +269,7 @@ func stripZone(network string) string {
 
 // proxyFor: the proxy of a request to u ("" = direct), as Session._route chooses it.
 func (r *redirectRoutes) proxyFor(u *url.URL) string {
-	scheme := strings.ToLower(u.Scheme)
-	switch scheme {
-	case "ws":
-		scheme = "http"
-	case "wss":
-		scheme = "https"
-	}
-	p := r.Proxies[scheme]
+	p := r.Proxies[strings.ToLower(u.Scheme)]
 	if p == "" {
 		p = r.Proxies["all"]
 	}
@@ -240,7 +289,11 @@ type routeError struct{ msg, kind string }
 func (e *routeError) Error() string { return e.msg }
 
 func newRouteError(u *url.URL, kind, why string) *routeError {
-	return &routeError{msg: "redirect to " + safeURL(u) + ": " + why, kind: kind}
+	to := safeURL(u)
+	if strings.HasSuffix(to, ":") {
+		to = strconv.Quote(to) // "javascript:", not javascript::
+	}
+	return &routeError{msg: "redirect to " + to + ": " + why, kind: kind}
 }
 
 func isRouteError(err error) bool {
@@ -274,10 +327,6 @@ func newHopRouter(table *redirectRoutes, in src.RequestInput, raw []byte, first 
 // transportFor: the hopTransport of the session that carries a redirect to u; nil
 // for the session of the first hop.
 func (r *hopRouter) transportFor(u *url.URL) (*hopTransport, error) {
-	if _, ok := defaultPorts[strings.ToLower(u.Scheme)]; !ok {
-		r.last = nil
-		return nil, nil // ftp:// and the like: the first session refuses the scheme
-	}
 	proxy := r.table.proxyFor(u)
 	entry, ok := r.table.Routes[proxy]
 	if ok && entry.Error != "" && tlsHop(u) {

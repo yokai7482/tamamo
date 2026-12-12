@@ -209,6 +209,29 @@ def test_concurrent_requests_keep_both_cookies(proxy):
     assert asyncio.run(main()) == {"a": "1", "b": "1"}
 
 
+def test_a_cookie_for_an_ipv6_address_is_for_that_address():
+    # with or without brackets and a port; before, the domain was cut at the first colon,
+    # so "::1" was no domain and the cookie went to every host
+    jar = CookieJar()
+    jar.set("a", "1", domain="::1")
+    jar.set("b", "2", domain="[::1]:8080")
+    jar.set("n", "0")
+    jar.set("d", "3", domain="Example.TEST.")  # a dot at the end, the root, as without it
+    jar.set("e", "4", domain="B\u00dcCHER.test.")
+    jar.set("p", "5", domain="example.test:443")
+    assert [(c.name, c.domain) for c in jar] == [("a", "::1"), ("b", "::1"), ("n", ""), ("d", "example.test"),
+                                                  ("e", "xn--bcher-kva.test"), ("p", "example.test")]
+    assert [c.name for c in jar.for_url("http://[::1]:8080/")] == ["a", "b", "n"]
+    assert [c.name for c in jar.for_url("http://other.test/")] == ["n"]
+    assert [c.name for c in jar.for_url("http://example.test./")] == ["n", "d", "p"]
+    jar.clear_domain("[::1]")
+    assert [c.name for c in jar] == ["n", "d", "e", "p"]
+    jar.clear_domain("::1")  # no cookie without a domain goes with it
+    assert [c.name for c in jar] == ["n", "d", "e", "p"]
+    jar.remove("e", domain="b\u00fccher.TEST")
+    assert [c.name for c in jar] == ["n", "d", "p"]
+
+
 def test_for_url_matches_python_selection():
     jar = CookieJar()
     jar.set("a", "1", domain="example.test", path="/x", host_only=True)

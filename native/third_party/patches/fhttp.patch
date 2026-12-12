@@ -25,7 +25,26 @@ diff --git a/client.go b/client.go
  		}
  	case 307, 308:
  		redirectMethod = reqMethod
-@@ -660,17 +665,22 @@
+@@ -627,7 +632,8 @@
+ 				// observed in the wild. See issues #17773 and #49281.
+ 				return resp, nil
+ 			}
+-			u, err := req.URL.Parse(loc)
++			ref := LocationReference(req.URL, loc)
++			u, err := req.URL.Parse(ref)
+ 			if err != nil {
+ 				resp.closeBody()
+ 				return nil, uerr(fmt.Errorf("failed to parse Location header %q: %v", loc, err))
+@@ -637,7 +643,7 @@
+ 				// If the caller specified a custom Host header and the
+ 				// redirect location is relative, preserve the Host header
+ 				// through the redirect. See issue #22233.
+-				if u, _ := url.Parse(loc); u != nil && !u.IsAbs() {
++				if u, _ := url.Parse(ref); u != nil && !u.IsAbs() {
+ 					host = req.Host
+ 				}
+ 			}
+@@ -660,17 +666,22 @@
  				req.ContentLength = ireq.ContentLength
  			}
  
@@ -57,12 +76,27 @@ diff --git a/client.go b/client.go
  				}
  			}
  			err = c.checkRedirect(req, reqs)
-@@ -794,9 +804,11 @@
+@@ -794,9 +805,26 @@
  	}
  }
  
 +// tamamo: up to 20 redirects, as in the Fetch standard and Chromium; Go stopped at
 +// the 10th (following 9)
++// LocationReference: the reference that a Location header loc of a response to base
++// names. A loc with the scheme of base and no authority ("http:foo", "http:/a") is
++// relative to base, as requests (urljoin) and browsers (the WHATWG URL parser) take it;
++// url.Parse would take it as an absolute URL without a host. Any other loc as it is.
++func LocationReference(base *url.URL, loc string) string {
++	scheme, rest, ok := strings.Cut(loc, ":")
++	if !ok || base == nil || !strings.EqualFold(scheme, base.Scheme) || strings.HasPrefix(rest, "//") {
++		return loc
++	}
++	if rest != "" && rest[0] != '/' && rest[0] != '?' && rest[0] != '#' {
++		return "./" + rest // "http:a:b": the path "a:b", not the scheme "a"
++	}
++	return rest
++}
++
  func defaultCheckRedirect(req *Request, via []*Request) error {
 -	if len(via) >= 10 {
 -		return errors.New("stopped after 10 redirects")
@@ -400,7 +434,7 @@ diff --git a/request.go b/request.go
  	"mime"
  	"mime/multipart"
  	"net"
-@@ -544,6 +545,16 @@
+@@ -544,6 +545,27 @@
  // the Request.
  var errMissingHost = errors.New("http: Request.Write on Request with no Host or URL set")
  
@@ -414,10 +448,40 @@ diff --git a/request.go b/request.go
 +	return context.WithValue(ctx, h1HeaderOrderKey{}, order)
 +}
 +
++// headerFold: the values of the field of h named name in any spelling, and whether
++// there is one.
++func headerFold(h Header, name string) ([]string, bool) {
++	for k, v := range h {
++		if strings.EqualFold(k, name) {
++			return v, true
++		}
++	}
++	return nil, false
++}
++
  // extraHeaders may be nil
  // waitForContinue may be nil
  // always closes body
-@@ -643,7 +654,14 @@
+@@ -622,14 +644,13 @@
+ 		r.Header = make(Header)
+ 	}
+ 
+-	if _, ok := r.Header["Host"]; !ok {
+-		if _, ok := r.Header["host"]; !ok {
+-			r.Header.Set("Host", host)
+-		}
++	// in any spelling ("HOST" too): a second one would be sent otherwise
++	if _, ok := headerFold(r.Header, "Host"); !ok {
++		r.Header.Set("Host", host)
+ 	}
+ 
+ 	// if user agent field is not present, add it
+-	if uaCap, uaLow := r.Header["User-Agent"], r.Header["user-agent"]; uaCap == nil && uaLow == nil {
++	if ua, _ := headerFold(r.Header, "User-Agent"); ua == nil {
+ 		r.Header.Set("User-Agent", "Go-http-client/1.1")
+ 	}
+ 
+@@ -643,7 +664,14 @@
  		return err
  	}
  

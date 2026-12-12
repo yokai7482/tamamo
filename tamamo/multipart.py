@@ -67,6 +67,9 @@ def encode_multipart(data: Mapping[str, Any] | Sequence[tuple[str, Any]] | None,
         if extraHeaders: partHeaders.update(extraHeaders)
         head = f"--{boundary}\r\n" + "".join(f"{key}: {value}\r\n" for key, value in partHeaders.items()) + "\r\n"
         parts.append(head.encode())
+        if isinstance(content, int): content = str(content)  # as urllib3: a number is its text
+        if not isinstance(content, (str, bytes, bytearray, memoryview)):
+            raise TypeError(f"the content of a file must be bytes, a str, or a file object; got {type(content).__name__}")
         parts.append(content.encode() if isinstance(content, str) else bytes(content))
         parts.append(b"\r\n")
 

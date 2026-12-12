@@ -1,4 +1,24 @@
 # github.com/bogdanfinn/tls-client v1.16.0
+diff --git a/cffi_src/factory.go b/cffi_src/factory.go
+--- a/cffi_src/factory.go
++++ b/cffi_src/factory.go
+@@ -128,12 +128,12 @@
+ 		tlsReq, err = http.NewRequest(input.RequestMethod, input.RequestUrl, nil)
+ 	}
+ 
++	if err != nil {
++		return nil, NewTLSClientError(fmt.Errorf("failed to create request object: %w", err))
++	}
++
+ 	if input.RequestHostOverride != nil {
+ 		tlsReq.Host = *input.RequestHostOverride
+-	}
+-
+-	if err != nil {
+-		return nil, NewTLSClientError(fmt.Errorf("failed to create request object: %w", err))
+ 	}
+ 
+ 	headers := http.Header{}
 diff --git a/client.go b/client.go
 --- a/client.go
 +++ b/client.go

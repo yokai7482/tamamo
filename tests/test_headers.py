@@ -283,6 +283,9 @@ def test_explicit_host_header_goes_first(echo, identifier):
         s.get(url, headers={"Host": "example.test", "X-A": "1"}, header_order=["X-A", "Host"])
     names = [k for k, _ in seen[-1]]
     assert names.index("X-A") < names.index("Host")
+    with Session(client_identifier=identifier, timeout=5) as s:  # in any spelling, one Host
+        s.get(url, headers={"HOST": "example.test"})
+    assert [(k, v) for k, v in seen[-1] if k.lower() == "host"] == [("HOST", "example.test")]
 
 
 def test_edge_latest_announces_its_chromium():

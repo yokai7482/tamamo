@@ -370,7 +370,7 @@ class _H2SettingsArg(Protocol):
 
 
 _TimeoutArg: TypeAlias = (float | tuple[float | None, float | None] | list[float | None] | list[float] | list[int]
-                          | TimeoutConfig | None)
+                          | list[int | None] | TimeoutConfig | None)
 # a header as a (name, value) tuple or a [name, value] list, as dict() takes them
 _HeaderPair: TypeAlias = tuple[str, str | None] | list[str] | list[str | None]
 _HeadersValue: TypeAlias = Mapping[str, str | None] | Iterable[_HeaderPair]
@@ -379,9 +379,15 @@ _CookiesArg: TypeAlias = (Mapping[str, str] | CookieJar | http.cookiejar.CookieJ
                           | Iterable[Mapping[str, Any] | JarCookie | http.cookiejar.Cookie] | None)
 _HttpVersionArg: TypeAlias = Literal["auto", "1", "1.1", "h1", "2", "h2", "3", "h3", "quic", 1, 2, 3] | str | int | None
 _ProxyAuthArg: TypeAlias = Literal["basic", "digest", "ntlm", "auto"] | str
-_FormPair: TypeAlias = tuple[str, Any] | list[Any]
-_ParamsArg: TypeAlias = Mapping[str, Any] | Iterable[_FormPair] | str | bytes | None
-_DataArg: TypeAlias = (Mapping[str, Any] | Sequence[_FormPair] | bytes | bytearray | memoryview | str
+class _FormItems(Protocol):
+    """A form or query as a mapping, names str, bytes or numbers as requests takes them (a
+    Mapping[str | bytes, Any] would not take a dict[str, str], whose keys are invariant)."""
+    def items(self) -> Iterable[tuple[str | bytes | int | float, Any]]: ...
+
+
+_FormPair: TypeAlias = tuple[str | bytes | int | float, Any] | list[Any]
+_ParamsArg: TypeAlias = _FormItems | Iterable[_FormPair] | str | bytes | None
+_DataArg: TypeAlias = (_FormItems | Sequence[_FormPair] | bytes | bytearray | memoryview | str
                        | _Readable | None)
 _FilesArg: TypeAlias = Mapping[str, Any] | Sequence[tuple[str, Any]] | None
 
@@ -501,16 +507,25 @@ def _rewindableFiles(files: Any) -> Any:
     (a second read of a file object returns nothing)."""
     if files is None: return None
     from .multipart import _guessFilename
-    entries = list(files.items()) if hasattr(files, "items") else list(files)
     out = []
-    for name, spec in entries:
-        if isinstance(spec, (tuple, list)):
-            spec = tuple(_readData(item, "files") if index == 1 and hasattr(item, "read") else item
-                         for index, item in enumerate(spec))
-        elif hasattr(spec, "read"):
-            spec = (_guessFilename(spec) or name, _readData(spec, "files"))
-        out.append((name, spec))
+    try:
+        for name, spec in (list(files.items()) if hasattr(files, "items") else list(files)):
+            if isinstance(spec, (tuple, list)):
+                spec = tuple(_readData(item, "files") if index == 1 and hasattr(item, "read") else item
+                             for index, item in enumerate(spec))
+            elif hasattr(spec, "read"):
+                spec = (_guessFilename(spec) or name, _readData(spec, "files"))
+            out.append((name, spec))
+    except InvalidRequestError: raise  # a text file that cannot be decoded
+    except (TypeError, ValueError) as exc:
+        raise _filesError(exc) from None
     return out
+
+
+def _filesError(exc: Exception) -> InvalidRequestError:
+    return InvalidRequestError(f"files must be a dict or a list of (name, file) pairs, each file a file object, bytes, "
+                               f"a str, or a (filename, content[, content type[, headers]]) tuple: {exc}",
+                               kind="invalid_request")
 
 
 # opening one connection (DNS, TCP, the proxy tunnel) never takes longer than this, even
@@ -1059,12 +1074,9 @@ def _encodeBody(*, data: Any, jsonBody: Any, files: Any, headers: dict[str, str]
         if data is not None and not _isForm(data):
             raise InvalidRequestError(f"data= with files= must be a dict or a list of (name, value) pairs, the "
                                       f"fields of the multipart body; got {type(data).__name__}", kind="invalid_request")
-        try: bodyBytes, contentType = encode_multipart(data, _rewindableFiles(files))
-        except InvalidRequestError: raise  # a text file that cannot be decoded
-        except (TypeError, ValueError) as exc:
-            raise InvalidRequestError(f"files must be a dict or a list of (name, file) pairs, each file a file object, "
-                                      f"bytes, a str, or a (filename, content[, content type[, headers]]) tuple: {exc}",
-                                      kind="invalid_request") from None
+        files = _rewindableFiles(files)  # InvalidRequestError for a list that is not of pairs
+        try: bodyBytes, contentType = encode_multipart(data, files)
+        except (TypeError, ValueError) as exc: raise _filesError(exc) from None
         headers.setdefault("Content-Type", contentType)
         return base64.b64encode(bodyBytes).decode("ascii"), True
     if jsonBody is not None:
@@ -2219,17 +2231,17 @@ class _Refused:
     """A requests.Session attribute that a session does not have: reading it, as in
     s.proxies.update(...), raises AttributeError with the tamamo way. A non-data descriptor,
     so a subclass that sets the name for itself reads its own value, and an AttributeError
-    from elsewhere (a property, a missing _core) keeps its own message."""
+    from elsewhere (a property, a missing _core) keeps its own message. On the class it is
+    itself, as other descriptors: help(Session) shows the hint, and code that reads every
+    name of dir(Session) does not fail."""
     __slots__ = ("name",)
 
     def __init__(self, name: str) -> None: self.name = name
 
     def __get__(self, obj: Any, owner: Any = None) -> Any:
-        # on the class too (Session.proxies): hasattr() and mock autospec see no attribute
-        target = owner if obj is None else obj
-        name = target.__name__ if obj is None else type(obj).__name__
-        raise AttributeError(f"{name} has no {self.name!r} setting: {_FOREIGN_ATTRIBUTES[self.name]}",
-                             name=self.name, obj=target)
+        if obj is None: return self
+        raise AttributeError(f"{type(obj).__name__} has no {self.name!r} setting: {_FOREIGN_ATTRIBUTES[self.name]}",
+                             name=self.name, obj=obj)
 
     def __repr__(self) -> str: return f"<not supported: {_FOREIGN_ATTRIBUTES[self.name]}>"
 

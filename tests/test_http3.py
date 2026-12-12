@@ -167,14 +167,17 @@ def test_chromium_profiles_send_chrome_http3_settings(h3, identifier):
 
 
 def test_http3_sends_the_host_name_in_one_form(h3):
-    # the :authority of HTTP/3 is the name that the connection uses, a host_override too
+    # the :authority of HTTP/3 is the name that the connection uses, a host_override or a
+    # Host header too
     wide = "\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with Session(verify=False, timeout=8, http_version="3") as s:
             assert s.get(f"https://{wide}:{h3.port}/").used_protocol == "HTTP/3.0"
             s.get(f"https://localhost:{h3.port}/", host_override="B\u00dcCHER.example")
-    assert [dict(r)[":authority"] for r in h3.requests] == [f"localhost:{h3.port}", "xn--bcher-kva.example"]
+            s.get(f"https://LocalHost:{h3.port}/", headers={"Host": "b\u00fccher.example"})
+    assert [dict(r)[":authority"] for r in h3.requests] == [f"localhost:{h3.port}", "xn--bcher-kva.example",
+                                                           "xn--bcher-kva.example"]
 
 
 def test_verify_ca_file_covers_quic(h3):

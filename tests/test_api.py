@@ -397,22 +397,31 @@ def test_query_strings_and_bodies_take_the_forms_requests_takes(server, native):
     ({"data": 5}, r"^data must be a dict or a list of \(name, value\) pairs \(a form\), bytes, a str, or a file object; got int$"),
     ({"data": ["x"]}, r"^data must be a dict or a list of \(name, value\) pairs$"),
     ({"data": b"x", "files": {"f": b"1"}}, r"^data= with files= must be a dict or a list of \(name, value\) pairs, .*; got bytes$"),
-    ({"data": (chunk for chunk in [b"a"])}, r"^data as an iterator of chunks \(a streamed body\) is not supported; got "
+    (lambda: {"data": (chunk for chunk in [b"a"])}, r"^data as an iterator of chunks \(a streamed body\) is not supported; got "
                                              r"generator: pass the whole body"),
     ({"cookies": "a=1"}, r"^cookies must be a dict, a cookie jar, or a list of cookies; got str \(a Cookie header goes "
                          r"into headers=\)$"),
     ({"cookies": [5]}, r"^cookies must be a dict, a cookie jar, or a list of cookies: cannot read a cookie from int$"),
-    ({"data": io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")},
+    (lambda: {"data": io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")},
      r"^data: the file cannot be read as text \(.*\); open it in binary mode"),
-    ({"files": {"f": io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")}},
+    (lambda: {"files": {"f": io.TextIOWrapper(io.BytesIO(b"\xff"), encoding="utf-8")}},
      r"^files: the file cannot be read as text \(.*\); open it in binary mode"),
     ({"files": {"f": ("a.txt",)}}, r"^files must be a dict or a list of \(name, file\) pairs, each file .*: file spec "),
     ({"files": [("f",)]}, r"^files must be a dict or a list of \(name, file\) pairs"),
+    ({"files": {"f": 1.5}}, r"^files must be .*: the content of a file must be bytes, a str, or a file object; got float$"),
 ])
 def test_bodies_and_query_strings_of_another_type_fail_before_sending(native, options, message):
-    with Session() as session:
-        with pytest.raises(tamamo.InvalidRequestError, match=message):
-            session.post("http://127.0.0.1:9/", **options)
+    for retries in (0, 2):  # a session with retries reads the files first: the same error
+        with Session(retries=retries) as session:
+            with pytest.raises(tamamo.InvalidRequestError, match=message):
+                session.post("http://127.0.0.1:9/", **(options() if callable(options) else options))
+
+
+def test_a_number_as_the_content_of_a_file_is_its_text():
+    # as urllib3, which requests uses: files={"f": 5} sends "5"; before, five zero bytes
+    from tamamo.multipart import encode_multipart
+    body, _ = encode_multipart(None, {"f": 5}, boundary="b")
+    assert body == b'--b\r\nContent-Disposition: form-data; name="f"; filename="f"\r\nContent-Type: application/octet-stream\r\n\r\n5\r\n--b--\r\n'
 
 
 def test_request_cookies_from_a_stdlib_jar_or_cookie_objects(server, native):
@@ -890,10 +899,10 @@ def test_requests_session_attributes_are_refused():
             assert not hasattr(s, name) and name not in dir(s)
         with pytest.raises(AttributeError, match=r"^'Session' object has no attribute 'nothing'$"):
             s.nothing  # noqa: B018
-    for cls in (Session, AsyncSession):  # on the class too: hasattr(Session, "proxies") is False
-        with pytest.raises(AttributeError, match=f"^{cls.__name__} has no 'proxies' setting: .*pass proxy="):
-            cls.proxies  # noqa: B018
-        assert not hasattr(cls, "auth")
+    assert "not supported" in repr(Session.proxies)  # help(Session) shows the hint
+    for cls in (Session, AsyncSession):  # every name that dir() lists can be read from the class
+        for name in dir(cls):
+            getattr(cls, name)
 
     class Client(Session):  # a subclass may use the names for itself
         def __init__(self) -> None:

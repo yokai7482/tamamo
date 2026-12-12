@@ -705,6 +705,9 @@ func (h *hopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if s := strings.ToLower(req.URL.Scheme); s != "http" && s != "https" {
 			return nil, newRouteError(req.URL, "invalid_request", "unsupported URL scheme '"+s+"'; use http:// or https://")
 		}
+		if req.URL.Host == "" { // "http://", "http:///a" (http.LocationReference: "http:a" is relative)
+			return nil, newRouteError(req.URL, "invalid_request", "no host name in the URL")
+		}
 	}
 	// a name that is not ASCII: the form of the first URL (call.go)
 	ascii, err := asciiRequest(req)

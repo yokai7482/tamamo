@@ -34,6 +34,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"reflect"
 	"sort"
 	"strings"
@@ -104,8 +105,11 @@ func (l httpLayer) bridge(rt http.RoundTripper, jar http.CookieJar) http.RoundTr
 
 // redirectPolicy: CheckRedirect of the layer, nil for fhttp's default
 func (l httpLayer) redirectPolicy() func(*http.Request, []*http.Request) error {
-	if l.style == "urlconnection" {
+	switch l.style {
+	case "urlconnection":
 		return urlconnectionRedirect
+	case "okhttp":
+		return okhttpRedirect
 	}
 	return nil
 }
@@ -114,14 +118,37 @@ func (l httpLayer) redirectPolicy() func(*http.Request, []*http.Request) error {
 // fhttp follows (followsRedirect). hopTransport then leaves the response alone: it
 // is the final one, with its body.
 func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool {
-	if l.style != "urlconnection" || req.URL == nil {
+	if !l.active() || req.URL == nil {
 		return false
 	}
-	to, err := req.URL.Parse(resp.Header.Get("Location"))
+	to, err := req.URL.Parse(http.LocationReference(req.URL, resp.Header.Get("Location")))
 	if err != nil {
 		return false // fhttp fails the request
 	}
-	return urlconnectionRefuses(req.Method, req.URL, to, resp.StatusCode)
+	if l.style == "urlconnection" {
+		return urlconnectionRefuses(req.Method, req.URL, to, resp.StatusCode)
+	}
+	return okhttpRefuses(to)
+}
+
+// okhttpRedirect: CheckRedirect of header_style="okhttp" sessions: fhttp's policy (at
+// most 20 follow-ups, as okhttp's MAX_FOLLOW_UPS), and no follow-up to a URL that
+// HttpUrl does not take (RetryAndFollowUpInterceptor.buildRedirectRequest: resolve
+// returns null): the redirect is the final response, with its body.
+func okhttpRedirect(req *http.Request, via []*http.Request) error {
+	if okhttpRefuses(req.URL) {
+		return http.ErrUseLastResponse
+	}
+	if len(via) > 20 {
+		return errors.New("stopped after 20 redirects")
+	}
+	return nil
+}
+
+// okhttpRefuses: HttpUrl has only http:// and https:// URLs, each with a host.
+func okhttpRefuses(to *url.URL) bool {
+	s := strings.ToLower(to.Scheme)
+	return s != "http" && s != "https" || to.Host == ""
 }
 
 func okhttpTransportOptions() *tls_client.TransportOptions {

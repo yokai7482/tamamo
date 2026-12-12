@@ -253,7 +253,7 @@ The okhttp style follows these rules:
 * Connections are reused as in the okhttp `ConnectionPool`: up to 5 idle connections for 5 minutes.
 * A request of up to 8 KiB, headers and body together, goes out in one write, as one TLS record, like Conscrypt does.
 * HTTP/2 uses the same header order, and `Host` becomes `:authority`. SETTINGS is `4:16777216`, WINDOW_UPDATE is `16711681`, the pseudo-header order is `m,p,a,s`, and the first stream id is 3. One difference from okhttp: the HTTP/2 encoder splits `cookie` into separate fields, while okhttp sends one.
-* Redirects: a 302 after `POST` becomes a `GET` without a body and without `Referer`. A 307 keeps the body.
+* Redirects: a 302 after `POST` becomes a `GET` without a body and without `Referer`. A 307 keeps the body. A redirect that okhttp cannot follow, to a scheme other than `http` and `https` or to a URL without a host name, is the response, with its body, as in okhttp; other profiles raise `InvalidRequestError`.
 * The output is checked byte for byte against real okhttp 4.12.0 on the same local server.
 
 ## Send requests like HttpURLConnection

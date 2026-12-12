@@ -632,7 +632,8 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 				// observed in the wild. See issues #17773 and #49281.
 				return resp, nil
 			}
-			u, err := req.URL.Parse(loc)
+			ref := LocationReference(req.URL, loc)
+			u, err := req.URL.Parse(ref)
 			if err != nil {
 				resp.closeBody()
 				return nil, uerr(fmt.Errorf("failed to parse Location header %q: %v", loc, err))
@@ -642,7 +643,7 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 				// If the caller specified a custom Host header and the
 				// redirect location is relative, preserve the Host header
 				// through the redirect. See issue #22233.
-				if u, _ := url.Parse(loc); u != nil && !u.IsAbs() {
+				if u, _ := url.Parse(ref); u != nil && !u.IsAbs() {
 					host = req.Host
 				}
 			}
@@ -806,6 +807,21 @@ func (c *Client) makeHeadersCopier(ireq *Request) func(*Request) {
 
 // tamamo: up to 20 redirects, as in the Fetch standard and Chromium; Go stopped at
 // the 10th (following 9)
+// LocationReference: the reference that a Location header loc of a response to base
+// names. A loc with the scheme of base and no authority ("http:foo", "http:/a") is
+// relative to base, as requests (urljoin) and browsers (the WHATWG URL parser) take it;
+// url.Parse would take it as an absolute URL without a host. Any other loc as it is.
+func LocationReference(base *url.URL, loc string) string {
+	scheme, rest, ok := strings.Cut(loc, ":")
+	if !ok || base == nil || !strings.EqualFold(scheme, base.Scheme) || strings.HasPrefix(rest, "//") {
+		return loc
+	}
+	if rest != "" && rest[0] != '/' && rest[0] != '?' && rest[0] != '#' {
+		return "./" + rest // "http:a:b": the path "a:b", not the scheme "a"
+	}
+	return rest
+}
+
 func defaultCheckRedirect(req *Request, via []*Request) error {
 	if len(via) > 20 {
 		return errors.New("stopped after 20 redirects")

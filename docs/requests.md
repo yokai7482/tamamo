@@ -226,7 +226,7 @@ For how tamamo follows redirects, see [Redirect behavior](#redirect-behavior), l
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `params` | `dict` or other mapping, list of pairs, `str`, or `bytes` | `None` | Query string. Lists of values expand (`{"a": [1, 2]}` becomes `a=1&a=2`) and are appended to an existing `?`. A `str` or `bytes` is appended as it is. |
+| `params` | `dict` or other mapping, list or other iterable of pairs, `str`, or `bytes` | `None` | Query string. Lists of values expand (`{"a": [1, 2]}` becomes `a=1&a=2`), a `None` value is left out, and the pairs are appended to an existing `?`. A `str` or `bytes` is appended as it is. |
 | `data` | `dict` or other mapping, list of pairs, `bytes`, `bytearray`, `memoryview`, `str`, or an open file | `None` | Body: a form, raw bytes, text, or the content of a file. See [Request body encoding](#request-body-encoding). |
 | `json` | Any JSON-serializable object | `None` | JSON body with `Content-Type: application/json`. Takes precedence over `data`. |
 | `files` | `dict` or list of pairs | `None` | Files for a `multipart/form-data` body. |
@@ -236,7 +236,7 @@ For how tamamo follows redirects, see [Redirect behavior](#redirect-behavior), l
 | `proxy` | `str` | The session's route | A proxy for this request and all its redirects; `no_proxy` does not apply to it. `""` sends the request directly, even when the session or the environment has a proxy. See [Using proxies](proxies.md). |
 | `allow_redirects` | `bool` | `True` | Follow redirects. |
 | `header_order` | `list[str]` | Session header order | Header order for this request. |
-| `host_override` | `str` | `None` | Value of the `Host` header (`:authority` for HTTP/2 and HTTP/3); a name that is not ASCII is sent in its IDNA form (`xn--...`). The connection, Server Name Indication (SNI), and certificate verification use the host from the URL. |
+| `host_override` | `str` | `None` | Value of the `Host` header (`:authority` for HTTP/2 and HTTP/3); a name that is not ASCII is sent in its IDNA form (`xn--...`). The connection, Server Name Indication (SNI), and certificate verification use the host from the URL. A `Host` header that you set wins over it. |
 | `stream` | `bool` | `False` | Return the response when the headers arrive, and read the body later. |
 | `max_content_size` | `int` | Session limit | Limit on the decompressed body for this request. |
 | `retries` | `int` or `Retry` | Session retries | Replaces the session's retries for this request. |
@@ -273,7 +273,7 @@ A `Content-Type` that you set always takes precedence over the default. `headers
 
 * `files` and `data` can be passed together. The `data` fields come first.
 * Lists of pairs keep the order of parts and allow repeated names.
-* `str` content is encoded as UTF-8. Quotes, CR, and LF in names are escaped, as browsers do.
+* `str` content is encoded as UTF-8, and an `int` is sent as its text, as in requests. Quotes, CR, and LF in names are escaped, as browsers do.
 * The boundary has the same form as Chrome's: `----WebKitFormBoundary` and 16 hex characters.
 
 ## Header rules

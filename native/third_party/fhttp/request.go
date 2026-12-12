@@ -555,6 +555,17 @@ func WithH1HeaderOrder(ctx context.Context, order []string) context.Context {
 	return context.WithValue(ctx, h1HeaderOrderKey{}, order)
 }
 
+// headerFold: the values of the field of h named name in any spelling, and whether
+// there is one.
+func headerFold(h Header, name string) ([]string, bool) {
+	for k, v := range h {
+		if strings.EqualFold(k, name) {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
 // extraHeaders may be nil
 // waitForContinue may be nil
 // always closes body
@@ -633,14 +644,13 @@ func (r *Request) write(w io.Writer, usingProxy bool, extraHeaders Header, waitF
 		r.Header = make(Header)
 	}
 
-	if _, ok := r.Header["Host"]; !ok {
-		if _, ok := r.Header["host"]; !ok {
-			r.Header.Set("Host", host)
-		}
+	// in any spelling ("HOST" too): a second one would be sent otherwise
+	if _, ok := headerFold(r.Header, "Host"); !ok {
+		r.Header.Set("Host", host)
 	}
 
 	// if user agent field is not present, add it
-	if uaCap, uaLow := r.Header["User-Agent"], r.Header["user-agent"]; uaCap == nil && uaLow == nil {
+	if ua, _ := headerFold(r.Header, "User-Agent"); ua == nil {
 		r.Header.Set("User-Agent", "Go-http-client/1.1")
 	}
 
