@@ -150,12 +150,42 @@ func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool 
 // subdomain and drops it for another spelling, so it is set here. okhttp keeps a Cookie
 // header that you set on every host; the profile does not, for tamamo's rule (fhttp's
 // makeHeadersCopier) keeps it off other hosts and schemes.
+//
+// The method and body: buildRedirectRequest turns a method that permits a body (all
+// but GET and HEAD) into GET on 301, 302 and 303, without the body, Transfer-Encoding,
+// Content-Length and Content-Type; fhttp keeps PUT, DELETE and the like on 301 and 302,
+// with their body. PROPFIND keeps its method and body, on 303 too, where fhttp turns
+// it into GET. 307 and 308 keep both, as in fhttp. The other headers stay: fhttp's
+// rule for a changed method, Chromium's, takes Origin and the other Content- headers
+// too (the follow-up gets the first request's headers back from makeHeadersCopier).
 func okhttpRedirect(req *http.Request, via []*http.Request) error {
 	if okhttpRefuses(via[len(via)-1].URL, req.URL) {
 		return http.ErrUseLastResponse
 	}
 	if len(via) > 20 {
 		return errors.New("stopped after 20 redirects")
+	}
+	if req.Header == nil {
+		req.Header = http.Header{}
+	}
+	first, method, status := via[0], via[len(via)-1].Method, 0
+	if req.Response != nil {
+		status = req.Response.StatusCode
+	}
+	if method != "GET" && method != "HEAD" && status != http.StatusTemporaryRedirect && status != http.StatusPermanentRedirect {
+		if method == "PROPFIND" { // HttpMethod.redirectsWithBody
+			if err := followUpWithBody(req, method, first); err != nil {
+				return err
+			}
+		} else {
+			followUpWithoutBody(req)
+		}
+	}
+	if req.Method == first.Method {
+		restoreHeaders(req, first, methodChangeHeaders...)
+	} else {
+		restoreHeaders(req, first, "origin", "content-encoding", "content-language", "content-location")
+		restoreHeaders(req, nil, "transfer-encoding", "content-length", "content-type")
 	}
 	sameConnection := urlconnectionSameConnection(via[len(via)-1].URL, req.URL)
 	for i := 1; i < len(via) && sameConnection; i++ {
@@ -330,6 +360,49 @@ var okhttpBodyMethods = map[string]bool{"POST": true, "PUT": true, "PATCH": true
 
 // BridgeInterceptor slots after the application headers, in its order
 var okhttpTail = []string{"content-type", "content-length", "transfer-encoding", "host", "connection", "accept-encoding", "cookie", "user-agent"}
+
+// methodChangeHeaders: the headers that fhttp drops from a redirect that changes the
+// method, as Chromium does (net/url_request/redirect_util.cc)
+var methodChangeHeaders = []string{"content-type", "content-encoding", "content-language", "content-location",
+	"content-length", "transfer-encoding", "origin"}
+
+// restoreHeaders: the headers name of req are those of from (none for a nil from), in
+// any letter case
+func restoreHeaders(req *http.Request, from *http.Request, names ...string) {
+	for _, name := range names {
+		for _, k := range foldKeys(req.Header, name) {
+			delete(req.Header, k)
+		}
+		if from != nil {
+			for _, k := range foldKeys(from.Header, name) {
+				req.Header[k] = append([]string(nil), from.Header[k]...)
+			}
+		}
+	}
+}
+
+// followUpWithBody: the follow-up req has method and the body of the first request
+// (fhttp's 303 drops it)
+func followUpWithBody(req *http.Request, method string, first *http.Request) error {
+	req.Method = method
+	if req.Body == nil && first.GetBody != nil {
+		body, err := first.GetBody()
+		if err != nil {
+			return err
+		}
+		req.Body, req.GetBody, req.ContentLength = body, first.GetBody, first.ContentLength
+	}
+	return nil
+}
+
+// followUpWithoutBody: the follow-up req is a GET without a body
+func followUpWithoutBody(req *http.Request) {
+	req.Method = "GET"
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	req.Body, req.GetBody, req.ContentLength = nil, nil, 0
+}
 
 func foldKeys(h http.Header, name string) []string {
 	var keys []string

@@ -190,7 +190,7 @@ A response shows cookies in three places:
 | `jar.get(name, default=None, domain=None, path=None)` | Same as `jar[name]`, but returns `default` if there is no such cookie. `domain` and `path` choose among cookies of the same name, as in `RequestsCookieJar.get()`. If several still match, the one with the longest domain is returned; requests raises `CookieConflictError` instead. |
 | `name in jar` | Whether there is a cookie with this name. |
 | `jar[name] = value` | See [Set a cookie](#set-a-cookie), earlier in this article. |
-| `jar.set(name, value, *, domain="", path="/", expires=None, secure=False, http_only=False, same_site=None, host_only=False)` | With `domain`: Adds or replaces the cookie with the same `(name, domain, path)`. Without `domain`: Changes the value of an existing cookie with this name and path (the one with the longest domain), and of the other arguments only `expires` applies. If there is none, creates a cookie without a domain. `path=""` is `/`, as in `get()` and `remove()`. |
+| `jar.set(name, value, *, domain="", path="/", expires=None, secure=False, http_only=False, same_site=None, host_only=False)` | With `domain`: Adds or replaces the cookie with the same `(name, domain, path)`. Without `domain`: Changes the value of an existing cookie with this name and path (the one with the longest domain), and of the other arguments only `expires` applies. If there is none, creates a cookie without a domain. `path=""` is `/`, as in `get()`, `get_cookie()`, and `remove()`. |
 | `jar.update(values, *, domain="")` | Adds several cookies with all their attributes. `values` is a `dict` (each cookie set like `set(name, value, domain=domain)`), another `CookieJar`, an `http.cookiejar.CookieJar`, or a list of dicts in an export format, `JarCookie` objects, or `http.cookiejar.Cookie` objects. A dict without `domain` gets `domain`. A `str` raises `TypeError`. A domain that names no host raises `ValueError`, and then no cookie is added. A host-only cookie that `http.cookiejar` stores as `localhost.local` is taken as the cookie of `localhost`, and one stored as `[::1].local` as the cookie of `::1`. A cookie with `Domain=localhost.local` or `Domain=[::1].local`, which `http.cookiejar` sends to the host but not to its subdomains, is taken as a host-only cookie of the host too. Other names that end in `.local`, such as `printer.local`, stay as they are. |
 | `jar.load(header, *, domain="")` | Parses a `Cookie` header value such as `"a=1; b=2"`. |
 | `jar.remove(name, *, domain=None, path=None)` | Deletes cookies. Without `domain` and `path`, deletes all cookies with this name. |
@@ -215,7 +215,7 @@ A response shows cookies in three places:
 | `name` | `str` | Required | Cookie name. |
 | `value` | `str` | Required | Cookie value. |
 | `domain` | `str` | `""` | Cookie domain, in lower case and, for a name that is not ASCII, in its IDNA form (`xn--...`). `""` means the cookie is sent to any host. |
-| `path` | `str` | `"/"` | Cookie path. A path that does not start with `/` matches no request. |
+| `path` | `str` | `"/"` | Cookie path. An empty path means `/`. Any other path without a leading `/` matches no request. |
 | `expires` | `float` or `None` | `None` | Expiry as Unix time in seconds. `None` means a session cookie. |
 | `secure` | `bool` | `False` | Send only over `https://`. |
 | `http_only` | `bool` | `False` | The `HttpOnly` attribute. |

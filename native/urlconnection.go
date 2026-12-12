@@ -197,28 +197,18 @@ func urlconnectionRedirect(req *http.Request, via []*http.Request) error {
 	first := via[0]
 	method := strings.ToUpper(prev.Method)
 	if urlconnectionBodyMethods[method] {
-		for _, name := range []string{"transfer-encoding", "content-length", "content-type"} {
-			for _, k := range foldKeys(req.Header, name) {
-				delete(req.Header, k)
-			}
-		}
+		restoreHeaders(req, nil, "transfer-encoding", "content-length", "content-type")
 		if method == "PROPFIND" {
-			req.Method = method
-			if req.Body == nil && first.GetBody != nil { // fhttp: 303 drops it
-				body, err := first.GetBody()
-				if err != nil {
-					return err
-				}
-				req.Body, req.GetBody, req.ContentLength = body, first.GetBody, first.ContentLength
+			if err := followUpWithBody(req, method, first); err != nil {
+				return err
 			}
 		} else {
-			req.Method = "GET"
-			if req.Body != nil {
-				_ = req.Body.Close()
-			}
-			req.Body, req.GetBody, req.ContentLength = nil, nil, 0
+			followUpWithoutBody(req)
 		}
 	}
+	// the other headers stay, as the first request has them (fhttp's rule for a changed
+	// method, Chromium's, takes Origin and the other Content- headers too)
+	restoreHeaders(req, first, "origin", "content-encoding", "content-language", "content-location")
 	sameConnection := urlconnectionSameConnection(prev.URL, req.URL)
 	for i := 1; i < len(via) && sameConnection; i++ {
 		sameConnection = urlconnectionSameConnection(via[i-1].URL, via[i].URL)

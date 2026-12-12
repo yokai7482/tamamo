@@ -441,11 +441,13 @@ def test_a_pickled_jar_of_an_older_version_gets_the_form_of_the_jar():
     old = CookieJar()
     old._items = [JarCookie("v6", "1", "[", "/"), JarCookie("u", "1", "B\u00dcCHER.example", "/"),
                   JarCookie("a", "1", "0:0:0:0:0:0:0:1", "/", host_only=True),
-                  JarCookie("a", "2", "[::1]", "/", host_only=True)]
+                  JarCookie("a", "2", "[::1]", "/", host_only=True),
+                  JarCookie("p", "1", "a.example", ""), JarCookie("p", "2", "a.example", "/")]
     jar = pickle.loads(pickle.dumps(old))
-    assert [(c.name, c.value, c.domain, c.host_only) for c in jar] == [
-        ("u", "1", "xn--bcher-kva.example", False), ("a", "2", "::1", True)]
-    assert [c.name for c in CookieJar(jar)] == ["u", "a"]
+    assert [(c.name, c.value, c.domain, c.path, c.host_only) for c in jar] == [
+        ("u", "1", "xn--bcher-kva.example", "/", False), ("a", "2", "::1", "/", True),
+        ("p", "2", "a.example", "/", False)]
+    assert [c.name for c in CookieJar(jar)] == ["u", "a", "p"]
 
 
 def test_update_names_the_cookie_whose_domain_is_not_a_str():

@@ -208,3 +208,76 @@ func TestRedirectHopURLs(t *testing.T) {
 		}
 	}
 }
+
+// methodLog: a RoundTripper that answers with the statuses of codes (each a redirect to
+// the next path) and then a 200, and records the method, the body, and the headers of
+// every hop that a redirect may drop
+type methodLog struct {
+	codes []int
+	hops  []string
+}
+
+func (m *methodLog) RoundTrip(req *http.Request) (*http.Response, error) {
+	body := ""
+	if req.Body != nil {
+		b, _ := io.ReadAll(req.Body)
+		body = string(b)
+	}
+	var names []string
+	for _, name := range methodChangeHeaders {
+		if len(foldKeys(req.Header, name)) > 0 {
+			names = append(names, name)
+		}
+	}
+	m.hops = append(m.hops, req.Method+" "+body+" "+strings.Join(names, ","))
+	resp := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), Request: req}
+	if n := len(m.hops); n <= len(m.codes) {
+		resp.StatusCode = m.codes[n-1]
+		resp.Header.Set("Location", "/"+strings.Repeat("x", n))
+	}
+	return resp, nil
+}
+
+// the method, body, and headers of each hop: browsers (fhttp), okhttp's
+// buildRedirectRequest, and HttpURLConnection's followUpRequest; a header dropped with
+// the body stays dropped on the redirects after it, whose requests copy the first one
+func TestRedirectMethodAndHeaders(t *testing.T) {
+	const all = "content-type,content-encoding,content-language,content-location,origin"
+	const kept = "content-encoding,content-language,content-location,origin"
+	for _, c := range []struct {
+		name   string
+		check  func(*http.Request, []*http.Request) error
+		method string
+		codes  []int
+		want   []string
+	}{
+		{"browser", nil, "POST", []int{302, 302}, []string{"POST B " + all, "GET  ", "GET  "}},
+		{"browser", nil, "POST", []int{303, 307}, []string{"POST B " + all, "GET  ", "GET  "}},
+		{"browser", nil, "PUT", []int{301, 302, 307}, []string{"PUT B " + all, "PUT B " + all, "PUT B " + all, "PUT B " + all}},
+		{"browser", nil, "PROPFIND", []int{303}, []string{"PROPFIND B " + all, "GET  "}},
+		{"okhttp", okhttpRedirect, "POST", []int{302, 302}, []string{"POST B " + all, "GET  " + kept, "GET  " + kept}},
+		{"okhttp", okhttpRedirect, "PUT", []int{301}, []string{"PUT B " + all, "GET  " + kept}},
+		{"okhttp", okhttpRedirect, "DELETE", []int{307, 302}, []string{"DELETE B " + all, "DELETE B " + all, "GET  " + kept}},
+		{"okhttp", okhttpRedirect, "PROPFIND", []int{303, 302}, []string{"PROPFIND B " + all, "PROPFIND B " + all, "PROPFIND B " + all}},
+		{"okhttp", okhttpRedirect, "POST", []int{303, 307}, []string{"POST B " + all, "GET  " + kept, "GET  " + kept}},
+		{"urlconnection", urlconnectionRedirect, "DELETE", []int{302, 302}, []string{"DELETE B " + all, "GET  " + kept, "GET  " + kept}},
+		{"urlconnection", urlconnectionRedirect, "PROPFIND", []int{303}, []string{"PROPFIND B " + all, "PROPFIND B " + kept}},
+		{"urlconnection", urlconnectionRedirect, "POST", []int{307}, []string{"POST B " + all}},
+	} {
+		m := &methodLog{codes: c.codes}
+		req, err := http.NewRequest(c.method, "http://a.example/", strings.NewReader("B"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header = http.Header{"Content-Type": {"text/plain"}, "Content-Encoding": {"identity"},
+			"Content-Language": {"de"}, "Content-Location": {"/c"}, "Origin": {"http://o.example"}}
+		resp, err := (&http.Client{Transport: m, CheckRedirect: c.check}).Do(req)
+		if err != nil {
+			t.Fatalf("%s %s %v: %v", c.name, c.method, c.codes, err)
+		}
+		_ = resp.Body.Close()
+		if !reflect.DeepEqual(m.hops, c.want) {
+			t.Errorf("%s %s %v: hops %q, want %q", c.name, c.method, c.codes, m.hops, c.want)
+		}
+	}
+}

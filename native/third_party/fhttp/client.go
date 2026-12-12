@@ -489,7 +489,12 @@ func (c *Client) checkRedirect(req *Request, via []*Request) error {
 
 // redirectBehavior describes what should happen when the
 // client encounters a 3xx status code from the server
-func redirectBehavior(reqMethod string, resp *Response, ireq *Request) (redirectMethod string, shouldRedirect, includeBody bool) {
+//
+// tamamo: last is the request that got resp. A follow-up carries the body of the first
+// request ireq only while the request before it did: none after a redirect that
+// dropped it (a 303 to GET, then a 307), as in browsers and okhttp, where Go sent the
+// first body again with the GET.
+func redirectBehavior(reqMethod string, resp *Response, ireq, last *Request) (redirectMethod string, shouldRedirect, includeBody bool) {
 	switch resp.StatusCode {
 	case 301, 302, 303:
 		redirectMethod = reqMethod
@@ -503,17 +508,17 @@ func redirectBehavior(reqMethod string, resp *Response, ireq *Request) (redirect
 		case resp.StatusCode == 303 && reqMethod != "GET" && reqMethod != "HEAD", resp.StatusCode != 303 && reqMethod == "POST":
 			redirectMethod = "GET"
 		case reqMethod != "GET" && reqMethod != "HEAD":
-			includeBody = true
-			if ireq.GetBody == nil && ireq.outgoingLength() != 0 {
+			includeBody = last.outgoingLength() != 0
+			if includeBody && ireq.GetBody == nil {
 				shouldRedirect = false
 			}
 		}
 	case 307, 308:
 		redirectMethod = reqMethod
 		shouldRedirect = true
-		includeBody = true
+		includeBody = last.outgoingLength() != 0
 
-		if ireq.GetBody == nil && ireq.outgoingLength() != 0 {
+		if includeBody && ireq.GetBody == nil {
 			// We had a request body, and 307/308 require
 			// re-sending it, but GetBody is not defined. So just
 			// return this response to the user instead of an
@@ -716,8 +721,10 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 
 			// a redirect that changes the method (POST -> GET on 301, 302,
 			// 303) drops the body headers and Origin, like Chromium
-			// (net/url_request/redirect_util.cc) and requests
-			if redirectMethod != reqs[len(reqs)-1].Method {
+			// (net/url_request/redirect_util.cc) and requests, and so do the
+			// redirects after it: copyHeaders gives each the headers of the
+			// first request, and Chromium those of the one before it
+			if redirectMethod != reqs[0].Method {
 				for k := range req.Header {
 					switch strings.ToLower(k) {
 					case "content-type", "content-encoding", "content-language", "content-location",
@@ -774,7 +781,7 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 		}
 
 		var shouldRedirect bool
-		redirectMethod, shouldRedirect, includeBody = redirectBehavior(req.Method, resp, reqs[0])
+		redirectMethod, shouldRedirect, includeBody = redirectBehavior(req.Method, resp, reqs[0], req)
 		if !shouldRedirect {
 			return resp, nil
 		}
