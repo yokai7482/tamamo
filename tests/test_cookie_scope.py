@@ -232,6 +232,84 @@ def test_a_cookie_for_an_ipv6_address_is_for_that_address():
     assert [c.name for c in jar] == ["n", "d", "p"]
 
 
+def test_a_cookie_domain_in_any_form_of_its_host():
+    # an IPv6 address in its short form, its zone unescaped as in a URL; a port before the
+    # dot at the end; a domain that names no host is an error, not a cookie for every host
+    jar = CookieJar()
+    jar.set("a", "1", domain="0:0:0:0:0:0:0:1")
+    jar.set("z", "2", domain="[FE80::1%25eth0]:80")
+    jar.set("t", "3", domain="example.test.:443")
+    assert [(c.name, c.domain) for c in jar] == [("a", "::1"), ("z", "fe80::1%eth0"), ("t", "example.test")]
+    assert [c.name for c in jar.for_url("http://[::1]/")] == ["a"]
+    assert [c.name for c in jar.for_url("http://[0:0::1]/")] == ["a"]
+    assert [c.name for c in jar.for_url("http://[fe80::1%25eth0]/")] == ["z"]
+    assert [c.name for c in jar.for_url("http://example.test/")] == ["t"]
+    for domain in (".", ":443", "[", "[]:80", ".."):
+        with pytest.raises(ValueError, match="names no host"):
+            jar.set("s", "x", domain=domain)
+        with pytest.raises(ValueError, match="names no host"):
+            jar.to_dict(domain=domain)
+    assert [c.name for c in jar] == ["a", "z", "t"]
+
+
+def test_a_cookie_for_an_ipv6_address_in_another_form_is_sent(session):
+    # the native jar keeps one form of an address too: a cookie for "::1" goes to
+    # [0:0:0:0:0:0:0:1], and one that it sets goes to [::1]
+    session.cookies.set("py", "1", domain="::1")
+    assert sent(session.get(url("[0:0:0:0:0:0:0:1]", set="go=2; Path=/"))) == ["py=1"]
+    assert sorted(sent(session.get(url("[::1]")))) == ["go=2", "py=1"]
+    assert [(c.name, c.domain) for c in session.cookies] == [("py", "::1"), ("go", "::1")]
+
+
+def test_a_requests_cookie_of_a_host_without_a_dot_is_for_that_host(session):
+    # http.cookiejar keeps the cookie of "localhost" for "localhost.local" (its effective
+    # host name) and sends it to both; before, it went to neither
+    import http.cookiejar
+    std = http.cookiejar.CookieJar()
+    std.set_cookie(http.cookiejar.Cookie(0, "lh", "1", None, False, "localhost.local", False, False, "/", True,
+                                         False, None, True, None, None, {}))
+    std.set_cookie(http.cookiejar.Cookie(0, "pr", "2", None, False, "printer.local", False, False, "/", True,
+                                         False, None, True, None, None, {}))
+    jar = CookieJar(std)
+    assert [(c.name, c.domain, c.host_only) for c in jar] == [("lh", "localhost", True), ("pr", "printer", True)]
+    assert [c.name for c in jar.for_url("http://localhost/")] == ["lh"]
+    assert [c.name for c in jar.for_url("http://printer.local/")] == ["pr"]
+    assert jar.for_url("http://other.local/") == []
+    session.cookies.update(std)
+    assert sent(session.get(url("localhost"))) == ["lh=1"]
+    assert sent(session.get(url("printer.local"))) == ["pr=2"]
+    assert sent(session.get(url("printer"))) == ["pr=2"]
+
+
+def test_get_chooses_by_domain_and_path_as_requests_does():
+    jar = CookieJar()
+    jar.set("t", "parent", domain="example.test")
+    jar.set("t", "child", domain="www.example.test")
+    jar.set("t", "api", domain="www.example.test", path="/api")
+    assert jar.get("t") in ("child", "api")
+    assert jar.get("t", domain="example.test") == "parent"
+    assert jar.get("t", None, "www.example.test", "/api") == "api"
+    assert jar.get("t", domain="www.example.test", path="/") == "child"
+    assert jar.get("t", "none", domain="other.test") == "none"
+    assert jar.get_cookie("t", domain=".Example.TEST").value == "parent"
+
+
+def test_the_idna_form_is_not_cached_without_the_native_library(monkeypatch):
+    import tamamo._proxies as proxies
+    from tamamo import cookies
+    calls = []
+
+    def missing(host):
+        calls.append(host)
+        raise RuntimeError("no library")
+    monkeypatch.setattr(proxies, "no_proxy_host", missing)
+    name = "b\u00fccher-cache.test"
+    assert cookies._asciiHost(name) == name
+    monkeypatch.setattr(proxies, "no_proxy_host", lambda host: "xn--bcher-cache-xyz.test")
+    assert cookies._asciiHost(name) == "xn--bcher-cache-xyz.test"  # the native form once it loads
+    assert calls == [name]
+
+
 def test_for_url_matches_python_selection():
     jar = CookieJar()
     jar.set("a", "1", domain="example.test", path="/x", host_only=True)

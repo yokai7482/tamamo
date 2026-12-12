@@ -67,7 +67,7 @@ func (w *requestWriter) WriteRequestHeader(wr io.Writer, req *http.Request, gzip
 	// TODO: figure out how to add support for trailers
 	buf := &bytes.Buffer{}
 	if err := w.writeHeaders(buf, req, gzip, streamID, qlogger); err != nil {
-		return err
+		return &invalidHeaderError{err} // tamamo
 	}
 	if _, err := wr.Write(buf.Bytes()); err != nil {
 		return err
@@ -76,6 +76,13 @@ func (w *requestWriter) WriteRequestHeader(wr io.Writer, req *http.Request, gzip
 	traceWroteHeaders(trace)
 	return nil
 }
+
+// invalidHeaderError: the request header could not be encoded, so nothing was sent
+// (tamamo; ClientConn.doRequest).
+type invalidHeaderError struct{ err error }
+
+func (e *invalidHeaderError) Error() string { return e.err.Error() }
+func (e *invalidHeaderError) Unwrap() error { return e.err }
 
 // ownHeaderOrderKey: see WithOwnHeaderOrder (tamamo).
 type ownHeaderOrderKey struct{}

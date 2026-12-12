@@ -680,6 +680,15 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Res
 		if c.logger != nil {
 			c.logger.Debug("error writing request", "error", err)
 		}
+		// tamamo: a header that cannot be encoded (an invalid Host) fails the
+		// request, which was not sent; upstream waited for its response until the
+		// timeout. A failed write still reads the response (0-RTT rejections).
+		var invalid *invalidHeaderError
+		if errors.As(err, &invalid) {
+			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+			return nil, invalid.err
+		}
 		sendingReqFailed = true
 	}
 	if !sendingReqFailed {

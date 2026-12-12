@@ -123,7 +123,7 @@ func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool 
 	}
 	to, err := req.URL.Parse(http.LocationReference(req.URL, resp.Header.Get("Location")))
 	if err != nil {
-		return false // fhttp fails the request
+		return true // HttpUrl.resolve returns null
 	}
 	if l.style == "urlconnection" {
 		return urlconnectionRefuses(req.Method, req.URL, to, resp.StatusCode)
@@ -134,7 +134,10 @@ func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool 
 // okhttpRedirect: CheckRedirect of header_style="okhttp" sessions: fhttp's policy (at
 // most 20 follow-ups, as okhttp's MAX_FOLLOW_UPS), and no follow-up to a URL that
 // HttpUrl does not take (RetryAndFollowUpInterceptor.buildRedirectRequest: resolve
-// returns null): the redirect is the final response, with its body.
+// returns null): the redirect is the final response, with its body. A Location that
+// HttpUrl resolves is the URL that http.LocationReference reads (the same rules as
+// HttpUrl.Builder.parse for http and https); one that url.Parse cannot read comes
+// here without a URL (fhttp's Client.do).
 func okhttpRedirect(req *http.Request, via []*http.Request) error {
 	if okhttpRefuses(req.URL) {
 		return http.ErrUseLastResponse
@@ -147,8 +150,11 @@ func okhttpRedirect(req *http.Request, via []*http.Request) error {
 
 // okhttpRefuses: HttpUrl has only http:// and https:// URLs, each with a host.
 func okhttpRefuses(to *url.URL) bool {
+	if to == nil {
+		return true
+	}
 	s := strings.ToLower(to.Scheme)
-	return s != "http" && s != "https" || to.Host == ""
+	return s != "http" && s != "https" || to.Hostname() == ""
 }
 
 func okhttpTransportOptions() *tls_client.TransportOptions {

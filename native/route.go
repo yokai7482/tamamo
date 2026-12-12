@@ -9,6 +9,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
 
 	http "github.com/bogdanfinn/fhttp"
@@ -159,15 +160,17 @@ func dnsLength(name string) error {
 
 // asciiRequest: req with the host of its URL, its Host (the :authority of HTTP/2 and
 // HTTP/3, a host_override) and a Host header of the application in the asciiName form,
-// so the connection, SNI, the connection pools, every protocol, cookies and no_proxy all
-// see one name (the transports would otherwise encode it each in their own way, or not
-// at all); req itself when nothing changes, else a shallow copy (with a copy of its
-// headers when a Host header changes).
+// so the connection, SNI, the connection pools, every protocol and no_proxy all see one
+// name (the transports would otherwise encode it each in their own way, or not at all);
+// req itself when nothing changes, else a shallow copy (with a copy of its headers when
+// a Host header changes). A Host that no protocol can carry ("a b", "a/b") is an error.
 //
 // A Host header of the application is also the Host of the request, over a
 // host_override too: HTTP/1.1 sends the header, and HTTP/2 and HTTP/3 send its value as
-// :authority (as curl and httpx do), not the host of the URL. A redirect keeps the
-// header, as requests keeps it.
+// :authority (as curl and httpx do), not the host of the URL. The connection, SNI, an
+// HTTP proxy and cookies keep to the host of the URL. Redirects keep the header and a
+// host_override while they stay on the host and port of the first URL (fhttp's
+// Client.do), as curl and httpx do; requests keeps the header everywhere.
 func asciiRequest(req *http.Request) (*http.Request, error) {
 	u, err := asciiURL(req.URL)
 	if err != nil {
@@ -178,6 +181,8 @@ func asciiRequest(req *http.Request) (*http.Request, error) {
 		host = u.Host // the name of the URL (http.NewRequest), in lower case too
 	} else if host, err = asciiHostport(host); err != nil {
 		return nil, err
+	} else if !httpguts.ValidHostHeader(host) {
+		return nil, fmt.Errorf("invalid host_override %q", host)
 	}
 	header, cloned := req.Header, false
 	for _, k := range foldKeys(req.Header, "host") {
@@ -185,6 +190,9 @@ func asciiRequest(req *http.Request) (*http.Request, error) {
 			a, err := asciiHostport(v)
 			if err != nil {
 				return nil, err
+			}
+			if !httpguts.ValidHostHeader(a) {
+				return nil, fmt.Errorf("invalid Host header %q", v)
 			}
 			if a != v {
 				if !cloned {
@@ -205,8 +213,11 @@ func asciiRequest(req *http.Request) (*http.Request, error) {
 	return out, nil
 }
 
-// asciiURL: u with its host in the asciiName form and an ASCII name in lower case, as
-// browsers and requests send it; u itself when nothing changes.
+// asciiURL: u with its host in the asciiName form and in lower case (an IPv6 address
+// too, but not its zone), as browsers and requests send it; u itself when nothing
+// changes. A name that DNS cannot carry (an empty label, as in "a..example" or
+// ".example"; a label longer than 63 bytes; a name longer than 253) is an error, as it
+// is in requests and browsers.
 func asciiURL(u *url.URL) (*url.URL, error) {
 	if u == nil {
 		return u, nil
@@ -215,15 +226,30 @@ func asciiURL(u *url.URL) (*url.URL, error) {
 	if err != nil {
 		return u, err
 	}
-	if !strings.HasPrefix(host, "[") {
-		host = strings.ToLower(host)
+	if name := u.Hostname(); name != "" && !strings.HasPrefix(host, "[") {
+		if err := dnsLength(asciiName(name)); err != nil {
+			return u, fmt.Errorf("invalid host name %q: %v", name, err)
+		}
 	}
+	host = lowerHost(host)
 	if host == u.Host {
 		return u, nil
 	}
 	v := *u
 	v.Host = host
 	return &v, nil
+}
+
+// lowerHost: host (host[:port], as url.URL.Host) with its ASCII letters in lower
+// case, except the zone of an IPv6 address ("[FE80::1%Eth0]" is "[fe80::1%Eth0]").
+func lowerHost(host string) string {
+	end := len(host)
+	if strings.HasPrefix(host, "[") {
+		if i := strings.IndexByte(host, '%'); i >= 0 {
+			end = i
+		}
+	}
+	return strings.ToLower(host[:end]) + host[end:]
 }
 
 // asciiHostport: a host with an optional port ("name", "name:443", "name:") in the
@@ -448,8 +474,12 @@ func withoutProxyAuthorization(req *http.Request) *http.Request {
 	return out
 }
 
-// safeURL: the URL without user info, query and fragment, for messages.
+// safeURL: the URL without user info, query and fragment, for messages; an http(s) URL
+// without a host keeps its "//" ("http://", not "http:").
 func safeURL(u *url.URL) string {
 	v := url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}
+	if u.Host == "" && u.Opaque == "" && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) {
+		return u.Scheme + "://" + v.EscapedPath()
+	}
 	return v.String()
 }

@@ -45,7 +45,7 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from ._headers import Headers
 from ._proxies import NoProxy, environ_proxies, with_scheme
 from .cookies import CookieJar, JarCookie, _stdlibJar
-from .multipart import choose_boundary, encode_multipart
+from .multipart import FieldError, choose_boundary, encode_multipart
 from .profiles import (ALL_CLIENT_OS, ALL_HEADER_STYLES, ALL_IDENTIFIERS, APPLE_H2_PRIORITY, FIREFOX_H2_EXTRA, HTTP3_FINGERPRINTS, NO_HTTP2, NO_HTTP3,
                        ClientIdentifier, ClientOs, HeaderStyle, Profiles, chromium_major, default_headers, find,
                        dalvik_user_agent, h1_header_slots, header_slots, resolve_header_style, resumes_by_default, validate, validate_os,
@@ -379,6 +379,8 @@ _CookiesArg: TypeAlias = (Mapping[str, str] | CookieJar | http.cookiejar.CookieJ
                           | Iterable[Mapping[str, Any] | JarCookie | http.cookiejar.Cookie] | None)
 _HttpVersionArg: TypeAlias = Literal["auto", "1", "1.1", "h1", "2", "h2", "3", "h3", "quic", 1, 2, 3] | str | int | None
 _ProxyAuthArg: TypeAlias = Literal["basic", "digest", "ntlm", "auto"] | str
+
+
 class _FormItems(Protocol):
     """A form or query as a mapping, names str, bytes or numbers as requests takes them (a
     Mapping[str | bytes, Any] would not take a dict[str, str], whose keys are invariant)."""
@@ -1076,6 +1078,8 @@ def _encodeBody(*, data: Any, jsonBody: Any, files: Any, headers: dict[str, str]
                                       f"fields of the multipart body; got {type(data).__name__}", kind="invalid_request")
         files = _rewindableFiles(files)  # InvalidRequestError for a list that is not of pairs
         try: bodyBytes, contentType = encode_multipart(data, files)
+        except FieldError as exc:
+            raise InvalidRequestError(f"data= with files=: {exc}", kind="invalid_request") from None
         except (TypeError, ValueError) as exc: raise _filesError(exc) from None
         headers.setdefault("Content-Type", contentType)
         return base64.b64encode(bodyBytes).decode("ascii"), True
@@ -2233,10 +2237,11 @@ class _Refused:
     so a subclass that sets the name for itself reads its own value, and an AttributeError
     from elsewhere (a property, a missing _core) keeps its own message. On the class it is
     itself, as other descriptors: help(Session) shows the hint, and code that reads every
-    name of dir(Session) does not fail."""
-    __slots__ = ("name",)
+    name of dir(Session) does not fail; its __doc__ is the hint (inspect.getdoc, pydoc)."""
 
-    def __init__(self, name: str) -> None: self.name = name
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.__doc__ = _FOREIGN_ATTRIBUTES[name]
 
     def __get__(self, obj: Any, owner: Any = None) -> Any:
         if obj is None: return self

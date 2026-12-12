@@ -120,10 +120,11 @@ const urlconnectionMaxFollowUps = 20
 
 // urlconnectionRefuses: HttpURLConnection does not follow this redirect of a
 // method request to from (HttpEngine.followUpRequest): 307 and 308 only after GET
-// and HEAD, and never between http:// and https:// (HttpHandler and HttpsHandler
-// set followSslRedirects to false).
+// and HEAD, never to a URL that HttpUrl does not take (okhttpRefuses; to is nil for
+// a Location that it cannot read), and never between http:// and https://
+// (HttpHandler and HttpsHandler set followSslRedirects to false).
 func urlconnectionRefuses(method string, from, to *url.URL, status int) bool {
-	if from != nil && to != nil && !strings.EqualFold(from.Scheme, to.Scheme) {
+	if okhttpRefuses(to) || from != nil && !strings.EqualFold(from.Scheme, to.Scheme) {
 		return true
 	}
 	if status == http.StatusTemporaryRedirect || status == http.StatusPermanentRedirect {

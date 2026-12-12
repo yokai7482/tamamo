@@ -705,7 +705,7 @@ func (h *hopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if s := strings.ToLower(req.URL.Scheme); s != "http" && s != "https" {
 			return nil, newRouteError(req.URL, "invalid_request", "unsupported URL scheme '"+s+"'; use http:// or https://")
 		}
-		if req.URL.Host == "" { // "http://", "http:///a" (http.LocationReference: "http:a" is relative)
+		if req.URL.Hostname() == "" { // "http://", "http://:8080/" (http.LocationReference: "http:a" is relative)
 			return nil, newRouteError(req.URL, "invalid_request", "no host name in the URL")
 		}
 	}
@@ -788,10 +788,9 @@ func (h *hopTransport) roundTrip(req *http.Request) (*http.Response, error) {
 			req.Header[http.CanonicalHeaderKey(name)] = []string{}
 		}
 	}
-	// fhttp adds "Go-http-client/1.1" unless the exact key "User-Agent" or
-	// "user-agent" is present (so also next to an application "USER-AGENT"), and
-	// "Go-http-client/2.0" on h2 unless some spelling is. A key without values
-	// means "omit" to HTTP/1.1, HTTP/2 (third_party/patches/fhttp.patch) and HTTP/3.
+	// fhttp adds "Go-http-client/1.1" (HTTP/1.1) and "Go-http-client/2.0" (HTTP/2)
+	// unless some spelling of User-Agent is present. A key without values means
+	// "omit" to HTTP/1.1, HTTP/2 (third_party/patches/fhttp.patch) and HTTP/3.
 	if req.Header["User-Agent"] == nil && req.Header["user-agent"] == nil {
 		if !cloned {
 			req = req.Clone(req.Context())

@@ -17,7 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import tamamo
-from tamamo import (ALL_IDENTIFIERS, AsyncSession, CookieJar, Profiles, Response,
+from tamamo import (ALL_IDENTIFIERS, AsyncSession, CookieJar, InvalidRequestError, Profiles, Response,
                         Session, SessionConfigurationError, encode_multipart, find)
 from tamamo.profiles import ALL_CLIENT_OS, default_headers, validate_os
 
@@ -254,6 +254,28 @@ def test_multipart_requests_compat():
     assert b"Content-Type: application/octet-stream" in body  # BytesIO no-ext -> default
     with pytest.raises(ValueError, match="file spec"):
         encode_multipart(None, [("bad", ("a", b"b", "c", "d", "e"))])
+
+
+def test_multipart_names_and_contents_as_requests_takes_them():
+    import array
+    from tamamo import _encodeBody
+    # names and filenames as bytes (UTF-8, as requests decodes them) or numbers (their
+    # text; requests fails on them); any byte buffer as content, as urllib3 sends it
+    body, _ = encode_multipart({b"b": "1", 2: "x"}, [(b"f", (b"n\xc3\xbc.bin", array.array("B", b"AB"))),
+                                                      ("g", ("m", memoryview(b"abcdef")[::2]))], "B")
+    assert body == (b'--B\r\nContent-Disposition: form-data; name="b"\r\n\r\n1\r\n'
+                    b'--B\r\nContent-Disposition: form-data; name="2"\r\n\r\nx\r\n'
+                    b'--B\r\nContent-Disposition: form-data; name="f"; filename="n\xc3\xbc.bin"\r\n'
+                    b'Content-Type: application/octet-stream\r\n\r\nAB\r\n'
+                    b'--B\r\nContent-Disposition: form-data; name="g"; filename="m"\r\n'
+                    b'Content-Type: application/octet-stream\r\n\r\nace\r\n--B--\r\n')
+    # an error in a field of data= says so, not files=; one in a file says files=
+    with pytest.raises(InvalidRequestError, match=r"^data= with files=: the field b'\\xff'"):
+        _encodeBody(data={b"\xff": "1"}, jsonBody=None, files={"f": b"x"}, headers={})
+    with pytest.raises(InvalidRequestError, match=r"^data= with files=: the field <object.*must be a str"):
+        _encodeBody(data={object(): "1"}, jsonBody=None, files={"f": b"x"}, headers={})
+    with pytest.raises(InvalidRequestError, match=r"^files must be .*got float"):
+        _encodeBody(data=None, jsonBody=None, files={"f": ("a", 5.0)}, headers={})
 
 
 def test_invalid_http3_proxy_rejected_before_native_call():
@@ -900,6 +922,9 @@ def test_requests_session_attributes_are_refused():
         with pytest.raises(AttributeError, match=r"^'Session' object has no attribute 'nothing'$"):
             s.nothing  # noqa: B018
     assert "not supported" in repr(Session.proxies)  # help(Session) shows the hint
+    import inspect
+    assert inspect.getdoc(Session.proxies) == ("tamamo takes one proxy URL: pass proxy='http://host:port' to the "
+                                               "session or to a request")
     for cls in (Session, AsyncSession):  # every name that dir() lists can be read from the class
         for name in dir(cls):
             getattr(cls, name)

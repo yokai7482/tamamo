@@ -1022,7 +1022,7 @@ diff --git a/http3/client.go b/http3/client.go
  
  	rsp, err := c.doRequest(req, str)
  	if err != nil { // if any error occurred
-@@ -439,6 +673,7 @@
+@@ -439,11 +673,21 @@
  
  func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Response, error) {
  	trace := httptrace.ContextClientTrace(req.Context())
@@ -1030,6 +1030,20 @@ diff --git a/http3/client.go b/http3/client.go
  	var sendingReqFailed bool
  	if err := str.sendRequestHeader(req); err != nil {
  		traceWroteRequest(trace, err)
+ 		if c.logger != nil {
+ 			c.logger.Debug("error writing request", "error", err)
++		}
++		// tamamo: a header that cannot be encoded (an invalid Host) fails the
++		// request, which was not sent; upstream waited for its response until the
++		// timeout. A failed write still reads the response (0-RTT rejections).
++		var invalid *invalidHeaderError
++		if errors.As(err, &invalid) {
++			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
++			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
++			return nil, invalid.err
+ 		}
+ 		sendingReqFailed = true
+ 	}
 diff --git a/http3/client_fingerprint.go b/http3/client_fingerprint.go
 new file mode 100644
 --- /dev/null
@@ -1698,11 +1712,27 @@ diff --git a/http3/request_writer.go b/http3/request_writer.go
  }
  
  func newRequestWriter() *requestWriter {
-@@ -71,6 +75,31 @@
+@@ -63,7 +67,7 @@
+ 	// TODO: figure out how to add support for trailers
+ 	buf := &bytes.Buffer{}
+ 	if err := w.writeHeaders(buf, req, gzip, streamID, qlogger); err != nil {
+-		return err
++		return &invalidHeaderError{err} // tamamo
+ 	}
+ 	if _, err := wr.Write(buf.Bytes()); err != nil {
+ 		return err
+@@ -71,6 +75,38 @@
  	trace := httptrace.ContextClientTrace(req.Context())
  	traceWroteHeaders(trace)
  	return nil
 +}
++
++// invalidHeaderError: the request header could not be encoded, so nothing was sent
++// (tamamo; ClientConn.doRequest).
++type invalidHeaderError struct{ err error }
++
++func (e *invalidHeaderError) Error() string { return e.err.Error() }
++func (e *invalidHeaderError) Unwrap() error { return e.err }
 +
 +// ownHeaderOrderKey: see WithOwnHeaderOrder (tamamo).
 +type ownHeaderOrderKey struct{}
@@ -1730,7 +1760,7 @@ diff --git a/http3/request_writer.go b/http3/request_writer.go
  }
  
  func (w *requestWriter) writeHeaders(wr io.Writer, req *http.Request, gzip bool, streamID quic.StreamID, qlogger qlogwriter.Recorder) error {
-@@ -202,9 +231,18 @@
+@@ -202,9 +238,18 @@
  		if _, ok := headers["accept-encoding"]; !ok && addGzipHeader {
  			headers["accept-encoding"] = []string{"gzip"}
  		}
@@ -1750,7 +1780,7 @@ diff --git a/http3/request_writer.go b/http3/request_writer.go
  		}
  		if _, ok := headers["trailer"]; !ok && trailers != "" {
  			headers["trailer"] = []string{trailers}
-@@ -228,6 +266,32 @@
+@@ -228,6 +273,32 @@
  			order = make(map[string]int, len(headerOrder))
  			for i, name := range headerOrder {
  				order[strings.ToLower(name)] = i

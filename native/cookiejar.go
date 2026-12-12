@@ -16,6 +16,7 @@ package main
 
 import (
 	"net"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -64,13 +65,25 @@ func newRequestJar() *requestJar {
 }
 
 // normalizeDomain, canonicalHost: names in the form that the connection uses (asciiName),
-// so a cookie for "bücher.example" is one for "xn--bcher-kva.example" (as in Go's cookiejar)
+// so a cookie for "bücher.example" is one for "xn--bcher-kva.example" (as in Go's cookiejar),
+// and an IPv6 address in its short form, so one for "0:0:0:0:0:0:0:1" is one for "::1" (as
+// the Python jar stores it)
 func normalizeDomain(d string) string {
-	return strings.ToLower(strings.TrimSuffix(asciiName(strings.TrimPrefix(strings.TrimSpace(d), ".")), "."))
+	return canonicalName(strings.TrimPrefix(strings.TrimSpace(d), "."))
 }
 
 func canonicalHost(u *url.URL) string {
-	return strings.ToLower(strings.TrimSuffix(asciiName(u.Hostname()), "."))
+	return canonicalName(u.Hostname())
+}
+
+func canonicalName(h string) string {
+	h = strings.ToLower(strings.TrimSuffix(asciiName(h), "."))
+	if strings.Contains(h, ":") {
+		if a, err := netip.ParseAddr(h); err == nil {
+			return strings.ToLower(a.String())
+		}
+	}
+	return h
 }
 
 // seed adds the Python snapshot without recording changes.
@@ -135,7 +148,9 @@ func (e *jarEntry) matchesHost(host string) bool {
 	case e.anyHost:
 		return true
 	case e.hostOnly:
-		return host == e.domain
+		// a host without a dot, as "localhost", is "localhost.local" too, as in
+		// http.cookiejar (requests) and the Python jar
+		return host == e.domain || !strings.Contains(e.domain, ".") && host == e.domain+".local"
 	default:
 		return domainMatch(host, e.domain)
 	}

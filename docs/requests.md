@@ -227,7 +227,7 @@ For how tamamo follows redirects, see [Redirect behavior](#redirect-behavior), l
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `params` | `dict` or other mapping, list or other iterable of pairs, `str`, or `bytes` | `None` | Query string. Lists of values expand (`{"a": [1, 2]}` becomes `a=1&a=2`), a `None` value is left out, and the pairs are appended to an existing `?`. A `str` or `bytes` is appended as it is. |
-| `data` | `dict` or other mapping, list of pairs, `bytes`, `bytearray`, `memoryview`, `str`, or an open file | `None` | Body: a form, raw bytes, text, or the content of a file. See [Request body encoding](#request-body-encoding). |
+| `data` | `dict` or other mapping, list or tuple of pairs, `bytes`, `bytearray`, `memoryview`, `str`, or an open file | `None` | Body: a form, raw bytes, text, or the content of a file. In a form, a `None` value is left out. See [Request body encoding](#request-body-encoding). |
 | `json` | Any JSON-serializable object | `None` | JSON body with `Content-Type: application/json`. Takes precedence over `data`. |
 | `files` | `dict` or list of pairs | `None` | Files for a `multipart/form-data` body. |
 | `headers` | `dict` or list of pairs | `None` | Headers for this request on top of the session headers. `None` as a value removes a header. |
@@ -236,7 +236,7 @@ For how tamamo follows redirects, see [Redirect behavior](#redirect-behavior), l
 | `proxy` | `str` | The session's route | A proxy for this request and all its redirects; `no_proxy` does not apply to it. `""` sends the request directly, even when the session or the environment has a proxy. See [Using proxies](proxies.md). |
 | `allow_redirects` | `bool` | `True` | Follow redirects. |
 | `header_order` | `list[str]` | Session header order | Header order for this request. |
-| `host_override` | `str` | `None` | Value of the `Host` header (`:authority` for HTTP/2 and HTTP/3); a name that is not ASCII is sent in its IDNA form (`xn--...`). The connection, Server Name Indication (SNI), and certificate verification use the host from the URL. A `Host` header that you set wins over it. |
+| `host_override` | `str` | `None` | Value of the `Host` header (`:authority` for HTTP/2 and HTTP/3); a name that is not ASCII is sent in its IDNA form (`xn--...`). The connection, Server Name Indication (SNI), and certificate verification use the host from the URL. A `Host` header that you set wins over it. A value that is not a host name or address with an optional port, such as `a b` or `a/b`, raises `InvalidRequestError`. |
 | `stream` | `bool` | `False` | Return the response when the headers arrive, and read the body later. |
 | `max_content_size` | `int` | Session limit | Limit on the decompressed body for this request. |
 | `retries` | `int` or `Retry` | Session retries | Replaces the session's retries for this request. |
@@ -300,6 +300,10 @@ As in the `requests` library, some headers stay:
 * `Content-Type` for a form, JSON, and multipart is still sent.
 * `{"Cookie": None}` removes only your `Cookie` header. Cookies from the jar are still sent.
 * `Host` and `Content-Length` are always sent.
+
+### The Host header
+
+A `Host` header that you set, in any spelling, replaces the one that tamamo adds, and over HTTP/2 and HTTP/3 it is the `:authority`. It wins over `host_override`. It changes only what the server sees: the connection, the TLS server name, the certificate check, the request to an HTTP proxy, and the cookies use the host of the URL. A redirect to the same host and port keeps the header; a redirect to another host or port sends the name of that host, as in curl. A value that is not a host name or address with an optional port, such as `a b` or `a/b`, raises `InvalidRequestError` before the request is sent.
 
 ### Header validation
 

@@ -24,7 +24,7 @@ A `CookieJar` can be used from several threads and from several `AsyncSession` t
 
 A cookie is sent to a URL only if it meets all of these conditions:
 
-* Domain: A cookie without a `Domain` attribute (host-only) is sent only to the host that set it. A cookie with `Domain=example.com` is sent to `example.com` and all its subdomains. Domains are compared without case, in the form that the connection uses: a name that is not ASCII is encoded by IDNA, so a cookie for `bücher.example` is stored with the domain `xn--bcher-kva.example` and is sent to both spellings of the name.
+* Domain: A cookie without a `Domain` attribute (host-only) is sent only to the host that set it. A cookie with `Domain=example.com` is sent to `example.com` and all its subdomains. Domains are compared without case, in the form that the connection uses: a name that is not ASCII is encoded by IDNA, so a cookie for `bücher.example` is stored with the domain `xn--bcher-kva.example` and is sent to both spellings of the name. An IPv6 address matches in any of its forms: a cookie for `::1` is sent to `[0:0:0:0:0:0:0:1]`. The host is the one in the URL, even if the request sets a `Host` header; the `requests` library and curl use the `Host` header instead.
 * Path: The request path starts with the cookie's `Path`, compared by segments. `/a` matches `/a/b`, but not `/ab`.
 * Secure: A cookie with `Secure` is sent only over `https://`. If it was set over `http://`, it is stored but not sent over `http://`.
 * Expiry: The cookie has not expired. A cookie without `Expires` or `Max-Age` lives until the end of the session.
@@ -62,6 +62,8 @@ with Session() as s:
 ```
 
 A cookie without a domain behaves as in the `requests` library: it is sent to any host. If a cookie with the same name and a matching domain exists for the host, that cookie is sent instead.
+
+The `domain` of `set()` and of the other methods is compared in the same form: case, a leading or trailing dot, a port, and the brackets of an IPv6 address do not matter, so `domain="Example.COM.:443"` is `example.com`. A domain that names no host, such as `.` or `:443`, raises `ValueError`.
 
 `s.cookies[name] = value` changes the value of an existing cookie with this name and path `/`. If there are several, the one with the longest domain changes. If there is none, tamamo creates a cookie without a domain.
 
@@ -184,17 +186,17 @@ A response shows cookies in three places:
 |---|---|
 | `CookieJar.from_file(path, *, format=None)` | Class method. A new jar with the cookies of a JSON or `cookies.txt` file. |
 | `jar[name]` | The value. With several cookies of the same name, the one with the longest domain. Expiry is not checked, so you can read an expired cookie, although it is not sent. Raises `KeyError` if there is no such cookie. |
-| `jar.get(name, default=None)` | Same as `jar[name]`, but returns `default` if there is no such cookie. |
+| `jar.get(name, default=None, domain=None, path=None)` | Same as `jar[name]`, but returns `default` if there is no such cookie. `domain` and `path` choose among cookies of the same name, as in `RequestsCookieJar.get()`. |
 | `name in jar` | Whether there is a cookie with this name. |
 | `jar[name] = value` | See [Set a cookie](#set-a-cookie), earlier in this article. |
 | `jar.set(name, value, *, domain="", path="/", expires=None, secure=False, http_only=False, same_site=None, host_only=False)` | With `domain`: Adds or replaces the cookie with the same `(name, domain, path)`. Without `domain`: Changes the value of an existing cookie with this name and path (the one with the longest domain), and of the other arguments only `expires` applies. If there is none, creates a cookie without a domain. |
-| `jar.update(values, *, domain="")` | Adds several cookies with all their attributes. `values` is a `dict` (each cookie set like `set(name, value, domain=domain)`), another `CookieJar`, an `http.cookiejar.CookieJar`, or a list of dicts in an export format, `JarCookie` objects, or `http.cookiejar.Cookie` objects. A dict without `domain` gets `domain`. A `str` raises `TypeError`. |
+| `jar.update(values, *, domain="")` | Adds several cookies with all their attributes. `values` is a `dict` (each cookie set like `set(name, value, domain=domain)`), another `CookieJar`, an `http.cookiejar.CookieJar`, or a list of dicts in an export format, `JarCookie` objects, or `http.cookiejar.Cookie` objects. A dict without `domain` gets `domain`. A `str` raises `TypeError`. A host-only cookie of a host without a dot that `http.cookiejar` stores as `localhost.local` is taken as the cookie of `localhost`. |
 | `jar.load(header, *, domain="")` | Parses a `Cookie` header value such as `"a=1; b=2"`. |
 | `jar.remove(name, *, domain=None, path=None)` | Deletes cookies. Without `domain` and `path`, deletes all cookies with this name. |
 | `jar.clear_domain(domain)` | Deletes the cookies with this domain. Subdomain cookies stay. |
 | `jar.for_url(url)` | The `list[JarCookie]` that a request to `url` sends, in header order. |
 | `jar.to_dict(*, url=None, domain=None)` | Name to value. With `url`, by all the rules. With `domain`, by host only. Without arguments, all unexpired cookies. |
-| `jar.get_cookie(name)` | An `http.cookiejar.Cookie`, or `None`. |
+| `jar.get_cookie(name, *, domain=None, path=None)` | An `http.cookiejar.Cookie`, or `None`. `domain` and `path` work as in `get()`. |
 | `jar.export(*, format="json", expired=True)` | A list of dicts for saving. With `format="netscape"`, the `cookies.txt` text. With `expired=False`, leaves out expired cookies. |
 | `jar.save(path, *, format=None)` | Writes the cookies to a file or an open text file. |
 | `jar.load_file(path, *, format=None)` | Adds the cookies of a file or an open text file. |

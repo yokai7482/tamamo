@@ -656,12 +656,17 @@ func rewound(req *http.Request, again bool) (*http.Request, bool) {
 	return out, true
 }
 
-// forwardURI: the request target as the transport writes it to a proxy, which
-// the Digest response covers.
+// forwardURI: the request target as the transport writes it to a proxy (fhttp
+// Request.write: the host of the URL, without an IPv6 zone), which the Digest
+// response covers.
 func forwardURI(req *http.Request) string {
-	host := req.Host
-	if host == "" {
-		host = req.URL.Host
+	host := req.URL.Host
+	if strings.HasPrefix(host, "[") {
+		if j := strings.LastIndex(host, "]"); j > 0 {
+			if i := strings.LastIndex(host[:j], "%"); i >= 0 {
+				host = host[:i] + host[j:]
+			}
+		}
 	}
 	return req.URL.Scheme + "://" + host + req.URL.RequestURI()
 }

@@ -25,7 +25,7 @@ diff --git a/client.go b/client.go
  		}
  	case 307, 308:
  		redirectMethod = reqMethod
-@@ -627,7 +632,8 @@
+@@ -627,21 +632,30 @@
  				// observed in the wild. See issues #17773 and #49281.
  				return resp, nil
  			}
@@ -33,18 +33,40 @@ diff --git a/client.go b/client.go
 +			ref := LocationReference(req.URL, loc)
 +			u, err := req.URL.Parse(ref)
  			if err != nil {
++				// tamamo: a CheckRedirect that does not follow a Location it
++				// cannot read (okhttp: HttpUrl.resolve returns null), or any
++				// redirect (allow_redirects=False), gets the follow-up without a
++				// URL and returns the response with ErrUseLastResponse
++				if c.CheckRedirect != nil && c.CheckRedirect(&Request{Method: redirectMethod, Response: resp,
++					Header: make(Header), ctx: reqs[0].ctx}, reqs) == ErrUseLastResponse {
++					return resp, nil
++				}
  				resp.closeBody()
  				return nil, uerr(fmt.Errorf("failed to parse Location header %q: %v", loc, err))
-@@ -637,7 +643,7 @@
- 				// If the caller specified a custom Host header and the
- 				// redirect location is relative, preserve the Host header
- 				// through the redirect. See issue #22233.
--				if u, _ := url.Parse(loc); u != nil && !u.IsAbs() {
-+				if u, _ := url.Parse(ref); u != nil && !u.IsAbs() {
- 					host = req.Host
- 				}
  			}
-@@ -660,17 +666,22 @@
++			u.Host = lowerHost(u.Host) // tamamo: one spelling for the header copier and the jar
++			ireq := reqs[0]
+ 			host := ""
+-			if req.Host != "" && req.Host != req.URL.Host {
+-				// If the caller specified a custom Host header and the
+-				// redirect location is relative, preserve the Host header
+-				// through the redirect. See issue #22233.
+-				if u, _ := url.Parse(loc); u != nil && !u.IsAbs() {
+-					host = req.Host
+-				}
+-			}
+-			ireq := reqs[0]
++			if ireq.Host != "" && ireq.Host != ireq.URL.Host && SameAuthority(ireq.URL, u) {
++				// tamamo: the Host of the first request (host_override)
++				// stays while the redirects stay on its host and port, as a
++				// Host header that the caller set does (makeHeadersCopier);
++				// Go kept it on relative redirects only (issue #22233)
++				host = ireq.Host
++			}
+ 			req = &Request{
+ 				Method:   redirectMethod,
+ 				Response: resp,
+@@ -660,17 +674,22 @@
  				req.ContentLength = ireq.ContentLength
  			}
  
@@ -76,27 +98,119 @@ diff --git a/client.go b/client.go
  				}
  			}
  			err = c.checkRedirect(req, reqs)
-@@ -794,9 +805,26 @@
+@@ -785,6 +804,12 @@
+ 		// Copy the initial request's Header Values
+ 		// (at least the safe ones).
+ 		for k, vv := range ireqhdr {
++			// tamamo: a Host header that the caller set goes only to the host
++			// and port of the first request, as curl sends it; elsewhere the
++			// hop names its own host (in Host and :authority, matching SNI)
++			if strings.EqualFold(k, "Host") && !SameAuthority(ireq.URL, req.URL) {
++				continue
++			}
+ 			if shouldCopyHeaderOnRedirect(k, preq.URL, req.URL) {
+ 				req.Header[k] = vv
+ 			}
+@@ -794,9 +819,105 @@
  	}
  }
  
-+// tamamo: up to 20 redirects, as in the Fetch standard and Chromium; Go stopped at
-+// the 10th (following 9)
 +// LocationReference: the reference that a Location header loc of a response to base
-+// names. A loc with the scheme of base and no authority ("http:foo", "http:/a") is
-+// relative to base, as requests (urljoin) and browsers (the WHATWG URL parser) take it;
-+// url.Parse would take it as an absolute URL without a host. Any other loc as it is.
++// names, in the form url.Parse reads as browsers (the WHATWG URL parser) and okhttp
++// (HttpUrl.Builder.parse) read an http or https URL:
++//   - a backslash before the query or fragment is a slash ("\\host\\x" is "//host/x");
++//   - after the scheme of base, fewer than two slashes make loc relative to base
++//     ("http:foo", "http:/a"), where url.Parse sees a URL without a host; requests
++//     (urljoin) reads these so too;
++//   - after another http or https scheme, or after two or more slashes, the authority
++//     comes after all of the slashes: "http:///get" and "///get" are http://get/, and
++//     "https:get" from an http:// page is https://get/ (requests: /get on the same host);
++//   - a first path segment with a colon that does not follow a scheme ("1abc:x") is a
++//     path, which url.Parse refuses.
++//
++// Tabs and newlines are removed, and spaces and control characters at the ends. Any
++// other loc, such as one with another scheme, is returned as it is.
 +func LocationReference(base *url.URL, loc string) string {
-+	scheme, rest, ok := strings.Cut(loc, ":")
-+	if !ok || base == nil || !strings.EqualFold(scheme, base.Scheme) || strings.HasPrefix(rest, "//") {
++	if base == nil || !specialScheme(base.Scheme) {
 +		return loc
 +	}
-+	if rest != "" && rest[0] != '/' && rest[0] != '?' && rest[0] != '#' {
-+		return "./" + rest // "http:a:b": the path "a:b", not the scheme "a"
++	loc = strings.Map(func(r rune) rune {
++		if r == '\t' || r == '\n' || r == '\r' {
++			return -1
++		}
++		return r
++	}, loc)
++	loc = strings.TrimFunc(loc, func(r rune) bool { return r <= ' ' })
++	scheme, rest, hasScheme := cutScheme(loc)
++	if hasScheme && !specialScheme(scheme) {
++		return loc
++	}
++	if end := strings.IndexAny(rest, "?#"); end >= 0 {
++		rest = strings.ReplaceAll(rest[:end], `\`, "/") + rest[end:]
++	} else {
++		rest = strings.ReplaceAll(rest, `\`, "/")
++	}
++	slashes := len(rest) - len(strings.TrimLeft(rest, "/"))
++	switch {
++	case hasScheme && (slashes >= 2 || !strings.EqualFold(scheme, base.Scheme)):
++		return scheme + "://" + rest[slashes:]
++	case slashes >= 2:
++		return "//" + rest[slashes:]
++	case slashes == 0 && rest != "" && rest[0] != '?' && rest[0] != '#':
++		if hasScheme || strings.Contains(rest[:strings.IndexAny(rest+"/", "/?#")], ":") {
++			return "./" + rest // "http:a:b", "1abc:x": the path, not the scheme "a"
++		}
 +	}
 +	return rest
 +}
 +
++// cutScheme: the scheme of loc (a letter, then letters, digits, "+", "-", "."; then
++// ":") and the rest; otherwise loc itself.
++func cutScheme(loc string) (scheme, rest string, ok bool) {
++	for i := 0; i < len(loc); i++ {
++		c := loc[i]
++		switch {
++		case 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z':
++		case i > 0 && ('0' <= c && c <= '9' || c == '+' || c == '-' || c == '.'):
++		case i > 0 && c == ':':
++			return loc[:i], loc[i+1:], true
++		default:
++			return "", loc, false
++		}
++	}
++	return "", loc, false
++}
++
++func specialScheme(s string) bool {
++	return strings.EqualFold(s, "http") || strings.EqualFold(s, "https")
++}
++
++// lowerHost: host (host[:port], as url.URL.Host) with its ASCII letters in lower
++// case, except the zone of an IPv6 address ("[fe80::1%Eth0]").
++func lowerHost(host string) string {
++	end := len(host)
++	if strings.HasPrefix(host, "[") {
++		if i := strings.Index(host, "%"); i >= 0 {
++			end = i
++		}
++	}
++	b := []byte(host)
++	for i := 0; i < end; i++ {
++		if 'A' <= b[i] && b[i] <= 'Z' {
++			b[i] += 'a' - 'A'
++		}
++	}
++	return string(b)
++}
++
++// SameAuthority: a and b name the same host (in any case) and port, the default port
++// of their scheme if none.
++func SameAuthority(a, b *url.URL) bool {
++	return strings.EqualFold(canonicalAddr(a), canonicalAddr(b))
++}
++
++// tamamo: up to 20 redirects, as in the Fetch standard and Chromium; Go stopped at
++// the 10th (following 9)
  func defaultCheckRedirect(req *Request, via []*Request) error {
 -	if len(via) >= 10 {
 -		return errors.New("stopped after 10 redirects")
@@ -462,7 +576,22 @@ diff --git a/request.go b/request.go
  // extraHeaders may be nil
  // waitForContinue may be nil
  // always closes body
-@@ -622,14 +644,13 @@
+@@ -585,7 +607,13 @@
+ 
+ 	ruri := r.URL.RequestURI()
+ 	if usingProxy && r.URL.Scheme != "" && r.URL.Opaque == "" {
+-		ruri = r.URL.Scheme + "://" + host + ruri
++		// tamamo: the proxy connects to the host of the URL, as with curl and
++		// requests; the Host header (r.Host) may name another
++		target := host
++		if h := removeZone(cleanHost(r.URL.Host)); h != "" {
++			target = h
++		}
++		ruri = r.URL.Scheme + "://" + target + ruri
+ 	} else if r.Method == "CONNECT" && r.URL.Path == "" {
+ 		// CONNECT requests normally give just the host and port, not a full URL.
+ 		ruri = host
+@@ -622,14 +650,13 @@
  		r.Header = make(Header)
  	}
  
@@ -481,7 +610,7 @@ diff --git a/request.go b/request.go
  		r.Header.Set("User-Agent", "Go-http-client/1.1")
  	}
  
-@@ -643,7 +664,14 @@
+@@ -643,7 +670,14 @@
  		return err
  	}
  

@@ -13,34 +13,47 @@ from datetime import datetime
 from http.cookiejar import Cookie
 from time import time
 from typing import Any, Iterator, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from ._proxies import _host
 
 
 def _normalize_domain(domain: str) -> str:
-    """A cookie domain as the jar stores it: without a leading or trailing dot and a port, an
-    IPv6 address without brackets, a name in the form of _asciiHost."""
-    name = domain.strip(".")
-    if name.startswith("["): name = name[1:].split("]", 1)[0]  # [::1] or [::1]:8080
+    """A cookie domain as the jar stores it: without a port and a leading or trailing dot, an
+    IPv6 address without brackets (its zone unescaped, as in a URL), a name in the form of
+    _asciiHost. A domain that names no host (".", ":443", "[]") is a ValueError: an empty
+    domain is the one of a cookie for every host."""
+    name = domain.lstrip(".")
+    if name.startswith("["): name = unquote(name[1:].split("]", 1)[0])  # [::1], [::1]:8080, [fe80::1%25eth0]
     elif name.count(":") == 1: name = name.split(":", 1)[0]  # name:port; an IPv6 address has more
-    return _asciiHost(name)
+    name = _asciiHost(name.strip("."))
+    if domain and not name: raise ValueError(f"the cookie domain {domain!r} names no host")
+    return name
 
 
 def _asciiHost(host: str) -> str:
     """A host name in lower case and in the form that the connection uses: a name that is not
     ASCII mapped and encoded by IDNA (UTS #46) in the native library, which stores the cookies
     of a response for that form (native/cookiejar.go), so "bücher.example" and
-    "xn--bcher-kva.example" are one name. Without the native library, the name as it is."""
-    if host.isascii(): return host.lower()
-    return _idnaHost(host)
+    "xn--bcher-kva.example" are one name; an IPv6 address in its short form ("::1", not
+    "0:0:0:0:0:0:0:1"). Without the native library, a name that is not ASCII as it is."""
+    if not host.isascii(): return _idnaHost(host)
+    host = host.lower()
+    if ":" in host:
+        try: return str(ipaddress.IPv6Address(host))
+        except ValueError: pass
+    return host
+
+
+def _idnaHost(host: str) -> str:
+    try: return _idnaName(host)
+    except RuntimeError: return host.lower()  # TLSClientError: no native library (not cached)
 
 
 @lru_cache(maxsize=512)
-def _idnaHost(host: str) -> str:  # one native call per name, not per cookie
+def _idnaName(host: str) -> str:  # one native call per name, not per cookie
     from ._proxies import no_proxy_host
-    try: return no_proxy_host(host).rstrip(".")
-    except RuntimeError: return host.lower()  # TLSClientError: no native library
+    return no_proxy_host(host).rstrip(".")
 
 
 def _is_ip(host: str) -> bool:
@@ -122,13 +135,18 @@ def _fromMapping(item: Mapping[str, Any], domain: str) -> dict[str, Any]:
 
 def _fromStdlib(c: http.cookiejar.Cookie) -> dict[str, Any]:
     """An http.cookiejar.Cookie (requests' RequestsCookieJar, curl_cffi, httpx): a domain
-    without the leading dot that was not set by a Domain attribute is host-only."""
+    without the leading dot that was not set by a Domain attribute is host-only. Such a
+    cookie of a host without a dot is kept for "<host>.local" (http.cookiejar's effective
+    host name, RFC 2965): it is the cookie of the host, as http.cookiejar sends it to both."""
     httpOnly = any(c.has_nonstandard_attr(k) for k in ("HttpOnly", "httponly"))
     sameSite = next((c.get_nonstandard_attr(k) for k in ("SameSite", "samesite") if c.has_nonstandard_attr(k)), None)
-    return {"name": c.name, "value": c.value or "", "domain": c.domain or "", "path": c.path or "/",
+    domain = c.domain or ""
+    if not c.domain_specified and domain.lower().endswith(".local") and "." not in domain[:-6].strip("."):
+        domain = domain[:-6]
+    return {"name": c.name, "value": c.value or "", "domain": domain, "path": c.path or "/",
             "expires": _expiry(c.expires), "secure": bool(c.secure), "http_only": httpOnly,
             "same_site": _SAME_SITE.get(str(sameSite).lower()) if sameSite else None,
-            "host_only": bool(c.domain) and not c.domain.startswith(".") and not c.domain_specified}
+            "host_only": bool(domain) and not domain.startswith(".") and not c.domain_specified}
 
 
 def _stdlibJar(value: Any) -> http.cookiejar.CookieJar | None:
@@ -210,7 +228,11 @@ class JarCookie:
 
     def matches(self, host: str) -> bool:
         if not self.domain: return True  # set without a domain: every host (requests semantics)
-        return host == self.domain if self.host_only else _domain_match(host, self.domain)
+        if self.host_only:
+            # a host without a dot, as "localhost", is "localhost.local" too, as in
+            # http.cookiejar (requests); see _fromStdlib
+            return host == self.domain or ("." not in self.domain and host == self.domain + ".local")
+        return _domain_match(host, self.domain)
 
 
 class CookieJar:
@@ -334,13 +356,20 @@ class CookieJar:
             name, sep, value = pair.strip().partition("=")
             if sep and name: self.set(name, value, domain=domain)
 
-    def get_cookie(self, name: str) -> Cookie | None:
-        with self._lock: found = [c for c in self._items if c.name == name]
+    def get_cookie(self, name: str, *, domain: str | None = None, path: str | None = None) -> Cookie | None:
+        """The cookie ``name`` (of ``domain`` and ``path`` when given); of several, the one
+        with the longest domain."""
+        domain = None if domain is None else _normalize_domain(domain)
+        with self._lock:
+            found = [c for c in self._items if c.name == name and (domain is None or c.domain == domain)
+                     and (path is None or c.path == path)]
         if not found: return None
         return _toStdlib(max(found, key=lambda x: len(x.domain)))
 
-    def get(self, name: str, default: Any = None) -> Any:
-        item = self.get_cookie(name)
+    def get(self, name: str, default: Any = None, domain: str | None = None, path: str | None = None) -> Any:
+        """The value of the cookie ``name``, as RequestsCookieJar.get takes it (``domain``
+        and ``path`` choose among cookies of one name)."""
+        item = self.get_cookie(name, domain=domain, path=path)
         return item.value if item else default
 
     def remove(self, name: str, *, domain: str | None = None, path: str | None = None) -> None:
@@ -372,7 +401,7 @@ class CookieJar:
         domain / host-only match, path match, Secure only over https, not expired."""
         parts = urlsplit(url)
         host = parts.hostname or ""
-        if not host.isascii() or "%" in host: host = _asciiHost(_host(parts.netloc))  # as the request goes
+        if not host.isascii() or "%" in host or ":" in host: host = _asciiHost(_host(parts.netloc))  # as the request goes
         host = host.rstrip(".")
         path = parts.path or "/"
         secure = parts.scheme.lower() in ("https", "wss")

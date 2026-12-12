@@ -159,8 +159,10 @@ func TestAsciiURL(t *testing.T) {
 		{"http://user:pw@b\u00fccher.example/", "http://user:pw@xn--bcher-kva.example/"},
 		{"http://\uff11\uff12\uff17.0.0.1:81/", "http://127.0.0.1:81/"},
 		{"https://Example.COM/", "https://example.com/"}, // in lower case, as browsers and requests send it
-		{"https://[FE80::1]/", "https://[FE80::1]/"},
+		{"https://[FE80::1]/", "https://[fe80::1]/"},
 		{"https://[fe80::1%25eth0]:443/", "https://[fe80::1%25eth0]:443/"},
+		{"https://[FE80::A%25Eth0]/", "https://[fe80::a%25Eth0]/"}, // the zone as it is
+		{"https://a.example./", "https://a.example./"},
 		{"http://b\u00fccher.example:/", "http://xn--bcher-kva.example:/"},
 	}
 	for _, c := range cases {
@@ -245,27 +247,80 @@ func TestAsciiRequest(t *testing.T) {
 	}
 }
 
-// a Location with the scheme of the request and no host is relative to it, as requests
-// (urljoin) and browsers resolve it; any other as it is
+// a Location resolves as browsers (the WHATWG URL parser) and okhttp (HttpUrl) resolve
+// it: with the scheme of the request and fewer than two slashes, relative to it (as
+// requests too); after two or more slashes or slashes and backslashes, or after another
+// http(s) scheme, an authority
 func TestLocationReference(t *testing.T) {
 	base, _ := url.Parse("http://h.example/r/x?q=1")
 	cases := map[string]string{
-		"http:foo":            "http://h.example/r/foo",
-		"HTTP:/get":           "http://h.example/get",
-		"http:a:b":            "http://h.example/r/a:b",
-		"http:?z=2":           "http://h.example/r/x?z=2",
-		"http://other/p":      "http://other/p",
-		"http:///get":         "http:///get",
-		"https:foo":           "https:foo",
-		"/abs":                "http://h.example/abs",
-		"rel":                 "http://h.example/r/rel",
-		"javascript:alert(1)": "javascript:alert(1)",
+		"http:foo":              "http://h.example/r/foo",
+		"HTTP:/get":             "http://h.example/get",
+		"http:a:b":              "http://h.example/r/a:b",
+		"http:?z=2":             "http://h.example/r/x?z=2",
+		"http:":                 "http://h.example/r/x?q=1",
+		"http://other/p":        "http://other/p",
+		"http:///get":           "http://get",
+		"///get/p":              "http://get/p",
+		"http:////get":          "http://get",
+		`http:\\evil.example\x`: "http://evil.example/x",
+		`\\evil.example\x`:      "http://evil.example/x",
+		`/\evil.example`:        "http://evil.example",
+		`/a\b?c\d#e\f`:          `http://h.example/a/b?c\d#e%5Cf`,
+		"https:foo":             "https://foo",
+		"https:/foo/p":          "https://foo/p",
+		"https:":                "https:",
+		"1abc:x":                "http://h.example/r/1abc:x",
+		" \t/abs\n ":            "http://h.example/abs",
+		"/a\tb":                 "http://h.example/ab",
+		"/abs":                  "http://h.example/abs",
+		"rel":                   "http://h.example/r/rel",
+		"javascript:alert(1)":   "javascript:alert(1)",
+		"ftp://f.example/x":     "ftp://f.example/x",
 	}
 	for loc, want := range cases {
 		u, err := base.Parse(http.LocationReference(base, loc))
 		if err != nil || u.String() != want {
 			t.Errorf("%q: %v, %v; want %q", loc, u, err, want)
 		}
+	}
+	secure, _ := url.Parse("https://h.example/")
+	if u, err := secure.Parse(http.LocationReference(secure, "http:foo")); err != nil || u.String() != "http://foo" {
+		t.Errorf("http:foo from https: %v, %v", u, err)
+	}
+}
+
+// a URL whose name DNS cannot carry is an error, ASCII or not
+func TestAsciiURLRefusesNames(t *testing.T) {
+	for _, raw := range []string{"http://a..example/", "http://.example/", "http://a.example../",
+		"http://" + strings.Repeat("a", 64) + ".example/", "http://b\u00fccher..example/"} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", raw, err)
+		}
+		if _, err := asciiURL(u); err == nil {
+			t.Errorf("asciiURL(%q): no error", raw)
+		}
+	}
+}
+
+// an IPv6 address in its short form in both jars: a cookie for "::1" is one for
+// "0:0:0:0:0:0:0:1", and the other way around
+func TestRequestJarIPv6Forms(t *testing.T) {
+	j := newRequestJar()
+	j.seed([]seedCookie{{Name: "short", Value: "1", Domain: "::1", Path: "/"},
+		{Name: "long", Value: "2", Domain: "0:0:0:0:0:0:0:1", Path: "/"},
+		{Name: "zone", Value: "3", Domain: "FE80::1%eth0", Path: "/"}})
+	u, _ := url.Parse("http://[0:0::1]:8080/")
+	if got := j.Cookies(u); len(got) != 2 {
+		t.Errorf("Cookies(%s) = %v, want short and long", u, got)
+	}
+	z, _ := url.Parse("http://[fe80:0::1%25eth0]/")
+	if got := j.Cookies(z); len(got) != 1 || got[0].Name != "zone" {
+		t.Errorf("Cookies(%s) = %v, want zone", z, got)
+	}
+	if got := canonicalName("::FFFF:1.2.3.4"); got != "::ffff:1.2.3.4" {
+		t.Errorf("canonicalName = %q", got)
 	}
 }
 

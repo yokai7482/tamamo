@@ -607,7 +607,13 @@ func (r *Request) write(w io.Writer, usingProxy bool, extraHeaders Header, waitF
 
 	ruri := r.URL.RequestURI()
 	if usingProxy && r.URL.Scheme != "" && r.URL.Opaque == "" {
-		ruri = r.URL.Scheme + "://" + host + ruri
+		// tamamo: the proxy connects to the host of the URL, as with curl and
+		// requests; the Host header (r.Host) may name another
+		target := host
+		if h := removeZone(cleanHost(r.URL.Host)); h != "" {
+			target = h
+		}
+		ruri = r.URL.Scheme + "://" + target + ruri
 	} else if r.Method == "CONNECT" && r.URL.Path == "" {
 		// CONNECT requests normally give just the host and port, not a full URL.
 		ruri = host

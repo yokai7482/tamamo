@@ -17,6 +17,11 @@ from typing import Any, Mapping, Sequence
 __all__ = ["encode_multipart", "choose_boundary"]
 
 
+class FieldError(TypeError):
+    """A field of data (not a file) that cannot be encoded: encode_multipart raises it
+    so that the caller can tell data from files."""
+
+
 def choose_boundary() -> str:
     """Chrome-style boundary: ----WebKitFormBoundary + 16 hex chars."""
     return "----WebKitFormBoundary" + uuid.uuid4().hex[:16]
@@ -30,6 +35,26 @@ def _guessMimetype(filename: str | None) -> str:
 def _quotePartValue(key: str, value: str) -> str:
     # percent-escape ", CR and LF exactly like requests/urllib3 and browsers do
     return f'{key}="{value.translate({10: "%0A", 13: "%0D", 34: "%22"})}"'
+
+
+def _text(what: str, value: Any) -> str:
+    """A name or a filename as text: bytes in UTF-8 (as requests and urllib3 decode them),
+    a number as its text (as urlencode writes it; requests fails on one)."""
+    if isinstance(value, str): return value
+    if isinstance(value, (bytes, bytearray)):
+        try: return bytes(value).decode("utf-8")
+        except UnicodeDecodeError as exc: raise TypeError(f"the {what} {value!r} is not UTF-8: {exc}") from None
+    if isinstance(value, (int, float)): return str(value)
+    raise TypeError(f"the {what} must be a str, bytes, or a number; got {type(value).__name__}")
+
+
+def _content(content: Any) -> bytes:
+    if isinstance(content, int): content = str(content)  # as urllib3: an integer is its text
+    if isinstance(content, str): return content.encode()
+    try: return memoryview(content).tobytes()  # bytes, bytearray, memoryview, array, mmap...
+    except TypeError:
+        raise TypeError(f"the content of a file must be bytes, a str, or a file object; got "
+                        f"{type(content).__name__}") from None
 
 
 def _guessFilename(fileobj: Any) -> str | None:
@@ -54,10 +79,12 @@ def encode_multipart(data: Mapping[str, Any] | Sequence[tuple[str, Any]] | None,
     boundary = boundary or choose_boundary()
     parts: list[bytes] = []
 
-    def part(name: str, filename: str | None, content: str | bytes | bytearray,
+    def part(name: Any, filename: Any, content: Any,
              contentType: str | None = None, extraHeaders: Mapping[str, str] | None = None) -> None:
-        disposition = f'form-data; {_quotePartValue("name", name)}'
+        body = _content(content)
+        disposition = f'form-data; {_quotePartValue("name", _text("name", name))}'
         if filename is not None:
+            filename = _text("filename", filename)
             disposition += f'; {_quotePartValue("filename", filename)}'
         partHeaders = {"Content-Disposition": disposition}
         if filename is not None:
@@ -67,10 +94,7 @@ def encode_multipart(data: Mapping[str, Any] | Sequence[tuple[str, Any]] | None,
         if extraHeaders: partHeaders.update(extraHeaders)
         head = f"--{boundary}\r\n" + "".join(f"{key}: {value}\r\n" for key, value in partHeaders.items()) + "\r\n"
         parts.append(head.encode())
-        if isinstance(content, int): content = str(content)  # as urllib3: a number is its text
-        if not isinstance(content, (str, bytes, bytearray, memoryview)):
-            raise TypeError(f"the content of a file must be bytes, a str, or a file object; got {type(content).__name__}")
-        parts.append(content.encode() if isinstance(content, str) else bytes(content))
+        parts.append(body)
         parts.append(b"\r\n")
 
     # fields: scalar/list values, None items skipped, bytes sent raw
@@ -83,7 +107,8 @@ def encode_multipart(data: Mapping[str, Any] | Sequence[tuple[str, Any]] | None,
             items = list(value)
         for item in items:
             if item is None: continue
-            part(name, None, item if isinstance(item, (bytes, bytearray)) else str(item))
+            try: part(name, None, item if isinstance(item, (bytes, bytearray)) else str(item))
+            except TypeError as exc: raise FieldError(f"the field {name!r}: {exc}") from None
 
     # files: bare file objects/bytes/str or (filename, content[, content type[, extra headers]])
     for name, spec in _multipartEntries(files):
@@ -104,6 +129,7 @@ def encode_multipart(data: Mapping[str, Any] | Sequence[tuple[str, Any]] | None,
             filename = _guessFilename(spec) or name
         if content is None: continue
         if hasattr(content, "read"): content = content.read()
+        if filename is not None: filename = _text("filename", filename)
         if filename is not None and contentType is None:
             contentType = _guessMimetype(filename)
         part(name, filename, content, contentType, extraHeaders)

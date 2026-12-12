@@ -1102,6 +1102,63 @@ def test_the_host_header_has_the_name_in_one_form(native, target, identifier):
         assert s.get(f"{target}/get", host_override="Over.Example").json()["headers"]["host"] == "Over.Example"
 
 
+ALL_PROFILES = ["chrome_133", "okhttp4_android_13", "urlconnection_android_14"]
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_a_host_that_is_not_a_host_is_an_invalid_request(native, target, identifier):
+    # not sent as written ("a b"), nor cut at the "/" (the browser profiles sent "a")
+    with Session(timeout=10, retries=2, client_identifier=identifier) as s:
+        before = len(Echo.seen)
+        for options, message in (({"headers": {"Host": "a b"}}, 'invalid Host header "a b"'),
+                                 ({"headers": {"Host": "a.example/x"}}, 'invalid Host header "a.example/x"'),
+                                 ({"host_override": "a/b"}, 'invalid host_override "a/b"'),
+                                 ({"host_override": "a@b"}, 'invalid host_override "a@b"')):
+            with pytest.raises(InvalidRequestError, match=re.escape(message)):
+                s.get(f"{target}/get", **options)
+        assert len(Echo.seen) == before
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+@pytest.mark.parametrize("scheme", [None, "digest"])
+def test_a_proxy_is_asked_for_the_url_not_the_host_header(native, proxies, target, identifier, scheme):
+    # the absolute-form target is the URL, as curl and requests send it: a Host header or
+    # a host_override is the Host header only (before, the proxy was asked for that name);
+    # the uri of Digest is the same target
+    p = proxies(scheme)
+    with Session(proxy=p.url(), proxy_auth=scheme or "auto", timeout=10, client_identifier=identifier) as s:
+        for options, host in (({"headers": {"Host": "a.example"}}, "a.example"),
+                              ({"host_override": "o.example"}, "o.example")):
+            r = s.get(f"{target}/get", **options)
+            assert (r.status_code, r.json()["headers"]["host"]) == (200, host)
+    assert {uri for method, uri, *_ in p.log} == {f"{target}/get"}
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_a_redirect_keeps_the_host_header_on_the_same_host_and_port(native, target, identifier):
+    # as curl (the same host) and httpx (the same origin): a Host header or a host_override
+    # is for the host of the request; a redirect to another one goes to that one (before,
+    # the Host header went to every host, and a host_override was dropped on an absolute
+    # redirect to the same URL)
+    port = int(target.rsplit(":", 1)[1])
+    with Session(timeout=10, client_identifier=identifier) as s:
+        for options in ({"headers": {"Host": "a.example"}}, {"host_override": "a.example"}):
+            for location, host in (("/get", "a.example"), (f"{target}/get", "a.example"),
+                                   (f"http://localhost:{port}/get", f"localhost:{port}")):
+                r = s.get(f"{target}/redirect?to={location}", **options)
+                assert (r.json()["headers"]["host"], len(r.history)) == (host, 1), (options, location)
+
+
+@pytest.mark.parametrize("identifier", ALL_PROFILES)
+def test_a_redirect_to_the_same_host_in_other_case_keeps_the_credentials(native, target, identifier):
+    # a host name in another case is the same host: Authorization stays, and the URL is
+    # in lower case
+    port = int(target.rsplit(":", 1)[1])
+    with Session(timeout=10, client_identifier=identifier) as s:
+        r = s.get(f"http://localhost:{port}/redirect?to=http://LOCALHOST:{port}/get", headers={"Authorization": "x"})
+        assert (r.url, r.json()["headers"].get("authorization")) == (f"http://localhost:{port}/get", "x")
+
+
 def test_a_host_name_that_idna_refuses_is_an_invalid_request(native, target):
     # requests raises InvalidURL for these: the name is not sent to a resolver or a server
     # in some other form; a redirect to one, or a host_override, fails the same way
@@ -1119,6 +1176,17 @@ def test_a_host_name_that_idna_refuses_is_an_invalid_request(native, target):
             with pytest.raises(InvalidRequestError, match="invalid host name"):
                 s.get(f"{target}/get", headers={"Host": name})
             assert len(Echo.seen) == before + 1
+    # an ASCII name of a URL too (not one of a Host header or a host_override, which goes
+    # to no resolver and is sent as it is, as curl and requests send it)
+    for name in ("a..example", ".example", "x" * 64 + ".example", "a.example.."):
+        with Session(timeout=10, retries=2) as s:
+            with pytest.raises(InvalidRequestError, match="invalid host name"):
+                s.get(f"http://{name}/")
+            before = len(Echo.seen)
+            with pytest.raises(InvalidRequestError, match=r"^redirect to http://.*: invalid host name"):
+                s.get(f"{target}/redirect?to=http://{name}/")
+            assert len(Echo.seen) == before + 1
+            assert s.get(f"{target}/get", headers={"Host": name}).json()["headers"]["host"] == name
     with Session(timeout=10) as s:  # a name with a dot at the end (the root) is one
         port = int(target.rsplit(":", 1)[1])
         assert s.get(f"http://\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54.:{port}/get").status_code == 200
@@ -1138,9 +1206,9 @@ def test_a_redirect_to_another_scheme_is_an_invalid_request(native, target, sche
 
 
 @pytest.mark.parametrize("location, message", [
-    ("http://", 'redirect to "http:": no host name in the URL'),
-    ("http:///get", "redirect to http:///get: no host name in the URL"),
-    ("https:get", 'redirect to "https:": no host name in the URL'),
+    ("http://", "redirect to http://: no host name in the URL"),
+    ("https:", "redirect to https://: no host name in the URL"),
+    ("http://:1/x", "redirect to http://:1/x: no host name in the URL"),  # not the host of the request
     ("javascript:alert(1)", 'redirect to "javascript:": unsupported URL scheme \'javascript\''),
 ])
 def test_a_redirect_without_a_host_is_an_invalid_request(native, target, location, message):
@@ -1162,13 +1230,41 @@ def test_a_redirect_with_the_scheme_and_no_host_is_relative(native, target, iden
             assert (r.status_code, r.json()["path"], len(r.history)) == (200, path, 1)
 
 
-@pytest.mark.parametrize("location", ["ftp://127.0.0.1/x", "wss://127.0.0.1/x", "http://", "http:///get"])
-def test_okhttp_returns_a_redirect_it_cannot_follow(native, target, location):
+@pytest.mark.parametrize("identifier", ["okhttp4_android_13", "urlconnection_android_14"])
+@pytest.mark.parametrize("location", ["ftp://127.0.0.1/x", "wss://127.0.0.1/x", "http://", "https:",
+                                      "http://:1/x", "http://a%20b/"])
+def test_okhttp_returns_a_redirect_it_cannot_follow(native, target, identifier, location):
     # okhttp's HttpUrl takes no such URL (RetryAndFollowUpInterceptor: resolve returns
-    # null): the redirect is the response
-    with Session(timeout=10, client_identifier="okhttp4_android_13") as s:
+    # null): the redirect is the response; HttpURLConnection follows okhttp
+    with Session(timeout=10, client_identifier=identifier) as s:
         r = s.get(f"{target}/redirect?to={location}")
         assert (r.status_code, r.headers["Location"], r.history) == (302, [location], [])
+
+
+def test_a_location_that_cannot_be_parsed_without_following(native, target):
+    # the redirect is the response, as requests returns it (allow_redirects=False); a
+    # browser profile that follows it fails as before
+    with Session(timeout=10, client_identifier="chrome_133") as s:
+        r = s.get(f"{target}/redirect?to=http://a%20b/", allow_redirects=False)
+        assert (r.status_code, r.headers["Location"]) == (302, ["http://a%20b/"])
+        with pytest.raises(tamamo.RequestError, match="failed to parse Location header"):
+            s.get(f"{target}/redirect?to=http://a%20b/")
+
+
+@pytest.mark.parametrize("identifier", ["chrome_133", "okhttp4_android_13", "urlconnection_android_14"])
+def test_a_location_resolves_as_browsers_and_okhttp_resolve_it(native, target, identifier):
+    # the WHATWG URL parser and okhttp's HttpUrl: two or more slashes, or backslashes,
+    # make an authority after the scheme of the request or none; tabs and newlines are
+    # dropped; a first segment with a colon and no scheme is a path (Go took "///h/x"
+    # as a path, failed "\\\\h\\x" and "1abc:x", and refused "http:///h/x")
+    authority = target.split("//", 1)[1]
+    with Session(timeout=10, client_identifier=identifier) as s:
+        for location, path in ((f"http:///{authority}/get?a=1", "/get?a=1"), (f"///{authority}/get", "/get"),
+                               (f"\\\\{authority}\\get", "/get"), (f"/\\{authority}/get", "/get"),
+                               (f"http:\\\\{authority}\\get", "/get"), ("1abc:x", "/1abc:x"),
+                               ("/g%09et", "/g%09et")):
+            r = s.get(f"{target}/redirect?to={location}")
+            assert (r.status_code, r.json()["path"], len(r.history)) == (200, path, 1), location
 
 
 def test_a_library_older_than_the_package_says_so(monkeypatch):
