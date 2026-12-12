@@ -262,7 +262,7 @@ def test_okhttp_request_bytes_match_real_okhttp(h1):
         _req("POST /r302 HTTP/1.1", "Content-Type: application/x-www-form-urlencoded", "Content-Length: 3",
              f"Host: {host}", "Connection: Keep-Alive", "Accept-Encoding: gzip", ck, "User-Agent: okhttp/4.12.0",
              body=b"z=1"),
-        # 302 follow-up: GET without body headers and without Referer (fhttp would add one)
+        # 302 follow-up: GET without body headers and without a Referer (okhttp adds none)
         _req("GET /after HTTP/1.1", f"Host: {host}", "Connection: Keep-Alive", "Accept-Encoding: gzip", ck,
              "User-Agent: okhttp/4.12.0"),
         _req("HEAD /d HTTP/1.1", f"Host: {host}", "Connection: Keep-Alive", "Accept-Encoding: gzip", ck,

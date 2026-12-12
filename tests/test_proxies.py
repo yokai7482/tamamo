@@ -1169,14 +1169,15 @@ def test_a_redirect_keeps_the_host_header_on_the_same_host_and_port(native, targ
     # a Host header or a host_override is for the host and port of the request (httpx:
     # the origin; curl: the host name); a redirect to another one goes to that one (before,
     # the Host header went to every host, and a host_override was dropped on an absolute
-    # redirect to the same URL)
+    # redirect to the same URL); a later redirect back to the host and port gets it again
     port = int(target.rsplit(":", 1)[1])
     with Session(timeout=10, client_identifier=identifier) as s:
         for options in ({"headers": {"Host": "a.example"}}, {"host_override": "a.example"}):
-            for location, host in (("/get", "a.example"), (f"{target}/get", "a.example"),
-                                   (f"http://localhost:{port}/get", f"localhost:{port}")):
+            for location, host, hops in (("/get", "a.example", 1), (f"{target}/get", "a.example", 1),
+                                         (f"http://localhost:{port}/get", f"localhost:{port}", 1),
+                                         (f"http://localhost:{port}/redirect?to={target}/get", "a.example", 2)):
                 r = s.get(f"{target}/redirect?to={location}", **options)
-                assert (r.json()["headers"]["host"], len(r.history)) == (host, 1), (options, location)
+                assert (r.json()["headers"]["host"], len(r.history)) == (host, hops), (options, location)
 
 
 @pytest.mark.parametrize("identifier", ALL_PROFILES)

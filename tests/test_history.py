@@ -239,8 +239,9 @@ def test_zstd_redirect_body_is_captured(server):
     assert r.status_code == 200 and r.history[0].content == b"zstd body"
 
 
-def test_unfollowed_3xx_is_the_final_response(server):
-    with Session(timeout=5) as s:
+@pytest.mark.parametrize("style", ["raw", "okhttp", "urlconnection"])
+def test_unfollowed_3xx_is_the_final_response(server, style):
+    with Session(timeout=5, header_style=style) as s:
         r = s.get(server + "/multiple")
     assert r.status_code == 300 and r.history == [] and r.content == b"m" * 100_000
 

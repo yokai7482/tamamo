@@ -805,9 +805,42 @@ def test_okhttp_style_keeps_your_content_length_on_a_redirect_that_keeps_the_met
         httpd.shutdown()
 
 
-def test_too_many_redirects(server, native):
-    # 20 redirects are followed, the 21st is an error (Fetch, Chromium); Go stopped at the 10th
-    with Session(timeout=10) as s:
+@pytest.mark.parametrize("style", ["raw", "okhttp", "urlconnection"])
+@pytest.mark.parametrize("order", [None, ["X-A"]])
+def test_your_referer_goes_to_every_redirect(native, style, order):
+    # no Referer is added on a redirect, and one that you set stays, as in browsers,
+    # requests, okhttp, and HttpURLConnection; before, okhttp and urlconnection style
+    # dropped it when header_order did not list it
+    seen = []
+
+    class Redirect(Handler):
+        def do_GET(self):
+            seen.append(self.headers.get_all("Referer") or [])
+            if self.path.startswith("/go/"):
+                rest = self.path[4:].split(",", 1)
+                to = "/go/" + rest[1] if len(rest) > 1 else "/to"
+                return self._send(int(rest[0]), headers=[("Location", to)])
+            return self._send(body=b"ok")
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/go/302,307"
+        with Session(timeout=10, header_style=style, header_order=order) as s:
+            r = s.get(url, headers={"X-A": "1", "Referer": "https://r.example/"})
+            assert r.content == b"ok" and seen == [["https://r.example/"]] * 3
+            seen.clear()
+            r = s.get(url, headers={"X-A": "1"})
+            assert r.content == b"ok" and seen == [[]] * 3
+    finally:
+        httpd.shutdown()
+
+
+@pytest.mark.parametrize("style", ["raw", "okhttp", "urlconnection"])
+def test_too_many_redirects(server, native, style):
+    # 20 redirects are followed, the 21st is an error (Fetch, Chromium, okhttp's
+    # MAX_FOLLOW_UPS, HttpURLConnection); Go stopped at the 10th
+    with Session(timeout=10, header_style=style) as s:
         r = s.get(f"{server}/chain/20")
         assert r.content == b"end" and len(r.history) == 20
         with pytest.raises(tamamo.TooManyRedirects) as info:

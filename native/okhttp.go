@@ -501,7 +501,6 @@ func okhttpLayout(r *http.Request, jar http.CookieJar) {
 			}
 		}
 	}
-	hop := r.Response != nil // redirect follow-up built by http.Client
 	hasBody := (r.Body != nil && r.Body != http.NoBody) || okhttpBodyMethods[strings.ToUpper(r.Method)]
 
 	has := func(name string) bool { return len(foldKeys(h, name)) > 0 }
@@ -515,10 +514,6 @@ func okhttpLayout(r *http.Request, jar http.CookieJar) {
 		}
 		return val, ok
 	}
-	listed := map[string]bool{}
-	for _, n := range appOrder {
-		listed[strings.ToLower(n)] = true
-	}
 
 	// body headers: BridgeInterceptor re-sets Content-Type from the body and
 	// Content-Length/Transfer-Encoding from its length (the transport writes those)
@@ -527,9 +522,6 @@ func okhttpLayout(r *http.Request, jar http.CookieJar) {
 		contentType, haveCT = take("content-type")
 		take("content-length")
 		take("transfer-encoding")
-	}
-	if hop && !listed["referer"] {
-		take("referer") // okhttp adds no Referer on redirect hops (an app-set one is kept)
 	}
 
 	// cookies: http.Client merged the jar into "Cookie". okhttp sets one Cookie

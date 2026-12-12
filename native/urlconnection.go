@@ -253,7 +253,6 @@ func urlconnectionLayout(r *http.Request, jar http.CookieJar, userAgent string) 
 			}
 		}
 	}
-	hop := r.Response != nil
 	hasBody := r.Body != nil && r.Body != http.NoBody
 	method := strings.ToUpper(r.Method)
 	if method == "" {
@@ -271,16 +270,9 @@ func urlconnectionLayout(r *http.Request, jar http.CookieJar, userAgent string) 
 			delete(h, k)
 		}
 	}
-	listed := map[string]bool{}
-	for _, n := range appOrder {
-		listed[strings.ToLower(n)] = true
-	}
 	// the transport writes the length of the buffered body at the end
 	take("content-length")
 	take("transfer-encoding")
-	if hop && !listed["referer"] {
-		take("referer") // no Referer on follow-ups (an app-set one is kept)
-	}
 
 	// cookies: one Cookie header from the jar after Accept-Encoding (CookieHandler);
 	// an application Cookie header is merged in front of the jar's cookies (with a
