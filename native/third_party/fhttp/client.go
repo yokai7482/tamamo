@@ -671,10 +671,14 @@ func (c *Client) do(req *Request) (retres *Response, reterr error) {
 			if httpUrlHosts(req.Context()) {
 				u.Host = HttpUrlHost(u.Host)
 			}
-			if !keepsLocationFragment(req.Context()) && req.URL.Fragment != "" && !strings.Contains(ref, "#") {
-				// tamamo: a Location without a fragment has that of the request (RFC
-				// 9110 10.2.2), as browsers (Fetch, HTTP-redirect fetch) and requests
-				// give it; Go kept none
+			// tamamo: a Location without a fragment has that of the request (RFC 9110
+			// 10.2.2), as browsers (Fetch, HTTP-redirect fetch) and requests give it, and
+			// okhttp (HttpUrl.resolve) none; one with an empty fragment ("#", "/x#") has
+			// none in both, though Go's ResolveReference gives "#" that of the request
+			switch i := strings.IndexByte(ref, '#'); {
+			case i >= 0 && i == len(ref)-1, i < 0 && keepsLocationFragment(req.Context()):
+				u.Fragment, u.RawFragment = "", ""
+			case i < 0:
 				u.Fragment, u.RawFragment = req.URL.Fragment, req.URL.RawFragment
 			}
 			ireq := reqs[0]

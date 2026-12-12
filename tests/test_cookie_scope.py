@@ -119,6 +119,19 @@ def test_path_scope_and_order(session):
     assert sent(session.get(url("example.test", "/admin/x/y"))) == ["n=deep", "p=admin", "n=root"]
 
 
+def test_a_path_that_does_not_start_with_a_slash(session):
+    # path="" is the cookie of "/", so it replaces that one; another path that does not
+    # start with "/" matches no request path, as for_url and http.cookiejar read it, and
+    # the request does not send it either (before, it was sent as one of "/")
+    jar = session.cookies
+    jar.set("e", "1", domain="example.test", path="/")
+    jar.set("e", "2", domain="example.test", path="")
+    jar.set("x", "1", domain="example.test", path="x")
+    assert sorted((c.name, c.value, c.path) for c in jar) == [("e", "2", "/"), ("x", "1", "x")]
+    assert [c.name for c in jar.for_url("http://example.test/x")] == ["e"]
+    assert sent(session.get(url("example.test", "/x"))) == ["e=2"]
+
+
 def test_default_path_from_response(session):
     session.get(url("example.test", "/a/b/page", set=["dp=1"]))    # no Path: default-path /a/b
     assert sent(session.get(url("example.test", "/a/b/other"))) == ["dp=1"]

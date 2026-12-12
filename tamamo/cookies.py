@@ -345,6 +345,7 @@ class CookieJar:
 
     def _set(self, name: str, value: str, domain: str, path: str, expires: float | None, secure: bool,
              http_only: bool, same_site: str | None, host_only: bool, normalized: bool = False) -> None:
+        path = path or "/"  # as it is stored: path="" is the cookie of "/"
         if not domain:
             # update the most specific existing same-name cookie in place instead of
             # shadowing it with a domainless duplicate (jar["sid"] = "x" semantics)
@@ -356,7 +357,7 @@ class CookieJar:
                 return
         if not normalized: domain = _normalize_domain(domain)
         self._items = [c for c in self._items if not (c.name == name and c.domain == domain and c.path == path)]
-        self._items.append(JarCookie(str(name), str(value), domain, path or "/", expires, secure, http_only, same_site, bool(host_only and domain)))
+        self._items.append(JarCookie(str(name), str(value), domain, path, expires, secure, http_only, same_site, bool(host_only and domain)))
 
     def update(self, values: Any, *, domain: str = "") -> None:
         """Add cookies with all their attributes. ``values``: a ``dict`` name -> value (each

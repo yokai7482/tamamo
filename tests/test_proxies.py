@@ -1319,22 +1319,24 @@ def test_the_host_header_of_an_ipv4_mapped_address(native, target, identifier):
 
 
 @pytest.mark.parametrize("identifier", ["okhttp4_android_13", "chrome_133"])
-def test_a_cookie_deleted_in_the_okhttp_style_is_gone_in_either_form(native, target, identifier):
+def test_a_cookie_set_in_the_okhttp_style_replaces_it_in_either_form(native, target, identifier):
     # the okhttp style sends the cookies of 127.0.0.1 and ::ffff:127.0.0.1 as one (the
-    # one set last), so a server that deletes it deletes both; before, the other one
-    # stayed in the jar and was sent on the next request. The other styles: only the one
-    # of the URL's own form
+    # one later in the jar), so a server that sets or deletes it replaces or deletes
+    # both; before, the other one stayed in the jar and was sent on the next request.
+    # The other styles: only the one of the URL's own form
     okhttp = identifier == "okhttp4_android_13"
-    delete = "/set-cookie?c=" + quote("a=; Max-Age=0")
     for forms in (["::ffff:127.0.0.1"], ["::ffff:127.0.0.1", "127.0.0.1"], ["127.0.0.1", "::ffff:127.0.0.1"]):
         for cookies in (None, {"a": "O"}):  # cookies= in place of the jar's for this request
-            with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
-                for value, domain in enumerate(forms):
-                    s.cookies.set("a", str(value), domain=domain)
-                s.get(f"http://127.0.0.1:8080{delete}", cookies=cookies)
-                left = sorted(c.domain for c in s.cookies)
-                assert left == ([] if okhttp else ["::ffff:127.0.0.1"]), (forms, cookies)
-                assert s.get("http://127.0.0.1:8080/get").json()["headers"].get("cookie") is None
+            for response, left in (("a=; Max-Age=0", []), ("a=new", [("127.0.0.1", "new")])):
+                with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
+                    for value, domain in enumerate(forms):
+                        s.cookies.set("a", str(value), domain=domain)
+                    r = s.get("http://127.0.0.1:8080/set-cookie?c=" + quote(response), cookies=cookies)
+                    value = {domain: str(i) for i, domain in enumerate(forms)}
+                    sent = "O" if cookies else value[forms[-1]] if okhttp else value.get("127.0.0.1")
+                    assert r.json()["headers"].get("cookie") == (sent and f"a={sent}"), (forms, cookies, response)
+                    kept = left if okhttp else sorted(left + [("::ffff:127.0.0.1", value["::ffff:127.0.0.1"])])
+                    assert sorted((c.domain, c.value) for c in s.cookies) == kept, (forms, cookies, response)
 
 
 def test_the_okhttp_style_reads_an_ipv4_mapped_host_as_httpurl(native):
@@ -1362,6 +1364,12 @@ def test_a_location_without_a_fragment_has_that_of_the_request(native, target, i
             [f"{target}/redirect?to=/redirect?to=/get#top", f"{target}/redirect?to=/get{top}"], f"{target}/get{top}", "/get")
         r = s.get(f"{target}/raw-redirect?to=/get%23own#top")
         assert (r.url, r.json()["path"]) == (f"{target}/get#own", "/get")
+    # nor through an HTTP proxy, in the absolute form of the request line
+    with Session(proxy=target, timeout=10, client_identifier=identifier) as s:
+        before = len(Echo.seen)
+        r = s.get("http://a.example/redirect?to=/get#top")
+        assert (Echo.seen[before:], r.url) == (["http://a.example/redirect?to=/get", "http://a.example/get"],
+                                               "http://a.example/get" + top)
 
 
 @pytest.mark.parametrize("identifier", ["okhttp4_android_13", "chrome_133"])

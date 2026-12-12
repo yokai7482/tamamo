@@ -64,9 +64,9 @@ type requestJar struct {
 	seq     uint64
 	httpUrl bool // header_style="okhttp": domains as okhttp's Cookie holds them (domainName)
 	// aliases: the keys of the Python cookies that seed read as another key (a domain
-	// that domainName rewrites, a path that does not start with "/"). A cookie that the
-	// server sets or deletes under that key replaces or deletes all of them, even when
-	// two of them were one entry here or override took it out
+	// that domainName rewrites). A cookie that the server sets or deletes under that key
+	// replaces or deletes all of them, even when two of them were one entry here or
+	// override took it out
 	aliases map[cookieKey][]cookieKey
 }
 
@@ -155,11 +155,13 @@ func (j *requestJar) seed(cookies []seedCookie) {
 		if c.Name == "" {
 			continue
 		}
+		if c.Path == "" {
+			c.Path = "/"
+		} else if !strings.HasPrefix(c.Path, "/") {
+			continue // a path that no request path matches, as the Python jar reads it (for_url)
+		}
 		e := &jarEntry{name: c.Name, value: c.Value, domain: j.domainName(c.Domain), path: c.Path,
 			secure: c.Secure, httpOnly: c.HttpOnly, hostOnly: c.HostOnly, sameSite: c.SameSite, created: now}
-		if e.path == "" || !strings.HasPrefix(e.path, "/") {
-			e.path = "/"
-		}
 		// two Python cookies of one key (127.0.0.1 and ::ffff:127.0.0.1 in the okhttp
 		// style): the later one in the jar, the one set last, is sent
 		if py := (cookieKey{normalizeDomain(c.Domain), c.Path, c.Name}); py != e.key() && !slices.Contains(j.aliases[e.key()], py) {
@@ -377,7 +379,7 @@ func (j *requestJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		}
 		k := e.key()
 		for _, py := range j.aliases[k] {
-			j.changed[py] = nil // never a key of this jar: no entry has its domain or path
+			j.changed[py] = nil // never a key of this jar: no entry has its domain
 		}
 		if old, ok := j.entries[k]; ok {
 			e.created, e.seq = old.created, old.seq

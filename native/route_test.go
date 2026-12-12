@@ -677,8 +677,9 @@ func TestRequestJarHttpUrlDomains(t *testing.T) {
 }
 
 // the Python cookies that seed reads as one key are all replaced or deleted with it: two
-// of them in the okhttp style (in either order), one that override took out, and one
-// whose path does not start with "/"
+// of them in the okhttp style (in either order), and one that override took out; not a
+// cookie without a domain or one of another path. A path that does not start with "/"
+// matches no request path, as the Python jar reads it
 func TestRequestJarAliases(t *testing.T) {
 	u, _ := url.Parse("http://127.0.0.1:8080/")
 	deleted := func(domain, path string) map[string]any {
@@ -690,6 +691,8 @@ func TestRequestJarAliases(t *testing.T) {
 	mapped := seedCookie{Name: "a", Value: "B", Domain: "::ffff:127.0.0.1", Path: "/", HostOnly: true}
 	v4 := seedCookie{Name: "a", Value: "A", Domain: "127.0.0.1", Path: "/", HostOnly: true}
 	odd := seedCookie{Name: "a", Value: "X", Domain: "127.0.0.1", Path: "x", HostOnly: true}
+	domainless := seedCookie{Name: "a", Value: "D", Path: "/"}
+	other := map[string]any{"domain": "127.0.0.1", "name": "a", "path": "/p", "value": "2"}
 	for i, c := range []struct {
 		seed     []seedCookie
 		override bool
@@ -703,7 +706,9 @@ func TestRequestJarAliases(t *testing.T) {
 		{[]seedCookie{mapped}, true, "O", "a=2", []map[string]any{set("2"), deleted("::ffff:127.0.0.1", "/")}},
 		{[]seedCookie{mapped}, true, "O", "a=; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
 			[]map[string]any{deleted("127.0.0.1", "/"), deleted("::ffff:127.0.0.1", "/")}},
-		{[]seedCookie{odd}, false, "X", "a=2", []map[string]any{set("2"), deleted("127.0.0.1", "x")}},
+		{[]seedCookie{odd}, false, "", "a=2", []map[string]any{set("2")}},
+		{[]seedCookie{domainless}, false, "D", "a=2", []map[string]any{set("2")}},
+		{[]seedCookie{mapped}, false, "B", "a=2; Path=/p", []map[string]any{other}},
 	} {
 		j := newRequestJar()
 		j.httpUrl = true
@@ -711,7 +716,7 @@ func TestRequestJarAliases(t *testing.T) {
 		if c.override {
 			j.override(u, map[string]string{"a": "O"})
 		}
-		if got := j.Cookies(u); len(got) != 1 || got[0].Value != c.sent {
+		if got := j.Cookies(u); (c.sent == "" && len(got) != 0) || (c.sent != "" && (len(got) != 1 || got[0].Value != c.sent)) {
 			t.Errorf("%d: Cookies = %v, want a=%s", i, got, c.sent)
 		}
 		j.SetCookies(u, (&http.Response{Header: http.Header{"Set-Cookie": {c.response}}}).Cookies())

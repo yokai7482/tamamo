@@ -169,6 +169,10 @@ func TestRedirectHopURLs(t *testing.T) {
 		{"http://a.example/#f", "//b.example?y", "http://b.example/?y#f"},
 		{"http://a.example/#f", "/x#g", "http://a.example/x#g"},
 		{"http://a.example/#f%20g", "/x", "http://a.example/x#f%20g"},
+		{"http://a.example/#a%2Fb%41", "/x", "http://a.example/x#a%2Fb%41"}, // RawFragment
+		{"http://a.example/x#f", "#", "http://a.example/x"},                 // an empty fragment
+		{"http://a.example/x#f", "/y#", "http://a.example/y"},
+		{"http://a.example/x#f", "#g", "http://a.example/x#g"},
 	} {
 		h := followHops(t, context.Background(), c.first, nil, c.to)
 		if len(h.hops) != 2 || h.hops[1] != c.want {
@@ -183,9 +187,15 @@ func TestRedirectHopURLs(t *testing.T) {
 			t.Errorf("HttpUrl hosts, %s: hops %q, want %q", to, h.hops, want)
 		}
 	}
+	// chained: each hop has that of the one before it, as in Fetch and requests
+	h := followHops(t, context.Background(), "http://a.example/#f", nil, "/m#g", "/z")
+	if want := []string{"http://a.example/#f", "http://a.example/m#g", "http://a.example/z#g"}; !reflect.DeepEqual(h.hops, want) {
+		t.Errorf("chained fragments: hops %q, want %q", h.hops, want)
+	}
 	// okhttp's HttpUrl.resolve: the fragment of the Location only
 	ctx = http.WithLocationFragment(context.Background())
-	for to, want := range map[string]string{"/x": "http://a.example/x", "/x#g": "http://a.example/x#g"} {
+	for to, want := range map[string]string{"/x": "http://a.example/x", "/x#g": "http://a.example/x#g",
+		"#": "http://a.example/", "?q": "http://a.example/?q"} {
 		h := followHops(t, ctx, "http://a.example/#f", nil, to)
 		if len(h.hops) != 2 || h.hops[1] != want {
 			t.Errorf("Location fragment, %s: hops %q, want %q", to, h.hops, want)
