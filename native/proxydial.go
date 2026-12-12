@@ -2,23 +2,27 @@ package main
 
 // The session's proxy: options from the payload (proxy_auth, proxy_verify), the
 // CONNECT dialer for http:// and https:// proxies, the SOCKS4 dialer, and the
-// transport of http:// requests forwarded to an HTTP proxy. Also the CA file of
+// transport of http:// requests forwarded to an HTTP proxy. Also the CAs of
 // verify='ca.pem', read the same way as proxy_verify='ca.pem'.
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	crandtls "crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	http "github.com/bogdanfinn/fhttp"
@@ -31,6 +35,9 @@ type proxyOptions struct {
 	auth   string         // basic, digest, ntlm, auto
 	verify bool           // check the https:// proxy's certificate
 	roots  *x509.CertPool // the CAs proxy_verify='ca.pem' trusts; nil = the system's
+	// userAgent: the User-Agent of CONNECT requests, the one of the request that
+	// built the session ("" = none), as browsers send theirs
+	userAgent string
 }
 
 func proxyOptionsFrom(rawPayload []byte) (proxyOptions, error) {
@@ -38,7 +45,8 @@ func proxyOptionsFrom(rawPayload []byte) (proxyOptions, error) {
 	var env struct {
 		ProxyAuth   string `json:"proxyAuth"`
 		ProxyVerify *bool  `json:"proxyVerify"`
-		ProxyCaFile string `json:"proxyCaFile"`
+		ProxyCaId   string `json:"proxyCaId"`
+		UserAgent   string `json:"proxyUserAgent"`
 	}
 	if err := json.Unmarshal(rawPayload, &env); err != nil {
 		// fail closed: never fall back to Basic or to an unchecked proxy certificate
@@ -51,8 +59,9 @@ func proxyOptionsFrom(rawPayload []byte) (proxyOptions, error) {
 		opts.auth = env.ProxyAuth
 	}
 	opts.verify = env.ProxyVerify == nil || *env.ProxyVerify
-	if env.ProxyCaFile != "" {
-		pool, err := caPool(env.ProxyCaFile, "proxy_verify")
+	opts.userAgent = env.UserAgent
+	if env.ProxyCaId != "" {
+		pool, err := caPool(env.ProxyCaId, "proxy_verify")
 		if err != nil {
 			return opts, err
 		}
@@ -61,33 +70,92 @@ func proxyOptionsFrom(rawPayload []byte) (proxyOptions, error) {
 	return opts, nil
 }
 
-// caPool: the CA certificates of a PEM file (verify='ca.pem', proxy_verify='ca.pem'),
-// trusted instead of the system roots.
-func caPool(path, option string) (*x509.CertPool, error) {
-	pem, err := os.ReadFile(path)
+// caPools: the CAs of verify='ca.pem' and proxy_verify='ca.pem', read once when the
+// session is created (tamamo_ca_add): a file changed or removed later changes
+// nothing. Named by the SHA-256 of the file and kept for the life of the process,
+// one entry per distinct file.
+var caPools = struct {
+	sync.Mutex
+	m map[string]*x509.CertPool
+}{m: map[string]*x509.CertPool{}}
+
+// addCAs: the id of the CAs of a PEM file, or why the file cannot be used.
+func addCAs(data []byte) (string, error) {
+	pool, err := parseCAs(data)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", option, err)
+		return "", err
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(pem) {
-		return nil, fmt.Errorf("%s: %q holds no PEM certificate", option, path)
+	sum := sha256.Sum256(data)
+	id := hex.EncodeToString(sum[:])
+	caPools.Lock()
+	caPools.m[id] = pool
+	caPools.Unlock()
+	return id, nil
+}
+
+// parseCAs: every certificate of a PEM file. A certificate that cannot be read is
+// an error, not skipped as AppendCertsFromPEM would: the CAs trusted would silently
+// be fewer than the file holds.
+func parseCAs(data []byte) (*x509.CertPool, error) {
+	// a block must start the input or a line: after Notepad's UTF-8 BOM or a
+	// leading space, pem.Decode would skip the first certificate
+	data = bytes.TrimLeft(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), " \t\r\n")
+	want := bytes.Count(data, []byte("-----BEGIN CERTIFICATE-----"))
+	pool, got := x509.NewCertPool(), 0
+	for rest := data; ; {
+		var block *pem.Block
+		if block, rest = pem.Decode(rest); block == nil {
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("holds a certificate that cannot be read (certificate %d: %v)", got+1, err)
+		}
+		pool.AddCert(cert)
+		got++
+	}
+	if got == 0 {
+		return nil, errors.New("holds no PEM certificate")
+	}
+	if got != want {
+		return nil, fmt.Errorf("holds a certificate that is not valid PEM (%d of %d read)", got, want)
+	}
+	return pool, nil
+}
+
+// caPool: the CAs that tamamo_ca_add read, trusted instead of the system roots.
+func caPool(id, option string) (*x509.CertPool, error) {
+	caPools.Lock()
+	pool := caPools.m[id]
+	caPools.Unlock()
+	if pool == nil {
+		// fail closed: never fall back to the system roots
+		return nil, fmt.Errorf("%s: unknown CA set %q", option, id)
 	}
 	return pool, nil
 }
 
 // serverRootsFrom: verify='ca.pem' - the CAs that the servers' certificates must chain
-// to; nil = the system roots.
-func serverRootsFrom(rawPayload []byte) (*x509.CertPool, error) {
+// to; nil = the system roots. insecure: the payload turns the check off, which
+// a CA file contradicts.
+func serverRootsFrom(rawPayload []byte, insecure bool) (*x509.CertPool, error) {
 	var env struct {
-		CaFile string `json:"caFile"`
+		CaId string `json:"caId"`
 	}
 	if err := json.Unmarshal(rawPayload, &env); err != nil {
 		return nil, fmt.Errorf("verify: %w", err) // fail closed: never fall back to the system roots
 	}
-	if env.CaFile == "" {
+	if env.CaId == "" {
 		return nil, nil
 	}
-	return caPool(env.CaFile, "verify")
+	if insecure {
+		// fail closed: a CA file never turns the check off
+		return nil, errors.New("verify: a CA file with insecureSkipVerify")
+	}
+	return caPool(env.CaId, "verify")
 }
 
 // withRoots: the transport options that carry verify='ca.pem' to every TLS
@@ -106,10 +174,11 @@ func withRoots(opts *tls_client.TransportOptions, roots *x509.CertPool) *tls_cli
 // sessionProxy: a session's http:// or https:// proxy - its address, credentials
 // and certificate check - shared by the CONNECT dialer and the http:// transport.
 type sessionProxy struct {
-	url    *url.URL // the default port filled in
-	auth   *proxyAuth
-	verify bool
-	roots  *x509.CertPool
+	url       *url.URL // the default port filled in
+	auth      *proxyAuth
+	verify    bool
+	roots     *x509.CertPool
+	userAgent string // of CONNECT requests; "" = none
 }
 
 // newSessionProxy: nil for no proxy and for SOCKS proxies.
@@ -132,7 +201,8 @@ func newSessionProxy(proxyUrl string, opts proxyOptions) (*sessionProxy, error) 
 		}
 		parsed.Host = net.JoinHostPort(parsed.Hostname(), port)
 	}
-	return &sessionProxy{url: parsed, auth: newProxyAuth(opts.auth, parsed), verify: opts.verify, roots: opts.roots}, nil
+	return &sessionProxy{url: parsed, auth: newProxyAuth(opts.auth, parsed), verify: opts.verify, roots: opts.roots,
+		userAgent: opts.userAgent}, nil
 }
 
 // sessionProxyFrom: the session's http:// or https:// proxy with the payload's
@@ -171,6 +241,21 @@ func (e *errProxyCertificate) Error() string {
 }
 
 func (e *errProxyCertificate) Unwrap() error { return e.err }
+
+// errProxyDenied: the proxy answered CONNECT with a 407 that ends the exchange.
+type errProxyDenied struct{ err error }
+
+func (e *errProxyDenied) Error() string { return e.err.Error() }
+func (e *errProxyDenied) Unwrap() error { return e.err }
+
+// finalProxyError: a proxy failure that a retry would only repeat - a certificate
+// that fails the check, or a 407 (the same credentials again, and repeated failed
+// logins can lock an account on the proxy).
+func finalProxyError(err error) bool {
+	var cert *errProxyCertificate
+	var denied *errProxyDenied
+	return errors.As(err, &cert) || errors.As(err, &denied)
+}
 
 func isCertificateError(err error) bool {
 	var unknown x509.UnknownAuthorityError
@@ -257,8 +342,13 @@ func (d *proxyConnectDialer) open(ctx context.Context) (*proxyLeg, error) {
 	return leg, nil
 }
 
-func (l *proxyLeg) send(address, authorization string) (*http.Response, error) {
+func (l *proxyLeg) send(address, authorization, userAgent string) (*http.Response, error) {
 	req := &http.Request{Method: "CONNECT", URL: &url.URL{Host: address}, Header: make(http.Header), Host: address}
+	// not fhttp's "Go-http-client/1.1": the session's, or none (a key without values)
+	req.Header["User-Agent"] = []string{}
+	if userAgent != "" {
+		req.Header["User-Agent"] = []string{userAgent}
+	}
 	if authorization != "" {
 		req.Header.Set("Proxy-Authorization", authorization)
 	}
@@ -291,14 +381,14 @@ func (d *proxyConnectDialer) connect(ctx context.Context, address string) (net.C
 	}
 	reused, sameConn := false, false // the connection carried a 407; the next header must follow it there (NTLM)
 	for round := 0; ; round++ {
-		resp, err := leg.send(address, authorization)
+		resp, err := leg.send(address, authorization, d.proxy.userAgent)
 		if err != nil && reused && !sameConn && ctx.Err() == nil {
 			// some proxies close the connection after a 407 without Connection: close
 			leg.close()
 			if leg, err = d.open(ctx); err != nil {
 				return nil, err
 			}
-			resp, err = leg.send(address, authorization)
+			resp, err = leg.send(address, authorization, d.proxy.userAgent)
 		}
 		if err != nil {
 			leg.close()
@@ -318,14 +408,18 @@ func (d *proxyConnectDialer) connect(ctx context.Context, address string) (net.C
 		}
 		// the same text as upstream's CONNECT dialer (docs/proxies.md quotes it)
 		failure := fmt.Errorf("Proxy responded with non 200 code: %s", resp.Status)
-		if resp.StatusCode != http.StatusProxyAuthRequired || x == nil || round == maxProxyAuthRounds {
+		if resp.StatusCode != http.StatusProxyAuthRequired {
 			leg.close()
 			return nil, failure
+		}
+		if x == nil || round == maxProxyAuthRounds {
+			leg.close()
+			return nil, &errProxyDenied{failure}
 		}
 		next, stay, authErr := x.next(resp.Header)
 		if authErr != nil {
 			leg.close()
-			return nil, fmt.Errorf("%w (%v)", failure, authErr)
+			return nil, &errProxyDenied{fmt.Errorf("%w (%v)", failure, authErr)}
 		}
 		reused, sameConn = true, stay
 		if !drained(resp) {
@@ -477,6 +571,11 @@ type forwardProxyTransport struct {
 
 func (f *forwardProxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	a := f.proxy.auth
+	if a != nil {
+		// the proxy URL's credentials answer the proxy, and a tunnel would carry the
+		// caller's header to the server
+		req = withoutProxyAuthorization(req)
+	}
 	if a.tunnelsPlain() {
 		return f.tunnel().RoundTrip(req)
 	}

@@ -132,7 +132,7 @@ with tamamo.Session() as s:
         r.raise_for_status()
     except tamamo.Timeout as e:        # ConnectTimeout, ReadTimeout, ...
         print("slow:", e.stage, e.elapsed)
-    except tamamo.ProxyError as e:     # proxy unreachable or refused
+    except tamamo.ProxyError as e:     # proxy unreachable, refused, or its certificate failed
         print("proxy:", e)
     except tamamo.ConnectError as e:   # DNS, refused connection, TLS
         print("connect:", e.kind)
@@ -244,7 +244,7 @@ Invalid values raise `SessionConfigurationError`, for example `retries: total mu
 
 A failed request is repeated in these cases:
 
-* Retryable errors: Errors with `retryable=True` are repeated: timeouts (including the wait for the response headers), dropped connections (`ConnectionClosed`, for example `EOF`), and connection, DNS, and proxy failures. Other errors, such as an invalid request, TLS and protocol errors, too many redirects, and `RequestCancelled`, are raised at once.
+* Retryable errors: Errors with `retryable=True` are repeated: timeouts (including the wait for the response headers), dropped connections (`ConnectionClosed`, for example `EOF`), and connection, DNS, and proxy failures. Other errors, such as an invalid request, TLS and protocol errors, too many redirects, and `RequestCancelled`, are raised at once. So are proxy failures that another attempt cannot fix: the proxy rejected the credentials, or the certificate of an `https://` proxy failed the check. Repeated wrong credentials can lock an account.
 * Failures while connecting: A failure with `stage == "connect"` is repeated for every method, because nothing was sent. The exception is a request that already followed a redirect: it reached the first server, so the next rule applies.
 * Other failures: Any other failure, and any status in `statuses`, is repeated only for `methods` or for a request with an `Idempotency-Key` header. A POST that timed out waiting for the headers may already have been processed, so it is not repeated unless you pass `Retry(methods=None)` or an `Idempotency-Key`.
 
@@ -272,9 +272,9 @@ The built-in retries repeat a request that may have reached the server only if i
 Every exception is a subclass of `TLSClientError`. Where a class also inherits from a built-in exception, the built-in class is shown in parentheses.
 
 * `TLSClientError` (`RuntimeError`): Base class of every library error
-  * `SessionConfigurationError` (`ValueError`): Invalid session parameters, raised before any network access
+  * `SessionConfigurationError` (`ValueError`): Invalid session parameters, raised before any network access; also by a request whose route conflicts with the session
   * `RequestError`: A specific request failed
-    * `InvalidRequestError` (`ValueError`): The request was rejected before any network access
+    * `InvalidRequestError` (`ValueError`): The request was rejected before it was sent, or a redirect before that hop was sent
     * `ConnectError` (`ConnectionError`): The connection was not established
       * `ProxyError`
       * `TLSError`
@@ -298,8 +298,8 @@ The `kind` attribute of a `RequestError` names the failure. Each kind maps to on
 | Class | `kind` | Raised when |
 | --- | --- | --- |
 | `ConnectError` | `connect`, `dns` | The connection was refused, the host was not found, or the network is unreachable. |
-| `ProxyError` | `proxy` | The proxy is unreachable, refused the CONNECT request or SOCKS handshake, or rejected the credentials. |
-| `TLSError` | `tls` | The handshake failed, the certificate failed verification, or the server rejected the ClientHello. |
+| `ProxyError` | `proxy` | The proxy is unreachable, the certificate of an `https://` proxy failed the check, or the proxy refused the CONNECT request or SOCKS handshake, rejected the credentials, or asks for a scheme that `proxy_auth` does not answer. |
+| `TLSError` | `tls` | The handshake failed, the server's certificate failed verification, or the server rejected the ClientHello. |
 | `ProtocolError` | `protocol` | The server picked a protocol the session does not allow: HTTP/1.1 with `http_version="2"`, `h2` with `keep_alpn`, or no h2c support. The request was not sent. |
 | `ConnectionClosed` | `connection_closed` | The connection was closed or reset after it was established, or the server cut off the response. |
 | `Timeout` | `timeout` | The `total` limit expired. |
@@ -309,7 +309,7 @@ The `kind` attribute of a `RequestError` names the failure. Each kind maps to on
 | `RequestCancelled` | `cancelled` | `close(grace=...)` closed the session while the request was in flight. A cancelled asyncio task gets `asyncio.CancelledError` instead. |
 | `ResponseTooLarge` | `body_too_large` | The decompressed body is larger than `max_content_size`. |
 | `TooManyRedirects` | `too_many_redirects` | The request was redirected more than 20 times in a row, the limit of the Fetch standard. |
-| `InvalidRequestError` | `invalid_request`, `configuration` | The URL, method, or a header is invalid, or the native session cannot be built, for example for a JA3 string with an unsupported extension. |
+| `InvalidRequestError` | `invalid_request`, `configuration` | The URL, method, or a header is invalid, or the native session cannot be built, for example for a JA3 string with an unsupported extension. Also raised when a redirect leads to a URL whose route cannot carry the request, with the message `redirect to URL: ...`. |
 | `StreamClosed` | `stream_closed`, `stream_not_read` | You read a stream that is already closed, or read `r.content` of an async stream before `await r.aread()`. |
 | `HTTPStatusError` | `http_status` | `r.raise_for_status()` found a status code outside 200-399. |
 
@@ -326,18 +326,18 @@ Every `RequestError` carries these attributes.
 | `elapsed` | `float` or `None` | Seconds from the start of the request to the error. |
 | `request_id` | `str` or `None` | Native request ID, the same as `Response.request_id`. |
 | `attempts` | `int` | How many times the request was sent, counting automatic retries. |
-| `retryable` | `bool` | `True` for timeouts and for the `connect`, `dns`, `proxy`, and `connection_closed` kinds. |
+| `retryable` | `bool` | `True` for timeouts and for the `connect`, `dns`, `proxy`, and `connection_closed` kinds, except a proxy that rejected the credentials or whose certificate failed the check. |
 | `detail` | `str` | The error text without the request context. |
 | `response` | `Response` or `None` | The response, only for `HTTPStatusError`. |
 | `__cause__` | Exception | The original error text from the native library. |
 
-Usernames, passwords, and `Basic` and `Bearer` tokens are removed from the error text, so you can write the message to a log.
+Usernames, passwords, and `Basic`, `Bearer`, `NTLM`, and `Negotiate` tokens are removed from the error text, so you can write the message to a log.
 
 ## Configuration errors
 
-`SessionConfigurationError` is a subclass of `ValueError`. The session constructor raises it, before any network access, for an unknown profile or OS, conflicting protocol settings, a malformed `ja3_string`, or invalid TLS parameter values. The message names the parameter and suggests a fix:
+`SessionConfigurationError` is a subclass of `ValueError`. The session constructor raises it, before any network access, for an unknown profile or OS, conflicting protocol settings, a malformed `ja3_string`, invalid TLS parameter values, an invalid proxy environment variable, or a `verify` file that cannot be read. A request raises it when its route conflicts with the session, for example `http_version="3"` with an HTTP proxy from `HTTPS_PROXY`. The message names the parameter and suggests a fix:
 
-* Unknown profile: `unknown client_identifier 'chrome_999'; did you mean: chrome_109, chrome_152, chrome_150`
+* Unknown profile: `unknown client_identifier 'chrome_999'; did you mean: chrome_109, chrome_160, chrome_152`
 * Conflicting protocol settings: `force_http1=True conflicts with http_version='2'`
 * Option that needs a custom JA3: `grease requires ja3_string`
 

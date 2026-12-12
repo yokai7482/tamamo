@@ -169,6 +169,7 @@ class AuthProxy:
                  ctx: ssl.SSLContext | None = None):
         self.scheme, self.user, self.password, self.ctx = scheme, user, password, ctx
         self.log: list[tuple[str, str, str, int]] = []
+        self.agents: list[str | None] = []  # the User-Agent of each request
         self.conns = 0
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
@@ -253,6 +254,7 @@ class AuthProxy:
                     reader.read(int(headers["content-length"]))
                 auth = headers.get("proxy-authorization", "")
                 self.log.append((method, uri, auth.partition(" ")[0], number))
+                self.agents.append(headers.get("user-agent"))
                 verdict = self._check(method, uri, auth, server_challenge)
                 if isinstance(verdict, str):
                     self._reply407(conn, [f"NTLM {verdict}"])
@@ -373,6 +375,44 @@ def test_a_scheme_the_proxy_does_not_offer(native, proxies, tls_target):
             s.get(f"{tls_target}/get")
 
 
+def test_a_refused_login_or_proxy_certificate_is_not_retried(native, proxies, target, tls_target, pem):
+    # the same credentials would be refused again, and failed logins can lock the account
+    for scheme, url in (("digest", None), ("basic", None), ("ntlm", None), ("basic", "bare")):
+        p = proxies(scheme, user="CORP\\user" if scheme == "ntlm" else "user")
+        proxy = f"http://{p.address}" if url == "bare" else p.url(password="wr0ng")
+        with Session(proxy=proxy, proxy_auth="auto", retries=3, verify=False, timeout=10) as s:
+            with pytest.raises(ProxyError, match="407") as info:
+                s.get(f"{tls_target}/get")
+            assert not info.value.retryable
+        assert len({n for *_, n in p.log}) <= 2, (scheme, url, p.log)  # one attempt
+    p = proxies(None, ctx=_tlsContext(pem))
+    with Session(proxy=f"https://{p.address}", retries=3, timeout=10) as s:
+        for to in (f"{target}/get", f"{tls_target}/get"):
+            with pytest.raises(ProxyError, match="the proxy's certificate") as info:
+                s.get(to)
+            assert not info.value.retryable
+    assert p.conns == 2
+    # a proxy that is not there is retried
+    with Session(proxy=f"http://{p.address}", retries=1, timeout=10) as s:
+        p.close()
+        with pytest.raises(ProxyError) as info:
+            s.get(f"{tls_target}/get")
+        assert info.value.retryable
+
+
+def test_connect_carries_the_requests_user_agent(native, proxies, tls_target):
+    # as a browser's does; never Go's own "Go-http-client/1.1"
+    p = proxies(None)
+    with Session(proxy=f"http://{p.address}", verify=False, timeout=10) as s:
+        s.get(f"{tls_target}/get")
+    assert p.agents[-1].startswith("Mozilla/5.0") and "Chrome/" in p.agents[-1]
+    for headers, want in (({"User-Agent": "test-agent/1"}, "test-agent/1"), ({"User-Agent": None}, None)):
+        p = proxies("ntlm", user="CORP\\user")  # every CONNECT of the handshake
+        with Session(proxy=p.url(), proxy_auth="ntlm", headers=headers, verify=False, timeout=10) as s:
+            s.get(f"{tls_target}/get")
+        assert p.agents == [want, want], p.agents
+
+
 def test_proxy_auth_is_checked():
     with pytest.raises(SessionConfigurationError, match="proxy_auth must be one of"):
         Session(proxy_auth="kerberos")
@@ -414,7 +454,7 @@ def test_the_https_proxy_certificate_is_checked(native, proxies, target, tls_tar
             s.get(f"{tls_target}/get")
 
 
-def test_proxy_verify_is_checked(tmp_path):
+def test_proxy_verify_is_checked(native, tmp_path):
     with pytest.raises(SessionConfigurationError, match="proxy_verify: cannot read"):
         Session(proxy_verify=str(tmp_path / "missing.pem"))
     (tmp_path / "empty.pem").write_text("not a certificate")
@@ -446,16 +486,48 @@ def test_verify_takes_a_ca_file(native, tls_target, pem, unrelated_ca, options):
             s.get(f"{tls_target}/get")
 
 
-def test_verify_ca_file_covers_the_hops_of_another_route(native, proxies, tls_target, pem):
+def test_verify_ca_file_covers_the_hops_of_another_route(native, proxies, target, tls_target, pem, unrelated_ca):
     # a redirect from a bypassed host goes through the proxy: that route checks with the same CAs
     p = proxies(None)
     start = tls_target.replace("127.0.0.1", "localhost")
     with Session(proxy=f"http://{p.address}", no_proxy="localhost", verify=pem, timeout=10) as s:
         assert s.get(f"{start}/redirect?to={tls_target}/get").json()["path"] == "/get"
     assert [m for m, *_ in p.log] == ["CONNECT"]
+    # and with a file without the server's CA, the hop fails: http:// first (no check), then
+    # through the proxy to https://
+    with Session(proxy=f"http://{p.address}", no_proxy="127.0.0.1", verify=unrelated_ca, timeout=10) as s:
+        with pytest.raises(tamamo.TLSError):
+            s.get(f"{target}/redirect?to={start}/get")
 
 
-def test_verify_is_checked(tmp_path):
+def test_verify_ca_file_is_read_once(native, tls_target, pem, unrelated_ca, tmp_path):
+    # the CAs are read when the session is created: a file changed or removed later changes nothing
+    ca = tmp_path / "ca.pem"
+    ca.write_text(Path(pem).read_text())
+    with Session(verify=ca, timeout=10) as s:
+        ca.write_text(_UNRELATED_CA)
+        assert s.get(f"{tls_target}/get").status_code == 200
+        ca.unlink()
+        s.reset_connection()
+        assert s.get(f"{tls_target}/get").status_code == 200
+        assert s.get(f"{tls_target}/get", proxy="").status_code == 200  # a session of its own
+    # Notepad's UTF-8 BOM before the first certificate: every certificate of the file counts
+    ca.write_bytes(b"\xef\xbb\xbf" + Path(pem).read_bytes() + _UNRELATED_CA.encode())
+    with Session(verify=ca, timeout=10) as s:
+        assert s.get(f"{tls_target}/get").status_code == 200
+
+
+def test_verify_is_never_turned_off_by_a_path(native, tls_target, unrelated_ca):
+    # a path object that is false must not turn the check off (verify=bool(path) did)
+    class FalsePath(os.PathLike):
+        def __fspath__(self): return unrelated_ca
+        def __bool__(self): return False
+    with Session(verify=FalsePath(), timeout=10) as s:
+        with pytest.raises(tamamo.TLSError):
+            s.get(f"{tls_target}/get")
+
+
+def test_verify_is_checked(native, tmp_path):
     for value in (None, 0, b"ca.pem"):
         with pytest.raises(SessionConfigurationError, match="verify must be True, False or the path of a PEM CA file"):
             Session(verify=value)
@@ -464,6 +536,17 @@ def test_verify_is_checked(tmp_path):
     (tmp_path / "empty.pem").write_text("not a certificate")
     with pytest.raises(SessionConfigurationError, match="verify: .* holds no PEM certificate"):
         Session(verify=tmp_path / "empty.pem")
+    # checked by the code that reads it for the requests, not by a search for the header line
+    (tmp_path / "garbage.pem").write_text("-----BEGIN CERTIFICATE-----\nnot base64!\n-----END CERTIFICATE-----\n")
+    with pytest.raises(SessionConfigurationError, match="verify: .* holds no PEM certificate"):
+        Session(verify=tmp_path / "garbage.pem")
+    (tmp_path / "half.pem").write_text(_UNRELATED_CA + "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+    with pytest.raises(SessionConfigurationError, match="verify: .* holds a certificate that cannot be read"):
+        Session(verify=tmp_path / "half.pem")
+    with pytest.raises(SessionConfigurationError, match="verify: the path is empty"):
+        Session(verify="")
+    with pytest.raises(SessionConfigurationError, match="is a directory"):
+        Session(verify=tmp_path)
 
 
 # ---------------------------------------------------------------------------
@@ -511,7 +594,7 @@ def test_no_proxy_rules(rules, url, bypass):
 
 
 def test_no_proxy_rules_are_checked():
-    for bad in ("[::1", "example.com:http", "host:0", ":80"):
+    for bad in ("[::1", "example.com:http", "host:0", ":80", "10.0.0.0/33", "example.com/24"):
         with pytest.raises(ValueError, match="no_proxy entry"):
             NoProxy(bad)
     with pytest.raises(SessionConfigurationError, match="no_proxy entry"):
@@ -565,6 +648,8 @@ def test_a_bad_proxy_variable_names_itself(monkeypatch):
     Session(proxy="").close()  # proxy="": no proxy, the environment is not read
     monkeypatch.delenv("HTTPS_PROXY")
     monkeypatch.setenv("NO_PROXY", "host:99999")
+    Session().close()  # without a proxy variable, NO_PROXY cannot matter
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy:3128")
     with pytest.raises(SessionConfigurationError, match=r"NO_PROXY entry 'host:99999'.*trust_env=False ignores it"):
         Session()
 
@@ -656,15 +741,41 @@ def test_a_redirect_to_a_route_that_cannot_carry_the_request(native, proxies, mo
             s.get(f"http://localhost:{port}/redirect?to=http://127.0.0.1:{port}/get")
 
 
-def test_a_redirect_to_another_route_drops_the_callers_proxy_authorization(native, proxies, target):
-    # the header is meant for the proxy of the first hop (CVE-2023-32681 in requests)
+@pytest.mark.parametrize("name", ["Proxy-Authorization", "proxy-authorization", "PROXY-AUTHORIZATION"])
+def test_the_callers_proxy_authorization_reaches_only_a_forwarding_proxy(native, proxies, target, tls_target, name):
+    # the header is for an HTTP proxy that forwards an http:// request on the first hop;
+    # a tunnel would carry it to the server, a redirect to another host or proxy
+    # (CVE-2023-32681 in requests); any spelling of the name
+    secret = {name: "Bearer s3cret"}
+    port, tls_port = urlsplit(target).port, urlsplit(tls_target).port
     p = proxies(None)
-    port = urlsplit(target).port
-    secret = {"Proxy-Authorization": "Basic dXNlcjpzZWNyZXQ="}
-    with Session(proxy=f"http://{p.address}", no_proxy="localhost", headers=secret, timeout=10) as s:
-        r = s.get(f"http://127.0.0.1:{port}/redirect?to=http://localhost:{port}/get")  # proxy, then direct
+    with Session(proxy=f"http://{p.address}", no_proxy="localhost", headers=secret, verify=False, timeout=10) as s:
+        assert s.get(f"{target}/get").status_code == 200
+        assert p.log[-1][2] == "Bearer"  # forwarded: the proxy has it
+        p.log.clear()
+        r = s.get(f"{tls_target}/get")  # CONNECT
+        assert "proxy-authorization" not in r.json()["headers"] and p.log[-1][2] == ""
+        p.log.clear()
+        s.get(f"{target}/redirect?to=http://127.0.0.1:{port}/get")  # the same route
+        assert [scheme for _, _, scheme, _ in p.log] == ["Bearer", ""]
+        p.log.clear()
+        r = s.get(f"{target}/redirect?to=http://localhost:{port}/get")  # proxy, then direct
         assert r.json()["path"] == "/get" and "proxy-authorization" not in r.json()["headers"]
         assert len(p.log) == 1
+        r = s.get(f"{target}/redirect?to=https://localhost:{tls_port}/get")  # proxy, then direct https
+        assert r.json()["path"] == "/get" and "proxy-authorization" not in r.json()["headers"]
+    with Session(headers=secret, verify=False, timeout=10) as s:  # no proxy
+        for url in (f"{target}/get", f"{tls_target}/get"):
+            assert "proxy-authorization" not in s.get(url).json()["headers"]
+    # the proxy URL's credentials answer the proxy, NTLM through a tunnel
+    p = proxies("ntlm", user="CORP\\user")
+    with Session(proxy=p.url(), proxy_auth="ntlm", headers=secret, timeout=10) as s:
+        r = s.get(f"{target}/get")
+        assert r.status_code == 200 and "proxy-authorization" not in r.json()["headers"]
+    p = proxies("basic")
+    with Session(proxy=p.url(), headers=secret, timeout=10) as s:
+        assert s.get(f"{target}/get").status_code == 200
+        assert p.log[-1][2] == "Basic"
 
 
 def test_a_redirect_session_built_after_reset_connection_is_closed(native, proxies, target, monkeypatch):
@@ -697,6 +808,35 @@ def test_redirect_route_details():
     assert "p%zz" not in str(caught.value)
 
 
+@pytest.mark.parametrize("password, char, hint", [("S3cr/et", "'/'", "%2F"), ("S3cr3t Pw", "a space", "%20"),
+                                                  ("p<ss>", "'<'", "%3C"), ("S3c{r|et", "'{'", "%7B"),
+                                                  ("pw#1", "'#'", "%23")])
+def test_a_proxy_password_that_a_url_cannot_carry(monkeypatch, password, char, hint):
+    # refused when the session is created, not at the first request, and never shown
+    for scheme in ("http", "socks5"):
+        with pytest.raises(SessionConfigurationError, match=f"holds {re.escape(char)}; write it as {hint}$") as caught:
+            Session(proxy=f"{scheme}://user:{password}@127.0.0.1:3128")
+        assert password not in str(caught.value) and "***@127.0.0.1:3128" in str(caught.value)
+    monkeypatch.setenv("HTTPS_PROXY", f"http://user:{password}@127.0.0.1:3128")
+    with pytest.raises(SessionConfigurationError) as caught:
+        Session()
+    assert password not in str(caught.value)
+    with pytest.raises(SessionConfigurationError, match=r"a backslash; write it as %5C \(DOMAIN\\user as DOMAIN%5Cuser\)"):
+        Session(proxy="http://CORP\\user:pw@127.0.0.1:3128")
+    Session(proxy=f"http://CORP%5Cuser:{quote(password, safe='')}@127.0.0.1:3128").close()
+
+
+def test_a_proxy_user_name_with_an_at_sign(native, proxies, tls_target):
+    # user@domain, as NTLM takes it: the user info ends at the last @, as in Go and urllib
+    p = proxies("basic", user="user@corp", password="p@ss")
+    with Session(proxy=p.url().replace("%40", "@"), verify=False, timeout=10) as s:
+        assert s.get(f"{tls_target}/get").status_code == 200
+    with pytest.raises(ProxyError) as caught:
+        with Session(proxy="http://user@corp:p@ss@127.0.0.1:1", timeout=5) as s:
+            s.get(f"{tls_target}/get")
+    assert "p@ss" not in str(caught.value) and "corp" not in str(caught.value)
+
+
 def test_a_malformed_url_with_an_environment_proxy(monkeypatch):
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
     monkeypatch.setenv("NO_PROXY", "example.com")
@@ -713,6 +853,10 @@ def test_auth_words_in_messages_are_not_redacted():
         assert _redact(text) == text
     assert _redact("Proxy-Authorization: Basic dXNlcjpwYXNz") == "Proxy-Authorization: Basic ***"
     assert _redact("NTLM TlRMTVNTUAABAAAAB4IIog==") == "NTLM ***"
+    # a token of lower-case letters only, or one that starts with a word of the list
+    assert _redact("Bearer abcdefghijklmnopqrstuvwxyz") == "Bearer ***"
+    assert _redact("authorization: bearer a.b.c-d") == "authorization: bearer ***"
+    assert _redact("Bearer theverylongtoken") == "Bearer ***"
 
 
 def test_an_environment_proxy_that_cannot_carry_the_request(monkeypatch):

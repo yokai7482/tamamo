@@ -54,6 +54,10 @@ Profiles resume TLS and QUIC sessions like their browser (see [Resume TLS sessio
 
 When QUIC goes through a SOCKS5 proxy, the host name is resolved on your machine, so your local resolver sees it. The SOCKS5 UDP relay takes a destination address, not a name. TCP connections of the same session still send the name to the proxy. If the local resolver must not see the name, turn off HTTP/3 for that session.
 
+### QUIC is not bound to local_address
+
+`local_address` binds TCP connections only. The UDP socket of HTTP/3 and, through SOCKS5, the TCP connection of the UDP ASSOCIATE command use the local address that the system chooses.
+
 ## Headers
 
 This limitation concerns the default headers of some profiles.
@@ -96,11 +100,11 @@ These limitations concern proxy support. For more information, see [Using proxie
 
 ### Negotiate and NTLM with integrity checks are not supported
 
-HTTP proxy authentication supports Basic, Digest, and NTLMv2. Negotiate (Kerberos or SPNEGO) is not supported, and NTLM responses carry no message integrity code, so a proxy that requires one rejects them. Digest supports only `qop="auth"`. With NTLM, `http://` requests go through a CONNECT tunnel, which some proxies allow only to port 443.
+HTTP proxy authentication supports Basic, Digest, and NTLMv2. Negotiate (Kerberos or SPNEGO) is not supported, and NTLM responses carry no message integrity code, so a proxy that requires one rejects them. Digest supports only `qop="auth"` and the MD5, SHA-256, and SHA-512/256 algorithms. With NTLM, `http://` requests go through a CONNECT tunnel, which some proxies allow only to port 443.
 
 ### SOCKS4 resolves names locally
 
-With `socks4://`, the host name is resolved by your local DNS. SOCKS4 passes only an IPv4 address to the proxy, so IPv6 targets cannot be reached. Use `socks4a://` or `socks5://` instead.
+With `socks4://`, the host name is resolved by your local DNS. SOCKS4 passes only an IPv4 address to the proxy, so IPv6 targets cannot be reached. With `socks4a://`, the proxy resolves names, but an IPv6 address in the URL still cannot be reached. For IPv6, use `socks5://`.
 
 ### Proxy environment variables are read once
 

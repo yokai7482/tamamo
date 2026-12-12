@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Iterator, Mapping, Sequence
-from urllib.parse import urlencode, urlsplit, urlunsplit
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from ._headers import Headers
 from ._proxies import NoProxy, environ_proxies, with_scheme
@@ -87,15 +87,17 @@ class RequestError(TLSClientError):
 
 class SessionConfigurationError(TLSClientError, ValueError): pass
 class InvalidRequestError(RequestError, ValueError):
-    """The request or its transport configuration was rejected before any network I/O."""
+    """The request or its transport configuration was rejected before it was sent (for a
+    redirect, before that hop was sent: "redirect to URL: ...")."""
 class RequestCancelled(RequestError):
     """The native request was cancelled (task cancellation, session close)."""
 class ConnectError(RequestError, ConnectionError):
     """DNS resolution, TCP connect, proxy negotiation or the TLS handshake failed."""
 class ProxyError(ConnectError):
-    """The proxy leg failed: connecting to the proxy, CONNECT / SOCKS negotiation, proxy auth."""
+    """The proxy leg failed: connecting to the proxy, the https:// proxy's certificate,
+    CONNECT / SOCKS negotiation, proxy auth."""
 class TLSError(ConnectError):
-    """TLS handshake or certificate verification failed."""
+    """TLS handshake with the server or verification of its certificate failed."""
 class ProtocolError(ConnectError):
     """The server negotiated an HTTP version the session does not allow (``http_version='2'``
     got HTTP/1.1 or does not speak h2c on http://; ``keep_alpn=True`` got h2). The connection
@@ -129,10 +131,14 @@ _ERROR_KINDS: dict[str, type[RequestError]] = {
     "too_many_redirects": TooManyRedirects}
 _RETRYABLE = frozenset({"timeout", "connect_timeout", "read_timeout", "write_timeout", "connect", "dns",
                         "proxy", "connection_closed"})
-_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@")
-# a token has an upper-case letter, a digit or + / =, unlike the words in messages
-# such as "NTLM challenge" or "Negotiate message"
-_AUTH_VALUE = re.compile(r"\b((?i:basic|bearer|ntlm|negotiate))\s+(?=[a-z._~-]*[A-Z0-9+/=])[A-Za-z0-9._~+/=-]+")
+# up to the last @ of the authority: a password may hold another @
+_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#]*@")
+# the words that follow a scheme name in messages ("NTLM challenge", "Negotiate
+# message") are not tokens; anything else after one is
+_AUTH_WORDS = ("challenge|message|authentication|authenticate|authenticates|negotiate|realm|tokens?"
+               "|and|or|with|without|only|from|the|under|against|is|in|goes|answers?")
+_AUTH_VALUE = re.compile(r"\b((?i:basic|bearer|ntlm|negotiate))\s+"
+                         rf"(?!(?i:{_AUTH_WORDS})(?![A-Za-z0-9._~+/-]))[A-Za-z0-9._~+/=-]+")
 
 
 def _redact(text: str) -> str:
@@ -141,6 +147,17 @@ def _redact(text: str) -> str:
 
 
 _PROXY_SCHEMES = ("http", "https", "socks5", "socks5h", "socks4", "socks4a")
+# the characters of the user info of a URL (RFC 3986); any other must be percent-encoded
+# (and @, which ends the user info at the last one, as in Go and urllib)
+_USERINFO_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:%@")
+
+
+def _shownProxy(value: str) -> str:
+    """A proxy URL for messages: everything up to its last @ hidden, as the URL parser
+    would mistake a password that holds / or # for the host."""
+    scheme, sep, rest = value.partition("://")
+    if not sep or "@" not in rest: return value
+    return f"{scheme}://***@{rest.rpartition('@')[2]}"
 
 
 def _proxyUrl(value: Any, option: str = "proxy") -> str | None:
@@ -149,7 +166,7 @@ def _proxyUrl(value: Any, option: str = "proxy") -> str | None:
     connection even when the session has a proxy)."""
     if value is None or value == "": return value
     if not isinstance(value, str): raise SessionConfigurationError(f"{option} must be a URL string, got {type(value).__name__}")
-    shown = _safeUrl(value) if "@" in value else value
+    shown = _shownProxy(value)
     if "://" not in value:
         raise SessionConfigurationError(f"{option} {shown!r} has no scheme; write it as http://host:port "
                                         f"(or {', '.join(s + '://' for s in _PROXY_SCHEMES[1:])})")
@@ -158,6 +175,13 @@ def _proxyUrl(value: Any, option: str = "proxy") -> str | None:
     if scheme not in _PROXY_SCHEMES:
         raise SessionConfigurationError(f"{option} {shown!r}: unsupported scheme {parts.scheme!r}; "
                                         f"use one of {', '.join(s + '://' for s in _PROXY_SCHEMES)}")
+    userinfo = value.partition("://")[2].rpartition("@")[0]
+    if bad := next((c for c in userinfo if c not in _USERINFO_CHARS), None):
+        # the native URL parser would refuse it at the first request, quoting the URL whole
+        what = {" ": "a space", "\\": "a backslash"}.get(bad, repr(bad))
+        hint = " (DOMAIN\\user as DOMAIN%5Cuser)" if bad == "\\" else ""
+        raise SessionConfigurationError(f"{option} {shown!r}: the user name or password holds {what}; "
+                                        f"write it as {quote(bad, safe='')}{hint}")
     try: port = parts.port
     except ValueError: raise SessionConfigurationError(f"{option} {shown!r}: invalid port") from None
     if not parts.hostname: raise SessionConfigurationError(f"{option} {shown!r}: no host")
@@ -178,18 +202,26 @@ def _proxyAuth(value: Any) -> str:
 
 
 def _caFile(value: str | os.PathLike[str], option: str) -> str:
-    """The absolute path of a PEM file of the CAs to trust instead of the system roots
-    (verify=, proxy_verify=). The native layer reads the file when it builds the
-    session's client."""
-    try: pem = Path(value).read_text(encoding="ascii", errors="replace")
-    except OSError as exc: raise SessionConfigurationError(f"{option}: cannot read {str(value)!r}: {exc}") from None
-    if "-----BEGIN CERTIFICATE-----" not in pem:
-        raise SessionConfigurationError(f"{option}: {str(value)!r} holds no PEM certificate")
-    return os.path.abspath(value)
+    """The CAs of a PEM file to trust instead of the system roots (verify=, proxy_verify=),
+    read once, now, by the code that uses them: the native layer keeps them under the id
+    returned, so a file changed or removed later changes nothing."""
+    path = os.fspath(value)
+    if not isinstance(path, str):
+        raise SessionConfigurationError(f"{option}: the path must be a str, got {type(path).__name__}")
+    if not path: raise SessionConfigurationError(f"{option}: the path is empty")
+    if os.path.isdir(path):
+        raise SessionConfigurationError(f"{option}: {path!r} is a directory; give a PEM file of CA certificates")
+    try: pem = Path(path).read_bytes()
+    except OSError as exc: raise SessionConfigurationError(f"{option}: cannot read {path!r}: {exc}") from None
+    lib = _native()
+    result = _decodeNative(lib, lib.tamamo_ca_add(pem, len(pem)))
+    if "id" not in result:
+        raise SessionConfigurationError(f"{option}: {path!r} {result.get('error') or 'cannot be read'}")
+    return str(result["id"])
 
 
 def _verify(value: Any) -> str | None:
-    """verify: the CA file of verify='ca.pem'; None for True and False."""
+    """verify: the id of the CAs of verify='ca.pem'; None for True and False."""
     if isinstance(value, bool): return None
     if not isinstance(value, (str, os.PathLike)):
         # verify=None or verify=0 used to pass as "no check" or "check" by truthiness
@@ -199,7 +231,7 @@ def _verify(value: Any) -> str | None:
 
 
 def _proxyVerify(value: Any) -> tuple[bool | None, str | None]:
-    """proxy_verify: (check the certificate, the CA file to trust); None = follow verify."""
+    """proxy_verify: (check the certificate, the id of the CAs to trust); None = follow verify."""
     if value is None or isinstance(value, bool): return value, None
     if not isinstance(value, (str, os.PathLike)):
         raise SessionConfigurationError("proxy_verify must be True, False, None (follow verify) or the path "
@@ -216,7 +248,7 @@ def _noProxy(value: Any, option: str = "no_proxy") -> NoProxy:
 
 def _environProxies() -> tuple[dict[str, tuple[str, str]], NoProxy]:
     """The proxy variables of the environment ({"http"|"https"|"all": (url, variable)}),
-    checked like proxy=, and NO_PROXY."""
+    checked like proxy=, and NO_PROXY (read only when one of them is set)."""
     found = environ_proxies()
     proxies: dict[str, tuple[str, str]] = {}
     for scheme in ("http", "https", "all"):
@@ -226,7 +258,7 @@ def _environProxies() -> tuple[dict[str, tuple[str, str]], NoProxy]:
         except SessionConfigurationError as exc:
             raise SessionConfigurationError(f"{exc} (an environment variable; trust_env=False ignores it)") from None
     noProxy = NoProxy(None)
-    if "no" in found:
+    if "no" in found and proxies:  # without a proxy variable, NO_PROXY cannot matter
         value, name = found["no"]
         try: noProxy = _noProxy(value, name)
         except SessionConfigurationError as exc:
@@ -277,7 +309,7 @@ def _errorFromResult(result: Mapping[str, Any], method: str | None = None, url: 
     message = f"{detail} [{method} {safe}]" if method and safe else detail
     error = cls(message, kind=kind, stage=result.get("errorStage"), method=method, url=safe,
                 elapsed=result.get("elapsed"), request_id=result.get("requestId"),
-                retryable=kind in _RETRYABLE, detail=detail)
+                retryable=kind in _RETRYABLE and result.get("errorFinal") is not True, detail=detail)
     # a failure while connecting sent nothing, unless redirects were already followed: then the
     # request reached the first server (a POST must not be repeated)
     error._sent = result.get("errorStage") != "connect" or bool(result.get("redirects"))
@@ -469,6 +501,7 @@ def _native() -> ctypes.CDLL:
             lib.tamamo_stream_read.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_int]
             lib.tamamo_stream_read.restype = ctypes.c_void_p
             lib.tamamo_stream_close.argtypes = [ctypes.c_char_p]; lib.tamamo_stream_close.restype = None
+            lib.tamamo_ca_add.argtypes = [ctypes.c_char_p, ctypes.c_int]; lib.tamamo_ca_add.restype = ctypes.c_void_p
             _library = lib
         return _library
 
@@ -969,7 +1002,7 @@ def _buildPayload(sessionId: str, *, method: str, url: str, params: Any, headers
                   header_order: Sequence[str] | None, body: str | None, byteRequest: bool,
                   cookies: dict[str, str], flags: dict[str, bool], timeouts: TimeoutConfig,
                   proxy: str | None, allow_redirects: bool, host_override: str | None,
-                  identifier: str, random_tls_extension_order: bool, verify: bool, ca_file: str | None,
+                  identifier: str, random_tls_extension_order: bool, verify: bool, ca_id: str | None,
                   disable_session_tickets: bool, server_name_overwrite: str | None,
                   tls_resumption: bool | None,
                   local_address: str | None, custom: dict[str, Any] | None,
@@ -1007,7 +1040,7 @@ def _buildPayload(sessionId: str, *, method: str, url: str, params: Any, headers
         "forceHttp1": flags["forceHttp1"], "disableHttp3": flags["disableHttp3"],
         "withProtocolRacing": flags["withProtocolRacing"], "disableSessionTickets": disable_session_tickets}
     if tls_resumption is not None: payload["tlsResumption"] = tls_resumption
-    if ca_file is not None: payload["caFile"] = ca_file
+    if ca_id is not None: payload["caId"] = ca_id
     if header_style in _LAYER_STYLES: payload["headerStyle"] = header_style
     if header_style == "urlconnection": payload["defaultUserAgent"] = dalvik_user_agent(identifier)
     if keep_alpn: payload["keepAlpn"] = True
@@ -1316,10 +1349,12 @@ class _Core:
         self.random_tls_extension_order = random_tls_extension_order
         self.http_version = _version(http_version)
         self.proxy, self.verify = proxy, verify
-        self._caFile = _verify(verify)
+        self._caId = _verify(verify)
+        # not bool(verify): a path object may be false and must not turn the check off
+        self._verifyOn = verify if isinstance(verify, bool) else True
         self.proxy_auth = _proxyAuth(proxy_auth)
         self.proxy_verify = proxy_verify
-        self._proxyVerify, self._proxyCaFile = _proxyVerify(proxy_verify)
+        self._proxyVerify, self._proxyCaId = _proxyVerify(proxy_verify)
         self.trust_env = bool(trust_env)
         self.no_proxy = no_proxy
         # the environment as it is now: http_proxy / https_proxy / all_proxy and NO_PROXY,
@@ -1443,11 +1478,11 @@ class _Core:
     # -- transport identity -------------------------------------------------
     def _transportMark(self) -> tuple[Any, ...]:
         return (self.client_identifier, self.random_tls_extension_order, self.http_version, self.proxy,
-                self.verify, self.force_http1, self.disable_http3, self.disable_session_tickets, self.tls_resumption,
+                self._verifyOn, self._caId, self.force_http1, self.disable_http3, self.disable_session_tickets, self.tls_resumption,
                 self.server_name_overwrite, self.local_address, self.grease, self.psk_mode,
                 tuple(self.tls_extension_order or ()), self.ech_config_list, self.udp_proxy,
                 self.header_style, self.keep_alpn, json.dumps(self.custom, sort_keys=True),
-                self.proxy_auth, self._proxyVerify, self._proxyCaFile)
+                self.proxy_auth, self._proxyVerify, self._proxyCaId)
 
     def _markIfChanged(self) -> str | None:
         mark = self._transportMark()
@@ -1628,7 +1663,7 @@ class _Core:
                                 host_override=host_override,
                                 identifier=_native_identifier(self.client_identifier, self.client_os),
                                 random_tls_extension_order=self.random_tls_extension_order,
-                                verify=bool(self.verify), ca_file=self._caFile,
+                                verify=self._verifyOn, ca_id=self._caId,
                                 disable_session_tickets=self.disable_session_tickets,
                                 tls_resumption=self.tls_resumption,
                                 server_name_overwrite=self.server_name_overwrite, local_address=self.local_address,
@@ -1642,9 +1677,11 @@ class _Core:
             # the routes of the redirect hops too: the native side builds their sessions
             payload["proxyAuth"] = self.proxy_auth
             # proxy_verify=None follows verify, its CA file included
-            payload["proxyVerify"] = bool(self.verify) if self._proxyVerify is None else self._proxyVerify
-            proxyCaFile = self._caFile if self._proxyVerify is None else self._proxyCaFile
-            if proxyCaFile is not None: payload["proxyCaFile"] = proxyCaFile
+            payload["proxyVerify"] = self._verifyOn if self._proxyVerify is None else self._proxyVerify
+            proxyCaId = self._caId if self._proxyVerify is None else self._proxyCaId
+            if proxyCaId is not None: payload["proxyCaId"] = proxyCaId
+            # CONNECT carries the request's User-Agent, as a browser's does
+            if isinstance(agent := merged.get("user-agent"), str): payload["proxyUserAgent"] = agent
         payload["requestId"] = handle.id
         if _version(self.http_version) == "2": payload["requireProtocol"] = "h2"
         if header_order is not None or self.header_order is not None: payload["ownHeaderOrder"] = True

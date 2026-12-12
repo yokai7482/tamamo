@@ -4,14 +4,20 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/md5"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -467,9 +473,69 @@ func TestProxyOptionsFailClosed(t *testing.T) {
 	if opts, err := proxyOptionsFrom([]byte(`{"proxyVerify":false,"proxyAuth":"digest"}`)); err != nil || opts.verify || opts.auth != proxyAuthDigest {
 		t.Fatalf("explicit: %+v %v", opts, err)
 	}
-	missing := filepath.Join(t.TempDir(), "missing.pem")
-	if _, err := proxyOptionsFrom([]byte(`{"proxyCaFile":` + strconv.Quote(missing) + `}`)); err == nil || !strings.Contains(err.Error(), "proxy_verify") {
-		t.Fatalf("missing CA file: %v", err)
+	if _, err := proxyOptionsFrom([]byte(`{"proxyCaId":"0123"}`)); err == nil || !strings.Contains(err.Error(), "proxy_verify") {
+		t.Fatalf("unknown CA set: %v", err)
+	}
+	if _, err := serverRootsFrom([]byte(`{"caId":"0123"}`), false); err == nil || !strings.Contains(err.Error(), "verify") {
+		t.Fatalf("unknown CA set: %v", err)
+	}
+}
+
+func testCertPEM(t *testing.T, name string) []byte {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// the CAs of verify='ca.pem': every certificate of the file, or an error
+func TestParseCAs(t *testing.T) {
+	a, b := testCertPEM(t, "a"), testCertPEM(t, "b")
+	both := append(append([]byte{}, a...), b...)
+	for name, data := range map[string][]byte{
+		"plain":    both,
+		"BOM":      append([]byte("\xef\xbb\xbf"), both...), // Notepad
+		"spaces":   append([]byte("  \r\n"), both...),
+		"comments": append(append([]byte("# a\n"), a...), append([]byte("# b\n"), b...)...), // certifi
+		"CRLF":     bytes.ReplaceAll(both, []byte("\n"), []byte("\r\n")),
+	} {
+		pool, err := parseCAs(data)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if n := len(pool.Subjects()); n != 2 { //nolint:staticcheck // a count only
+			t.Fatalf("%s: %d certificates, want 2", name, n)
+		}
+	}
+	garbage := []byte("-----BEGIN CERTIFICATE-----\nnot base64!\n-----END CERTIFICATE-----\n")
+	bad := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("not DER")})
+	for name, data := range map[string][]byte{
+		"empty":       nil,
+		"text":        []byte("not a certificate"),
+		"garbage":     garbage,
+		"garbage+a":   append(append([]byte{}, a...), garbage...),
+		"unparseable": append(append([]byte{}, a...), bad...),
+	} {
+		if _, err := parseCAs(data); err == nil {
+			t.Fatalf("%s: want an error", name)
+		}
+	}
+	id, err := addCAs(both)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := serverRootsFrom([]byte(`{"caId":"`+id+`"}`), true); err == nil {
+		t.Fatal("a CA file with insecureSkipVerify must fail, not turn the check off")
+	}
+	if pool, err := serverRootsFrom([]byte(`{"caId":"`+id+`"}`), false); err != nil || pool == nil {
+		t.Fatalf("caId: %v %v", pool, err)
 	}
 }
 

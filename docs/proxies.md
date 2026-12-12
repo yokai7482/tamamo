@@ -25,7 +25,7 @@ The URL is checked when you create the session. An invalid URL raises `SessionCo
 
 ## Pass credentials with special characters
 
-The username and password go in the URL as `scheme://USER:PASSWORD@PROXY-HOST:PORT`. Percent-encode special characters in them: for example, the password `p@ss` becomes `p%40ss`.
+The username and password go in the URL as `scheme://USER:PASSWORD@PROXY-HOST:PORT`. Percent-encode special characters in them: for example, the password `p@ss` becomes `p%40ss`. A character that cannot appear there, such as a space, `/`, `#`, or `\`, raises `SessionConfigurationError` when you create the session, and the message gives its encoding, such as `%20` for a space.
 
 ```python
 from urllib.parse import quote
@@ -44,7 +44,7 @@ By default, the credentials from the URL of an HTTP or HTTPS proxy go in a `Prox
 
 * `"digest"`: Digest authentication (RFC 7616) with MD5, SHA-256, or SHA-512/256. The password is not sent; the answer to the proxy's challenge is.
 * `"ntlm"`: NTLMv2, the scheme of many corporate Windows proxies. Write the username as `DOMAIN\user`, percent-encoded as `DOMAIN%5Cuser`, or as `user@domain`.
-* `"auto"`: The first request goes without credentials, and tamamo answers the scheme that the proxy names in its 407 response, preferring Digest, then NTLM, then Basic. Use it when you don't know the proxy's scheme. If the proxy offers only Basic, the password goes out in a form that anyone who can read the traffic can decode. On an `http://` proxy, an attacker on the network path can strip the other schemes from the 407 response, so name the scheme if you know it.
+* `"auto"`: The first request goes without credentials, and tamamo answers the scheme that the proxy names in its 407 response, preferring Digest, then NTLM, then Basic. Use it when you don't know the proxy's scheme. If the proxy offers a Digest variant that tamamo does not support, such as `algorithm=SHA-1` or only `qop="auth-int"`, the request fails without trying the other schemes; name the scheme with `proxy_auth=`. If the proxy offers only Basic, the password goes out in a form that anyone who can read the traffic can decode. On an `http://` proxy, an attacker on the network path can strip the other schemes from the 407 response, so name the scheme if you know it.
 
 ```python
 from tamamo import Session
@@ -85,10 +85,10 @@ These rules also apply:
 
 * Lowercase names, such as `https_proxy`, take precedence over uppercase ones. An empty lowercase variable turns off the uppercase one. On Windows, variable names are not case-sensitive, so this rule does not apply.
 * A value without a scheme, such as `proxy.example.com:3128`, is an HTTP proxy.
-* `HTTP_PROXY` in uppercase is ignored when `REQUEST_METHOD` is set, as in requests and urllib: in a CGI program, a request's `Proxy:` header arrives as `HTTP_PROXY` ([httpoxy](https://httpoxy.org/)).
+* `HTTP_PROXY` in uppercase is ignored when `REQUEST_METHOD` is set, as in requests and urllib: in a CGI program, a request's `Proxy:` header arrives as `HTTP_PROXY` ([httpoxy](https://httpoxy.org/)). On Windows, where variable names are not case-sensitive, `http_proxy` is ignored too.
 * A session with `proxy=` does not read the environment, and `NO_PROXY` does not apply to its proxy. `Session(proxy="")` means direct connections, without the environment.
 * Each redirect takes the route of its own URL. If `https://intranet.example/` is in `NO_PROXY` and redirects to an external site, the external site is requested through the proxy. A redirect from `http://` to `https://` goes through the proxy in `HTTPS_PROXY`.
-* An invalid variable raises `SessionConfigurationError` when you create the session. The message names the variable, for example `HTTPS_PROXY 'ftp://proxy:21': unsupported scheme 'ftp'; ... (an environment variable; trust_env=False ignores it)`.
+* An invalid variable raises `SessionConfigurationError` when you create the session. The message names the variable, for example `HTTPS_PROXY 'ftp://proxy:21': unsupported scheme 'ftp'; ... (an environment variable; trust_env=False ignores it)`. `NO_PROXY` is read only when one of the proxy variables is set.
 
 ```python
 from tamamo import Session
@@ -113,7 +113,7 @@ with Session(proxy="http://PROXY-HOST:3128", no_proxy=["localhost", "10.0.0.0/8"
     s.get("https://git.corp.example/")  # direct
 ```
 
-A request with its own `proxy=` ignores `no_proxy`, and its redirects go through the same proxy. The redirects of other requests are checked against `no_proxy` one by one: a redirect from a bypassed host to another host goes through the proxy, and a redirect to a bypassed host goes direct. Each route has its own connection pool. The cookies of the request carry over from hop to hop. A `Proxy-Authorization` header you set is meant for the proxy of the first hop, so it is dropped from a hop that takes another route. A redirect to a route that cannot carry the request, such as `http_version="3"` through an HTTP proxy, raises `InvalidRequestError` before anything is sent on that route.
+A request with its own `proxy=` ignores `no_proxy`, and its redirects go through the same proxy. The redirects of other requests are checked against `no_proxy` one by one: a redirect from a bypassed host to another host goes through the proxy, and a redirect to a bypassed host goes direct. Each route has its own connection pool. The cookies of the request carry over from hop to hop. A redirect to a route that cannot carry the request, such as `http_version="3"` through an HTTP proxy, raises `InvalidRequestError` before anything is sent on that route. On the first hop, the same conflict raises `SessionConfigurationError`, because nothing has been sent yet.
 
 ## Verify the certificate of an HTTPS proxy
 
@@ -121,7 +121,7 @@ The TLS connection to an `https://` proxy is verified like the connection to the
 
 * `False`: The proxy's certificate is not checked. The server's certificate is still checked according to `verify`.
 * `True`: The proxy's certificate is checked against the system roots, even with `verify=False` or `verify="ca.pem"`.
-* A path to a PEM file: The proxy's certificate is checked against the CA certificates in the file instead of the system roots. Use it for a proxy with a certificate from a private CA. The file must stay in place while the session is open, because tamamo reads it again when it opens the first connection through the proxy.
+* A path to a PEM file: The proxy's certificate is checked against the CA certificates in the file instead of the system roots. Use it for a proxy with a certificate from a private CA. tamamo reads the file when you create the session, so changing or removing it later does not affect the session.
 
 ```python
 from tamamo import Session
@@ -130,7 +130,7 @@ with Session(proxy="https://PROXY-HOST:443", proxy_verify="corp-ca.pem") as s:
     s.get("https://example.com/")
 ```
 
-A certificate that fails the check raises `ProxyError` with the message `the proxy's certificate: ... (proxy_verify=False skips this check, proxy_verify='ca.pem' trusts a private CA)`.
+A certificate that fails the check raises `ProxyError`, and the message contains `the proxy's certificate: ... (proxy_verify=False skips this check, proxy_verify='ca.pem' trusts a private CA)`. The request is not retried.
 
 ## Route HTTP/3 through a SOCKS5 proxy
 
@@ -162,11 +162,11 @@ with Session(client_identifier="chrome_144", http_version="3",
     print(r.http_version)
 ```
 
-Without `udp_proxy`, `http_version="3"` with an HTTP proxy raises `SessionConfigurationError`. For all combinations, see [HTTP/3 routing](#http3-routing), later in this article.
+Without `udp_proxy`, `http_version="3"` with an HTTP, HTTPS, or SOCKS4 proxy raises `SessionConfigurationError`. For all combinations, see [HTTP/3 routing](#http3-routing), later in this article.
 
 ## Bind connections to a local address
 
-To send outgoing TCP connections from a specific local address, pass `local_address="IP:PORT"`. Port `0` means any free port. With a proxy, the connection to the proxy is bound. This works with every proxy scheme.
+To send outgoing TCP connections from a specific local address, pass `local_address="IP:PORT"`. Port `0` means any free port. With a proxy, the connection to the proxy is bound. This works with every proxy scheme. QUIC is not bound: the UDP socket of HTTP/3 and, through SOCKS5, the TCP connection of the UDP ASSOCIATE command use the local address that the system chooses.
 
 ```python
 from tamamo import Session
@@ -177,7 +177,7 @@ with Session(local_address="192.0.2.15:0") as s:
 
 ## Check the connection through the proxy
 
-The response's `connection_info` shows where the connection went and how long the proxy took. `remote_address` is the address that tamamo connected to, which is the proxy's address when you use a proxy. `timings["proxy"]` is the time in seconds to set up the tunnel with CONNECT or the SOCKS handshake, authentication included, or `None` without a proxy.
+The response's `connection_info` shows where the connection went and how long the proxy took. `remote_address` is the address that tamamo connected to, which is the proxy's address when you use a proxy. `timings["proxy"]` is the time in seconds to set up the tunnel with CONNECT or the SOCKS handshake, authentication included. It is `None` when no tunnel is set up: without a proxy, and for an `http://` target that an HTTP proxy forwards.
 
 ```python
 from tamamo import Session
@@ -192,7 +192,14 @@ For a runnable script, see [proxies.py](../examples/proxies.py). For more inform
 
 ## Handle proxy errors
 
-When the proxy refuses the connection, rejects the credentials, or does not open the tunnel, the request raises `ProxyError`. Its `kind` is `proxy`, its `stage` is `connect`, and `retryable` is `True`. The original error text is in `str(exc)`, with credentials hidden, and in `exc.__cause__`.
+When the proxy cannot be reached, refuses the connection, or does not open the tunnel, the request raises `ProxyError`. Its `kind` is `proxy` and its `stage` is `connect`. The original error text is in `str(exc)`, with credentials hidden, and in `exc.__cause__`.
+
+A connection failure has `retryable` set to `True`, and `retries=` repeats the request. A failure that another attempt cannot fix has `retryable` set to `False` and is not retried, because repeated wrong credentials can lock an account:
+
+* The proxy rejected the credentials, or asks for a scheme that `proxy_auth` does not answer.
+* The certificate of an `https://` proxy failed the check.
+
+For an `http://` target, a 407 from the proxy arrives as a response instead. For more information, see [HTTP and HTTPS proxy behavior](#http-and-https-proxy-behavior), later in this article.
 
 ```python
 from tamamo import ProxyError, Session
@@ -204,7 +211,7 @@ except ProxyError as exc:
     print(exc.kind, exc.stage, exc.retryable)  # proxy connect True
 ```
 
-A proxy that accepts the connection but does not answer raises a timeout instead: `ConnectTimeout` when the `connect` limit expires, or `Timeout` for the `total` limit. `ProxyError` and `ConnectTimeout` are both subclasses of `ConnectError`, so `except ConnectError` catches both. For more information about errors and retries, see [Timeouts, retries, and errors](timeouts-and-errors.md).
+A proxy that accepts the connection but does not answer raises a timeout instead: `ConnectTimeout` when the `connect` limit expires, or `Timeout` for the `total` limit. For an `http://` target that an HTTP proxy forwards, there is no tunnel: the request goes out right after the TCP connection, so a silent proxy raises `ReadTimeout`. `ProxyError` and `ConnectTimeout` are both subclasses of `ConnectError`, so `except ConnectError` catches both. For more information about errors and retries, see [Timeouts, retries, and errors](timeouts-and-errors.md).
 
 ## Proxy URL schemes
 
@@ -234,7 +241,7 @@ These session parameters control proxies and the local address. Each is fixed fo
 | `proxy_auth` | `str` | `"basic"` | Authentication with an HTTP or HTTPS proxy: `"basic"`, `"digest"`, `"ntlm"`, or `"auto"` |
 | `proxy_verify` | `bool`, `str`, path, or `None` | `None` | Check of an HTTPS proxy's certificate: `True`, `False`, or a PEM file of CA certificates. `None` follows `verify` |
 | `trust_env` | `bool` | `True` | Read `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` when the session has no `proxy` |
-| `no_proxy` | `str`, list, or `None` | `None` | Hosts that bypass the proxy. Replaces `NO_PROXY` |
+| `no_proxy` | `str`, list, or `None` | `None` | Hosts that bypass the session's proxy, from `proxy` or the environment. Replaces `NO_PROXY`. A request's own `proxy=` ignores it |
 | `udp_proxy` | `str` or `None` | `None` | SOCKS5 proxy for QUIC (HTTP/3) only. Accepts only `socks5://` and `socks5h://`, and cannot be combined with `keep_alpn` |
 | `local_address` | `str` or `None` | `None` | Local `IP:PORT` for outgoing TCP connections. Port `0` means any free port |
 
@@ -260,7 +267,7 @@ The `proxy=` parameter of a request accepts these values.
 | `10.0.0.0/8` or `[fe80::]/10` | The IP addresses in the block |
 | `example.com:8443` or `[::1]:8080` | The host on that port only |
 
-Names are compared without case and without a trailing dot. A name does not match an IP address: `localhost` does not cover `127.0.0.1`, so list both if you need both. An invalid entry, such as a port that is not a number, raises `SessionConfigurationError`.
+Names are compared without case and without a trailing dot. A name does not match an IP address: `localhost` does not cover `127.0.0.1`, so list both if you need both. An invalid entry, such as a port that is not a number or the network `10.0.0.0/33`, raises `SessionConfigurationError`.
 
 ## HTTP/3 routing
 
@@ -269,15 +276,15 @@ The proxy settings decide where TCP connections and QUIC connections go.
 | Settings | TCP (HTTP/1.1, HTTP/2) | QUIC (HTTP/3) |
 | --- | --- | --- |
 | `proxy="socks5://..."` | Through the proxy | Through the same proxy's UDP relay |
-| `proxy="http://..."` | Through the proxy | `SessionConfigurationError` with `http_version="3"` |
+| `proxy="http://..."`, `"https://..."`, `"socks4://..."`, or `"socks4a://..."` | Through the proxy | `SessionConfigurationError` with `http_version="3"` |
 | `proxy="http://..."` and `udp_proxy="socks5://..."` | Through `proxy` | Through `udp_proxy` |
-| `udp_proxy="socks5://..."` without `proxy` | Direct | Through `udp_proxy` |
+| `udp_proxy="socks5://..."` without `proxy` | Direct, or through the proxy from the environment | Through `udp_proxy` |
 
 These rules also apply:
 
 * Local DNS for QUIC: The SOCKS5 UDP relay takes a destination address, not a name, so for QUIC the host name is resolved on your machine and the proxy gets the IP address. TCP connections of the same session still send the name to the proxy.
 * Clients without HTTP/3: Profiles in `profiles.NO_HTTP3` (OkHttp, Conscrypt, cloudscraper, and Tor Browser) do not use QUIC, with or without a proxy.
-* A proxy from the environment follows the same rules. With `http_version="3"` and an HTTP proxy from `HTTPS_PROXY`, the request raises `SessionConfigurationError`, and the message names the variable.
+* A proxy from the environment or from a request's `proxy=` follows the same rules. With `http_version="3"`, an HTTP proxy from `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY` makes the request raise `SessionConfigurationError`, and the message names the variable. This happens for an `http://` URL too, which does not use QUIC, because one native client carries all the URLs of a route.
 
 With an HTTP proxy and no `udp_proxy`, the error message explains the options: `HTTP/3 with a http:// proxy: QUIC needs UDP, which only SOCKS5 tunnels. Use a socks5:// proxy, add udp_proxy='socks5://...' for QUIC, or disable HTTP/3`.
 
@@ -288,6 +295,8 @@ tamamo checks the proxy URL when you create the session and in every request wit
 * No scheme: `proxy '127.0.0.1:8080' has no scheme; write it as http://host:port (or https://, socks5://, socks5h://, socks4://, socks4a://)`
 * Unsupported scheme: `proxy 'ftp://127.0.0.1:21': unsupported scheme 'ftp'; use one of http://, https://, socks5://, socks5h://, socks4://, socks4a://`
 * SOCKS proxy without a port: `proxy 'socks5://127.0.0.1': a SOCKS proxy needs a port (usually 1080)`
+* A character that the username or password cannot hold: `proxy 'http://***@127.0.0.1:3128': the user name or password holds a space; write it as %20`
+* A `%` that does not start a percent-escape: `proxy 'http://***@127.0.0.1:3128': invalid percent-escape; write % as %25`
 
 `proxy_auth`, `proxy_verify`, and `no_proxy` are checked when you create the session too. For example, `proxy_auth="kerberos"` raises `proxy_auth must be one of 'basic', 'digest', 'ntlm', 'auto', got 'kerberos'`, and a `proxy_verify` file without a certificate raises `proxy_verify: 'ca.pem' holds no PEM certificate`.
 
@@ -295,13 +304,14 @@ tamamo checks the proxy URL when you create the session and in every request wit
 
 HTTP and HTTPS proxies handle requests in these ways:
 
-* `https://` targets: The client opens a tunnel with `CONNECT example.com:443 HTTP/1.1`. The request carries the host name, not the IP address. The TLS handshake with the server runs inside the tunnel with the profile's fingerprint.
+* `https://` targets: The client opens a tunnel with `CONNECT example.com:443 HTTP/1.1`. The CONNECT request carries the host name, not the IP address. It also carries the `User-Agent` of the request, as a browser's CONNECT does, or none if the request has none. The TLS handshake with the server runs inside the tunnel with the profile's fingerprint.
 * `http://` targets: The whole request goes to the proxy in absolute form, for example `GET http://example.com/path HTTP/1.1`. The headers and their order are the profile's. With NTLM, `http://` targets go through a CONNECT tunnel instead, because NTLM authenticates a connection, not a request. A proxy that allows CONNECT only to port 443 refuses them.
 * Basic: If the URL contains a username and password, the `Proxy-Authorization: Basic ...` header is sent with the first request, without waiting for a 407 response.
 * Digest: The first request goes without credentials, and the answer to the 407 challenge goes with the second. Later connections reuse the challenge with a new counter, until the proxy marks it as stale; tamamo then answers the new challenge once. Connections that open at the same time share the counter, so a proxy can receive the counters out of order and ask again; tamamo then answers with the next counter. Only `qop="auth"` is supported, not `auth-int`.
 * NTLM: The handshake takes two round trips on one connection, before the tunnel opens. tamamo sends NTLMv2 responses without a message integrity code, so a proxy that requires one rejects them. Negotiate (Kerberos) is not supported: a proxy that offers only Negotiate fails with `the proxy offers Negotiate; ...`.
-* 407 responses: For an `https://` target, the tunnel does not open, and the request fails with `ProxyError`. The message keeps the status and adds the reason, for example `Proxy responded with non 200 code: 407 Proxy Authentication Required (the proxy rejected the credentials)`, or `(the proxy offers Digest; proxy_auth='basic')` when `proxy_auth` names a scheme that the proxy does not offer. For an `http://` target, a 407 that tamamo cannot answer arrives as a normal response with `r.status_code == 407`, as in requests.
-* Request bodies: To answer a 407 for an `http://` target, tamamo sends the request again with its body. The proxy sees the body twice, the first time without credentials; with `proxy_auth="basic"`, it sees it once.
+* 407 responses: For an `https://` target, the tunnel does not open, and the request fails with `ProxyError`, which is not retried. The message keeps the status and adds the reason, for example `Proxy responded with non 200 code: 407 Proxy Authentication Required (the proxy rejected the credentials)`, or `(the proxy offers Digest; proxy_auth='basic')` when `proxy_auth` names a scheme that the proxy does not offer. Without credentials in the proxy URL, tamamo sends none, and the message has no reason. For an `http://` target, a 407 that tamamo cannot answer arrives as a normal response with `r.status_code == 407`, as in requests.
+* Request bodies: To answer a 407 for an `http://` target, tamamo sends the request again with its body. The proxy sees the body twice, the first time without credentials; with `proxy_auth="basic"`, it sees it once, and with Digest, it sees it twice only until the session knows the challenge.
+* A `Proxy-Authorization` header you set: It reaches the proxy only with an `http://` target that the proxy forwards, on the first hop, when the proxy URL has no credentials. tamamo removes it from every other request, so that it never reaches a server: inside a tunnel, over a direct or SOCKS connection, and on every redirect. Put the proxy credentials in the proxy URL instead.
 * HTTPS proxy certificate: Checked according to `proxy_verify`, which follows `verify` by default. For more information, see [Verify the certificate of an HTTPS proxy](#verify-the-certificate-of-an-https-proxy), earlier in this article.
 
 ## SOCKS proxy behavior

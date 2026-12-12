@@ -787,10 +787,17 @@ func (h *hopTransport) roundTrip(req *http.Request) (*http.Response, error) {
 		}
 		req.Header["User-Agent"] = []string{}
 	}
+	plain := h.plain != nil && strings.EqualFold(req.URL.Scheme, "http")
+	h2c := c != nil && c.requireProto == "h2"
+	// the caller's Proxy-Authorization: on the first hop to an HTTP proxy that
+	// forwards it (forwardProxyTransport decides further), never anywhere else
+	if req.Response != nil || !plain || h2c || h.plain.proxy == nil {
+		req = withoutProxyAuthorization(req)
+	}
 	rt := h.inner
-	if h.plain != nil && strings.EqualFold(req.URL.Scheme, "http") {
+	if plain {
 		var err error
-		if rt, err = h.plain.transport(c != nil && c.requireProto == "h2"); err != nil {
+		if rt, err = h.plain.transport(h2c); err != nil {
 			return nil, err
 		}
 	}
@@ -1158,6 +1165,9 @@ func errorPayload(err error, ctl *reqControl) map[string]any {
 		}
 	}
 	out := map[string]any{"status": 0, "body": msg, "errorKind": kind, "errorStage": stage}
+	if kind == "proxy" && finalProxyError(err) {
+		out["errorFinal"] = true // not retryable, unlike the other proxy failures
+	}
 	if ctl != nil {
 		out["requestId"] = ctl.id
 		out["elapsed"] = time.Since(ctl.start).Seconds()

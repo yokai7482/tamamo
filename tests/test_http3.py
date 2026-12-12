@@ -175,6 +175,18 @@ def test_verify_ca_file_covers_quic(h3):
         with Session(timeout=8, http_version="3") as s:
             with pytest.raises(tamamo.ConnectError):
                 s.get(f"https://localhost:{h3.port}/")
+        # a CA file without the server's CA: the handshake fails, no request reaches the server
+        from test_proxies import _UNRELATED_CA
+        unrelated = Path(h3._pem).with_suffix(".unrelated.pem")
+        unrelated.write_text(_UNRELATED_CA)
+        try:
+            h3.requests.clear()
+            with Session(verify=unrelated, timeout=8, http_version="3") as s:
+                with pytest.raises(tamamo.ConnectError):
+                    s.get(f"https://localhost:{h3.port}/")
+            assert h3.requests == []
+        finally:
+            unrelated.unlink()
 
 
 def test_custom_ja3_with_chrome_fill_sends_chrome_http3_settings(h3):

@@ -222,7 +222,7 @@ For how tamamo follows redirects, see [Redirect behavior](#redirect-behavior), l
 
 ## Request parameters
 
-`request()`, the wrapper methods, and the module-level functions accept these keyword parameters. An unknown parameter raises `TypeError`, as with any function.
+`request()`, the wrapper methods, and the module-level functions accept these keyword parameters. The module-level functions also accept the session parameters; for more information, see [Send a single request without a session](sessions.md#send-a-single-request-without-a-session). An unknown parameter raises `TypeError`, as with any function.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -233,7 +233,7 @@ For how tamamo follows redirects, see [Redirect behavior](#redirect-behavior), l
 | `headers` | `dict` | `None` | Headers for this request on top of the session headers. `None` as a value removes a header. |
 | `cookies` | `dict`, list of dicts, or `CookieJar` | `None` | Cookies for this request only. They do not go into the session jar. |
 | `timeout` | `float`, `tuple`, `TimeoutConfig`, or `None` | Session timeout | Replaces the session timeout. See [Timeouts, retries, and errors](timeouts-and-errors.md). |
-| `proxy` | `str` | Session proxy | A proxy for this request only. `""` sends this request directly even when the session has a proxy. See [Using proxies](proxies.md). |
+| `proxy` | `str` | The session's route | A proxy for this request and all its redirects; `no_proxy` does not apply to it. `""` sends the request directly, even when the session or the environment has a proxy. See [Using proxies](proxies.md). |
 | `allow_redirects` | `bool` | `True` | Follow redirects. |
 | `header_order` | `list[str]` | Session header order | Header order for this request. |
 | `host_override` | `str` | `None` | Value of the `Host` header (`:authority` for HTTP/2 and HTTP/3). The connection, Server Name Indication (SNI), and certificate verification use the host from the URL. |
@@ -329,6 +329,8 @@ The method of the next request is chosen as in browsers.
 * `Referer` is not added on redirects. The browser keeps the original referrer, and so does the `requests` library. Your own `Referer` is carried over as is.
 * On a move to another host or port, `Authorization` and your `Cookie` header are dropped. A subdomain of the original host with the same port counts as the same host. Ports are compared with defaults applied, so a move from `http://host/` to `https://host/` (port 80 to 443) drops them too. Cookies from the jar are selected again for the new address.
 * Every redirect uses the profile's TLS and HTTP/2 parameters, including moves between `http://` and `https://`.
+* Each redirect takes the route of its own URL: `no_proxy`, `NO_PROXY`, and the `HTTP_PROXY` or `HTTPS_PROXY` of its scheme apply again, unless the request has its own `proxy=`. A redirect to a URL whose route cannot carry the request raises `InvalidRequestError`. For more information, see [Bypass the proxy for some hosts](proxies.md#bypass-the-proxy-for-some-hosts).
+* Your `Proxy-Authorization` header is dropped on every redirect.
 * Cookies set on any redirect go into the jar.
 * The redirects that were followed are in `r.history`.
 

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
-from typing import Mapping, Sequence
+from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
 _DEFAULT_PORTS = {"http": 80, "https": 443, "ws": 80, "wss": 443}
@@ -95,7 +95,9 @@ class NoProxy:
         try:
             return "net", ipaddress.ip_network(host, strict=False), port
         except ValueError:
-            pass
+            if "/" in host:  # no host name has one: a network that does not parse
+                raise ValueError(f"no_proxy entry {entry!r}: invalid network; write it as "
+                                 "address/prefix, such as 10.0.0.0/8") from None
         domain = host.lower().lstrip("*").lstrip(".").rstrip(".")
         if not domain:
             raise ValueError(f"no_proxy entry {entry!r}: no host")

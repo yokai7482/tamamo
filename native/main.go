@@ -1030,7 +1030,7 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
   if transportOpts == nil { transportOpts = &tls_client.TransportOptions{} }
   transportOpts.EncryptedClientHelloConfigList = adv.echConfigList
  }
- roots, rootsErr := serverRootsFrom(rawPayload)
+ roots, rootsErr := serverRootsFrom(rawPayload, in.InsecureSkipVerify)
  if rootsErr != nil { return nil, sessionId, false, src.NewTLSClientError(rootsErr) }
  transportOpts = withRoots(transportOpts, roots)
  if transportOpts != nil { options = append(options, tls_client.WithTransportOptions(transportOpts)) }
@@ -1202,7 +1202,7 @@ var upstreamLayerMu sync.Mutex
 func upstreamClient(in src.RequestInput, rawPayload []byte, proxyUrl string) (tls_client.HttpClient, string, bool, *src.TLSClientError) {
  // upstream CreateClient has no way to take the CAs: refuse rather than check
  // against the system roots
- if roots, err := serverRootsFrom(rawPayload); err != nil || roots != nil {
+ if roots, err := serverRootsFrom(rawPayload, in.InsecureSkipVerify); err != nil || roots != nil {
   if err == nil { err = fmt.Errorf("verify: a CA file needs tls_client_identifier or ja3_string") }
   return nil, "", false, src.NewTLSClientError(err)
  }
@@ -1279,7 +1279,7 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  }
  var transportOpts *tls_client.TransportOptions
  if extras.layer().active() { transportOpts = okhttpTransportOptions() }
- roots, rootsErr := serverRootsFrom(rawPayload)
+ roots, rootsErr := serverRootsFrom(rawPayload, in.InsecureSkipVerify)
  if rootsErr != nil { return nil, sessionId, false, src.NewTLSClientError(rootsErr) }
  transportOpts = withRoots(transportOpts, roots)
  if transportOpts != nil { options = append(options, tls_client.WithTransportOptions(transportOpts)) }

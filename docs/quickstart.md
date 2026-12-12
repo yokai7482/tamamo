@@ -65,6 +65,7 @@ Keep these rules in mind when you work with sessions:
 
 * Close the session to release its connections, either with a `with` block or by calling `s.close()`.
 * You can share one `Session` between several threads.
+* A session uses the proxy from `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY` unless you pass `proxy=` or `trust_env=False`. For more information, see [Using proxies](proxies.md).
 * Transport settings, such as the profile, the default proxy, `verify`, and `http_version`, are fixed when you create the session. Per request, you can pass `proxy`, `timeout`, `headers`, `cookies`, `allow_redirects`, and other options.
 
 For more information, see [Sessions](sessions.md).

@@ -249,15 +249,30 @@ func (h *hopTransport) routeHop(req *http.Request) (resp *http.Response, ok bool
 	if other == nil || other == h {
 		return nil, false, nil
 	}
-	if req.Header.Get("Proxy-Authorization") != "" {
-		// a Proxy-Authorization of the caller's is meant for the proxy of the first
-		// hop: neither the server nor another proxy may see it (CVE-2023-32681 in
-		// requests); the session of this route authenticates to its own proxy
-		req = req.Clone(req.Context())
-		req.Header.Del("Proxy-Authorization")
-	}
+	// the caller's Proxy-Authorization stays off this hop (hopTransport.roundTrip)
 	resp, err = other.RoundTrip(req)
 	return resp, true, err
+}
+
+// withoutProxyAuthorization: req without a Proxy-Authorization of the caller's, in
+// any spelling of the name (the native side keeps the caller's); req itself when it
+// has none.
+//
+// The caller's header is for an HTTP proxy that forwards an http:// request on the
+// first hop. Through a tunnel (CONNECT, SOCKS) or with no proxy it would reach the
+// server, and on a redirect another host or proxy (CVE-2023-32681 in requests,
+// which drops it on every redirect).
+func withoutProxyAuthorization(req *http.Request) *http.Request {
+	out := req
+	for key := range req.Header {
+		if strings.EqualFold(key, "Proxy-Authorization") {
+			if out == req {
+				out = req.Clone(req.Context())
+			}
+			delete(out.Header, key)
+		}
+	}
+	return out
 }
 
 // safeURL: the URL without user info, query and fragment, for messages.

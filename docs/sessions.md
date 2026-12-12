@@ -112,7 +112,7 @@ with Session() as s:
 
 For a different configuration, create a new session. To move the identity (profile, headers, and TLS parameters) into a session with a different proxy, use `Session.from_profile(s.export_profile(), proxy=...)`. For more information, see [Diagnostics and fingerprint checks](diagnostics.md).
 
-A single request accepts `proxy=`, `timeout=`, `headers=`, `cookies=`, `header_order=`, `allow_redirects=`, `stream=`, `max_content_size=`, `host_override=`, and `retries=`. A request with `proxy=` goes through a separate native client with its own connection pool. The profile, headers, and cookies still come from the session.
+A single request accepts `proxy=`, `timeout=`, `headers=`, `cookies=`, `header_order=`, `allow_redirects=`, `stream=`, `max_content_size=`, `host_override=`, and `retries=`. A request with `proxy=` goes through a separate native client with its own connection pool. That proxy carries all the redirects of the request, and `no_proxy` does not apply to it. The profile, headers, and cookies still come from the session.
 
 ## Close a session
 
@@ -190,7 +190,7 @@ with Session(verify="corp-ca.pem") as s:
 
 The CAs of the file apply to an `https://` proxy too, unless you pass `proxy_verify=`. For more information, see [Verify the certificate of an HTTPS proxy](proxies.md#verify-the-certificate-of-an-https-proxy).
 
-The file is checked when you create the session: a file that cannot be read or holds no certificate raises `SessionConfigurationError`, for example `verify: 'ca.pem' holds no PEM certificate`. The file must stay in place while the session is open, because tamamo reads it again when it sends the first request and when a redirect takes another route. `verify` takes `True`, `False`, or a path: other values, such as `None`, raise `SessionConfigurationError`.
+tamamo reads the file once, when you create the session, so changing or removing it later does not affect the session. A file that cannot be read or holds no certificate raises `SessionConfigurationError`, for example `verify: 'ca.pem' holds no PEM certificate`. A directory of CA certificates, which requests accepts, raises `SessionConfigurationError`: give a single PEM file. `verify` takes `True`, `False`, or a path: other values, such as `None`, raise `SessionConfigurationError`.
 
 ## Change the size of the AsyncSession thread pool
 
@@ -213,9 +213,13 @@ Cancelling an asyncio task, or pressing Ctrl+C in the main thread during a sync 
 The constructor validates every parameter before any network activity. These problems raise `SessionConfigurationError`, a subclass of `ValueError`, with an explanation:
 
 * An unknown profile or OS
-* Conflicting protocol settings, such as `force_http1=True` with `http_version="2"`, or `http_version="3"` with an HTTP proxy
+* Conflicting protocol settings, such as `force_http1=True` with `http_version="2"`, or `http_version="3"` with a proxy other than SOCKS5
 * Custom TLS fingerprint parameters without `ja3_string`, or a malformed `ja3_string`
+* An invalid proxy environment variable, such as `HTTPS_PROXY` or `NO_PROXY`; `proxy=` or `trust_env=False` skips the environment
+* A `verify` or `proxy_verify` file that cannot be read or holds no PEM certificate
 * Invalid values
+
+A request raises `SessionConfigurationError` too when its route conflicts with the session: for example, with `http_version="3"`, when the request goes through an HTTP proxy from `HTTPS_PROXY` or from its own `proxy=`. For a proxy from the environment, the message names the variable.
 
 ```python
 from tamamo import Session, SessionConfigurationError
@@ -224,8 +228,7 @@ try:
     Session(client_identifier="chrome_999")
 except SessionConfigurationError as e:
     print(e)
-# unknown client_identifier 'chrome_999'; did you mean:
-# chrome_109, chrome_152, chrome_150
+# unknown client_identifier 'chrome_999'; did you mean: chrome_109, chrome_160, chrome_152
 ```
 
 ## Constructor parameters
@@ -265,16 +268,16 @@ These parameters control proxies, timeouts, certificates, and limits.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `proxy` | `str` | `None` | Proxy URL: `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, or `socks4a://`, optionally with `user:pass@`. `None` uses the proxy from the environment, `""` connects directly. See [Using proxies](proxies.md). |
-| `proxy_auth` | `str` | `"basic"` | Authentication with an HTTP proxy: `"basic"`, `"digest"`, `"ntlm"`, or `"auto"`. See [Authenticate with Digest or NTLM](proxies.md#authenticate-with-digest-or-ntlm). |
+| `proxy` | `str` or `None` | `None` | Proxy URL: `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, or `socks4a://`, optionally with `user:pass@`. `None` uses the proxy from the environment, `""` connects directly. See [Using proxies](proxies.md). |
+| `proxy_auth` | `str` | `"basic"` | Authentication with an HTTP or HTTPS proxy: `"basic"`, `"digest"`, `"ntlm"`, or `"auto"`. See [Authenticate with Digest or NTLM](proxies.md#authenticate-with-digest-or-ntlm). |
 | `proxy_verify` | `bool`, `str`, path, or `None` | `None` | Check of an HTTPS proxy's certificate: `True`, `False`, or a PEM file of CA certificates. `None` follows `verify`. |
-| `trust_env` | `bool` | `True` | Use the proxy from `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` when `proxy` is not given. |
-| `no_proxy` | `str`, list, or `None` | `None` | Hosts that bypass the proxy, such as `"localhost,10.0.0.0/8"`. Replaces `NO_PROXY`. |
-| `udp_proxy` | `str` | `None` | A separate proxy for QUIC: `socks5://` or `socks5h://`. |
+| `trust_env` | `bool` | `True` | Use the proxy from `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` when `proxy` is not given. Lowercase names are read too. The variables are read when the session is created, and an invalid value raises `SessionConfigurationError`. |
+| `no_proxy` | `str`, list, or `None` | `None` | Hosts that bypass the session's proxy, from `proxy` or the environment, such as `"localhost,10.0.0.0/8"`. Replaces `NO_PROXY`. A request's own `proxy=` ignores it. |
+| `udp_proxy` | `str` or `None` | `None` | A separate proxy for QUIC: `socks5://` or `socks5h://`. Cannot be combined with `keep_alpn`. |
 | `timeout` | `float`, `tuple`, `TimeoutConfig`, or `None` | `30` | A number limits the whole exchange. A `(connect, read)` tuple or a `TimeoutConfig` sets limits per stage. `None` sets no limits. |
 | `verify` | `bool`, `str`, or path | `True` | Verify the server certificate: `True`, `False`, or a PEM file of CA certificates to trust instead of the system roots. See [Trust a private CA](#trust-a-private-ca). |
 | `server_name_overwrite` | `str` | `None` | Name to send in the Server Name Indication (SNI) instead of the host from the URL. The certificate is verified for this name. |
-| `local_address` | `str` | `None` | Local address for outgoing connections, `"IP:port"`. Port `0` means any port. |
+| `local_address` | `str` | `None` | Local address for outgoing TCP connections, `"IP:port"`. Port `0` means any port. QUIC is not bound. |
 | `max_content_size` | `int` | `None` | Maximum size of the decompressed response body in bytes. A larger body raises `ResponseTooLarge`. |
 | `retries` | `int` or `Retry` | `0` | Automatic retries of failed requests. |
 

@@ -218,13 +218,17 @@ def test_http2_works_and_is_reported_consistently(h2):
 
 
 @pytest.mark.parametrize("options", [{}, {"client_identifier": "okhttp4_conscrypt"}], ids=["chrome", "okhttp"])
-def test_verify_ca_file_covers_http2(h2, options):
-    # verify='ca.pem' over HTTP/2: the server's own CA passes, the system roots do not
+def test_verify_ca_file_covers_http2(h2, options, tmp_path):
+    # verify='ca.pem' over HTTP/2: the server's own CA passes; the system roots and a file
+    # without it do not
+    from test_proxies import _UNRELATED_CA
     with Session(verify=h2._pem, timeout=5, http_version="2", **options) as s:
         assert s.get(f"https://127.0.0.1:{h2.port}/").used_protocol == "HTTP/2.0"
-    with Session(timeout=5, http_version="2", **options) as s:
-        with pytest.raises(tamamo.TLSError):
-            s.get(f"https://127.0.0.1:{h2.port}/")
+    (tmp_path / "unrelated.pem").write_text(_UNRELATED_CA)
+    for verify in (True, tmp_path / "unrelated.pem"):
+        with Session(verify=verify, timeout=5, http_version="2", **options) as s:
+            with pytest.raises(tamamo.TLSError):
+                s.get(f"https://127.0.0.1:{h2.port}/")
 
 
 def test_closed_session_closes_its_http2_connections(h2):

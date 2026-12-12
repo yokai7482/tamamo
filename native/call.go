@@ -57,6 +57,23 @@ func safeCall(work func() map[string]any) (out map[string]any) {
 	return work()
 }
 
+// tamamo_ca_add reads the CAs of verify='ca.pem' or proxy_verify='ca.pem' when the
+// session is created: {"id"} names them in the payloads ("caId", "proxyCaId"),
+// {"error"} says why the file cannot be used.
+//
+//export tamamo_ca_add
+func tamamo_ca_add(pem *C.char, length C.int) *C.char {
+	data := C.GoBytes(unsafe.Pointer(pem), length)
+	out := safeCall(func() map[string]any {
+		id, err := addCAs(data)
+		if err != nil {
+			return map[string]any{"error": err.Error()}
+		}
+		return map[string]any{"id": id}
+	})
+	return jsonOut(out)
+}
+
 // safeDo: safeCall for entry points without a result; the panic goes to stderr.
 func safeDo(name string, work func()) {
 	defer func() {
