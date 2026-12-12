@@ -159,7 +159,7 @@ func (l httpLayer) refusesRedirect(req *http.Request, resp *http.Response) bool 
 // rule for a changed method, Chromium's, takes Origin and the other Content- headers
 // too (the follow-up gets the first request's headers back from makeHeadersCopier).
 // A GET or HEAD with a body, which okhttp cannot send, loses it on 301, 302 and 303,
-// with the same headers.
+// with Content-Type, Content-Length and Transfer-Encoding.
 func okhttpRedirect(req *http.Request, via []*http.Request) error {
 	if okhttpRefuses(via[len(via)-1].URL, req.URL) {
 		return http.ErrUseLastResponse

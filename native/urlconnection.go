@@ -260,7 +260,7 @@ func urlconnectionLayout(r *http.Request, jar http.CookieJar, userAgent string) 
 		method = "GET"
 	}
 	// HttpMethod.permitsRequestBody; HttpURLConnection turns a GET with a body into a
-	// POST and refuses a body on HEAD, TRACE and the methods it does not know. tamamo
+	// POST, refuses a body on HEAD and TRACE, and any method but its 8. tamamo
 	// sends GET and HEAD with their body as given, without the form Content-Type, and a
 	// body of another method as one of a method that permits it
 	permitsBody := urlconnectionBodyMethods[method] || (hasBody && method != "GET" && method != "HEAD")

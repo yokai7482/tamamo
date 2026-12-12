@@ -769,25 +769,41 @@ def test_redirect_method_and_headers_of_each_style(native, style, method, data, 
         httpd.shutdown()
 
 
+@pytest.mark.parametrize("method, data, code, length, hops", [
+    ("DELETE", None, 307, "0", [("DELETE", ["0"]), ("DELETE", ["0"])]),
+    ("GET", None, 302, "0", [("GET", ["0"]), ("GET", ["0"])]),
+    ("POST", b"payload", 302, "7", [("POST", ["7"]), ("GET", [])]),
+    ("PUT", b"payload", 307, "7", [("PUT", ["7"]), ("PUT", ["7"])]),
+])
+def test_okhttp_style_keeps_your_content_length_on_a_redirect_that_keeps_the_method(native, method, data, code,
+                                                                                   length, hops):
+    # okhttp's buildRedirectRequest keeps the headers on 307 and 308 (maintainBody) and
+    # on a GET, BridgeInterceptor leaves Content-Length alone for a request without a
+    # body, and a redirect to GET drops it; one Content-Length goes out on every hop
+    seen = []
 
-def test_okhttp_style_keeps_your_content_length_on_a_redirect_that_keeps_the_method(native):
-    # okhttp's buildRedirectRequest keeps the headers on 307 and 308 (maintainBody), and
-    # BridgeInterceptor leaves Content-Length alone for a request without a body
     class Redirect(Handler):
-        def do_DELETE(self):
+        def do_GET(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            seen.append((self.command, self.headers.get_all("Content-Length") or []))
             if self.path == "/go":
-                return self._send(307, headers=[("Location", "/to")])
-            return self._send(body=json.dumps({"method": self.command,
-                                               "length": self.headers.get("Content-Length")}).encode())
+                return self._send(code, headers=[("Location", "/to")])
+            return self._send(body=b"ok")
+        do_DELETE = do_POST = do_PUT = do_GET
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     try:
         with Session(timeout=10, header_style="okhttp") as s:
-            r = s.delete(f"http://127.0.0.1:{httpd.server_address[1]}/go", headers={"Content-Length": "0"})
-        assert r.json() == {"method": "DELETE", "length": "0"} and [h.status_code for h in r.history] == [307]
+            r = s.request(method, f"http://127.0.0.1:{httpd.server_address[1]}/go", data=data,
+                          headers={"Content-Length": length})
+        assert r.content == b"ok" and [h.status_code for h in r.history] == [code]
+        assert seen == hops
     finally:
         httpd.shutdown()
+
 
 def test_too_many_redirects(server, native):
     # 20 redirects are followed, the 21st is an error (Fetch, Chromium); Go stopped at the 10th

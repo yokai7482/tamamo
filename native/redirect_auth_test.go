@@ -251,45 +251,62 @@ func TestRedirectMethodAndHeaders(t *testing.T) {
 		method string
 		codes  []int
 		want   []string
-		header http.Header // the headers of the first request, when not the usual ones
+		header   http.Header // the headers of the first request, when not the usual ones
+		bodyless bool        // the first request has no body
 	}{
-		{"browser", nil, "POST", []int{302, 302}, []string{"POST B " + all, "GET  ", "GET  "}, nil},
-		{"browser", nil, "POST", []int{303, 307}, []string{"POST B " + all, "GET  ", "GET  "}, nil},
-		{"browser", nil, "PUT", []int{301, 302, 307}, []string{"PUT B " + all, "PUT B " + all, "PUT B " + all, "PUT B " + all}, nil},
-		{"browser", nil, "PROPFIND", []int{303}, []string{"PROPFIND B " + all, "GET  "}, nil},
-		{"okhttp", okhttpRedirect, "POST", []int{302, 302}, []string{"POST B " + all, "GET  " + kept, "GET  " + kept}, nil},
-		{"okhttp", okhttpRedirect, "PUT", []int{301}, []string{"PUT B " + all, "GET  " + kept}, nil},
-		{"okhttp", okhttpRedirect, "DELETE", []int{307, 302}, []string{"DELETE B " + all, "DELETE B " + all, "GET  " + kept}, nil},
-		{"okhttp", okhttpRedirect, "PROPFIND", []int{303, 302}, []string{"PROPFIND B " + all, "PROPFIND B " + all, "PROPFIND B " + all}, nil},
-		{"okhttp", okhttpRedirect, "POST", []int{303, 307}, []string{"POST B " + all, "GET  " + kept, "GET  " + kept}, nil},
-		{"urlconnection", urlconnectionRedirect, "DELETE", []int{302, 302}, []string{"DELETE B " + all, "GET  " + kept, "GET  " + kept}, nil},
-		{"urlconnection", urlconnectionRedirect, "PROPFIND", []int{303}, []string{"PROPFIND B " + all, "PROPFIND B " + kept}, nil},
-		{"urlconnection", urlconnectionRedirect, "POST", []int{307}, []string{"POST B " + all}, nil},
-		{"okhttp", okhttpRedirect, "POST", []int{302, 307, 302}, []string{"POST B " + all, "GET  " + kept, "GET  " + kept, "GET  " + kept}, nil},
-		{"okhttp", okhttpRedirect, "PUT", []int{307, 302}, []string{"PUT B " + all, "PUT B " + all, "GET  " + kept}, nil},
-		{"urlconnection", urlconnectionRedirect, "TRACE", []int{302, 303}, []string{"TRACE B " + all, "TRACE B " + all, "TRACE B " + all}, nil},
-		{"urlconnection", urlconnectionRedirect, "OPTIONS", []int{301}, []string{"OPTIONS B " + all, "GET  " + kept}, nil},
+		{"browser", nil, "POST", []int{302, 302}, []string{"POST B " + all, "GET  ", "GET  "}, nil, false},
+		{"browser", nil, "POST", []int{303, 307}, []string{"POST B " + all, "GET  ", "GET  "}, nil, false},
+		{"browser", nil, "PUT", []int{301, 302, 307}, []string{"PUT B " + all, "PUT B " + all, "PUT B " + all, "PUT B " + all}, nil, false},
+		{"browser", nil, "PROPFIND", []int{303}, []string{"PROPFIND B " + all, "GET  "}, nil, false},
+		{"okhttp", okhttpRedirect, "POST", []int{302, 302}, []string{"POST B " + all, "GET  " + kept, "GET  " + kept}, nil, false},
+		{"okhttp", okhttpRedirect, "PUT", []int{301}, []string{"PUT B " + all, "GET  " + kept}, nil, false},
+		{"okhttp", okhttpRedirect, "DELETE", []int{307, 302}, []string{"DELETE B " + all, "DELETE B " + all, "GET  " + kept}, nil, false},
+		{"okhttp", okhttpRedirect, "PROPFIND", []int{303, 302}, []string{"PROPFIND B " + all, "PROPFIND B " + all, "PROPFIND B " + all}, nil, false},
+		{"okhttp", okhttpRedirect, "POST", []int{303, 307}, []string{"POST B " + all, "GET  " + kept, "GET  " + kept}, nil, false},
+		{"urlconnection", urlconnectionRedirect, "DELETE", []int{302, 302}, []string{"DELETE B " + all, "GET  " + kept, "GET  " + kept}, nil, false},
+		{"urlconnection", urlconnectionRedirect, "PROPFIND", []int{303}, []string{"PROPFIND B " + all, "PROPFIND B " + kept}, nil, false},
+		{"urlconnection", urlconnectionRedirect, "POST", []int{307}, []string{"POST B " + all}, nil, false},
+		{"okhttp", okhttpRedirect, "POST", []int{302, 307, 302}, []string{"POST B " + all, "GET  " + kept, "GET  " + kept, "GET  " + kept}, nil, false},
+		{"okhttp", okhttpRedirect, "PUT", []int{307, 302}, []string{"PUT B " + all, "PUT B " + all, "GET  " + kept}, nil, false},
+		{"urlconnection", urlconnectionRedirect, "TRACE", []int{302, 303}, []string{"TRACE B " + all, "TRACE B " + all, "TRACE B " + all}, nil, false},
+		{"urlconnection", urlconnectionRedirect, "OPTIONS", []int{301}, []string{"OPTIONS B " + all, "GET  " + kept}, nil, false},
 		// a GET or HEAD with a body loses it on 301, 302 and 303, with the body headers
-		{"browser", nil, "GET", []int{302, 307}, []string{"GET B " + all, "GET  ", "GET  "}, nil},
-		{"okhttp", okhttpRedirect, "GET", []int{302, 307}, []string{"GET B " + all, "GET  " + kept, "GET  " + kept}, nil},
-		{"okhttp", okhttpRedirect, "HEAD", []int{301}, []string{"HEAD B " + all, "HEAD  " + kept}, nil},
-		{"okhttp", okhttpRedirect, "GET", []int{307}, []string{"GET B " + all, "GET B " + all}, nil},
-		{"urlconnection", urlconnectionRedirect, "GET", []int{303, 302}, []string{"GET B " + all, "GET  " + kept, "GET  " + kept}, nil},
+		{"browser", nil, "GET", []int{302, 307}, []string{"GET B " + all, "GET  ", "GET  "}, nil, false},
+		{"okhttp", okhttpRedirect, "GET", []int{302, 307}, []string{"GET B " + all, "GET  " + kept, "GET  " + kept}, nil, false},
+		{"okhttp", okhttpRedirect, "HEAD", []int{301}, []string{"HEAD B " + all, "HEAD  " + kept}, nil, false},
+		{"okhttp", okhttpRedirect, "GET", []int{307}, []string{"GET B " + all, "GET B " + all}, nil, false},
+		{"urlconnection", urlconnectionRedirect, "GET", []int{303, 302}, []string{"GET B " + all, "GET  " + kept, "GET  " + kept}, nil, false},
+		{"browser", nil, "GET", []int{307, 302}, []string{"GET B " + all, "GET B " + all, "GET  "}, nil, false},
+		{"okhttp", okhttpRedirect, "GET", []int{307, 302}, []string{"GET B " + all, "GET B " + all, "GET  " + kept}, nil, false},
+		{"urlconnection", urlconnectionRedirect, "GET", []int{307, 302}, []string{"GET B " + all, "GET B " + all, "GET  " + kept}, nil, false},
+		{"browser", nil, "HEAD", []int{302}, []string{"HEAD B " + all, "HEAD  "}, nil, false},
+		{"urlconnection", urlconnectionRedirect, "HEAD", []int{302}, []string{"HEAD B " + all, "HEAD  " + kept}, nil, false},
 		// urlconnection: a method of its own keeps it on 303, and 307 after TRACE is the response
-		{"urlconnection", urlconnectionRedirect, "FOO", []int{303}, []string{"FOO B " + all, "FOO B " + all}, nil},
-		{"urlconnection", urlconnectionRedirect, "TRACE", []int{307}, []string{"TRACE B " + all}, nil},
+		{"urlconnection", urlconnectionRedirect, "FOO", []int{303}, []string{"FOO B " + all, "FOO B " + all}, nil, false},
+		{"urlconnection", urlconnectionRedirect, "TRACE", []int{307}, []string{"TRACE B " + all}, nil, false},
+		// a request without a body keeps its headers while the method stays
+		{"browser", nil, "GET", []int{302}, []string{"GET  " + all, "GET  " + all}, nil, true},
+		{"browser", nil, "POST", []int{302}, []string{"POST  " + all, "GET  "}, nil, true},
+		{"okhttp", okhttpRedirect, "GET", []int{302}, []string{"GET  " + all, "GET  " + all}, nil, true},
+		{"okhttp", okhttpRedirect, "DELETE", []int{307, 302}, []string{"DELETE  " + all, "DELETE  " + all, "GET  " + kept}, nil, true},
+		{"urlconnection", urlconnectionRedirect, "GET", []int{302, 302}, []string{"GET  " + all, "GET  " + all, "GET  " + all}, nil, true},
+		{"urlconnection", urlconnectionRedirect, "TRACE", []int{303}, []string{"TRACE  " + all, "TRACE  " + all}, nil, true},
 		// headers in other letter cases, and Authorization on the same host
 		{"okhttp", okhttpRedirect, "POST", []int{302, 307}, []string{"POST B content-type,origin,authorization",
-			"GET  origin,authorization", "GET  origin,authorization"}, mixedCase},
+			"GET  origin,authorization", "GET  origin,authorization"}, mixedCase, false},
 		{"okhttp", okhttpRedirect, "PROPFIND", []int{303}, []string{"PROPFIND B content-type,origin,authorization",
-			"PROPFIND B content-type,origin,authorization"}, mixedCase},
+			"PROPFIND B content-type,origin,authorization"}, mixedCase, false},
 		{"urlconnection", urlconnectionRedirect, "PUT", []int{302}, []string{"PUT B content-type,origin,authorization",
-			"GET  origin,authorization"}, mixedCase},
+			"GET  origin,authorization"}, mixedCase, false},
 		{"browser", nil, "POST", []int{301, 307}, []string{"POST B content-type,origin,authorization",
-			"GET  authorization", "GET  authorization"}, mixedCase},
+			"GET  authorization", "GET  authorization"}, mixedCase, false},
 	} {
 		m := &methodLog{codes: c.codes}
-		req, err := http.NewRequest(c.method, "http://a.example/", strings.NewReader("B"))
+		var body io.Reader = strings.NewReader("B")
+		if c.bodyless {
+			body = nil
+		}
+		req, err := http.NewRequest(c.method, "http://a.example/", body)
 		if err != nil {
 			t.Fatal(err)
 		}
