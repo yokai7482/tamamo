@@ -203,8 +203,9 @@ def test_auto_follows_the_server(h1):
     assert r.connection_info["alpn_negotiated"] == "http/1.1"
 
 
+@pytest.mark.parametrize("http_version", ["auto", "3"])
 @pytest.mark.parametrize("close", ["stream", "connection", "unprocessed"])
-def test_a_request_that_the_server_wants_over_http1_is_not_sent_again(native, close):
+def test_a_request_that_the_server_wants_over_http1_is_not_sent_again(native, close, http_version):
     # HTTP/2 forbids TLS renegotiation, so IIS and Apache refuse a request for which
     # they would renegotiate (a client certificate for some paths only), as IIS does
     # under Windows authentication: RST_STREAM or GOAWAY with HTTP_1_1_REQUIRED. A
@@ -213,10 +214,14 @@ def test_a_request_that_the_server_wants_over_http1_is_not_sent_again(native, cl
     # was sent three times). A GOAWAY that did not process the stream: sent once more
     # on a new connection, as the GOAWAY may refuse another request, then a
     # ProtocolError of the connect stage (it was sent again on new connections until
-    # the request timed out)
+    # the request timed out). With http_version="3", a request after the first one
+    # takes the connection that won the race, and one that fails there is raced
+    # again when that is safe, but not this one (a GET went out twice, or four times)
     class Refusing(H2Server):
         def _respond(self, s, stream: int) -> None:
-            if close == "stream":
+            if http_version == "3" and self.streams == 1:  # the first request
+                super()._respond(s, stream)
+            elif close == "stream":
                 s.sendall(self._frame(3, 0, stream, struct.pack(">I", 0xD)))
             else:  # and closes the connection once the client has read it
                 last = stream if close == "connection" else 0
@@ -225,56 +230,69 @@ def test_a_request_that_the_server_wants_over_http1_is_not_sent_again(native, cl
                 raise ConnectionError
 
     srv = Refusing()
+    first = 1 if http_version == "3" else 0
     try:
-        with Session(verify=False, timeout=5, retries=tamamo.Retry(total=2, backoff=0)) as s:
+        with Session(verify=False, timeout=5, retries=tamamo.Retry(total=2, backoff=0),
+                     http_version=http_version) as s:
+            if first:
+                assert s.get(f"https://127.0.0.1:{srv.port}/first").used_protocol == "HTTP/2.0"
             with pytest.raises(ProtocolError, match=r"HTTP_1_1_REQUIRED.*http_version='1\.1'") as info:
                 s.get(f"https://127.0.0.1:{srv.port}/")
     finally:
         srv.close()
     error = info.value
     sent = 2 if close == "unprocessed" else 1
-    assert (error.stage, error.retryable, error.attempts, srv.streams, srv.connections) == \
+    assert (error.stage, error.retryable, error.attempts, srv.streams - first, srv.connections) == \
         ("connect" if close == "unprocessed" else "read", False, 1, sent, sent), error
 
 
-def test_another_request_that_a_goaway_for_http1_did_not_process_is_sent_again(native):
-    # a GOAWAY with HTTP_1_1_REQUIRED does not say which request it refuses: the one it
-    # let through (stream 1) fails with it, one that it did not process (stream 3)
-    # goes through on a new connection (it failed with it too)
+@pytest.mark.parametrize("last", ["refused", "none"])
+def test_another_request_that_a_goaway_for_http1_did_not_process_is_sent_again(native, last):
+    # a GOAWAY with HTTP_1_1_REQUIRED does not say which request it refuses (a POST
+    # here, stream 1; the server refuses it on every connection). One that it let
+    # through fails with it; one that it did not process is sent once more, on a
+    # connection of its own: the GET (stream 3) goes through, the POST meets the
+    # refusal again. Both went on one new connection, where the refusal of the POST
+    # failed the GET too, unless the GET came first; before, the GET failed with it
     class Refusing(H2Server):
         def _respond(self, s, stream: int) -> None:
-            if self.connections > 1:
+            if self.connections == 1 and stream == 1:
+                return  # held until the GET comes
+            if self.connections > 1 and self.frames[-1][1] & 1:  # END_STREAM: the GET
                 super()._respond(s, stream)
-            elif stream == 3:
-                s.sendall(self._frame(7, 0, 0, struct.pack(">II", 1, 0xD)))
-                time.sleep(0.3)
-                raise ConnectionError
+                return
+            s.sendall(self._frame(7, 0, 0, struct.pack(">II", 1 if last == "refused" and stream == 3 else 0, 0xD)))
+            time.sleep(0.3)
+            raise ConnectionError
 
     srv = Refusing()
     results = {}
 
-    def get(path):
+    def send(method, path):
         try:
-            results[path] = s.get(f"https://127.0.0.1:{srv.port}{path}")
+            results[path] = s.request(method, f"https://127.0.0.1:{srv.port}{path}",
+                                      data=b"x" if method == "POST" else None)
         except tamamo.RequestError as e:
             results[path] = e
 
     try:
         with Session(verify=False, timeout=5, retries=tamamo.Retry(total=2, backoff=0)) as s:
-            first = threading.Thread(target=get, args=("/cert",))
+            first = threading.Thread(target=send, args=("POST", "/cert"))
             first.start()
             deadline = time.monotonic() + 5
             while srv.streams < 1 and time.monotonic() < deadline:
                 time.sleep(0.01)
-            get("/ok")
+            send("GET", "/ok")
             first.join()
     finally:
         srv.close()
     refused, served = results["/cert"], results["/ok"]
     assert isinstance(refused, ProtocolError) and "http_version='1.1'" in str(refused), repr(refused)
-    assert (refused.stage, refused.retryable, refused.attempts) == ("read", False, 1), refused
+    stage = "read" if last == "refused" else "connect"
+    assert (refused.stage, refused.retryable, refused.attempts) == (stage, False, 1), refused
+    assert isinstance(served, tamamo.Response), repr(served)
     assert (served.status_code, served.text, served.connection_info["connection_reused"]) == (200, "ok", False)
-    assert (srv.connections, srv.streams) == (2, 3)
+    assert (srv.connections, srv.streams) == ((2, 3) if last == "refused" else (3, 4))
 
 
 def test_a_response_under_way_is_not_blamed_for_another_request_that_the_server_wants_over_http1(native):

@@ -131,11 +131,13 @@ func (pr *protocolRacer) race(req *http.Request, addr string, getTransportFunc f
 }
 
 // retryRequest: the request to send again after err, or nil when it must not be
-// (cancelled or timed out, or not idempotent and maybe processed).
+// (cancelled or timed out, or not idempotent and maybe processed) or there is no
+// use (tamamo: the server refused it over HTTP/2 and asks for HTTP/1.1, which it
+// would do again; fhttp has sent it once more if the server did not process it).
 func retryRequest(req *http.Request, err error) *http.Request {
 	var unsent *http2.NotSentError // a new HTTP/2 connection the server ended first
 	notSent := errors.Is(err, http3.ErrTransportClosed) || errors.As(err, &unsent)
-	if req.Context().Err() != nil || !(notSent || replayable(req)) {
+	if req.Context().Err() != nil || !(notSent || replayable(req)) || http11Refusal(err) {
 		return nil
 	}
 	again, rewindErr := rewound(req)
@@ -143,6 +145,15 @@ func retryRequest(req *http.Request, err error) *http.Request {
 		return nil
 	}
 	return again
+}
+
+// http11Refusal (tamamo): err is the refusal of an HTTP/2 server that serves the
+// request over HTTP/1.1 only (HTTP_1_1_REQUIRED, of the stream or the connection).
+func http11Refusal(err error) bool {
+	var stream http2.StreamError
+	var away http2.GoAwayError
+	return errors.As(err, &stream) && stream.Code == http2.ErrCodeHTTP11Required ||
+		errors.As(err, &away) && away.ErrCode == http2.ErrCodeHTTP11Required
 }
 
 // errHTTP3Broken: the race left HTTP/3 out (see brokenHTTP3).

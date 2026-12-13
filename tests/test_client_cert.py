@@ -2,6 +2,7 @@
 one, and for an https:// proxy that asks for one."""
 import asyncio
 import json
+import re
 import socket
 import ssl
 import threading
@@ -359,8 +360,9 @@ def test_a_proxy_that_refuses_raises_a_final_proxy_error(native, files, https_pr
 class _ScriptedTlsProxy:
     """An https:// proxy for http:// requests that fails by a script. "refuse": it asks
     for a client certificate and gets none, then reads what the client sends until it
-    closes, so that no reset discards the alert. "damage": it reads the request, then
-    sends a TLS record that it did not make. "certificate": it reads the request, then
+    closes, so that no reset discards the alert. "damage": it reads the request, its body
+    included (sent after the head, which may break the write), then sends a TLS record
+    that it did not make. "certificate": it reads the request, then
     answers with a status line that names a certificate."""
 
     def __init__(self, files, action: str, version: ssl.TLSVersion):
@@ -398,6 +400,12 @@ class _ScriptedTlsProxy:
             with conn:
                 head = b""
                 while b"\r\n\r\n" not in head:
+                    data = conn.recv(65536)
+                    if not data:
+                        return
+                    head += data
+                length = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+                while length and len(head.partition(b"\r\n\r\n")[2]) < int(length[1]):
                     data = conn.recv(65536)
                     if not data:
                         return

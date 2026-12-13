@@ -245,7 +245,7 @@ Invalid values raise `SessionConfigurationError`, for example `retries: total mu
 A failed request is repeated in these cases:
 
 * Retryable errors: Errors with `retryable=True` are repeated: timeouts (including the wait for the response headers), dropped connections (`ConnectionClosed`, for example `EOF`), and connection, DNS, and proxy failures. Other errors, such as an invalid request, TLS and protocol errors, too many redirects, and `RequestCancelled`, are raised at once. So are proxy failures that another attempt cannot fix: the proxy rejected the credentials, the certificate of an `https://` proxy failed the check, or the TLS connection with an `https://` proxy failed in a way that would repeat, such as a refused handshake or a TLS 1.2 renegotiation that tamamo declines. Repeated wrong credentials can lock an account.
-* Failures while connecting: A failure with `stage == "connect"` is repeated for every method, because nothing was sent. The exception is a request that already followed a redirect: it reached the first server, so the next rule applies.
+* Failures while connecting: A retryable failure with `stage == "connect"` is repeated for every method, because nothing was sent. The exception is a request that already followed a redirect: it reached the first server, so the next rule applies.
 * Other failures: Any other failure, and any status in `statuses`, is repeated only for `methods` or for a request with an `Idempotency-Key` header. A POST that timed out waiting for the headers may already have been processed, so it is not repeated unless you pass `Retry(methods=None)` or an `Idempotency-Key`.
 
 ### How attempts work
@@ -313,7 +313,7 @@ The `kind` attribute of a `RequestError` names the failure. Each kind maps to on
 | `StreamClosed` | `stream_closed`, `stream_not_read` | You read a stream that is already closed, or read `r.content` of an async stream before `await r.aread()`. |
 | `HTTPStatusError` | `http_status` | `r.raise_for_status()` found a status code outside 200-399. |
 
-A `ConnectError` usually means that the request did not go out. The exception is a `TLSError` or `ProxyError` whose `stage` is `write`, `read`, or `body`: its TLS failed after the handshake, when the request may already be going out. For example, over TLS 1.3 a server or an `https://` proxy refuses a client certificate after the handshake, over TLS 1.2 a renegotiation that the server starts after it has read the request fails, and over HTTP/3 with 0-RTT the server's certificate can fail the check after the request has gone out. A `ProtocolError` of `write` or `read` went out too: the server asked for HTTP/1.1. The `stage` tells you how far the request got.
+A `ConnectError` usually means that the request did not go out. The exception is a `TLSError` or `ProxyError` whose `stage` is `write`, `read`, or `body`: its TLS failed after the handshake, when the request may already be going out. For example, over TLS 1.3 a server or an `https://` proxy refuses a client certificate after the handshake, over TLS 1.2 a renegotiation that the server starts after it has read the request fails, and over HTTP/3 with 0-RTT the server's certificate can fail the check after the request has gone out. A `ProtocolError` of `write` or `read` went out too: the server asked for HTTP/1.1. One of `connect` that names `http_version='1.1'` went out as well, but the server said that it did not process it. The `stage` tells you how far the request got.
 
 ## RequestError attributes
 

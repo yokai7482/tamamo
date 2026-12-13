@@ -582,7 +582,17 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 	goAwayRetried := false // tamamo: see below
 	http11Retried := false
 	for retry := 0; ; retry++ {
-		cc, err := t.connPool().GetClientConn(req, addr)
+		var cc *ClientConn
+		var err error
+		if http11Retried {
+			// tamamo: a request that a GOAWAY asking for HTTP/1.1 did not process goes
+			// on a connection of its own, so that a refusal there is of this request
+			// and not of another one sent with it
+			traceGetConn(req, addr)
+			cc, err = t.dialClientConn(req.Context(), addr, true)
+		} else {
+			cc, err = t.connPool().GetClientConn(req, addr)
+		}
 		if err != nil {
 			t.vlogf("http2: Transport failed to get client conn for %s: %v", addr, err)
 
@@ -614,6 +624,7 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 					// headersFailed: roundTrip closed the body, so only GetBody can resend one
 					if again, rerr := shouldRetryRequest(req, errClientConnUnusable, headersFailed); rerr == nil {
 						req = again
+						retry-- // at once, and not counted for the backoff of later retries
 						continue
 					}
 				}
@@ -622,11 +633,12 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		}
 		if unprocessed, ok := err.(http11Unprocessed); ok {
 			// tamamo: a stream that a GOAWAY asking for HTTP/1.1 did not process
-			// (setGoAway): once more on a new connection, then its refusal
+			// (setGoAway): once more on a new connection of its own, then its refusal
 			if !http11Retried {
 				http11Retried = true
 				if again, rerr := shouldRetryRequest(req, errClientConnGotGoAway, gotErrAfterReqBodyWrite); rerr == nil {
 					req = again
+					retry--
 					continue
 				}
 			}
@@ -2213,8 +2225,10 @@ type clientConnReadLoop struct {
 type NotSentError struct{ Err error }
 
 // http11Unprocessed (tamamo): a stream above the LastStreamID of a GOAWAY that
-// asks for HTTP/1.1, which the server did not process; RoundTripOpt sends its
-// request once more.
+// asks for HTTP/1.1, which the server did not process. The GOAWAY does not say
+// which request the server refuses, so RoundTripOpt sends it once more, on a
+// connection of its own: another request that the GOAWAY cut off goes through,
+// and the refused one meets the refusal again.
 type http11Unprocessed struct{ GoAwayError }
 
 // notProcessed: the refusal as the failure of a request that the server did not

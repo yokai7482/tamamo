@@ -101,8 +101,9 @@ class RequestCancelled(RequestError):
 class ConnectError(RequestError, ConnectionError):
     """DNS resolution, TCP connect, proxy negotiation or the TLS handshake failed. A TLSError or
     ProxyError of TLS after the handshake (TLS 1.3 refuses a client certificate so, a TLS 1.2
-    renegotiation fails) has ``stage`` ``write`` or ``read``, and the request may have gone
-    out; so has a ProtocolError of a server that asks for HTTP/1.1."""
+    renegotiation fails) has ``stage`` ``write``, ``read`` or ``body``, and the request may
+    have gone out; so has a ProtocolError of a server that asks for HTTP/1.1 (one of the
+    ``connect`` stage went out too, but the server did not process it)."""
 class ProxyError(ConnectError):
     """The proxy leg failed: connecting to the proxy, the https:// proxy's certificate or its
     refusal of ``proxy_cert``, a TLS failure with an https:// proxy after the handshake that
