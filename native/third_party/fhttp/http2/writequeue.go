@@ -5,7 +5,6 @@ package http2
 
 import (
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -112,8 +111,11 @@ func (cc *ClientConn) awaitWrite(w *queuedWrite) error {
 // writeQueueLocked writes what the queue holds; if last, until the queue is
 // empty, and writeQueued ends. cc.wmu is held.
 func (cc *ClientConn) writeQueueLocked(last bool) {
-	if cc.werr != nil {
-		cc.wfailed.Store(true) // werr set other than by a write (tests)
+	if cc.werr != nil && !cc.wfailed.Load() {
+		// werr set other than by a write (tests)
+		werr := cc.werr
+		cc.wfailErr.Store(&werr)
+		cc.wfailed.Store(true)
 	}
 	q := &cc.wq
 	for {
@@ -159,22 +161,48 @@ func (cc *ClientConn) waitQueueRoom() {
 }
 
 // failedWriter notes the first write error of a connection where it is read
-// without cc.wmu (writeFailed), and when the write in progress began
-// (noteStuck).
+// without cc.wmu (cc.wfailed, writeErr), and when the write in progress began
+// or last moved on (cc.writingSince, noteStuck): it writes at most
+// progressChunk bytes at a time, so that a slow uplink moving a large write on
+// is told from a server that stopped reading.
 type failedWriter struct {
 	stickyErrWriter
-	failed *atomic.Bool
-	since  *atomic.Int64
+	cc *ClientConn
 }
 
-func (w failedWriter) Write(p []byte) (int, error) {
-	w.since.Store(monoNow())
-	n, err := w.stickyErrWriter.Write(p)
-	w.since.Store(0)
-	if err != nil {
-		w.failed.Store(true)
+// progressChunk: the largest TLS record's data (a TLS connection cuts a write
+// into records of up to this many bytes from its start, so the records are
+// those of the whole write once their size has grown to it).
+const progressChunk = 16 << 10
+
+func (w failedWriter) Write(p []byte) (n int, err error) {
+	cc := w.cc
+	for len(p) > 0 && err == nil {
+		cc.writingSince.Store(monoNow())
+		chunk := p
+		if len(chunk) > progressChunk {
+			chunk = chunk[:progressChunk]
+		}
+		var m int
+		m, err = w.stickyErrWriter.Write(chunk)
+		n += m
+		p = p[m:]
+	}
+	cc.writingSince.Store(0)
+	if err != nil && !cc.wfailed.Load() {
+		cc.wfailErr.Store(&err)
+		cc.wfailed.Store(true)
 	}
 	return n, err
+}
+
+// writeErr: the error of the connection's failed write (cc.wfailed), read
+// without cc.wmu.
+func (cc *ClientConn) writeErr() error {
+	if p := cc.wfailErr.Load(); p != nil {
+		return *p
+	}
+	return errClientConnUnusable
 }
 
 // monoBase is the origin of monoNow.

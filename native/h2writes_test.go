@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	stdtls "crypto/tls"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	stdhttp "net/http"
@@ -320,5 +324,416 @@ func TestH2RequestEndsByItsContextBehindAStuckWrite(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if n := deletes.Load(); n != 0 {
 		t.Errorf("the DELETE that ended before its HEADERS went out was sent %d times", n)
+	}
+}
+
+// pauseConn: a client's connection whose writes block while it is paused.
+type pauseConn struct {
+	net.Conn
+	mu   sync.Mutex
+	gate chan struct{} // non-nil: paused
+}
+
+func (c *pauseConn) pause() { c.mu.Lock(); c.gate = make(chan struct{}); c.mu.Unlock() }
+
+func (c *pauseConn) unpause() {
+	c.mu.Lock()
+	if c.gate != nil {
+		close(c.gate)
+		c.gate = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *pauseConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	g := c.gate
+	c.mu.Unlock()
+	if g != nil {
+		<-g
+	}
+	return c.Conn.Write(p)
+}
+
+// A body writer that took send window and found its request ended while it
+// waited for the connection gives the window back: else, after a few such
+// requests, the connection's window is gone and its uploads hang.
+func TestH2StoppedBodyWriterGivesBackItsWindow(t *testing.T) {
+	cert := httptest.NewTLSServer(nil)
+	cert.Close()
+	ln, err := stdtls.Listen("tcp", "127.0.0.1:0", &stdtls.Config{Certificates: cert.TLS.Certificates, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	// a connection window of 64 KiB, given back as the server reads
+	srv := &xhttp2.Server{MaxUploadBufferPerConnection: 65535, MaxUploadBufferPerStream: 1 << 20}
+	h := stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, "ok")
+	})
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				if c.(*stdtls.Conn).Handshake() == nil {
+					srv.ServeConn(c, &xhttp2.ServeConnOpts{Handler: h})
+				}
+				_ = c.Close()
+			}()
+		}
+	}()
+	var pc atomic.Pointer[pauseConn]
+	var dials atomic.Int32
+	tr := pingTransport(http2.PingPolicy{})
+	tr.DialTLSContext = func(ctx context.Context, network, address string, cfg *tls.Config) (net.Conn, error) {
+		dials.Add(1)
+		raw, err := (&net.Dialer{}).DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		conn := tls.Client(raw, cfg)
+		if err := conn.HandshakeContext(ctx); err != nil {
+			return nil, err
+		}
+		p := &pauseConn{Conn: conn}
+		pc.Store(p)
+		return p, nil
+	}
+	defer tr.CloseIdleConnections()
+	base := "https://" + ln.Addr().String()
+	if err := pingGet(t, tr, base+"/"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		pr, pw := io.Pipe()
+		req, _ := http.NewRequestWithContext(ctx, "POST", base+"/up", pr)
+		req.ContentLength = 1 << 20
+		posted := make(chan struct{})
+		go func() {
+			defer close(posted)
+			if resp, err := tr.RoundTrip(req); err == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+		time.Sleep(100 * time.Millisecond) // its HEADERS went out, its writer waits for the body
+		pc.Load().pause()
+		got := make(chan error, 1)
+		go func() { got <- pingGet(t, tr, base+"/") }() // a write that holds the connection
+		time.Sleep(50 * time.Millisecond)
+		go func() { _, _ = pw.Write(make([]byte, 16384)) }() // the writer takes window and waits
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+		<-posted
+		time.Sleep(50 * time.Millisecond)
+		pc.Load().unpause()
+		if err := <-got; err != nil {
+			t.Fatalf("round %d: GET %v", i, err)
+		}
+		_ = pw.Close()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", base+"/up", bytes.NewReader(make([]byte, 100<<10)))
+	resp, err := tr.RoundTrip(req)
+	var got []byte
+	if err == nil {
+		got, err = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+	}
+	if err != nil || string(got) != "ok" || dials.Load() != 1 {
+		t.Fatalf("upload after the stopped writers: %q, %v, %d connections", got, err, dials.Load())
+	}
+}
+
+// A request whose HEADERS waited in the queue of a reused connection that the
+// server ended (a restart, a load balancer) was not sent: it goes on a new
+// connection, as Chrome resends it.
+func TestH2QueuedHeadersOfAnEndedConnGoOnANewOne(t *testing.T) {
+	addr, conns := stallServer(t)
+	tr := pingTransport(http2.PingPolicy{})
+	defer tr.CloseIdleConnections()
+	base := "https://" + addr
+	if err := pingGet(t, tr, base+"/"); err != nil {
+		t.Fatal(err)
+	}
+	conns()[0].stall.Store(true)
+	posted := make(chan struct{})
+	go func() {
+		defer close(posted)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, "POST", base+"/", bytes.NewReader(make([]byte, 64<<20)))
+		if resp, err := tr.RoundTrip(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+	time.Sleep(500 * time.Millisecond) // the upload's write blocks
+	type result struct {
+		body string
+		err  error
+	}
+	got := make(chan result, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, "GET", base+"/probe", nil)
+		req.Header.Set("X-Probe", "resent")
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			got <- result{"", err}
+			return
+		}
+		b, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		got <- result{string(b), err}
+	}()
+	time.Sleep(300 * time.Millisecond) // its HEADERS wait in the queue
+	_ = conns()[0].Conn.NetConn().Close()
+	r := <-got
+	if r.err != nil || r.body != "resent" {
+		t.Fatalf("GET whose HEADERS were queued: %q, %v", r.body, r.err)
+	}
+	if n := len(conns()); n != 2 {
+		t.Errorf("%d connections, want 2", n)
+	}
+	<-posted
+}
+
+// A slow uplink that moves a large DATA frame on is not a stuck connection: a
+// request that ends meanwhile leaves the connection to the next ones.
+func TestH2SlowUplinkIsNotStuck(t *testing.T) {
+	addr := slowH2Server(t, 128<<10, false, false)
+	tr := pingTransport(http2.PingPolicy{})
+	var dials atomic.Int32
+	tr.DialTLSContext = func(ctx context.Context, network, address string, cfg *tls.Config) (net.Conn, error) {
+		dials.Add(1)
+		raw, err := (&net.Dialer{}).DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		_ = raw.(*net.TCPConn).SetWriteBuffer(32 << 10)
+		conn := tls.Client(raw, cfg)
+		if err := conn.HandshakeContext(ctx); err != nil {
+			return nil, err
+		}
+		return conn, nil
+	}
+	defer tr.CloseIdleConnections()
+	base := "https://" + addr
+	if err := pingGet(t, tr, base+"/"); err != nil {
+		t.Fatal(err)
+	}
+	posted := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		// one DATA frame of 512 KB (the most that Go's transport puts in one), 4 s
+		// at 128 KB/s
+		req, _ := http.NewRequestWithContext(ctx, "POST", base+"/", bytes.NewReader(make([]byte, 512<<10)))
+		resp, err := tr.RoundTrip(req)
+		if err == nil {
+			_, err = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}
+		posted <- err
+	}()
+	time.Sleep(1500 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	req, _ := http.NewRequestWithContext(ctx, "GET", base+"/", nil)
+	if resp, err := tr.RoundTrip(req); err == nil {
+		_ = resp.Body.Close()
+	}
+	cancel()
+	if err := pingGet(t, tr, base+"/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-posted; err != nil {
+		t.Fatal(err)
+	}
+	if n := dials.Load(); n != 1 {
+		t.Errorf("%d connections, want 1", n)
+	}
+}
+
+// A connection that ends for the server's protocol error sends no HEADERS that
+// waited in its queue before its GOAWAY: their requests fail with the error, as
+// Chrome's StartGoingAway fails the streams it did not send, and are not resent.
+func TestH2ProtocolErrorSendsNoQueuedHeaders(t *testing.T) {
+	for _, release := range []time.Duration{50 * time.Millisecond, time.Second} {
+		t.Run(release.String(), func(t *testing.T) {
+			var probes atomic.Int32
+			addr, conns := stallServerH(t, stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+				if r.URL.Path == "/probe" {
+					probes.Add(1)
+				}
+				stallHandler(w, r)
+			}))
+			tr := pingTransport(http2.PingPolicy{})
+			defer tr.CloseIdleConnections()
+			base := "https://" + addr
+			if err := pingGet(t, tr, base+"/"); err != nil {
+				t.Fatal(err)
+			}
+			conns()[0].stall.Store(true)
+			posted := make(chan struct{})
+			go func() {
+				defer close(posted)
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				req, _ := http.NewRequestWithContext(ctx, "POST", base+"/", bytes.NewReader(make([]byte, 64<<20)))
+				if resp, err := tr.RoundTrip(req); err == nil {
+					_ = resp.Body.Close()
+				}
+			}()
+			time.Sleep(500 * time.Millisecond) // the upload's write blocks
+			got := make(chan error, 1)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				req, _ := http.NewRequestWithContext(ctx, "GET", base+"/probe", nil)
+				resp, err := tr.RoundTrip(req)
+				if err == nil {
+					_ = resp.Body.Close()
+				}
+				got <- err
+			}()
+			time.Sleep(300 * time.Millisecond) // its HEADERS wait in the queue
+			// a connection WINDOW_UPDATE of 0: PROTOCOL_ERROR
+			var frame bytes.Buffer
+			_ = xhttp2.NewFramer(&frame, nil).WriteRawFrame(xhttp2.FrameWindowUpdate, 0, 0, []byte{0, 0, 0, 0})
+			if _, err := conns()[0].Conn.Write(frame.Bytes()); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(release) // the stuck write moves on before the GOAWAY's 250 ms, or not
+			conns()[0].resume()
+			err := <-got
+			var ce http2.ConnectionError
+			if !errors.As(err, &ce) || http2.ErrCode(ce) != http2.ErrCodeProtocol {
+				t.Errorf("GET: %T %v, want the PROTOCOL_ERROR", err, err)
+			}
+			<-posted
+			time.Sleep(200 * time.Millisecond)
+			if n := probes.Load(); n != 0 {
+				t.Errorf("the queued GET was sent %d times", n)
+			}
+			if n := len(conns()); n != 1 {
+				t.Errorf("%d connections, want 1", n)
+			}
+		})
+	}
+}
+
+// recordConn: a server's raw connection that keeps the lengths of the TLS
+// records that the client sent with application data.
+type recordConn struct {
+	net.Conn
+	mu   sync.Mutex
+	buf  []byte
+	lens []int
+}
+
+func (c *recordConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.mu.Lock()
+	c.buf = append(c.buf, p[:n]...)
+	for len(c.buf) >= 5 && len(c.buf) >= 5+int(c.buf[3])<<8|int(c.buf[4]) {
+		l := int(c.buf[3])<<8 | int(c.buf[4])
+		if c.buf[0] == 23 {
+			c.lens = append(c.lens, l)
+		}
+		c.buf = c.buf[5+l:]
+	}
+	c.mu.Unlock()
+	return n, err
+}
+
+// A request body goes out in TLS records filled up to 16 KiB, as BoringSSL and
+// NSS fill them, and not in the records of Go's adaptive sizing (~1.4 KB at
+// first, growing over the first 128 KB): over HTTP/2 a record for each DATA
+// frame (Chrome 158 on the wire: 16401 bytes each), over HTTP/1.1 as well.
+func TestTLSRecordsFilled(t *testing.T) {
+	for _, h1 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http1=%v", h1), func(t *testing.T) {
+			cert := httptest.NewTLSServer(nil)
+			cert.Close()
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ln.Close() })
+			protos := []string{"h2", "http/1.1"}
+			if h1 {
+				protos = []string{"http/1.1"}
+			}
+			cfg := &stdtls.Config{Certificates: cert.TLS.Certificates, NextProtos: protos}
+			conns := make(chan *recordConn, 4)
+			handler := stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				_, _ = io.WriteString(w, "ok")
+			})
+			go func() {
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					rc := &recordConn{Conn: c}
+					conns <- rc
+					tc := stdtls.Server(rc, cfg)
+					go func() {
+						if tc.Handshake() != nil {
+							return
+						}
+						defer tc.Close()
+						if tc.ConnectionState().NegotiatedProtocol == "h2" {
+							(&xhttp2.Server{}).ServeConn(tc, &xhttp2.ServeConnOpts{Handler: handler})
+							return
+						}
+						br := bufio.NewReader(tc)
+						for {
+							req, err := stdhttp.ReadRequest(br)
+							if err != nil {
+								return
+							}
+							_, _ = io.Copy(io.Discard, req.Body)
+							if _, err := io.WriteString(tc, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"); err != nil {
+								return
+							}
+						}
+					}()
+				}
+			}()
+			payload := map[string]any{
+				"requestMethod": "POST", "requestUrl": "https://" + ln.Addr().String() + "/",
+				"requestBody": base64.StdEncoding.EncodeToString(make([]byte, 100000)), "isByteRequest": true,
+				"tlsClientIdentifier": "chrome_160", "sessionId": fmt.Sprintf("records-%v", h1),
+				"headers": map[string]string{}, "headerOrder": []string{}, "timeoutMilliseconds": 5000,
+				"insecureSkipVerify": true, "forceHttp1": h1}
+			raw, _ := json.Marshal(payload)
+			defer removePatchedSession(fmt.Sprintf("records-%v", h1))
+			if out := runCall(raw); out["status"] != 200 {
+				t.Fatalf("%v", out)
+			}
+			rc := <-conns
+			rc.mu.Lock()
+			lens := append([]int(nil), rc.lens...)
+			rc.mu.Unlock()
+			full := 0
+			for _, l := range lens {
+				if l == 16384+17 { // TLS 1.3: a byte of content type and a 16-byte tag
+					full++
+				}
+			}
+			// 100000 bytes: 6 full records and the rest, over HTTP/2 a record per
+			// 16375-byte DATA frame with its header
+			if full != 6 {
+				t.Fatalf("records %v: %d full ones, want 6", lens, full)
+			}
+		})
 	}
 }

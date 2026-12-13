@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/bogdanfinn/fhttp/http2"
+	"github.com/bogdanfinn/tls-client/profiles"
 )
 
 // The PINGs that a browser sends on an HTTP/2 connection of its own
@@ -43,4 +44,42 @@ func h2PingsFor(identifier string) http2.PingPolicy {
 		return firefoxH2Pings
 	}
 	return http2.PingPolicy{}
+}
+
+// The DATA frames in which a browser sends a request body, whatever
+// SETTINGS_MAX_FRAME_SIZE the server sends (http2.DataFramePolicy). Chrome 89
+// and later read the body 16375 bytes at a time (net/spdy/spdy_http_stream.cc
+// kRequestBodyBufferSize = kMaxSpdyFrameChunkSize, 16 KiB less a frame header)
+// and send a frame for each read: 16375, 16375, ..., the rest (Chrome 158 on
+// the wire). Chrome 88 and earlier read 16 KiB at a time and cut each read into
+// frames of 2852 bytes (kMaxSpdyFrameChunkSize = 2 * kMss - 8, Chromium 69 to
+// 88). Firefox's frames carry 16000 bytes at most (network.http.http2.chunk-size,
+// Http2StreamBase::OnReadSegment); its cuts below that follow its request
+// stream's 32 KiB segments, which hold the request's header text too (Firefox
+// 153 on the wire: 1612, 16000, 14720, 1296, ...), and tamamo does not follow
+// them. Safari's are not known, and OkHttp fills the server's maximum frame
+// size, as Go does (zero).
+var (
+	chromeH2DataFrames    = http2.DataFramePolicy{Read: 16*1024 - 9, Max: 16*1024 - 9}
+	oldChromeH2DataFrames = http2.DataFramePolicy{Read: 16 * 1024, Max: 2*1430 - 8}
+	firefoxH2DataFrames   = http2.DataFramePolicy{Max: 16000}
+)
+
+// h2DataFramesFor: the DATA frames of the profile's browser.
+func h2DataFramesFor(identifier string) http2.DataFramePolicy {
+	switch {
+	case shufflesExtensions(identifier) && chromiumMajor(identifier) <= 88:
+		return oldChromeH2DataFrames
+	case shufflesExtensions(identifier):
+		return chromeH2DataFrames
+	case strings.HasPrefix(identifier, "firefox_"), strings.HasPrefix(identifier, "tor_"):
+		return firefoxH2DataFrames
+	}
+	return http2.DataFramePolicy{}
+}
+
+// withH2Browser: the profile with its browser's own HTTP/2 conduct, of the
+// identifier's browser: its PINGs and its DATA frames.
+func withH2Browser(profile profiles.ClientProfile, identifier string) profiles.ClientProfile {
+	return profile.WithHTTP2Pings(h2PingsFor(identifier)).WithHTTP2DataFrames(h2DataFramesFor(identifier))
 }

@@ -106,6 +106,28 @@ func (c *tapConn) frames(t *testing.T) []string {
 	}
 }
 
+// dataSizes: the sizes of the client's DATA frames with data so far.
+func (c *tapConn) dataSizes(t *testing.T) []int {
+	c.mu.Lock()
+	raw := append([]byte(nil), c.got.Bytes()...)
+	c.mu.Unlock()
+	if !bytes.HasPrefix(raw, []byte(xhttp2.ClientPreface)) {
+		t.Fatalf("no client preface: %q", raw)
+	}
+	fr := xhttp2.NewFramer(nil, bytes.NewReader(raw[len(xhttp2.ClientPreface):]))
+	fr.SetMaxReadFrameSize(1 << 24)
+	var out []int
+	for {
+		f, err := fr.ReadFrame()
+		if err != nil {
+			return out
+		}
+		if d, ok := f.(*xhttp2.DataFrame); ok && len(d.Data()) > 0 {
+			out = append(out, len(d.Data()))
+		}
+	}
+}
+
 // waitFrames: the frames of c once ok takes them, or after 5 s.
 func (c *tapConn) waitFrames(t *testing.T, ok func([]string) bool) []string {
 	deadline := time.Now().Add(5 * time.Second)
@@ -625,6 +647,66 @@ func TestProfilePings(t *testing.T) {
 			}
 			if c.want == "" && len(pings) != 0 || c.want != "" && (len(pings) == 0 || !allWords(pings, c.want)) {
 				t.Fatalf("PINGs %v, want %q", pings, c.want)
+			}
+		})
+	}
+}
+
+// The DATA frames of a request body are cut as the browser cuts them: Chrome's
+// carry 16375 bytes (as Chrome 158 on the wire), those of Chrome 88 and earlier
+// 2852 out of each 16 KiB read, Firefox's 16000 at most, whatever frame size the
+// server allows (Go's server: 1 MB); other clients fill the frame (16384 bytes
+// until the server's SETTINGS come, Go's 512 KB at most), as OkHttp.
+func TestProfileDataFrames(t *testing.T) {
+	for _, c := range []struct {
+		identifier string
+		ja3        bool // a custom JA3 filled from the profile
+		want       []int // nil: frames filled, of 16384 bytes or more
+	}{
+		{"chrome_160", false, []int{16375, 16375, 7250}},
+		{"edge_latest", false, []int{16375, 16375, 7250}},
+		{"chrome_91_android", false, []int{16375, 16375, 7250}},
+		{"chrome_83_android", false, []int{2852, 2852, 2852, 2852, 2852, 2124, 2852, 2852, 2852, 2852, 2852, 2124,
+			2852, 2852, 1528}},
+		{"chrome_160", true, []int{16375, 16375, 7250}},
+		{"firefox_147", false, []int{16000, 16000, 8000}},
+		{"tor_15", false, []int{16000, 16000, 8000}},
+		{"safari_ios_18_0", false, nil},
+		{"okhttp4_android_13", false, nil},
+	} {
+		t.Run(fmt.Sprintf("%s-ja3=%v", c.identifier, c.ja3), func(t *testing.T) {
+			addr, conns := pingServer(t)
+			in := map[string]any{"requestMethod": "GET", "requestUrl": "https://" + addr + "/",
+				"tlsClientIdentifier": c.identifier, "sessionId": fmt.Sprintf("data-%s-%v", c.identifier, c.ja3),
+				"headers": map[string]string{}, "headerOrder": []string{}, "timeoutMilliseconds": 5000,
+				"insecureSkipVerify": true, "followRedirects": false}
+			if c.ja3 {
+				in["tlsClientIdentifier"] = ""
+				in["customTlsClient"] = map[string]any{"ja3String": testJa3, "chromeDefaultsProfile": c.identifier}
+			}
+			raw, _ := json.Marshal(in)
+			var req src.RequestInput
+			if err := json.Unmarshal(raw, &req); err != nil {
+				t.Fatal(err)
+			}
+			client, id, _, cerr := createPatchedClient(req, raw)
+			if cerr != nil {
+				t.Fatal(cerr)
+			}
+			defer removePatchedSession(id)
+			r, _ := http.NewRequest("POST", "https://"+addr+"/echo", bytes.NewReader(bytes.Repeat([]byte("x"), 40000)))
+			resp, err := client.Do(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.ProtoMajor != 2 || len(body) != 40000 {
+				t.Fatalf("HTTP/%d, %d bytes", resp.ProtoMajor, len(body))
+			}
+			got := conns()[0].dataSizes(t)
+			if c.want == nil && (len(got) == 0 || got[0] < 16384) || c.want != nil && fmt.Sprint(got) != fmt.Sprint(c.want) {
+				t.Fatalf("DATA frames %v, want %v", got, c.want)
 			}
 		})
 	}

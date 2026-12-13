@@ -115,6 +115,10 @@ type Transport struct {
 	// (pings.go).
 	Pings PingPolicy
 
+	// DataFrames (tamamo) is how a request body is cut into DATA frames, as a
+	// browser cuts it. Zero: as Go's.
+	DataFrames DataFramePolicy
+
 	Priorities        []Priority
 	PseudoHeaderOrder []string
 
@@ -383,10 +387,15 @@ type ClientConn struct {
 	// tamamo: a request ended before its response while a write had blocked for a
 	// second or more (noteStuck): no new request, closed once idle
 	stuck atomic.Bool
-	// tamamo: when the socket write in progress began (monoNow), 0 with none
+	// tamamo: when the socket write in progress began or last moved on
+	// (monoNow), 0 with none (failedWriter)
 	writingSince atomic.Int64
-	// tamamo: werr is set, read without wmu (failedWriter)
-	wfailed atomic.Bool
+	// tamamo: werr is set, read without wmu (failedWriter), and its value
+	wfailed  atomic.Bool
+	wfailErr atomic.Pointer[error]
+	// tamamo: the error that closes the connection after its GOAWAY
+	// (goAwayBeforeClose): the queued HEADERS do not go out (openStream)
+	drainErr atomic.Pointer[error]
 
 	ping pingState // tamamo: the Transport's PingPolicy (pings.go)
 	// tamamo: a GOAWAY went out or goes out (sendGoAway, goAwayBeforeClose): no new
@@ -619,6 +628,7 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 	// does: net/http sends it on a connection of its own on ErrNoCachedConn
 	// (noDialH2RoundTripper)
 	bodyKept := false
+	orig := req
 	closeKept := func() {
 		if bodyKept && req.Body != nil && req.Body != http.NoBody {
 			req.Body.Close()
@@ -660,7 +670,9 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 		}
 		if err != nil {
 			t.vlogf("http2: Transport failed to get client conn for %s: %v", addr, err)
-			bodyKept = false
+			// the request's own body is left as it was (above); a copy that a retry
+			// took (GetBody) is closed
+			bodyKept = req != orig
 
 			return nil, err
 		}
@@ -727,9 +739,19 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 				continue
 			}
 		}
+		retryErr := err
+		if headersFailed && hw.resend && reused {
+			// tamamo: HEADERS that waited in the queue of a connection that was lost (its
+			// end, a GOAWAY, a write that failed) did not go out: the request goes on
+			// another connection, as Chrome resends a request that a reused connection
+			// lost before its response (ShouldResendRequest)
+			retryErr = errClientConnUnusable
+		}
 		if err != nil && retry <= 6 {
-			if again, rerr := shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); rerr != nil {
-				err = rerr
+			if again, rerr := shouldRetryRequest(req, retryErr, gotErrAfterReqBodyWrite); rerr != nil {
+				if rerr != retryErr {
+					err = rerr
+				}
 			} else {
 				retryWith(again)
 				// After the first retry, do exponential backoff with 10% jitter.
@@ -968,7 +990,7 @@ func (t *Transport) newClientConn(c net.Conn, addr string, singleUse bool) (*Cli
 
 	// TODO: adjust this writer size to account for frame size +
 	// MTU + crypto/tls record padding.
-	cc.bw = bufio.NewWriter(failedWriter{stickyErrWriter{&cc.werr, c}, &cc.wfailed, &cc.writingSince})
+	cc.bw = bufio.NewWriter(failedWriter{stickyErrWriter{&cc.werr, c}, cc})
 	cc.br = bufio.NewReader(c)
 	if t.Pings.PrefaceAfter > 0 || t.Pings.IdleAfter > 0 {
 		cc.br = bufio.NewReader(pingReader{c, cc}) // tamamo: the reads count for the PINGs (pings.go)
@@ -1108,7 +1130,7 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 	// once, as Chrome's created streams fail with ERR_HTTP2_SERVER_REFUSED_STREAM
 	// (SpdySession::StartGoingAway) and are retried
 	for cs := range cc.unsent {
-		cc.refuseLocked(cs, headersNotWritten{err: errClientConnGotGoAway})
+		cc.refuseLocked(cs, headersNotWritten{err: errClientConnGotGoAway, resend: true})
 	}
 }
 
@@ -1299,11 +1321,15 @@ func (cs *clientStream) openStream(trailers string, contentLen int64, endStream 
 	var err error
 	switch {
 	case cc.goAway != nil:
-		err = headersNotWritten{err: errClientConnGotGoAway}
+		err = headersNotWritten{err: errClientConnGotGoAway, resend: true}
 	case cc.closed || cc.ping.lost.Load():
-		err = headersNotWritten{err: errClientConnUnusable}
+		err = headersNotWritten{err: errClientConnUnusable, resend: true}
+	case cc.drainErr.Load() != nil:
+		// closing for an error that the connection's GOAWAY tells (goAwayBeforeClose),
+		// as Chrome's StartGoingAway fails the streams that it did not send with it
+		err = headersNotWritten{err: *cc.drainErr.Load()}
 	case cc.werr != nil:
-		err = headersNotWritten{err: cc.werr}
+		err = headersNotWritten{err: cc.werr, resend: true}
 	default:
 		// checked by roundTrip: an error here (a SETTINGS since) left the HPACK state as it was
 		hdrs, err = cc.encodeHeaders(cs.req, cs.requestedGzip, trailers, contentLen)
@@ -1466,6 +1492,12 @@ func (cc *ClientConn) sendGoAway() error {
 // closes the client connection immediately. In-flight requests are interrupted.
 // err is sent to streams.
 func (cc *ClientConn) closeForError(err error) error {
+	return cc.closeForErrorResend(err, false)
+}
+
+// closeForErrorResend (tamamo): resend, the connection was lost: the requests
+// whose HEADERS wait in the queue go on another connection (RoundTripOpt).
+func (cc *ClientConn) closeForErrorResend(err error, resend bool) error {
 	if cc.ping.lost.Load() {
 		// tamamo: the connection was closed by a failed PING; a request whose write
 		// failed then closes it again (roundTrip), and its error must not take the
@@ -1485,7 +1517,7 @@ func (cc *ClientConn) closeForError(err error) error {
 	}
 	cc.closed = true
 	for cs := range cc.unsent {
-		cc.refuseLocked(cs, headersNotWritten{err: err}) // tamamo: queued, see openStream
+		cc.refuseLocked(cs, headersNotWritten{err: err, resend: resend}) // tamamo: queued, see openStream
 	}
 
 	return cc.tconn.Close()
@@ -1504,7 +1536,7 @@ func (cc *ClientConn) Close() error {
 func (cc *ClientConn) closeForLostPing() error {
 	err := errors.New("http2: client connection lost")
 
-	return cc.closeForError(err)
+	return cc.closeForErrorResend(err, true)
 }
 
 // errRequestCanceled is a copy of net/http's errRequestCanceled because it's not
@@ -1648,9 +1680,11 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 	cs.on100 = bodyWriter.on100
 
 	defer func() {
-		// tamamo: without wmu, which a write to a server that reads slowly holds
+		// tamamo: without wmu, which a write to a server that reads slowly holds;
+		// with the write's error, which the requests without a response get, and the
+		// queued ones go on another connection (closeForErrorResend)
 		if cc.wfailed.Load() {
-			cc.Close()
+			cc.closeForErrorResend(cc.writeErr(), true)
 		}
 	}()
 
@@ -1667,6 +1701,7 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 	case <-w.done:
 		werr = w.err
 	case <-cs.refused:
+		bodyWriter.cancel()
 		return nil, false, cs.refuseErr // the body is left unread
 	case <-ctx.Done():
 		return nil, hasBody, cs.abandon(hasBody, bodyWriter, ctx.Err())
@@ -1675,6 +1710,7 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 	}
 	if cs.ID == 0 {
 		// refused as it was to go out (openStream, which set refuseErr)
+		bodyWriter.cancel()
 		return nil, false, cs.refuseErr
 	}
 	traceWroteHeaders(cs.trace)
@@ -1682,12 +1718,14 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 	if werr != nil {
 		// Don't bother sending a RST_STREAM (our write already failed;
 		// no need to keep writing)
-		// tamamo: a body that no writer took is left unread, for a retry
+		// tamamo: a body that no writer took is left unread, for a retry. The
+		// HEADERS did not all go out, and the server does not process them: on a
+		// reused connection the request goes on another one (RoundTripOpt)
 		started := hasBody && cs.stopBodyWrite(bodyWriter)
 		cc.forgetStreamID(cs.ID)
 		traceWroteRequest(cs.trace, werr)
 
-		return nil, started, headersNotWritten{werr}
+		return nil, started, headersNotWritten{err: werr, resend: true}
 	}
 
 	var respHeaderTimer <-chan time.Time
@@ -1984,6 +2022,11 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 		buf = make([]byte, scratchLen)
 		defer bufPool.Put(&buf)
 	}
+	if read := cc.t.DataFrames.readSize(); read > 0 && len(buf) > read {
+		// tamamo: the body read as the browser reads it, and each read sent at
+		// once (DataFramePolicy)
+		buf = buf[:read]
+	}
 
 	var sawEOF bool
 	for !sawEOF {
@@ -2029,6 +2072,11 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 			cc.lockWrite() // tamamo: the queued frames first (frameQueue)
 			if err = cs.bodyStopped(); err != nil {
 				cc.wmu.Unlock()
+				// the window it took and does not use is the connection's again
+				cc.mu.Lock()
+				cc.flow.add(allowed)
+				cc.cond.Broadcast()
+				cc.mu.Unlock()
 				return err
 			}
 			data := remain[:allowed]
@@ -2124,6 +2172,9 @@ func (cs *clientStream) awaitFlowControl(maxBytes int) (taken int32, err error) 
 			}
 			if take > int32(cc.maxFrameSize) {
 				take = int32(cc.maxFrameSize)
+			}
+			if m := cc.t.DataFrames.Max; m > 0 && take > int32(m) {
+				take = int32(m) // tamamo: as the browser cuts the body
 			}
 			cs.flow.take(take)
 
@@ -2603,8 +2654,14 @@ func (e http11Unprocessed) notProcessed() error { return &NotSentError{Err: e.Go
 
 // headersNotWritten (tamamo): roundTrip failed to write the request's HEADERS, so
 // the server has not got the request (a header block it got only in part is not
-// processed); RoundTripOpt and ClientConn.RoundTrip unwrap it.
-type headersNotWritten struct{ err error }
+// processed); RoundTripOpt and ClientConn.RoundTrip unwrap it. resend: the
+// connection refused the HEADERS before they went out, as it was lost (a GOAWAY,
+// its end, a write that failed): the request goes on another connection, as
+// Chrome resends a request of a connection that worked (ShouldResendRequest).
+type headersNotWritten struct {
+	err    error
+	resend bool
+}
 
 func (e headersNotWritten) Error() string { return e.err.Error() }
 
@@ -2650,9 +2707,9 @@ func (cc *ClientConn) readLoop() {
 	// tamamo: the GOAWAY goes out (upstream left it in the write buffer), with
 	// Chrome's reason where tamamo has it (goAwayConnError), as the browsers' do
 	if ce, ok := cc.readerErr.(ConnectionError); ok {
-		cc.goAwayBeforeClose(ErrCode(ce), nil)
+		cc.goAwayBeforeClose(ErrCode(ce), nil, ce)
 	} else if ge, ok := cc.readerErr.(goAwayConnError); ok {
-		cc.goAwayBeforeClose(ge.code, []byte(ge.reason))
+		cc.goAwayBeforeClose(ge.code, []byte(ge.reason), ge)
 	}
 }
 
@@ -2715,9 +2772,12 @@ func (rl *clientConnReadLoop) cleanup() {
 	}
 	cc.closed = true
 	// tamamo: the requests whose HEADERS wait in the queue were not sent, and go
-	// on another connection (openStream)
+	// on another connection when the connection was lost (headersNotWritten), not
+	// when it ended for an error that its GOAWAY told (goAwayBeforeClose)
+	resend := cc.ping.lost.Load() || cc.goAway != nil || isEOFOrNetReadError(cc.readerErr) ||
+		cc.readerErr == io.ErrUnexpectedEOF
 	for cs := range cc.unsent {
-		cc.refuseLocked(cs, headersNotWritten{err: err})
+		cc.refuseLocked(cs, headersNotWritten{err: err, resend: resend})
 	}
 	cc.cond.Broadcast()
 	cc.mu.Unlock()

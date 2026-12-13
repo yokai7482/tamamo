@@ -913,7 +913,7 @@ diff --git a/http2/pings.go b/http2/pings.go
 new file mode 100644
 --- /dev/null
 +++ b/http2/pings.go
-@@ -0,0 +1,269 @@
+@@ -0,0 +1,293 @@
 +package http2
 +
 +// tamamo: the PINGs that a browser sends on its own (PingPolicy).
@@ -1155,15 +1155,17 @@ new file mode 100644
 +// cc.wmu, and only the close ends it.
 +func (cc *ClientConn) pingFailed(code ErrCode, debug []byte) {
 +	cc.ping.lost.Store(true)
-+	cc.goAwayBeforeClose(code, debug)
++	cc.goAwayBeforeClose(code, debug, ErrPingFailed)
 +	cc.closeConn()
 +}
 +
-+// goAwayBeforeClose (tamamo) writes the GOAWAY of a connection about to close,
-+// unless a write holds the connection for 250 ms. The connection takes no new
-+// request from then on, as the browsers' draining one. It takes no cc.mu (see
-+// pingFailed).
-+func (cc *ClientConn) goAwayBeforeClose(code ErrCode, debug []byte) {
++// goAwayBeforeClose (tamamo) writes the GOAWAY of a connection about to close
++// for err, unless a write holds the connection for 250 ms. The connection takes
++// no new request from then on, as the browsers' draining one, and the HEADERS
++// still queued do not go out before the GOAWAY: their requests fail with err
++// (openStream). It takes no cc.mu (see pingFailed).
++func (cc *ClientConn) goAwayBeforeClose(code ErrCode, debug []byte, err error) {
++	cc.drainErr.CompareAndSwap(nil, &err)
 +	// no new request (idleStateLocked), no other GOAWAY (sendGoAway)
 +	if !cc.goingAway.CompareAndSwap(false, true) {
 +		return // one went out already (Shutdown) or goes out
@@ -1183,6 +1185,28 @@ new file mode 100644
 +	case <-time.After(250 * time.Millisecond):
 +	}
 +}
++
++// DataFramePolicy (tamamo) is how a browser cuts a request body into DATA
++// frames: it reads the body Read bytes at a time, sends each read at once, and
++// puts at most Max bytes in a frame, whatever SETTINGS_MAX_FRAME_SIZE the server
++// allows. Chrome 89 and later read 16375 bytes and send them in one frame
++// (kRequestBodyBufferSize = kMaxSpdyFrameChunkSize, 16 KiB less a frame header);
++// Chrome 88 and earlier read 16384 bytes and send them in frames of 2852
++// (kMaxSpdyFrameChunkSize = 2 * kMss - 8); Firefox's frames carry 16000 bytes
++// at most (network.http.http2.chunk-size). Read 0: Max, or the scratch buffer
++// (the server's maximum frame size, 512 KB at most) when Max is 0 too; Max 0:
++// the server's maximum frame size, as Go's.
++type DataFramePolicy struct {
++	Read, Max int
++}
++
++// readSize: how much of the body is read at a time, 0 for the scratch buffer.
++func (p DataFramePolicy) readSize() int {
++	if p.Read > 0 {
++		return p.Read
++	}
++	return p.Max
++}
 diff --git a/http2/transport.go b/http2/transport.go
 --- a/http2/transport.go
 +++ b/http2/transport.go
@@ -1198,7 +1222,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	// DisableCompression, if true, prevents the Transport from
  	// requesting compression with an "Accept-Encoding: gzip"
  	// request header when the Request contains no existing
-@@ -105,6 +110,10 @@
+@@ -105,6 +110,14 @@
  	// if a response to Ping is not received.
  	// Defaults to 15s.
  	PingTimeout time.Duration
@@ -1206,10 +1230,14 @@ diff --git a/http2/transport.go b/http2/transport.go
 +	// Pings (tamamo) is when a connection sends PINGs of its own, as a browser
 +	// (pings.go).
 +	Pings PingPolicy
++
++	// DataFrames (tamamo) is how a request body is cut into DATA frames, as a
++	// browser cuts it. Zero: as Go's.
++	DataFrames DataFramePolicy
  
  	Priorities        []Priority
  	PseudoHeaderOrder []string
-@@ -339,6 +348,7 @@
+@@ -339,6 +352,7 @@
  
  	mu                    sync.Mutex // guards following
  	nextStreamID          uint32
@@ -1217,7 +1245,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	peerMaxHeaderListSize uint64
  	pendingRequests       int                       // requests blocked and waiting to be sent because len(streams) == maxConcurrentStreams
  	pings                 map[[8]byte]chan struct{} // in flight ping data to notification channel
-@@ -357,9 +367,32 @@
+@@ -357,9 +371,37 @@
  	wantSettingsAck bool                 // we sent a SETTINGS frame and haven't heard back
  	werr            error                // first write error that has occurred
  
@@ -1238,10 +1266,15 @@ diff --git a/http2/transport.go b/http2/transport.go
 +	// tamamo: a request ended before its response while a write had blocked for a
 +	// second or more (noteStuck): no new request, closed once idle
 +	stuck atomic.Bool
-+	// tamamo: when the socket write in progress began (monoNow), 0 with none
++	// tamamo: when the socket write in progress began or last moved on
++	// (monoNow), 0 with none (failedWriter)
 +	writingSince atomic.Int64
-+	// tamamo: werr is set, read without wmu (failedWriter)
-+	wfailed atomic.Bool
++	// tamamo: werr is set, read without wmu (failedWriter), and its value
++	wfailed  atomic.Bool
++	wfailErr atomic.Pointer[error]
++	// tamamo: the error that closes the connection after its GOAWAY
++	// (goAwayBeforeClose): the queued HEADERS do not go out (openStream)
++	drainErr atomic.Pointer[error]
 +
 +	ping pingState // tamamo: the Transport's PingPolicy (pings.go)
 +	// tamamo: a GOAWAY went out or goes out (sendGoAway, goAwayBeforeClose): no new
@@ -1251,7 +1284,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  // clientStream is the state for a single HTTP/2 stream. One of these
-@@ -397,6 +430,13 @@
+@@ -397,6 +439,13 @@
  	startedWrite bool                   // started request body write; guarded by cc.mu
  	stopReqBody  error                  // if non-nil, stop writing req body; guarded by cc.mu
  	trace        *httptrace.ClientTrace // or nil
@@ -1265,7 +1298,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  	trailer http.Header // accumulated trailers
  }
-@@ -453,6 +493,21 @@
+@@ -453,6 +502,21 @@
  		cc.writeStreamReset(cs.ID, ErrCodeCancel, nil)
  		cc.forgetStreamID(cs.ID)
  	}
@@ -1287,7 +1320,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  // checkResetOrDone reports any error sent in a RST_STREAM frame by the
-@@ -476,17 +531,6 @@
+@@ -476,17 +540,6 @@
  	return cs.startedWrite
  }
  
@@ -1305,7 +1338,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  type stickyErrWriter struct {
  	err *error
  	w   io.Writer
-@@ -568,24 +612,126 @@
+@@ -568,24 +621,139 @@
  }
  
  // RoundTripOpt is like RoundTrip, but takes options.
@@ -1317,6 +1350,7 @@ diff --git a/http2/transport.go b/http2/transport.go
 +	// does: net/http sends it on a connection of its own on ErrNoCachedConn
 +	// (noDialH2RoundTripper)
 +	bodyKept := false
++	orig := req
 +	closeKept := func() {
 +		if bodyKept && req.Body != nil && req.Body != http.NoBody {
 +			req.Body.Close()
@@ -1359,7 +1393,9 @@ diff --git a/http2/transport.go b/http2/transport.go
 +		}
  		if err != nil {
  			t.vlogf("http2: Transport failed to get client conn for %s: %v", addr, err)
-+			bodyKept = false
++			// the request's own body is left as it was (above); a copy that a retry
++			// took (GetBody) is closed
++			bodyKept = req != orig
  
  			return nil, err
  		}
@@ -1426,16 +1462,26 @@ diff --git a/http2/transport.go b/http2/transport.go
 +				continue
 +			}
 +		}
++		retryErr := err
++		if headersFailed && hw.resend && reused {
++			// tamamo: HEADERS that waited in the queue of a connection that was lost (its
++			// end, a GOAWAY, a write that failed) did not go out: the request goes on
++			// another connection, as Chrome resends a request that a reused connection
++			// lost before its response (ShouldResendRequest)
++			retryErr = errClientConnUnusable
++		}
  		if err != nil && retry <= 6 {
 -			if req, err = shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); err == nil {
-+			if again, rerr := shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); rerr != nil {
-+				err = rerr
++			if again, rerr := shouldRetryRequest(req, retryErr, gotErrAfterReqBodyWrite); rerr != nil {
++				if rerr != retryErr {
++					err = rerr
++				}
 +			} else {
 +				retryWith(again)
  				// After the first retry, do exponential backoff with 10% jitter.
  				if retry == 0 {
  					continue
-@@ -663,7 +809,7 @@
+@@ -663,7 +831,7 @@
  		return req, nil
  	}
  
@@ -1444,7 +1490,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  func canRetryError(err error) bool {
-@@ -677,12 +823,17 @@
+@@ -677,12 +845,17 @@
  	return false
  }
  
@@ -1464,12 +1510,12 @@ diff --git a/http2/transport.go b/http2/transport.go
  	if err != nil {
  		return nil, err
  	}
-@@ -817,8 +968,11 @@
+@@ -817,8 +990,11 @@
  
  	// TODO: adjust this writer size to account for frame size +
  	// MTU + crypto/tls record padding.
 -	cc.bw = bufio.NewWriter(stickyErrWriter{&cc.werr, c})
-+	cc.bw = bufio.NewWriter(failedWriter{stickyErrWriter{&cc.werr, c}, &cc.wfailed, &cc.writingSince})
++	cc.bw = bufio.NewWriter(failedWriter{stickyErrWriter{&cc.werr, c}, cc})
  	cc.br = bufio.NewReader(c)
 +	if t.Pings.PrefaceAfter > 0 || t.Pings.IdleAfter > 0 {
 +		cc.br = bufio.NewReader(pingReader{c, cc}) // tamamo: the reads count for the PINGs (pings.go)
@@ -1477,7 +1523,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	cc.fr = NewFramer(cc.bw, cc.br)
  
  	customHeaderTableSize, ok := t.Settings[SettingHeaderTableSize]
-@@ -885,6 +1039,7 @@
+@@ -885,6 +1061,7 @@
  		cc.fr.WritePriority(priority.StreamID, priority.PriorityParam)
  		cc.nextStreamID = priority.StreamID + 2
  	}
@@ -1485,7 +1531,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  	// Use the dynamic connection flow value we calculated earlier
  	cc.inflow.add(int32(cc.connFlow) + int32(initialWindowSize))
-@@ -895,6 +1050,7 @@
+@@ -895,6 +1072,7 @@
  		return nil, cc.werr
  	}
  
@@ -1493,7 +1539,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	go cc.readLoop()
  
  	return cc, nil
-@@ -930,13 +1086,29 @@
+@@ -930,13 +1108,29 @@
  		cc.goAway.ErrCode = old.ErrCode
  	}
  	last := f.LastStreamID
@@ -1520,11 +1566,11 @@ diff --git a/http2/transport.go b/http2/transport.go
 +	// once, as Chrome's created streams fail with ERR_HTTP2_SERVER_REFUSED_STREAM
 +	// (SpdySession::StartGoingAway) and are retried
 +	for cs := range cc.unsent {
-+		cc.refuseLocked(cs, headersNotWritten{err: errClientConnGotGoAway})
++		cc.refuseLocked(cs, headersNotWritten{err: errClientConnGotGoAway, resend: true})
  	}
  }
  
-@@ -964,7 +1136,11 @@
+@@ -964,7 +1158,11 @@
  }
  
  func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
@@ -1537,7 +1583,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		return
  	}
  	var maxConcurrentOkay bool
-@@ -975,13 +1151,15 @@
+@@ -975,13 +1173,15 @@
  		// writing it.
  		maxConcurrentOkay = true
  	} else {
@@ -1560,7 +1606,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  	return
  }
-@@ -1014,7 +1192,7 @@
+@@ -1014,7 +1214,7 @@
  
  func (cc *ClientConn) closeIfIdle() {
  	cc.mu.Lock()
@@ -1569,7 +1615,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		cc.mu.Unlock()
  
  		return
-@@ -1027,7 +1205,25 @@
+@@ -1027,7 +1227,25 @@
  	if VerboseLogs {
  		cc.vlogf("http2: Transport closing idle conn %p (forSingleUse=%v, maxStream=%v)", cc, cc.singleUse, nextID-2)
  	}
@@ -1595,7 +1641,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  var shutdownEnterWaitStateHook = func() {}
-@@ -1044,7 +1240,7 @@
+@@ -1044,7 +1262,7 @@
  		cc.mu.Lock()
  		defer cc.mu.Unlock()
  		for {
@@ -1604,7 +1650,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  				cc.closed = true
  				done <- cc.tconn.Close()
  
-@@ -1070,32 +1266,212 @@
+@@ -1070,32 +1288,222 @@
  	}
  }
  
@@ -1641,11 +1687,15 @@ diff --git a/http2/transport.go b/http2/transport.go
 +	var err error
 +	switch {
 +	case cc.goAway != nil:
-+		err = headersNotWritten{err: errClientConnGotGoAway}
++		err = headersNotWritten{err: errClientConnGotGoAway, resend: true}
 +	case cc.closed || cc.ping.lost.Load():
-+		err = headersNotWritten{err: errClientConnUnusable}
++		err = headersNotWritten{err: errClientConnUnusable, resend: true}
++	case cc.drainErr.Load() != nil:
++		// closing for an error that the connection's GOAWAY tells (goAwayBeforeClose),
++		// as Chrome's StartGoingAway fails the streams that it did not send with it
++		err = headersNotWritten{err: *cc.drainErr.Load()}
 +	case cc.werr != nil:
-+		err = headersNotWritten{err: cc.werr}
++		err = headersNotWritten{err: cc.werr, resend: true}
 +	default:
 +		// checked by roundTrip: an error here (a SETTINGS since) left the HPACK state as it was
 +		hdrs, err = cc.encodeHeaders(cs.req, cs.requestedGzip, trailers, contentLen)
@@ -1822,6 +1872,12 @@ diff --git a/http2/transport.go b/http2/transport.go
  // closes the client connection immediately. In-flight requests are interrupted.
  // err is sent to streams.
  func (cc *ClientConn) closeForError(err error) error {
++	return cc.closeForErrorResend(err, false)
++}
++
++// closeForErrorResend (tamamo): resend, the connection was lost: the requests
++// whose HEADERS wait in the queue go on another connection (RoundTripOpt).
++func (cc *ClientConn) closeForErrorResend(err error, resend bool) error {
 +	if cc.ping.lost.Load() {
 +		// tamamo: the connection was closed by a failed PING; a request whose write
 +		// failed then closes it again (roundTrip), and its error must not take the
@@ -1831,17 +1887,26 @@ diff --git a/http2/transport.go b/http2/transport.go
  	cc.mu.Lock()
  	defer cc.cond.Broadcast()
  	defer cc.mu.Unlock()
-@@ -1108,6 +1484,9 @@
+@@ -1108,6 +1516,9 @@
  		delete(cc.streams, id)
  	}
  	cc.closed = true
 +	for cs := range cc.unsent {
-+		cc.refuseLocked(cs, headersNotWritten{err: err}) // tamamo: queued, see openStream
++		cc.refuseLocked(cs, headersNotWritten{err: err, resend: resend}) // tamamo: queued, see openStream
 +	}
  
  	return cc.tconn.Close()
  }
-@@ -1163,18 +1542,28 @@
+@@ -1125,7 +1536,7 @@
+ func (cc *ClientConn) closeForLostPing() error {
+ 	err := errors.New("http2: client connection lost")
+ 
+-	return cc.closeForError(err)
++	return cc.closeForErrorResend(err, true)
+ }
+ 
+ // errRequestCanceled is a copy of net/http's errRequestCanceled because it's not
+@@ -1163,18 +1574,28 @@
  	return 0
  }
  
@@ -1873,7 +1938,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	}
  
  	return nil
-@@ -1195,7 +1584,16 @@
+@@ -1195,7 +1616,16 @@
  }
  
  func (cc *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -1891,7 +1956,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  	return resp, err
  }
-@@ -1218,6 +1616,11 @@
+@@ -1218,6 +1648,11 @@
  	cc.mu.Lock()
  	if err := cc.awaitOpenSlotForRequest(req); err != nil {
  		cc.mu.Unlock()
@@ -1903,7 +1968,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  		return nil, false, err
  	}
-@@ -1230,14 +1633,14 @@
+@@ -1230,14 +1665,14 @@
  	// we send: HEADERS{1}, CONTINUATION{0,} + DATA{0,} (DATA is
  	// sent by writeRequestBody below, along with any Trailers,
  	// again in form HEADERS{1}, CONTINUATION{0,})
@@ -1921,7 +1986,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	cs.req = req
  	cs.trace = httptrace.ContextClientTrace(req.Context())
  	cs.requestedGzip = requestedGzip
-@@ -1245,32 +1648,46 @@
+@@ -1245,32 +1680,52 @@
  	cs.on100 = bodyWriter.on100
  
  	defer func() {
@@ -1929,9 +1994,12 @@ diff --git a/http2/transport.go b/http2/transport.go
 -		werr := cc.werr
 -		cc.wmu.Unlock()
 -		if werr != nil {
-+		// tamamo: without wmu, which a write to a server that reads slowly holds
+-			cc.Close()
++		// tamamo: without wmu, which a write to a server that reads slowly holds;
++		// with the write's error, which the requests without a response get, and the
++		// queued ones go on another connection (closeForErrorResend)
 +		if cc.wfailed.Load() {
- 			cc.Close()
++			cc.closeForErrorResend(cc.writeErr(), true)
  		}
  	}()
  
@@ -1951,6 +2019,7 @@ diff --git a/http2/transport.go b/http2/transport.go
 +	case <-w.done:
 +		werr = w.err
 +	case <-cs.refused:
++		bodyWriter.cancel()
 +		return nil, false, cs.refuseErr // the body is left unread
 +	case <-ctx.Done():
 +		return nil, hasBody, cs.abandon(hasBody, bodyWriter, ctx.Err())
@@ -1959,6 +2028,7 @@ diff --git a/http2/transport.go b/http2/transport.go
 +	}
 +	if cs.ID == 0 {
 +		// refused as it was to go out (openStream, which set refuseErr)
++		bodyWriter.cancel()
 +		return nil, false, cs.refuseErr
 +	}
  	traceWroteHeaders(cs.trace)
@@ -1972,17 +2042,19 @@ diff --git a/http2/transport.go b/http2/transport.go
 -		cc.forgetStreamID(cs.ID)
  		// Don't bother sending a RST_STREAM (our write already failed;
  		// no need to keep writing)
-+		// tamamo: a body that no writer took is left unread, for a retry
++		// tamamo: a body that no writer took is left unread, for a retry. The
++		// HEADERS did not all go out, and the server does not process them: on a
++		// reused connection the request goes on another one (RoundTripOpt)
 +		started := hasBody && cs.stopBodyWrite(bodyWriter)
 +		cc.forgetStreamID(cs.ID)
  		traceWroteRequest(cs.trace, werr)
  
 -		return nil, false, werr
-+		return nil, started, headersNotWritten{werr}
++		return nil, started, headersNotWritten{err: werr, resend: true}
  	}
  
  	var respHeaderTimer <-chan time.Time
-@@ -1287,7 +1704,6 @@
+@@ -1287,7 +1742,6 @@
  
  	readLoopResCh := cs.resc
  	bodyWritten := false
@@ -1990,7 +2062,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  	handleReadLoopResponse := func(re resAndError) (*http.Response, bool, error) {
  		res := re.res
-@@ -1301,10 +1717,26 @@
+@@ -1301,10 +1755,26 @@
  			// doesn't, they'll RST_STREAM us soon enough. This is a
  			// heuristic to avoid adding knobs to Transport. Hopefully
  			// we can keep it.
@@ -2021,7 +2093,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  			}
  		}
  		if re.err != nil {
-@@ -1323,40 +1755,30 @@
+@@ -1323,40 +1793,30 @@
  		case re := <-readLoopResCh:
  			return handleReadLoopResponse(re)
  		case <-respHeaderTimer:
@@ -2080,7 +2152,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		case err := <-bodyWriter.resc:
  			bodyWritten = true
  			// Prefer the read loop's response, if available. Issue 16102.
-@@ -1394,7 +1816,7 @@
+@@ -1394,7 +1854,7 @@
  			return errClientConnUnusable
  		}
  		cc.lastIdle = time.Time{}
@@ -2089,7 +2161,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  			if waitingForConn != nil {
  				close(waitingForConn)
  			}
-@@ -1468,7 +1890,10 @@
+@@ -1468,7 +1928,10 @@
  
  func (cc *ClientConn) requestGzip(req *http.Request) bool {
  	// TODO(bradfitz): this is a copy of the logic in net/http. Unify somewhere?
@@ -2100,7 +2172,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		req.Header.Get("Accept-Encoding") == "" &&
  		req.Header.Get("Range") == "" &&
  		req.Method != "HEAD" {
-@@ -1494,10 +1919,8 @@
+@@ -1494,10 +1957,8 @@
  var (
  	errReqBodyTooLong = errors.New("http2: request body larger than specified content length")
  	// abort request body write; don't send cancel
@@ -2112,7 +2184,19 @@ diff --git a/http2/transport.go b/http2/transport.go
  )
  
  // frameScratchBufferLen returns the length of a buffer to use for
-@@ -1582,7 +2005,7 @@
+@@ -1560,6 +2021,11 @@
+ 	} else {
+ 		buf = make([]byte, scratchLen)
+ 		defer bufPool.Put(&buf)
++	}
++	if read := cc.t.DataFrames.readSize(); read > 0 && len(buf) > read {
++		// tamamo: the body read as the browser reads it, and each read sent at
++		// once (DataFramePolicy)
++		buf = buf[:read]
+ 	}
+ 
+ 	var sawEOF bool
+@@ -1582,7 +2048,7 @@
  			}
  			if remainLen < 0 {
  				err = errReqBodyTooLong
@@ -2121,7 +2205,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  				return err
  			}
-@@ -1591,7 +2014,7 @@
+@@ -1591,7 +2057,7 @@
  			sawEOF = true
  			err = nil
  		} else if err != nil {
@@ -2130,7 +2214,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  			return err
  		}
-@@ -1600,16 +2023,14 @@
+@@ -1600,16 +2066,19 @@
  		for len(remain) > 0 && err == nil {
  			var allowed int32
  			allowed, err = cs.awaitFlowControl(len(remain))
@@ -2144,6 +2228,11 @@ diff --git a/http2/transport.go b/http2/transport.go
 +			cc.lockWrite() // tamamo: the queued frames first (frameQueue)
 +			if err = cs.bodyStopped(); err != nil {
 +				cc.wmu.Unlock()
++				// the window it took and does not use is the connection's again
++				cc.mu.Lock()
++				cc.flow.add(allowed)
++				cc.cond.Broadcast()
++				cc.mu.Unlock()
  				return err
 -			case err != nil:
 -				return err
@@ -2153,7 +2242,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  			data := remain[:allowed]
  			remain = remain[allowed:]
  			sentEnd = sawEOF && len(remain) == 0 && !hasTrailers
-@@ -1623,6 +2044,9 @@
+@@ -1623,6 +2092,9 @@
  				// If we change this, see comment below.
  				err = cc.bw.Flush()
  			}
@@ -2163,7 +2252,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  			cc.wmu.Unlock()
  		}
  		if err != nil {
-@@ -1637,20 +2061,27 @@
+@@ -1637,20 +2109,27 @@
  		return nil
  	}
  
@@ -2194,7 +2283,17 @@ diff --git a/http2/transport.go b/http2/transport.go
  	defer cc.wmu.Unlock()
  
  	// Two ways to send END_STREAM: either with trailers, or
-@@ -1707,9 +2138,61 @@
+@@ -1694,6 +2173,9 @@
+ 			if take > int32(cc.maxFrameSize) {
+ 				take = int32(cc.maxFrameSize)
+ 			}
++			if m := cc.t.DataFrames.Max; m > 0 && take > int32(m) {
++				take = int32(m) // tamamo: as the browser cuts the body
++			}
+ 			cs.flow.take(take)
+ 
+ 			return take, nil
+@@ -1707,9 +2189,61 @@
  }
  
  // requires cc.mu be held.
@@ -2258,7 +2357,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	host := req.Host
  	if host == "" {
  		host = req.URL.Host
-@@ -1746,11 +2229,11 @@
+@@ -1746,11 +2280,11 @@
  				continue
  			}
  
@@ -2272,7 +2371,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  			}
  		}
  	}
-@@ -1823,6 +2306,13 @@
+@@ -1823,6 +2357,13 @@
  			hdrs["accept-encoding"] = []string{"gzip, deflate, br"}
  		}
  
@@ -2286,7 +2385,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		// Formats and writes headers with f function
  		var didUA bool
  		var kvs []http.HeaderKeyValues
-@@ -1843,6 +2333,11 @@
+@@ -1843,6 +2384,11 @@
  				// for skip auto headers
  				// header["User-Agent"] = make([]string, 0)
  				// header["User-Agent"] = []string{}
@@ -2298,7 +2397,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  				continue
  			} else if strings.EqualFold(kv.Key, "host") {
  				// Host is :authority, already sent.
-@@ -1899,6 +2394,23 @@
+@@ -1899,6 +2445,23 @@
  			}
  		}
  
@@ -2322,7 +2421,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		if !didUA {
  			f("user-agent", defaultUserAgent)
  		}
-@@ -1917,9 +2429,13 @@
+@@ -1917,9 +2480,13 @@
  	if hlSize > cc.peerMaxHeaderListSize {
  		return nil, errRequestHeaderListSize
  	}
@@ -2336,7 +2435,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  	// Header list size is ok. Write the headers.
  	enumerateHeaders(func(name, value string) {
-@@ -1960,7 +2476,8 @@
+@@ -1960,7 +2527,8 @@
  	}
  }
  
@@ -2346,7 +2445,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  func (cc *ClientConn) encodeTrailers(req *http.Request) ([]byte, error) {
  	cc.hbuf.Reset()
  
-@@ -2004,30 +2521,44 @@
+@@ -2004,30 +2572,44 @@
  func (cc *ClientConn) newStreamWithID(streamID uint32, incNext bool) *clientStream {
  	cs := &clientStream{
  		cc:        cc,
@@ -2402,7 +2501,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  func (cc *ClientConn) streamByID(id uint32, andRemove bool) *clientStream {
-@@ -2037,14 +2568,11 @@
+@@ -2037,14 +2619,11 @@
  	if andRemove && cs != nil && !cc.closed {
  		cc.lastActive = time.Now()
  		delete(cc.streams, id)
@@ -2419,7 +2518,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	}
  
  	return cs
-@@ -2057,15 +2585,74 @@
+@@ -2057,15 +2636,80 @@
  	closeWhenIdle bool
  }
  
@@ -2441,8 +2540,14 @@ diff --git a/http2/transport.go b/http2/transport.go
 +
 +// headersNotWritten (tamamo): roundTrip failed to write the request's HEADERS, so
 +// the server has not got the request (a header block it got only in part is not
-+// processed); RoundTripOpt and ClientConn.RoundTrip unwrap it.
-+type headersNotWritten struct{ err error }
++// processed); RoundTripOpt and ClientConn.RoundTrip unwrap it. resend: the
++// connection refused the HEADERS before they went out, as it was lost (a GOAWAY,
++// its end, a write that failed): the request goes on another connection, as
++// Chrome resends a request of a connection that worked (ShouldResendRequest).
++type headersNotWritten struct {
++	err    error
++	resend bool
++}
 +
 +func (e headersNotWritten) Error() string { return e.err.Error() }
 +
@@ -2491,13 +2596,13 @@ diff --git a/http2/transport.go b/http2/transport.go
 -		cc.wmu.Lock()
 -		cc.fr.WriteGoAway(0, ErrCode(ce), nil)
 -		cc.wmu.Unlock()
-+		cc.goAwayBeforeClose(ErrCode(ce), nil)
++		cc.goAwayBeforeClose(ErrCode(ce), nil, ce)
 +	} else if ge, ok := cc.readerErr.(goAwayConnError); ok {
-+		cc.goAwayBeforeClose(ge.code, []byte(ge.reason))
++		cc.goAwayBeforeClose(ge.code, []byte(ge.reason), ge)
  	}
  }
  
-@@ -2100,13 +2687,16 @@
+@@ -2100,13 +2744,16 @@
  	if cc.idleTimer != nil {
  		cc.idleTimer.Stop()
  	}
@@ -2515,19 +2620,22 @@ diff --git a/http2/transport.go b/http2/transport.go
  		err = GoAwayError{
  			LastStreamID: cc.goAway.LastStreamID,
  			ErrCode:      cc.goAway.ErrCode,
-@@ -2124,6 +2714,11 @@
+@@ -2124,6 +2771,14 @@
  		close(cs.done)
  	}
  	cc.closed = true
 +	// tamamo: the requests whose HEADERS wait in the queue were not sent, and go
-+	// on another connection (openStream)
++	// on another connection when the connection was lost (headersNotWritten), not
++	// when it ended for an error that its GOAWAY told (goAwayBeforeClose)
++	resend := cc.ping.lost.Load() || cc.goAway != nil || isEOFOrNetReadError(cc.readerErr) ||
++		cc.readerErr == io.ErrUnexpectedEOF
 +	for cs := range cc.unsent {
-+		cc.refuseLocked(cs, headersNotWritten{err: err})
++		cc.refuseLocked(cs, headersNotWritten{err: err, resend: resend})
 +	}
  	cc.cond.Broadcast()
  	cc.mu.Unlock()
  }
-@@ -2139,6 +2734,7 @@
+@@ -2139,6 +2794,7 @@
  		defer t.Stop()
  	}
  	for {
@@ -2535,7 +2643,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		f, err := cc.fr.ReadFrame()
  		if t != nil {
  			t.Reset(readIdleTimeout)
-@@ -2498,15 +3094,16 @@
+@@ -2498,15 +3154,16 @@
  	}
  
  	if connAdd != 0 || streamAdd != 0 {
@@ -2561,7 +2669,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	}
  
  	return
-@@ -2523,18 +3120,24 @@
+@@ -2523,18 +3180,24 @@
  
  	if unread > 0 || !serverSentStreamEnd {
  		cc.mu.Lock()
@@ -2592,7 +2700,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		cc.mu.Unlock()
  	}
  
-@@ -2571,10 +3174,8 @@
+@@ -2571,10 +3234,8 @@
  			cc.inflow.add(int32(f.Length))
  			cc.mu.Unlock()
  
@@ -2605,7 +2713,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		}
  
  		return nil
-@@ -2624,14 +3225,18 @@
+@@ -2624,14 +3285,18 @@
  		}
  		if refund > 0 {
  			cc.inflow.add(int32(refund))
@@ -2630,7 +2738,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		}
  		cc.mu.Unlock()
  
-@@ -2776,13 +3381,12 @@
+@@ -2776,13 +3441,12 @@
  		return err
  	}
  
@@ -2650,7 +2758,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  func (rl *clientConnReadLoop) processWindowUpdate(f *WindowUpdateFrame) error {
-@@ -2849,26 +3453,50 @@
+@@ -2849,26 +3513,50 @@
  		}
  		cc.mu.Unlock()
  	}
@@ -2721,7 +2829,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	}
  }
  
-@@ -2881,18 +3509,19 @@
+@@ -2881,18 +3569,19 @@
  		if c, ok := cc.pings[f.Data]; ok {
  			close(c)
  			delete(cc.pings, f.Data)
@@ -2748,7 +2856,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  func (rl *clientConnReadLoop) processPushPromise(f *MetaPushPromiseFrame) error {
-@@ -2979,10 +3608,8 @@
+@@ -2979,10 +3668,8 @@
  	// HTTP community comes up with some. But currently for
  	// RST_STREAM there's no equivalent to GOAWAY frame's debug
  	// data, and the error codes are all pretty vague ("cancel").
@@ -2761,7 +2869,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  var (
-@@ -3046,10 +3673,19 @@
+@@ -3046,10 +3733,19 @@
  	if body == nil {
  		return
  	}
@@ -2782,7 +2890,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		cs.startedWrite = true
  		cs.cc.mu.Unlock()
  		resc <- cs.writeRequestBody(body, cs.req.Body)
-@@ -3166,7 +3802,7 @@
+@@ -3166,7 +3862,7 @@
  	ci := httptrace.GotConnInfo{Conn: cc.tconn}
  	ci.Reused = reused
  	cc.mu.Lock()
@@ -2795,7 +2903,7 @@ diff --git a/http2/writequeue.go b/http2/writequeue.go
 new file mode 100644
 --- /dev/null
 +++ b/http2/writequeue.go
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,214 @@
 +package http2
 +
 +// tamamo: the frames that go out without the read loop, or a holder of cc.mu,
@@ -2803,7 +2911,6 @@ new file mode 100644
 +
 +import (
 +	"sync"
-+	"sync/atomic"
 +	"time"
 +)
 +
@@ -2910,8 +3017,11 @@ new file mode 100644
 +// writeQueueLocked writes what the queue holds; if last, until the queue is
 +// empty, and writeQueued ends. cc.wmu is held.
 +func (cc *ClientConn) writeQueueLocked(last bool) {
-+	if cc.werr != nil {
-+		cc.wfailed.Store(true) // werr set other than by a write (tests)
++	if cc.werr != nil && !cc.wfailed.Load() {
++		// werr set other than by a write (tests)
++		werr := cc.werr
++		cc.wfailErr.Store(&werr)
++		cc.wfailed.Store(true)
 +	}
 +	q := &cc.wq
 +	for {
@@ -2957,22 +3067,48 @@ new file mode 100644
 +}
 +
 +// failedWriter notes the first write error of a connection where it is read
-+// without cc.wmu (writeFailed), and when the write in progress began
-+// (noteStuck).
++// without cc.wmu (cc.wfailed, writeErr), and when the write in progress began
++// or last moved on (cc.writingSince, noteStuck): it writes at most
++// progressChunk bytes at a time, so that a slow uplink moving a large write on
++// is told from a server that stopped reading.
 +type failedWriter struct {
 +	stickyErrWriter
-+	failed *atomic.Bool
-+	since  *atomic.Int64
++	cc *ClientConn
 +}
 +
-+func (w failedWriter) Write(p []byte) (int, error) {
-+	w.since.Store(monoNow())
-+	n, err := w.stickyErrWriter.Write(p)
-+	w.since.Store(0)
-+	if err != nil {
-+		w.failed.Store(true)
++// progressChunk: the largest TLS record's data (a TLS connection cuts a write
++// into records of up to this many bytes from its start, so the records are
++// those of the whole write once their size has grown to it).
++const progressChunk = 16 << 10
++
++func (w failedWriter) Write(p []byte) (n int, err error) {
++	cc := w.cc
++	for len(p) > 0 && err == nil {
++		cc.writingSince.Store(monoNow())
++		chunk := p
++		if len(chunk) > progressChunk {
++			chunk = chunk[:progressChunk]
++		}
++		var m int
++		m, err = w.stickyErrWriter.Write(chunk)
++		n += m
++		p = p[m:]
++	}
++	cc.writingSince.Store(0)
++	if err != nil && !cc.wfailed.Load() {
++		cc.wfailErr.Store(&err)
++		cc.wfailed.Store(true)
 +	}
 +	return n, err
++}
++
++// writeErr: the error of the connection's failed write (cc.wfailed), read
++// without cc.wmu.
++func (cc *ClientConn) writeErr() error {
++	if p := cc.wfailErr.Load(); p != nil {
++		return *p
++	}
++	return errClientConnUnusable
 +}
 +
 +// monoBase is the origin of monoNow.

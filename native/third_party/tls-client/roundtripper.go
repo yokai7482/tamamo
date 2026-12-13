@@ -89,7 +89,8 @@ type roundTripper struct {
 	http3PseudoHeaderOrder []string
 	http3SendGreaseFrames  bool
 	http3Fingerprint       *profiles.HTTP3Fingerprint
-	http2Pings             http2.PingPolicy // tamamo: the browser's own PINGs
+	http2Pings             http2.PingPolicy      // tamamo: the browser's own PINGs
+	http2DataFrames        http2.DataFramePolicy // tamamo: its DATA frames
 
 	insecureSkipVerify          bool
 	withRandomTlsExtensionOrder bool
@@ -481,7 +482,10 @@ func (rt *roundTripper) dialTLS(ctx context.Context, network, addr string) (net.
 		host = rt.serverNameOverwrite
 	}
 
-	tlsConfig := &tls.Config{ClientSessionCache: ScopedSessionCache(rt.clientSessionCache, "tcp", addr), ServerName: host, InsecureSkipVerify: rt.insecureSkipVerify, OmitEmptyPsk: true}
+	// tamamo: records filled up to 16 KiB, as BoringSSL and NSS fill them; Go's
+	// adaptive sizing cuts the first 128 KB into records of ~1.4 KB and up
+	tlsConfig := &tls.Config{ClientSessionCache: ScopedSessionCache(rt.clientSessionCache, "tcp", addr), ServerName: host, InsecureSkipVerify: rt.insecureSkipVerify, OmitEmptyPsk: true,
+		DynamicRecordSizingDisabled: true}
 	if rt.transportOptions != nil {
 		tlsConfig.RootCAs = rt.transportOptions.RootCAs
 		tlsConfig.KeyLogWriter = rt.transportOptions.KeyLogWriter
@@ -563,6 +567,7 @@ func (rt *roundTripper) dialTLS(ctx context.Context, network, addr string) (net.
 			InitialStreamID: rt.initialStreamID,
 			AllowHTTP:       rt.allowHTTP,
 			Pings:           rt.http2Pings, // tamamo
+			DataFrames:      rt.http2DataFrames,
 		}
 
 		if rt.transportOptions != nil {
@@ -730,10 +735,11 @@ func (rt *roundTripper) dialTLSForWebsocket(ctx context.Context, network, addr s
 	}
 
 	tlsConfig := &tls.Config{
-		ClientSessionCache: ScopedSessionCache(rt.clientSessionCache, "tcp", addr),
-		ServerName:         host,
-		InsecureSkipVerify: rt.insecureSkipVerify,
-		OmitEmptyPsk:       true,
+		ClientSessionCache:          ScopedSessionCache(rt.clientSessionCache, "tcp", addr),
+		ServerName:                  host,
+		InsecureSkipVerify:          rt.insecureSkipVerify,
+		OmitEmptyPsk:                true,
+		DynamicRecordSizingDisabled: true, // tamamo: as dialTLS
 	}
 	if rt.transportOptions != nil {
 		tlsConfig.RootCAs = rt.transportOptions.RootCAs
@@ -817,6 +823,7 @@ func newRoundTripper(clientProfile profiles.ClientProfile, transportOptions *Tra
 		http3SendGreaseFrames:       clientProfile.GetHttp3SendGreaseFrames(),
 		http3Fingerprint:            clientProfile.GetHTTP3Fingerprint(),
 		http2Pings:                  clientProfile.GetHTTP2Pings(),
+		http2DataFrames:             clientProfile.GetHTTP2DataFrames(),
 		proxyURL:                    proxyURL,
 	}
 

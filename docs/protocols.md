@@ -156,6 +156,8 @@ You can override these parameters only for a custom TLS fingerprint, with `ja3_s
 
 The Chromium and Firefox profiles also send the PINGs of their browser: Chrome's after a request on a connection that has received nothing for 10 seconds, and Firefox's on a connection that has received nothing for 58 seconds. A connection whose server does not answer is closed, and a request on it that has not received its response is sent again on a new connection, as the browsers do. For more information, see [Limitations](limitations.md#requests-time-out-on-a-silently-dropped-connection).
 
+They cut a request body into DATA frames as their browser does, whatever frame size the server allows: frames of 16,375 bytes under the Chromium profiles, of 2,852 bytes under Chromium 88 and earlier, and of at most 16,000 bytes under the Firefox profiles. Other profiles fill each frame up to the server's limit, as OkHttp does.
+
 ## HTTP/3 and QUIC
 
 With `http_version="3"`, tamamo uses QUIC and HTTP/3 the way Chrome does, including racing, fallback to TCP, and handling of broken HTTP/3 servers.

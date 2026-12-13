@@ -74,10 +74,15 @@ RUN_ONLY = {
 
 
 def _rmtree(path: Path) -> None:
+    root = os.path.abspath(path)
+
     def retry(func, p, _exc):
         # module cache files and folders are read-only: Windows refuses to delete such a
-        # file, other systems a file in such a folder
-        os.chmod(os.path.dirname(p), stat.S_IRWXU)
+        # file, other systems a file in such a folder. The folder that holds the tree is
+        # left as it is
+        parent = os.path.dirname(os.path.abspath(p))
+        if parent == root or parent.startswith(root + os.sep):
+            os.chmod(parent, stat.S_IRWXU)
         os.chmod(p, stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if os.path.isdir(p) else 0))
         func(p)
     if path.exists():
@@ -195,9 +200,10 @@ def main() -> int:
     parser.add_argument("--race", action="store_true", help="go test -race (needs cgo)")
     parser.add_argument("--repeat", type=int, default=1, help="run the suites N times")
     parser.add_argument("--timeout", default="20m", help="go test -timeout per package")
-    parser.add_argument("--work", type=Path,
-                        help="directory for the trees, which are kept (default: a temp dir, removed)")
-    parser.add_argument("--keep", action="store_true", help="keep the temp dir of the trees, and print its path")
+    where = parser.add_mutually_exclusive_group()
+    where.add_argument("--work", type=Path,
+                       help="directory for the trees, which are kept (default: a temp dir, removed)")
+    where.add_argument("--keep", action="store_true", help="keep the temp dir of the trees, and print its path")
     args = parser.parse_args()
 
     names = args.modules.split(",") if args.modules else list(PACKAGES)

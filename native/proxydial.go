@@ -393,6 +393,7 @@ func proxyTLSDialer(t *http.Transport) func(ctx context.Context, network, addr s
 		if config.ServerName == "" {
 			config.ServerName, _, _ = net.SplitHostPort(addr)
 		}
+		config.DynamicRecordSizingDisabled = true // records as a browser's TLS fills them
 		conn := tls.Client(raw, config)
 		handshake := ctx
 		if t.TLSHandshakeTimeout > 0 {
@@ -563,6 +564,8 @@ func (d *proxyConnectDialer) open(ctx context.Context) (*proxyLeg, error) {
 			// TLS 1.2: proxy_cert also when the proxy asks for it by a renegotiation,
 			// once, as for the server's cert= (tls-client's profiles)
 			Renegotiation: crandtls.RenegotiateOnceAsClient,
+			// records filled up to 16 KiB, as a browser's TLS fills them
+			DynamicRecordSizingDisabled: true,
 		})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			leg.close()

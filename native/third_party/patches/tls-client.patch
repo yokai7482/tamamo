@@ -156,7 +156,7 @@ diff --git a/h2c.go b/h2c.go
 new file mode 100644
 --- /dev/null
 +++ b/h2c.go
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,170 @@
 +package tls_client
 +
 +import (
@@ -211,6 +211,7 @@ new file mode 100644
 +		Priorities:      rt.priorities,
 +		PushHandler:     &http2.DefaultPushHandler{},
 +		Pings:           rt.http2Pings,
++		DataFrames:      rt.http2DataFrames,
 +	}
 +	if rt.transportOptions != nil {
 +		t2.DisableCompression = rt.transportOptions.DisableCompression
@@ -437,16 +438,17 @@ new file mode 100644
 diff --git a/profiles/profiles.go b/profiles/profiles.go
 --- a/profiles/profiles.go
 +++ b/profiles/profiles.go
-@@ -108,6 +108,8 @@
+@@ -108,6 +108,9 @@
  	http3PriorityParam     uint32
  	http3PseudoHeaderOrder []string
  	http3SendGreaseFrames  bool
 +	http3Fingerprint       *HTTP3Fingerprint
-+	http2Pings             http2.PingPolicy // tamamo
++	http2Pings             http2.PingPolicy      // tamamo
++	http2DataFrames        http2.DataFramePolicy // tamamo
  }
  
  func NewClientProfile(clientHelloId tls.ClientHelloID, settings map[http2.SettingID]uint32, settingsOrder []http2.SettingID, pseudoHeaderOrder []string, connectionFlow uint32, priorities []http2.Priority, headerPriority *http2.PriorityParam, streamID uint32, allowHTTP bool, http3Settings map[uint64]uint64, http3SettingsOrder []uint64, http3PriorityParam uint32, http3PseudoHeaderOrder []string, http3SendGreaseFrames bool) ClientProfile {
-@@ -192,3 +194,45 @@
+@@ -192,3 +195,57 @@
  func (c ClientProfile) GetHttp3SendGreaseFrames() bool {
  	return c.http3SendGreaseFrames
  }
@@ -461,6 +463,18 @@ diff --git a/profiles/profiles.go b/profiles/profiles.go
 +// GetHTTP2Pings (tamamo) returns the profile's HTTP/2 PINGs, none by default.
 +func (c ClientProfile) GetHTTP2Pings() http2.PingPolicy {
 +	return c.http2Pings
++}
++
++// WithHTTP2DataFrames (tamamo) returns the profile with the DATA frames in which
++// its browser sends a request body (http2.Transport.DataFrames).
++func (c ClientProfile) WithHTTP2DataFrames(p http2.DataFramePolicy) ClientProfile {
++	c.http2DataFrames = p
++	return c
++}
++
++// GetHTTP2DataFrames (tamamo) returns them, Go's by default.
++func (c ClientProfile) GetHTTP2DataFrames() http2.DataFramePolicy {
++	return c.http2DataFrames
 +}
 +
 +// The With* methods below (tamamo) copy the whole profile and change one part of it,
@@ -1696,16 +1710,17 @@ diff --git a/roundtripper.go b/roundtripper.go
  
  	forceHttp1   bool
  	disableHttp3 bool
-@@ -82,6 +88,8 @@
+@@ -82,6 +88,9 @@
  	http3PriorityParam     uint32
  	http3PseudoHeaderOrder []string
  	http3SendGreaseFrames  bool
 +	http3Fingerprint       *profiles.HTTP3Fingerprint
-+	http2Pings             http2.PingPolicy // tamamo: the browser's own PINGs
++	http2Pings             http2.PingPolicy      // tamamo: the browser's own PINGs
++	http2DataFrames        http2.DataFramePolicy // tamamo: its DATA frames
  
  	insecureSkipVerify          bool
  	withRandomTlsExtensionOrder bool
-@@ -100,6 +108,7 @@
+@@ -100,6 +109,7 @@
  	http3PriorityParam     uint32
  	http3PseudoHeaderOrder []string
  	http3SendGreaseFrames  bool
@@ -1713,7 +1728,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  	proxyURL               string
  }
  
-@@ -180,6 +189,50 @@
+@@ -180,6 +190,50 @@
  			tr.CloseIdleConnections()
  		}
  	}
@@ -1764,7 +1779,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  }
  
  func (rt *roundTripper) getHttp3Settings() map[uint64]uint64 {
-@@ -220,6 +273,24 @@
+@@ -220,6 +274,24 @@
  		TLSClientConfig: utlsConfig,
  		EnableDatagrams: true, // Chrome enables H3_DATAGRAM (setting 0x33)
  	}
@@ -1789,7 +1804,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  
  	if cfg.proxyURL != "" {
  		parsedURL, parseErr := url.Parse(cfg.proxyURL)
-@@ -250,7 +321,7 @@
+@@ -250,7 +322,7 @@
  	// Add random GREASE setting only for browsers that send it (Chrome)
  	// Firefox sends GREASE frames but not random GREASE settings
  	// Use priority parameter as identification: Chrome has it, Firefox doesn't
@@ -1798,7 +1813,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  		greaseID := generateGREASESettingID()
  		greaseValue := generateGREASESettingValue()
  
-@@ -303,6 +374,10 @@
+@@ -303,6 +375,10 @@
  	} else {
  		t3.MaxResponseHeaderBytes = profileDefaultMaxResponseHeaderBytes(cfg)
  	}
@@ -1809,7 +1824,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  
  	return t3, nil
  }
-@@ -322,6 +397,10 @@
+@@ -322,6 +398,10 @@
  	}
  
  	rt.cachedTransportsLck.Lock()
@@ -1820,12 +1835,15 @@ diff --git a/roundtripper.go b/roundtripper.go
  	if _, ok := rt.cachedTransports[addr]; !ok {
  		if err := rt.getTransport(req, addr); err != nil {
  			rt.cachedTransportsLck.Unlock()
-@@ -402,11 +481,12 @@
+@@ -402,11 +482,15 @@
  		host = rt.serverNameOverwrite
  	}
  
 -	tlsConfig := &tls.Config{ClientSessionCache: rt.clientSessionCache, ServerName: host, InsecureSkipVerify: rt.insecureSkipVerify, OmitEmptyPsk: true}
-+	tlsConfig := &tls.Config{ClientSessionCache: ScopedSessionCache(rt.clientSessionCache, "tcp", addr), ServerName: host, InsecureSkipVerify: rt.insecureSkipVerify, OmitEmptyPsk: true}
++	// tamamo: records filled up to 16 KiB, as BoringSSL and NSS fill them; Go's
++	// adaptive sizing cuts the first 128 KB into records of ~1.4 KB and up
++	tlsConfig := &tls.Config{ClientSessionCache: ScopedSessionCache(rt.clientSessionCache, "tcp", addr), ServerName: host, InsecureSkipVerify: rt.insecureSkipVerify, OmitEmptyPsk: true,
++		DynamicRecordSizingDisabled: true}
  	if rt.transportOptions != nil {
  		tlsConfig.RootCAs = rt.transportOptions.RootCAs
  		tlsConfig.KeyLogWriter = rt.transportOptions.KeyLogWriter
@@ -1834,7 +1852,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  	}
  
  	rawConn = rt.bandwidthTracker.TrackConnection(ctx, rawConn)
-@@ -475,12 +555,14 @@
+@@ -475,12 +559,15 @@
  
  		t2 := http2.Transport{
  			DialTLS:         rt.dialTLSHTTP2,
@@ -1846,10 +1864,11 @@ diff --git a/roundtripper.go b/roundtripper.go
  			InitialStreamID: rt.initialStreamID,
  			AllowHTTP:       rt.allowHTTP,
 +			Pings:           rt.http2Pings, // tamamo
++			DataFrames:      rt.http2DataFrames,
  		}
  
  		if rt.transportOptions != nil {
-@@ -550,6 +632,7 @@
+@@ -550,6 +637,7 @@
  			http3PriorityParam:     rt.http3PriorityParam,
  			http3PseudoHeaderOrder: rt.http3PseudoHeaderOrder,
  			http3SendGreaseFrames:  rt.http3SendGreaseFrames,
@@ -1857,7 +1876,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  			proxyURL:               rt.proxyURL,
  		})
  		if err != nil {
-@@ -616,6 +699,10 @@
+@@ -616,6 +704,10 @@
  	return rt.dialTLS(context.Background(), network, addr)
  }
  
@@ -1868,16 +1887,21 @@ diff --git a/roundtripper.go b/roundtripper.go
  // dialTLSForWebsocket establishes a TLS connection for WebSocket use.
  // Unlike dialTLS, this method doesn't cache connections or create transports -
  // it simply performs the TLS handshake with the same fingerprinting configuration.
-@@ -643,7 +730,7 @@
+@@ -643,15 +735,17 @@
  	}
  
  	tlsConfig := &tls.Config{
 -		ClientSessionCache: rt.clientSessionCache,
-+		ClientSessionCache: ScopedSessionCache(rt.clientSessionCache, "tcp", addr),
- 		ServerName:         host,
- 		InsecureSkipVerify: rt.insecureSkipVerify,
- 		OmitEmptyPsk:       true,
-@@ -652,6 +739,7 @@
+-		ServerName:         host,
+-		InsecureSkipVerify: rt.insecureSkipVerify,
+-		OmitEmptyPsk:       true,
++		ClientSessionCache:          ScopedSessionCache(rt.clientSessionCache, "tcp", addr),
++		ServerName:                  host,
++		InsecureSkipVerify:          rt.insecureSkipVerify,
++		OmitEmptyPsk:                true,
++		DynamicRecordSizingDisabled: true, // tamamo: as dialTLS
+ 	}
+ 	if rt.transportOptions != nil {
  		tlsConfig.RootCAs = rt.transportOptions.RootCAs
  		tlsConfig.KeyLogWriter = rt.transportOptions.KeyLogWriter
  		tlsConfig.Certificates = rt.transportOptions.Certificates
@@ -1885,7 +1909,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  	}
  
  	rawConn = rt.bandwidthTracker.TrackConnection(ctx, rawConn)
-@@ -681,7 +769,7 @@
+@@ -681,7 +775,7 @@
  	return net.JoinHostPort(host, "443")
  }
  
@@ -1894,7 +1918,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  	pinner, err := NewCertificatePinner(certificatePins)
  	if err != nil {
  		return nil, fmt.Errorf("can not instantiate certificate pinner: %w", err)
-@@ -692,7 +780,8 @@
+@@ -692,7 +786,8 @@
  	withSessionResumption := !disableSessionTickets && supportsSessionResumption(clientProfile.GetClientHelloId())
  
  	if withSessionResumption {
@@ -1904,16 +1928,17 @@ diff --git a/roundtripper.go b/roundtripper.go
  	}
  
  	rt := &roundTripper{
-@@ -726,6 +815,8 @@
+@@ -726,6 +821,9 @@
  		http3PriorityParam:          clientProfile.GetHttp3PriorityParam(),
  		http3PseudoHeaderOrder:      clientProfile.GetHttp3PseudoHeaderOrder(),
  		http3SendGreaseFrames:       clientProfile.GetHttp3SendGreaseFrames(),
 +		http3Fingerprint:            clientProfile.GetHTTP3Fingerprint(),
 +		http2Pings:                  clientProfile.GetHTTP2Pings(),
++		http2DataFrames:             clientProfile.GetHTTP2DataFrames(),
  		proxyURL:                    proxyURL,
  	}
  
-@@ -750,6 +841,8 @@
+@@ -750,6 +848,8 @@
  			clientProfile.GetHttp3SendGreaseFrames(),
  			proxyURL,
  		)

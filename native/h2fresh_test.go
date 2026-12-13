@@ -366,17 +366,67 @@ func TestFreshConnHeadersAfterGoAway(t *testing.T) {
 	}
 }
 
-// A reused connection keeps its behaviour: a failed HEADERS write is its error,
-// not "not sent" (the server may have taken the requests before).
-func TestReusedConnHeadersResetIsItsError(t *testing.T) {
+// The copy of the body that the retry took (GetBody) is closed when the retry
+// gets no connection; the request's own body is left as it was, for net/http.
+func TestRetryBodyCopyClosedWithoutAConnection(t *testing.T) {
+	var frames bytes.Buffer
+	if err := http2.NewFramer(&frames, nil).WriteGoAway(0, http2.ErrCodeNo, nil); err != nil {
+		t.Fatal(err)
+	}
+	conn := newFailingConn(&net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed}, nil)
+	conn.frames = bytes.NewReader(frames.Bytes())
+	var n atomic.Int32
+	tr := &http2.Transport{
+		DialTLSContext: func(context.Context, string, string, *tls.Config) (net.Conn, error) {
+			if n.Add(1) > 1 {
+				return nil, errSecondConn
+			}
+			return conn, nil
+		},
+	}
+	defer tr.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { conn.fail.Store(true) },
+	})
+	own := &closeCounter{Reader: bytes.NewReader([]byte("body"))}
+	var copies []*closeCounter
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://example.test/", own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = 4
+	req.GetBody = func() (io.ReadCloser, error) {
+		c := &closeCounter{Reader: bytes.NewReader([]byte("body"))}
+		copies = append(copies, c)
+		return c, nil
+	}
+	if _, err := tr.RoundTrip(req); !errors.Is(err, errSecondConn) {
+		t.Fatalf("%T: %v", err, err)
+	}
+	if len(copies) != 1 || copies[0].closes.Load() != 1 {
+		t.Errorf("%d copies, the first closed %d times", len(copies), copies[0].closes.Load())
+	}
+	if n := own.closes.Load(); n != 1 {
+		t.Errorf("the request's own body closed %d times, want 1 (the retry took a copy)", n)
+	}
+}
+
+// On a reused connection a failed HEADERS write did not send the request (a
+// header block that the server got in part is not processed): it goes on a new
+// connection, as Chrome resends a request that a reused connection lost before
+// its response. Once, when the new connection fails as well: its error.
+func TestReusedConnHeadersResetGoesOnANewConn(t *testing.T) {
 	addr, _ := freshConnServer(t, "goaway", 0)
 	var dials atomic.Int32
 	var fail atomic.Bool
+	var failAll atomic.Bool
 	reset := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.ECONNRESET)}
 	tr := &http2.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		DialTLSContext: func(ctx context.Context, network, address string, cfg *tls.Config) (net.Conn, error) {
-			dials.Add(1)
+			n := dials.Add(1)
 			raw, err := (&net.Dialer{}).DialContext(ctx, network, address)
 			if err != nil {
 				return nil, err
@@ -386,7 +436,10 @@ func TestReusedConnHeadersResetIsItsError(t *testing.T) {
 				_ = raw.Close()
 				return nil, err
 			}
-			return &resetConn{Conn: conn, fail: &fail, err: reset}, nil
+			if n == 1 || failAll.Load() {
+				return &resetConn{Conn: conn, fail: &fail, err: reset}, nil
+			}
+			return conn, nil
 		},
 	}
 	defer tr.CloseIdleConnections()
@@ -406,9 +459,21 @@ func TestReusedConnHeadersResetIsItsError(t *testing.T) {
 		t.Fatal(err)
 	}
 	fail.Store(true)
+	if err := post(); err != nil || dials.Load() != 2 {
+		t.Fatalf("%d connections, %T: %v", dials.Load(), err, err)
+	}
+
+	// the new connection fails too: no third one, the error is the reset
+	tr.CloseIdleConnections()
+	fail.Store(false)
+	dials.Store(0)
+	if err := post(); err != nil {
+		t.Fatal(err)
+	}
+	fail.Store(true)
+	failAll.Store(true)
 	err := post()
-	var notSent *http2.NotSentError
-	if errors.As(err, &notSent) || !errors.Is(err, syscall.ECONNRESET) || dials.Load() != 1 {
+	if !errors.Is(err, syscall.ECONNRESET) || dials.Load() != 2 {
 		t.Fatalf("%d connections, %T: %v", dials.Load(), err, err)
 	}
 }

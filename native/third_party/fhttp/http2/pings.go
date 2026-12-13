@@ -239,15 +239,17 @@ func (cc *ClientConn) idlePingTick() {
 // cc.wmu, and only the close ends it.
 func (cc *ClientConn) pingFailed(code ErrCode, debug []byte) {
 	cc.ping.lost.Store(true)
-	cc.goAwayBeforeClose(code, debug)
+	cc.goAwayBeforeClose(code, debug, ErrPingFailed)
 	cc.closeConn()
 }
 
-// goAwayBeforeClose (tamamo) writes the GOAWAY of a connection about to close,
-// unless a write holds the connection for 250 ms. The connection takes no new
-// request from then on, as the browsers' draining one. It takes no cc.mu (see
-// pingFailed).
-func (cc *ClientConn) goAwayBeforeClose(code ErrCode, debug []byte) {
+// goAwayBeforeClose (tamamo) writes the GOAWAY of a connection about to close
+// for err, unless a write holds the connection for 250 ms. The connection takes
+// no new request from then on, as the browsers' draining one, and the HEADERS
+// still queued do not go out before the GOAWAY: their requests fail with err
+// (openStream). It takes no cc.mu (see pingFailed).
+func (cc *ClientConn) goAwayBeforeClose(code ErrCode, debug []byte, err error) {
+	cc.drainErr.CompareAndSwap(nil, &err)
 	// no new request (idleStateLocked), no other GOAWAY (sendGoAway)
 	if !cc.goingAway.CompareAndSwap(false, true) {
 		return // one went out already (Shutdown) or goes out
@@ -266,4 +268,26 @@ func (cc *ClientConn) goAwayBeforeClose(code ErrCode, debug []byte) {
 	case <-wrote:
 	case <-time.After(250 * time.Millisecond):
 	}
+}
+
+// DataFramePolicy (tamamo) is how a browser cuts a request body into DATA
+// frames: it reads the body Read bytes at a time, sends each read at once, and
+// puts at most Max bytes in a frame, whatever SETTINGS_MAX_FRAME_SIZE the server
+// allows. Chrome 89 and later read 16375 bytes and send them in one frame
+// (kRequestBodyBufferSize = kMaxSpdyFrameChunkSize, 16 KiB less a frame header);
+// Chrome 88 and earlier read 16384 bytes and send them in frames of 2852
+// (kMaxSpdyFrameChunkSize = 2 * kMss - 8); Firefox's frames carry 16000 bytes
+// at most (network.http.http2.chunk-size). Read 0: Max, or the scratch buffer
+// (the server's maximum frame size, 512 KB at most) when Max is 0 too; Max 0:
+// the server's maximum frame size, as Go's.
+type DataFramePolicy struct {
+	Read, Max int
+}
+
+// readSize: how much of the body is read at a time, 0 for the scratch buffer.
+func (p DataFramePolicy) readSize() int {
+	if p.Read > 0 {
+		return p.Read
+	}
+	return p.Max
 }
