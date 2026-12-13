@@ -877,7 +877,14 @@ func (c *Conn) nextKeepAliveTime() monotime.Time {
 		return 0
 	}
 	keepAliveInterval := max(c.keepAliveInterval, c.rttStats.PTO(true)*3/2)
-	return c.lastPacketReceivedTime.Add(keepAliveInterval)
+	t := c.lastPacketReceivedTime.Add(keepAliveInterval)
+	// tamamo: the 1 s floor (applyTransportParameters) can put the keep-alive after
+	// the idle timeout; the connection then times out, it does not wait for the
+	// keep-alive (maybeResetTimer) and PING a peer that has dropped it
+	if !t.Before(c.nextIdleTimeoutTime()) {
+		return 0
+	}
+	return t
 }
 
 func (c *Conn) maybeResetTimer() {

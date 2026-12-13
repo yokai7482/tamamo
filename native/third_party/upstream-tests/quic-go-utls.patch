@@ -1,0 +1,543 @@
+diff --git a/buffer_pool_test.go b/buffer_pool_test.go
+--- a/buffer_pool_test.go
++++ b/buffer_pool_test.go
+@@ -10,7 +10,9 @@
+ 
+ func TestBufferPoolSizes(t *testing.T) {
+ 	buf1 := getPacketBuffer()
+-	require.Equal(t, protocol.MaxPacketBufferSize, cap(buf1.Data))
++	// tamamo: packet buffers hold protocol.MaxReceivePacketSize (1500) bytes, so that datagrams
++	// up to the max_udp_payload_size a fingerprint announces (Chrome: 1472) are not truncated
++	require.Equal(t, protocol.MaxReceivePacketSize, cap(buf1.Data))
+ 	require.Zero(t, buf1.Len())
+ 	buf1.Data = append(buf1.Data, []byte("foobar")...)
+ 	require.Equal(t, protocol.ByteCount(6), buf1.Len())
+diff --git a/config_test.go b/config_test.go
+--- a/config_test.go
++++ b/config_test.go
+@@ -128,6 +128,8 @@
+ 			f.Set(reflect.ValueOf(true))
+ 		case "EnableStreamResetPartialDelivery":
+ 			f.Set(reflect.ValueOf(true))
++		case "Fingerprint": // tamamo: new Config field (fingerprint.go), copied by Clone and populateConfig
++			f.Set(reflect.ValueOf(&Fingerprint{DestConnIDLen: 8, FirstPacketNumber: -1, Chaos: ChaosMultiPacket}))
+ 		default:
+ 			t.Fatalf("all fields must be accounted for, but saw unknown field %q", fn)
+ 		}
+diff --git a/connection_test.go b/connection_test.go
+--- a/connection_test.go
++++ b/connection_test.go
+@@ -2010,34 +2010,45 @@
+ }
+ 
+ func TestConnectionKeepAlive(t *testing.T) {
++	// tamamo: the keep-alive interval has a floor of min(KeepAlivePeriod, 1s)
++	// (connection.go applyTransportParameters: "a tiny announced idle timeout turned this
++	// into a PING stream"), so a 50ms idle timeout no longer yields a PING after 25ms.
++	// Use an idle timeout whose half is above that floor.
+ 	t.Run("enabled", func(t *testing.T) {
+-		testConnectionKeepAlive(t, true, true)
++		testConnectionKeepAlive(t, true, true, 4*time.Second)
+ 	})
+ 
+ 	t.Run("disabled", func(t *testing.T) {
+-		testConnectionKeepAlive(t, false, false)
+-	})
+-}
+-
+-func testConnectionKeepAlive(t *testing.T, enable, expectKeepAlive bool) {
++		testConnectionKeepAlive(t, false, false, 50*time.Millisecond)
++	})
++
++	// tamamo: an idle timeout below the keep-alive floor: no PING stream, and the
++	// connection must still time out after the idle timeout (not send a PING to a
++	// peer that has already dropped the connection, 1s later).
++	t.Run("enabled with idle timeout below the keep-alive floor", func(t *testing.T) {
++		testConnectionKeepAlive(t, true, false, 50*time.Millisecond)
++	})
++}
++
++func testConnectionKeepAlive(t *testing.T, enable, expectKeepAlive bool, idleTimeout time.Duration) {
+ 	synctest.Test(t, func(t *testing.T) {
+ 		var keepAlivePeriod time.Duration
+ 		if enable {
+-			keepAlivePeriod = time.Second
++			keepAlivePeriod = 10 * time.Second // tamamo: above the 4s idle timeout's half (was 1s)
+ 		}
+ 
+ 		mockCtrl := gomock.NewController(t)
+ 		unpacker := NewMockUnpacker(mockCtrl)
+ 		tc := newServerTestConnection(t,
+ 			mockCtrl,
+-			&Config{MaxIdleTimeout: time.Second, KeepAlivePeriod: keepAlivePeriod},
++			&Config{MaxIdleTimeout: time.Minute, KeepAlivePeriod: keepAlivePeriod}, // tamamo: was 1s, below the 4s idle timeout
+ 			false,
+ 			connectionOptUnpacker(unpacker),
+ 			connectionOptHandshakeConfirmed(),
+ 			connectionOptRTT(time.Millisecond),
+ 		)
+ 		// the idle timeout is set when the transport parameters are received
+-		const idleTimeout = 50 * time.Millisecond
++		// tamamo: idleTimeout is a parameter (was the constant 50ms)
+ 		require.NoError(t, tc.conn.handleTransportParameters(&wire.TransportParameters{
+ 			MaxIdleTimeout: idleTimeout,
+ 		}))
+@@ -2081,6 +2092,14 @@
+ 				t.Fatal("timeout")
+ 			}
+ 		case false: // if keep-alives are disabled, the connection will run into an idle timeout
++			// tamamo: record a keep-alive sent anyway (asserted below), instead of failing on
++			// an unexpected call in the connection's goroutine
++			tc.packer.EXPECT().AppendPacket(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
++				func(*packetBuffer, protocol.ByteCount, monotime.Time, protocol.Version) (shortHeaderPacket, error) {
++					packTime = monotime.Now()
++					return shortHeaderPacket{}, errNothingToPack
++				},
++			).AnyTimes()
+ 			tc.connRunner.EXPECT().Remove(gomock.Any()).AnyTimes()
+ 			tc.conn.handlePacket(receivedPacket{data: buf.Data, buffer: buf, rcvTime: monotime.Now(), remoteAddr: tc.remoteAddr})
+ 		}
+@@ -2099,6 +2118,8 @@
+ 				require.NoError(t, err)
+ 			} else {
+ 				require.ErrorIs(t, err, &IdleTimeoutError{})
++				// tamamo: and without sending a keep-alive PING first
++				require.Zero(t, packTime, "keep-alive PING sent %v after the packet, idle timeout is %v", packTime.Sub(unpackTime), idleTimeout)
+ 			}
+ 		case <-time.After(time.Hour):
+ 			t.Fatal("timeout")
+diff --git a/http3/conn_test.go b/http3/conn_test.go
+--- a/http3/conn_test.go
++++ b/http3/conn_test.go
+@@ -275,15 +275,20 @@
+ }
+ 
+ func TestConnGoAway(t *testing.T) {
++	// tamamo: as in Chrome, after a GOAWAY the connection takes no new request, even on
++	// a stream below its ID (upstream opened those); the requests on streams at or above
++	// its ID are cancelled with H3_REQUEST_CANCELLED (the transport sends them again on
++	// a new connection); and the client does not close the connection after its last
++	// stream (upstream closed it with H3_NO_ERROR, which no browser sends)
+ 	t.Run("no active streams", func(t *testing.T) {
+ 		testConnGoAway(t, false)
+ 	})
+-	t.Run("active stream", func(t *testing.T) {
++	t.Run("active streams", func(t *testing.T) {
+ 		testConnGoAway(t, true)
+ 	})
+ }
+ 
+-func testConnGoAway(t *testing.T, withStream bool) {
++func testConnGoAway(t *testing.T, withStreams bool) {
+ 	var clientEventRecorder events.Recorder
+ 	clientConn, serverConn := newConnPairWithRecorder(t, &clientEventRecorder, nil)
+ 
+@@ -297,13 +302,16 @@
+ 	)
+ 	b := quicvarint.Append(nil, streamTypeControlStream)
+ 	b = (&settingsFrame{}).Append(b)
+-	b = (&goAwayFrame{StreamID: 8}).Append(b)
+-
+-	var str *RequestStream
+-	if withStream {
+-		s, err := conn.openRequestStream(context.Background(), nil, nil, true, 1000)
++	b = (&goAwayFrame{StreamID: 4}).Append(b)
++
++	var below, above *RequestStream
++	if withStreams {
++		var err error
++		below, err = conn.openRequestStream(context.Background(), nil, nil, true, 1000)
+ 		require.NoError(t, err)
+-		str = s
++		above, err = conn.openRequestStream(context.Background(), nil, nil, true, 1000)
++		require.NoError(t, err)
++		require.Equal(t, quic.StreamID(4), above.StreamID())
+ 	}
+ 
+ 	controlStr, err := serverConn.OpenUniStream()
+@@ -313,48 +321,50 @@
+ 
+ 	go conn.handleUnidirectionalStreams(nil)
+ 
+-	// the connection should be closed after the stream is closed
+-	if withStream {
++	require.Eventually(t, func() bool {
++		conn.streamMx.Lock()
++		defer conn.streamMx.Unlock()
++		return conn.maxStreamID != invalidStreamID
++	}, time.Second, scaleDuration(time.Millisecond))
++	// no new request, also when the next stream (0 or 8) is below the GOAWAY's ID
++	_, err = conn.openRequestStream(context.Background(), nil, nil, true, 1000)
++	require.ErrorIs(t, err, errGoAway)
++
++	if withStreams {
++		// the request on stream 4 is cancelled, the one on stream 0 goes on
+ 		select {
+-		case <-serverConn.Context().Done():
+-			t.Fatal("connection closed")
+-		case <-time.After(scaleDuration(10 * time.Millisecond)):
++		case <-above.Context().Done():
++			var serr *quic.StreamError
++			require.ErrorAs(t, context.Cause(above.Context()), &serr)
++			require.Equal(t, quic.StreamErrorCode(ErrCodeRequestCanceled), serr.ErrorCode)
++			require.False(t, serr.Remote)
++		case <-time.After(time.Second):
++			t.Fatal("the request on the GOAWAY's stream ID was not cancelled")
+ 		}
+-
+-		// The stream ID in the GOAWAY frame is 8, so it's possible to open stream 4.
+-		str2, err := conn.openRequestStream(context.Background(), nil, nil, true, 1000)
+-		require.NoError(t, err)
+-		str2.Close()
+-		str2.CancelRead(1337)
+-
+-		// It's not possible to open stream 8.
+-		_, err = conn.openRequestStream(context.Background(), nil, nil, true, 1000)
+-		require.ErrorIs(t, err, errGoAway)
+-
+-		str.Close()
+-		str.CancelRead(1337)
+-	}
+-
++		require.NoError(t, below.Context().Err())
++		require.False(t, conn.unprocessed(below.StreamID()))
++		require.True(t, conn.unprocessed(above.StreamID()))
++		below.Close()
++		below.CancelRead(1337)
++	}
++
++	// the client does not close the connection
+ 	select {
+ 	case <-serverConn.Context().Done():
+-		require.ErrorIs(t,
+-			context.Cause(serverConn.Context()),
+-			&quic.ApplicationError{Remote: true, ErrorCode: quic.ApplicationErrorCode(ErrCodeNoError)},
+-		)
+-	case <-time.After(time.Second):
+-		t.Fatal("timeout waiting for close")
+-	}
+-
+-	expectedLen, expectedPayloadLen := expectedFrameLength(t, &goAwayFrame{StreamID: 8})
++		t.Fatal("connection closed")
++	case <-time.After(scaleDuration(50 * time.Millisecond)):
++	}
++
++	expectedLen, expectedPayloadLen := expectedFrameLength(t, &goAwayFrame{StreamID: 4})
+ 	require.Equal(t,
+ 		[]qlogwriter.Event{
+ 			qlog.FrameParsed{
+ 				StreamID: 3,
+ 				Raw:      qlog.RawInfo{PayloadLength: expectedPayloadLen, Length: expectedLen},
+-				Frame:    qlog.Frame{Frame: qlog.GoAwayFrame{StreamID: 8}},
++				Frame:    qlog.Frame{Frame: qlog.GoAwayFrame{StreamID: 4}},
+ 			},
+ 		},
+-		filterQlogEventsForFrame(clientEventRecorder.Events(qlog.FrameParsed{}), qlog.GoAwayFrame{StreamID: 8}),
++		filterQlogEventsForFrame(clientEventRecorder.Events(qlog.FrameParsed{}), qlog.GoAwayFrame{StreamID: 4}),
+ 	)
+ }
+ 
+diff --git a/http3/headers_test.go b/http3/headers_test.go
+--- a/http3/headers_test.go
++++ b/http3/headers_test.go
+@@ -105,7 +105,7 @@
+ 				{Name: "content-length", Value: "42"},
+ 				{Name: "content-length", Value: "1337"},
+ 			},
+-			err: "contradicting content lengths (42 and 1337)",
++			err: `contradicting content lengths ("42" and "1337")`, // tamamo: the peer's values are quoted (%q), headers.go
+ 		},
+ 	} {
+ 		t.Run(tc.name, func(t *testing.T) {
+@@ -131,14 +131,14 @@
+ 			headers: []qpack.HeaderField{
+ 				{Name: "Content-Length", Value: "42"},
+ 			},
+-			err: "header field is not lower-case: Content-Length",
++			err: `header field is not lower-case: "Content-Length"`, // tamamo: the peer's names are quoted (%q), headers.go
+ 		},
+ 		{
+ 			name: "unknown pseudo header",
+ 			headers: []qpack.HeaderField{
+ 				{Name: ":foo", Value: "bar"},
+ 			},
+-			err: "unknown pseudo header: :foo",
++			err: `unknown pseudo header: ":foo"`, // tamamo: quoted (%q)
+ 		},
+ 		{
+ 			name: "pseudo header after regular header",
+@@ -147,7 +147,7 @@
+ 				{Name: "content-length", Value: "42"},
+ 				{Name: ":authority", Value: "quic-go.net"},
+ 			},
+-			err: "received pseudo header :authority after a regular header field",
++			err: `received pseudo header ":authority" after a regular header field`, // tamamo: quoted (%q)
+ 		},
+ 		{
+ 			name: "invalid field name",
+@@ -161,14 +161,14 @@
+ 			headers: []qpack.HeaderField{
+ 				{Name: "content", Value: "\n"},
+ 			},
+-			err: `invalid header field value for content: "\n"`,
++			err: `invalid header field value for "content": "\n"`, // tamamo: the name quoted too (%q)
+ 		},
+ 		{
+ 			name: ":status header field", // :status is a response pseudo header
+ 			headers: []qpack.HeaderField{
+ 				{Name: ":status", Value: "404"},
+ 			},
+-			err: "invalid request pseudo header: :status",
++			err: `invalid request pseudo header: ":status"`, // tamamo: quoted (%q)
+ 		},
+ 		{
+ 			name: "missing :path",
+@@ -200,7 +200,7 @@
+ 				{Name: ":path", Value: "/foo"},
+ 				{Name: ":path", Value: "/foo"},
+ 			},
+-			err: "duplicate pseudo header: :path",
++			err: `duplicate pseudo header: ":path"`, // tamamo: quoted (%q)
+ 		},
+ 		{
+ 			name: "duplicate :authority",
+@@ -208,7 +208,7 @@
+ 				{Name: ":authority", Value: "quic-go.net"},
+ 				{Name: ":authority", Value: "quic-go.net"},
+ 			},
+-			err: "duplicate pseudo header: :authority",
++			err: `duplicate pseudo header: ":authority"`, // tamamo: quoted (%q)
+ 		},
+ 		{
+ 			name: "duplicate :method",
+@@ -216,7 +216,7 @@
+ 				{Name: ":method", Value: http.MethodGet},
+ 				{Name: ":method", Value: http.MethodGet},
+ 			},
+-			err: "duplicate pseudo header: :method",
++			err: `duplicate pseudo header: ":method"`, // tamamo: quoted (%q)
+ 		},
+ 		{
+ 			name: "invalid :protocol",
+@@ -381,7 +381,7 @@
+ 			headers: []qpack.HeaderField{
+ 				{Name: ":method", Value: http.MethodGet},
+ 			},
+-			err: "invalid response pseudo header: :method",
++			err: `invalid response pseudo header: ":method"`, // tamamo: quoted (%q)
+ 		},
+ 		{
+ 			name: "duplicate :status",
+@@ -389,7 +389,7 @@
+ 				{Name: ":status", Value: "200"},
+ 				{Name: ":status", Value: "404"},
+ 			},
+-			err: "duplicate pseudo header: :status",
++			err: `duplicate pseudo header: ":status"`, // tamamo: quoted (%q)
+ 		},
+ 	} {
+ 		t.Run(tc.name, func(t *testing.T) {
+@@ -458,7 +458,7 @@
+ func TestResponseTrailerParsing(t *testing.T) {
+ 	trailerHdr, err := parseTrailers(decodeFromSlice([]qpack.HeaderField{
+ 		{Name: "content-length", Value: "42"},
+-	}), nil)
++	}), math.MaxInt, nil) // tamamo: parseTrailers takes a field section size limit
+ 	require.NoError(t, err)
+ 	require.Equal(t, "42", trailerHdr.Get("Content-Length"))
+ }
+@@ -467,8 +467,8 @@
+ 	headers := []qpack.HeaderField{
+ 		{Name: ":status", Value: "200"},
+ 	}
+-	_, err := parseTrailers(decodeFromSlice(headers), nil)
+-	require.EqualError(t, err, "http3: received pseudo header in trailer: :status")
++	_, err := parseTrailers(decodeFromSlice(headers), math.MaxInt, nil)               // tamamo: size limit argument
++	require.EqualError(t, err, `http3: received pseudo header in trailer: ":status"`) // tamamo: quoted (%q)
+ }
+ 
+ func TestQpackError(t *testing.T) {
+diff --git a/http3/state_tracking_stream_test.go b/http3/state_tracking_stream_test.go
+--- a/http3/state_tracking_stream_test.go
++++ b/http3/state_tracking_stream_test.go
+@@ -55,7 +55,9 @@
+ 	cleared *quic.StreamID
+ }
+ 
+-func (s *mockStreamClearer) clearStream(id quic.StreamID) {
++// tamamo: clearStream takes the stream (Conn.clearStream checks it is still the one under its ID)
++func (s *mockStreamClearer) clearStream(str *stateTrackingStream) {
++	id := str.StreamID()
+ 	s.cleared = &id
+ }
+ 
+diff --git a/http3/transport_test.go b/http3/transport_test.go
+--- a/http3/transport_test.go
++++ b/http3/transport_test.go
+@@ -305,15 +305,51 @@
+ 		)
+ 	})
+ 
++	// tamamo: a request rejected with H3_REQUEST_REJECTED is sent again on the same
++	// connection, as Chrome does (doRoundTripOpt in transport.go); upstream redialed.
+ 	t.Run("retryable request after H3_REQUEST_REJECTED", func(t *testing.T) {
+-		require.NoError(t,
+-			testTransportConnectionRedial(t,
+-				retryableReq,
+-				&Error{ErrorCode: ErrCodeRequestRejected},
+-				"foobaz",
+-				true,
+-			),
+-		)
++		calls, dialCount, err := testTransportRequestRejected(t, retryableReq,
++			[]error{&Error{ErrorCode: ErrCodeRequestRejected}, nil},
++		)
++		require.NoError(t, err)
++		require.Equal(t, 1, dialCount)
++		require.Equal(t, []string{"conn1: error", "conn1: foobaz"}, calls)
++	})
++
++	// tamamo: the resend on the same connection finds it shutting down (a GOAWAY came
++	// with the rejection): opening the stream fails, nothing was sent, and the request
++	// gets a third try, on a new connection.
++	t.Run("retryable request after H3_REQUEST_REJECTED and GOAWAY", func(t *testing.T) {
++		calls, dialCount, err := testTransportRequestRejected(t, retryableReq,
++			[]error{&Error{ErrorCode: ErrCodeRequestRejected}, &errConnUnusable{e: errGoAway}},
++			[]error{nil},
++		)
++		require.NoError(t, err)
++		require.Equal(t, 2, dialCount)
++		require.Equal(t, []string{"conn1: error", "conn1: error", "conn2: foobaz"}, calls)
++	})
++
++	// tamamo: the tries are bounded: a resend rejected again fails the request...
++	t.Run("retryable request rejected twice", func(t *testing.T) {
++		calls, dialCount, err := testTransportRequestRejected(t, retryableReq,
++			[]error{&Error{ErrorCode: ErrCodeRequestRejected}, &Error{ErrorCode: ErrCodeRequestRejected}},
++		)
++		var h3Err *Error
++		require.ErrorAs(t, err, &h3Err)
++		require.Equal(t, ErrCodeRequestRejected, h3Err.ErrorCode)
++		require.Equal(t, 1, dialCount)
++		require.Equal(t, []string{"conn1: error", "conn1: error"}, calls)
++	})
++
++	// tamamo: ... and so does a third try that fails too
++	t.Run("retryable request after H3_REQUEST_REJECTED and GOAWAY, new connection unusable", func(t *testing.T) {
++		calls, dialCount, err := testTransportRequestRejected(t, retryableReq,
++			[]error{&Error{ErrorCode: ErrCodeRequestRejected}, &errConnUnusable{e: errGoAway}},
++			[]error{&errConnUnusable{e: assert.AnError}},
++		)
++		require.ErrorIs(t, err, assert.AnError)
++		require.Equal(t, 2, dialCount)
++		require.Equal(t, []string{"conn1: error", "conn1: error", "conn2: error"}, calls)
+ 	})
+ 
+ 	t.Run("retryable request where GetBody returns an error", func(t *testing.T) {
+@@ -362,6 +398,51 @@
+ 		assert.Equal(t, expectedBody, body)
+ 	}
+ 	return err
++}
++
++// tamamo: testTransportRequestRejected sends req; the RoundTrip calls on the connection
++// of the i-th dial return results[i-1], in order (nil: the body is read and the request
++// succeeds). calls lists them as "connN: error" or "connN: <body>".
++func testTransportRequestRejected(t *testing.T, req *http.Request, results ...[]error) (calls []string, dialCount int, err error) {
++	mockCtrl := gomock.NewController(t)
++	conns := make([]*quic.Conn, len(results))
++	for i := range conns {
++		conns[i], _ = newConnPair(t)
++	}
++	tr := &Transport{
++		Dial: func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) {
++			if dialCount == len(conns) {
++				return nil, errors.New("unexpected dial")
++			}
++			dialCount++
++			return conns[dialCount-1], nil
++		},
++		newClientConn: func(conn *quic.Conn) clientConn {
++			cl := NewMockClientConn(mockCtrl)
++			for i, c := range conns {
++				if c != conn {
++					continue
++				}
++				for _, result := range results[i] {
++					cl.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
++						if result != nil {
++							calls = append(calls, fmt.Sprintf("conn%d: error", i+1))
++							return nil, result
++						}
++						b, err := io.ReadAll(r.Body)
++						if err != nil {
++							panic(fmt.Sprintf("reading body failed: %v", err))
++						}
++						calls = append(calls, fmt.Sprintf("conn%d: %s", i+1, b))
++						return &http.Response{Request: r}, nil
++					})
++				}
++			}
++			return cl
++		},
++	}
++	_, err = tr.RoundTrip(req)
++	return calls, dialCount, err
+ }
+ 
+ func TestTransportRequestContextCancellation(t *testing.T) {
+diff --git a/internal/handshake/crypto_setup_test.go b/internal/handshake/crypto_setup_test.go
+--- a/internal/handshake/crypto_setup_test.go
++++ b/internal/handshake/crypto_setup_test.go
+@@ -75,6 +75,7 @@
+ 		nil,
+ 		utils.DefaultLogger.WithPrefix("client"),
+ 		protocol.Version1,
++		nil, // tamamo: no ClientHello fingerprint (new trailing parameter)
+ 	)
+ 
+ 	var terr *qerr.TransportError
+@@ -195,6 +196,7 @@
+ 		nil,
+ 		utils.DefaultLogger.WithPrefix("client"),
+ 		protocol.Version1,
++		nil, // tamamo: no ClientHello fingerprint (new trailing parameter)
+ 	)
+ 
+ 	if serverTransportParameters.StatelessResetToken == nil {
+@@ -288,6 +290,7 @@
+ 		nil,
+ 		utils.DefaultLogger.WithPrefix("client"),
+ 		protocol.Version1,
++		nil, // tamamo: no ClientHello fingerprint (new trailing parameter)
+ 	)
+ 
+ 	var token protocol.StatelessResetToken
+diff --git a/sys_conn_oob_test.go b/sys_conn_oob_test.go
+--- a/sys_conn_oob_test.go
++++ b/sys_conn_oob_test.go
+@@ -285,7 +285,9 @@
+ 	require.Len(c.t, ms, batchSize)
+ 	for i := 0; i < c.numMsgRead; i++ {
+ 		require.Len(c.t, ms[i].Buffers, 1)
+-		require.Len(c.t, ms[i].Buffers[0], protocol.MaxPacketBufferSize)
++		// tamamo: reads up to protocol.MaxReceivePacketSize (1500) bytes (fingerprints announce
++		// a max_udp_payload_size above MaxPacketBufferSize, Chrome: 1472)
++		require.Len(c.t, ms[i].Buffers[0], protocol.MaxReceivePacketSize)
+ 		data := []byte(fmt.Sprintf("message %d", c.callCounter*c.numMsgRead+i))
+ 		ms[i].Buffers[0] = data
+ 		ms[i].N = len(data)
+diff --git a/sys_conn_test.go b/sys_conn_test.go
+--- a/sys_conn_test.go
++++ b/sys_conn_test.go
+@@ -18,7 +18,9 @@
+ 	addr := &net.UDPAddr{IP: net.IPv4(1, 2, 3, 4), Port: 1234}
+ 	c.EXPECT().ReadFrom(gomock.Any()).DoAndReturn(func(b []byte) (int, net.Addr, error) {
+ 		data := []byte("foobar")
+-		require.Equal(t, protocol.MaxPacketBufferSize, len(b))
++		// tamamo: reads up to protocol.MaxReceivePacketSize (1500) bytes (fingerprints announce
++		// a max_udp_payload_size above MaxPacketBufferSize, Chrome: 1472)
++		require.Equal(t, protocol.MaxReceivePacketSize, len(b))
+ 		return copy(b, data), addr, nil
+ 	})
+ 

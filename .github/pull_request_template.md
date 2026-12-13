@@ -13,6 +13,6 @@
 - [ ] A test fails without this change and passes with it
 - [ ] `python -m pytest -q` passes
 - [ ] `go test ./...` in `native/` passes
-- [ ] `python scripts/third_party.py check` passes, if `native/third_party/` changed
+- [ ] `python scripts/third_party.py check` and `python scripts/upstream_tests.py` pass, if `native/third_party/` changed
 - [ ] The documentation describes the new behavior
 - [ ] `CHANGELOG.md` describes user-visible changes under `[Unreleased]`

@@ -1,0 +1,53 @@
+diff --git a/decoder_test.go b/decoder_test.go
+--- a/decoder_test.go
++++ b/decoder_test.go
+@@ -27,14 +27,18 @@
+ 			expected: "expected Required Insert Count to be zero",
+ 		},
+ 		{
+-			name:     "non-zero delta base", // we don't support dynamic table updates
+-			input:    append(appendVarInt(nil, 8, 0), appendVarInt(nil, 7, 1)...),
+-			expected: "expected Base to be zero",
+-		},
+-		{
+-			name:     "unknown type byte",
+-			input:    insertPrefix([]byte{0x10}),
+-			expected: "unexpected type byte: 0x10",
++			name:  "non-zero delta base", // we don't support dynamic table updates
++			input: append(appendVarInt(nil, 8, 0), appendVarInt(nil, 7, 1)...),
++			// tamamo: the decoder supports the dynamic table, a Base is no longer
++			// rejected; this field section is just empty
++			expected: "EOF",
++		},
++		{
++			name:  "unknown type byte",
++			input: insertPrefix([]byte{0x10}),
++			// tamamo: 0001xxxx is an Indexed Field Line with Post-Base Index (dynamic
++			// table support); with Required Insert Count 0 it refers beyond the table
++			expected: "qpack: reference to entry 0 beyond the Required Insert Count 0",
+ 		},
+ 	}
+ 
+@@ -138,7 +142,11 @@
+ 	dec := NewDecoder()
+ 	decode := dec.Decode(insertPrefix(data))
+ 	_, err := decode()
+-	require.ErrorIs(t, err, errNoDynamicTable)
++	// tamamo: the decoder supports the dynamic table (errNoDynamicTable is gone); with
++	// Base 0 a dynamic reference is an invalid relative index (QPACK_DECOMPRESSION_FAILED)
++	var derr *DecompressionError
++	require.ErrorAs(t, err, &derr)
++	require.EqualError(t, err, "qpack: invalid relative index 49")
+ }
+ 
+ func decodeAll(t *testing.T, decode func() (HeaderField, error)) []HeaderField {
+@@ -183,7 +191,8 @@
+ 				data[0] ^= 0x80 // don't set the static flag (0x40)
+ 				return insertPrefix(data)
+ 			}(),
+-			expected: errNoDynamicTable.Error(),
++			// tamamo: dynamic table supported; with Base 0 the reference is invalid
++			expected: "qpack: invalid relative index 20",
+ 		},
+ 	}
+ 

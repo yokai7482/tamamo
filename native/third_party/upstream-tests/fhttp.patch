@@ -1,0 +1,287 @@
+diff --git a/client_test.go b/client_test.go
+--- a/client_test.go
++++ b/client_test.go
+@@ -207,12 +207,15 @@
+ 	ts = httptest.NewServer(HandlerFunc(func(w ResponseWriter, r *Request) {
+ 		n, _ := strconv.Atoi(r.FormValue("n"))
+ 		// Test Referer header. (7 is arbitrary position to test at)
++		// tamamo: redirects carry no Referer (no Referer is added on redirects)
+ 		if n == 7 {
+-			if g, e := r.Referer(), ts.URL+"/?n=6"; e != g {
++			if g, e := r.Referer(), ""; e != g {
+ 				t.Errorf("on request ?n=7, expected referer of %q; got %q", e, g)
+ 			}
+ 		}
+-		if n < 15 {
++		// tamamo: up to 20 redirects are followed (Fetch standard, Chromium), so the
++		// chain is longer than 20 hops
++		if n < 25 {
+ 			Redirect(w, r, fmt.Sprintf("/?n=%d", n+1), StatusTemporaryRedirect)
+ 			return
+ 		}
+@@ -222,27 +225,27 @@
+ 
+ 	c := ts.Client()
+ 	_, err := c.Get(ts.URL)
+-	if e, g := `Get "/?n=10": stopped after 10 redirects`, fmt.Sprintf("%v", err); e != g {
++	if e, g := `Get "/?n=21": stopped after 20 redirects`, fmt.Sprintf("%v", err); e != g { // tamamo: the limit is 20 redirects
+ 		t.Errorf("with default client Get, expected error %q, got %q", e, g)
+ 	}
+ 
+ 	// HEAD request should also have the ability to follow redirects.
+ 	_, err = c.Head(ts.URL)
+-	if e, g := `Head "/?n=10": stopped after 10 redirects`, fmt.Sprintf("%v", err); e != g {
++	if e, g := `Head "/?n=21": stopped after 20 redirects`, fmt.Sprintf("%v", err); e != g { // tamamo: the limit is 20 redirects
+ 		t.Errorf("with default client Head, expected error %q, got %q", e, g)
+ 	}
+ 
+ 	// Do should also follow redirects.
+ 	greq, _ := NewRequest("GET", ts.URL, nil)
+ 	_, err = c.Do(greq)
+-	if e, g := `Get "/?n=10": stopped after 10 redirects`, fmt.Sprintf("%v", err); e != g {
++	if e, g := `Get "/?n=21": stopped after 20 redirects`, fmt.Sprintf("%v", err); e != g { // tamamo: the limit is 20 redirects
+ 		t.Errorf("with default client Do, expected error %q, got %q", e, g)
+ 	}
+ 
+ 	// Requests with an empty Method should also redirect (Issue 12705)
+ 	greq.Method = ""
+ 	_, err = c.Do(greq)
+-	if e, g := `Get "/?n=10": stopped after 10 redirects`, fmt.Sprintf("%v", err); e != g {
++	if e, g := `Get "/?n=21": stopped after 20 redirects`, fmt.Sprintf("%v", err); e != g { // tamamo: the limit is 20 redirects
+ 		t.Errorf("with default client Do and empty Method, expected error %q, got %q", e, g)
+ 	}
+ 
+@@ -263,10 +266,10 @@
+ 	if e, g := "<nil>", fmt.Sprintf("%v", err); e != g {
+ 		t.Errorf("with custom client, expected error %q, got %q", e, g)
+ 	}
+-	if !strings.HasSuffix(finalUrl, "/?n=15") {
+-		t.Errorf("expected final url to end in /?n=15; got url %q", finalUrl)
+-	}
+-	if e, g := 15, len(lastVia); e != g {
++	if !strings.HasSuffix(finalUrl, "/?n=25") { // tamamo: the chain is 25 hops long (see above)
++		t.Errorf("expected final url to end in /?n=25; got url %q", finalUrl)
++	}
++	if e, g := 25, len(lastVia); e != g {
+ 		t.Errorf("expected lastVia to have contained %d elements; got %d", e, g)
+ 	}
+ 
+@@ -364,7 +367,9 @@
+ 		`POST /?code=307&next=303,308,302 "c307"`,
+ 		`POST /?code=303&next=308,302 "c307"`,
+ 		`GET /?code=308&next=302 ""`,
+-		`GET /?code=302 "c307"`,
++		// tamamo: no body after the 303 dropped it (browsers, okhttp); Go sent
++		// the first body again with the GET
++		`GET /?code=302 ""`,
+ 		`GET / ""`,
+ 		`POST /?code=308&next=302,301 "c308"`,
+ 		`POST /?code=302&next=301 "c308"`,
+@@ -387,21 +392,23 @@
+ 		{"/?code=404", 404, "c404"},
+ 	}
+ 
++	// tamamo: the Fetch standard (browsers): a 301 or 302 turns only POST into
++	// GET, and a DELETE keeps its method and body; a 303 turns it into a GET
+ 	wantSegments := []string{
+ 		`DELETE / "first"`,
+ 		`DELETE /?code=301&next=302,308 "c301"`,
+-		`GET /?code=302&next=308 ""`,
+-		`GET /?code=308 ""`,
+-		`GET / "c301"`,
++		`DELETE /?code=302&next=308 "c301"`,
++		`DELETE /?code=308 "c301"`,
++		`DELETE / "c301"`,
+ 		`DELETE /?code=302&next=302 "c302"`,
+-		`GET /?code=302 ""`,
+-		`GET / ""`,
++		`DELETE /?code=302 "c302"`,
++		`DELETE / "c302"`,
+ 		`DELETE /?code=303 "c303"`,
+ 		`GET / ""`,
+ 		`DELETE /?code=307&next=301,308,303,302,304 "c307"`,
+ 		`DELETE /?code=301&next=308,303,302,304 "c307"`,
+-		`GET /?code=308&next=303,302,304 ""`,
+-		`GET /?code=303&next=302,304 "c307"`,
++		`DELETE /?code=308&next=303,302,304 "c307"`,
++		`DELETE /?code=303&next=302,304 "c307"`,
+ 		`GET /?code=302&next=304 ""`,
+ 		`GET /?code=304 ""`,
+ 		`DELETE /?code=308&next=307 "c308"`,
+@@ -1034,20 +1041,10 @@
+ 	defer afterTest(t)
+ 	gopher := "gopher"
+ 	ts := httptest.NewServer(HandlerFunc(func(w ResponseWriter, r *Request) {
+-		auth := r.Header.Get("Authorization")
+-		if strings.HasPrefix(auth, "Basic ") {
+-			encoded := auth[6:]
+-			decoded, err := base64.StdEncoding.DecodeString(encoded)
+-			if err != nil {
+-				t.Fatal(err)
+-			}
+-			expected := gopher + ":"
+-			s := string(decoded)
+-			if expected != s {
+-				t.Errorf("Invalid Authorization header. Got %q, wanted %q", s, expected)
+-			}
+-		} else {
+-			t.Errorf("Invalid auth %q", auth)
++		// tamamo: a URL user without a password sends no Authorization (as
++		// requests' prepare_auth does); Go sent "Basic " + base64("gopher:")
++		if auth := r.Header.Get("Authorization"); auth != "" {
++			t.Errorf("Authorization = %q; want none", auth)
+ 		}
+ 	}))
+ 	defer ts.Close()
+@@ -1448,12 +1445,11 @@
+ 		ua   = "some-agent/1.2"
+ 		xfoo = "foo-val"
+ 	)
+-	var ts2URL string
+ 	ts1 := httptest.NewServer(HandlerFunc(func(w ResponseWriter, r *Request) {
++		// tamamo: no Referer is added on redirects
+ 		want := Header{
+ 			"User-Agent":      []string{ua},
+ 			"X-Foo":           []string{xfoo},
+-			"Referer":         []string{ts2URL},
+ 			"Accept-Encoding": []string{"gzip, deflate, br"},
+ 		}
+ 		if !reflect.DeepEqual(r.Header, want) {
+@@ -1470,14 +1466,12 @@
+ 		Redirect(w, r, ts1.URL, StatusFound)
+ 	}))
+ 	defer ts2.Close()
+-	ts2URL = ts2.URL
+ 
+ 	c := ts1.Client()
+ 	c.CheckRedirect = func(r *Request, via []*Request) error {
+-		want := Header{
++		want := Header{ // tamamo: no Referer is added on redirects
+ 			"User-Agent": []string{ua},
+ 			"X-Foo":      []string{xfoo},
+-			"Referer":    []string{ts2URL},
+ 		}
+ 		if !reflect.DeepEqual(r.Header, want) {
+ 			t.Errorf("CheckRedirect Request.Header = %#v; want %#v", r.Header, want)
+@@ -1540,8 +1534,10 @@
+ 			w.Header().Set("Location", tsURL+"/final")
+ 			w.WriteHeader(302)
+ 		case "/final":
+-			if r.Host != tsHost {
+-				t.Errorf("Serving /final: Request.Host = %#v; want %#v", r.Host, tsHost)
++			// tamamo: the Host of the first request is kept while the redirects
++			// stay on its authority (scheme, host, port), as tsURL does here
++			if r.Host != virtualHost {
++				t.Errorf("Serving /final: Request.Host = %#v; want %#v", r.Host, virtualHost)
+ 				w.WriteHeader(404)
+ 				return
+ 			}
+@@ -1738,20 +1734,21 @@
+ 		13: {method: "GET", serverStatus: 307, wantMethod: "GET"},
+ 		14: {method: "GET", serverStatus: 308, wantMethod: "GET"},
+ 
+-		15: {method: "DELETE", serverStatus: 301, wantMethod: "GET"},
+-		16: {method: "DELETE", serverStatus: 302, wantMethod: "GET"},
++		// tamamo: the Fetch standard: a 301 or 302 turns only POST into GET
++		15: {method: "DELETE", serverStatus: 301, wantMethod: "DELETE"},
++		16: {method: "DELETE", serverStatus: 302, wantMethod: "DELETE"},
+ 		17: {method: "DELETE", serverStatus: 303, wantMethod: "GET"},
+ 		18: {method: "DELETE", serverStatus: 307, wantMethod: "DELETE"},
+ 		19: {method: "DELETE", serverStatus: 308, wantMethod: "DELETE"},
+ 
+-		20: {method: "PUT", serverStatus: 301, wantMethod: "GET"},
+-		21: {method: "PUT", serverStatus: 302, wantMethod: "GET"},
++		20: {method: "PUT", serverStatus: 301, wantMethod: "PUT"}, // tamamo: as above
++		21: {method: "PUT", serverStatus: 302, wantMethod: "PUT"}, // tamamo: as above
+ 		22: {method: "PUT", serverStatus: 303, wantMethod: "GET"},
+ 		23: {method: "PUT", serverStatus: 307, wantMethod: "PUT"},
+ 		24: {method: "PUT", serverStatus: 308, wantMethod: "PUT"},
+ 
+-		25: {method: "MADEUPMETHOD", serverStatus: 301, wantMethod: "GET"},
+-		26: {method: "MADEUPMETHOD", serverStatus: 302, wantMethod: "GET"},
++		25: {method: "MADEUPMETHOD", serverStatus: 301, wantMethod: "MADEUPMETHOD"}, // tamamo: as above
++		26: {method: "MADEUPMETHOD", serverStatus: 302, wantMethod: "MADEUPMETHOD"}, // tamamo: as above
+ 		27: {method: "MADEUPMETHOD", serverStatus: 303, wantMethod: "GET"},
+ 		28: {method: "MADEUPMETHOD", serverStatus: 307, wantMethod: "MADEUPMETHOD"},
+ 		29: {method: "MADEUPMETHOD", serverStatus: 308, wantMethod: "MADEUPMETHOD"},
+diff --git a/http2/push_consume_test.go b/http2/push_consume_test.go
+--- a/http2/push_consume_test.go
++++ b/http2/push_consume_test.go
+@@ -4,6 +4,7 @@
+ package http2
+ 
+ import (
++	"context"
+ 	"errors"
+ 	"net/url"
+ 	"reflect"
+@@ -195,7 +196,7 @@
+ 			defer st.Close()
+ 			tr := &Transport{TLSClientConfig: tlsConfigInsecure}
+ 			defer tr.CloseIdleConnections()
+-			cc, err := tr.dialClientConn(st.ts.Listener.Addr().String(), false)
++			cc, err := tr.dialClientConn(context.Background(), st.ts.Listener.Addr().String(), false) // tamamo: dialClientConn takes the dial's context
+ 			if err != nil {
+ 				t.Fatal(err)
+ 			}
+diff --git a/http2/transport_test.go b/http2/transport_test.go
+--- a/http2/transport_test.go
++++ b/http2/transport_test.go
+@@ -3269,7 +3269,7 @@
+ 	defer st.Close()
+ 	tr := &Transport{TLSClientConfig: tlsConfigInsecure}
+ 	defer tr.CloseIdleConnections()
+-	cc, err := tr.dialClientConn(st.ts.Listener.Addr().String(), false)
++	cc, err := tr.dialClientConn(context.Background(), st.ts.Listener.Addr().String(), false) // tamamo: dialClientConn takes the dial's context
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -4983,7 +4983,7 @@
+ 	defer st.Close()
+ 	tr := &Transport{TLSClientConfig: tlsConfigInsecure}
+ 	defer tr.CloseIdleConnections()
+-	cc, err := tr.dialClientConn(st.ts.Listener.Addr().String(), false)
++	cc, err := tr.dialClientConn(context.Background(), st.ts.Listener.Addr().String(), false) // tamamo: dialClientConn takes the dial's context
+ 	req, err := http.NewRequest("GET", st.ts.URL, nil)
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -5493,7 +5493,7 @@
+ 
+ 	tr := &Transport{TLSClientConfig: tlsConfigInsecure}
+ 	defer tr.CloseIdleConnections()
+-	cc, err := tr.dialClientConn(st.ts.Listener.Addr().String(), false)
++	cc, err := tr.dialClientConn(context.Background(), st.ts.Listener.Addr().String(), false) // tamamo: dialClientConn takes the dial's context
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+diff --git a/transport_test.go b/transport_test.go
+--- a/transport_test.go
++++ b/transport_test.go
+@@ -961,13 +961,15 @@
+ 	expectCE string
+ }{
+ 	// Requests with no accept-encoding header use transparent compression
+-	{"", transportAcceptEncoding, false, ""},
++	// tamamo: a decoded response keeps its headers as the server sent them
++	// (Content-Encoding, Content-Length), like HTTP/2 and requests
++	{"", transportAcceptEncoding, false, "gzip"},
+ 	// Requests with other accept-encoding should pass through unmodified
+ 	{"foo", "foo", false, "foo"},
+ 	// Requests with accept-encoding == gzip are decompressed by the
+ 	// Transport too: unlike net/http, fhttp also auto-decodes when the
+ 	// caller asked for gzip itself (see requestedGzip in transport.go).
+-	{"gzip", "gzip", false, ""},
++	{"gzip", "gzip", false, "gzip"}, // tamamo: as above
+ }
+ 
+ // Test that the modification made to the Request by the RoundTripper is cleaned up
+@@ -1640,7 +1642,8 @@
+ 		t.Fatalf("Incorrect result from recursive gz:\nhave=%x\nwant=%x",
+ 			body, rgz)
+ 	}
+-	if g, e := res.Header.Get("Content-Encoding"), ""; g != e {
++	// tamamo: a decoded response keeps its Content-Encoding header
++	if g, e := res.Header.Get("Content-Encoding"), "gzip"; g != e {
+ 		t.Fatalf("Content-Encoding = %q; want %q", g, e)
+ 	}
+ }

@@ -89,7 +89,7 @@ Keep each pull request focused on one change, and explain what it changes and wh
 
 * A fix comes with a test that fails without the fix. Tests run against local servers and must not need internet access.
 * `python -m pytest -q` and `go test ./...` in `native/` pass.
-* If you changed the patched upstream modules in `native/third_party/`, each change has a `// tamamo: REASON` comment, the patch is updated with `python scripts/third_party.py diff`, and `python scripts/third_party.py check` passes.
+* If you changed the patched upstream modules in `native/third_party/`, each change has a `// tamamo: REASON` comment, the patch is updated with `python scripts/third_party.py diff`, and `python scripts/third_party.py check` and `python scripts/upstream_tests.py` pass.
 * The documentation describes the new behavior.
 * `CHANGELOG.md` describes user-visible changes under `[Unreleased]`.
 

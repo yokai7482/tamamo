@@ -29,6 +29,8 @@ native/                Go c-shared library (tamamo.dll, .so, or .dylib)
   firefox_hellos.json  ClientHellos captured from stock Firefox builds
   h3profiles.go/.json  HTTP/3 fingerprints captured from browsers
   third_party/         patched copies of upstream modules
+    patches/           their changes to upstream
+    upstream-tests/    changes and skips for the upstream tests
 scripts/               build, wheel checks, fingerprint capture tools
 tests/                 pytest tests (local servers, no network needed)
 docs/                  documentation
@@ -154,13 +156,30 @@ To change upstream code:
 1. Edit the file in `native/third_party/<name>/`.
 1. Mark the change with a `// tamamo: ...` comment that gives the reason.
 1. Run `python scripts/third_party.py diff` to rebuild the patch.
+1. Run the upstream tests of the module (see below).
 1. Commit both the copy and the patch.
+
+The copies have no tests. `scripts/upstream_tests.py` runs the upstream test suites against them: for each module it builds a tree in a temporary directory from the upstream module with its tests, the patched copy, and `native/third_party/upstream-tests/<name>.patch`, the changes to upstream tests that follow tamamo's changes, and runs `go test` on the packages that the patches touch. The tests in `native/third_party/upstream-tests/skips.json` are skipped, each with its reason: most fail on the upstream code too, and a few are flaky on Windows. tls-client runs only its tests that need no network.
+
+```shell
+python scripts/upstream_tests.py                          # all modules, about 4 minutes
+python scripts/upstream_tests.py --modules quic-go-utls   # one module
+python scripts/upstream_tests.py --race                   # with the race detector (needs cgo)
+```
+
+When a change breaks an upstream test on purpose, change the test in a kept tree, mark the change with a `// tamamo: ...` comment, and rebuild the test patches from it:
+
+```shell
+python scripts/upstream_tests.py --modules quic-go-utls --work tmp/up --keep
+# edit tmp/up/quic-go-utls/..._test.go
+python scripts/upstream_tests.py diff --modules quic-go-utls --work tmp/up
+```
 
 To move a module to a new upstream version:
 
 1. Change the version in `native/go.mod`.
 1. Run `python scripts/third_party.py sync` to fetch fresh copies and apply the patches.
-1. Run `python scripts/third_party.py check` and the tests.
+1. Run `python scripts/third_party.py check`, the tests, and `python scripts/upstream_tests.py`.
 
 To check the native library for known vulnerabilities, as `govulncheck.yml` does in CI, run this in `native/`:
 
@@ -356,6 +375,7 @@ The `scripts/` directory holds these tools.
 | `check_wheel.py` | Checks that a wheel has the `py3-none-<platform>` tag and one native library of the right format. |
 | `smoke_wheel.py` | Imports the installed wheel, loads the library, and sends sync and async requests to a local server. |
 | `third_party.py` | `check`, `diff`, and `sync` for the patched upstream modules. |
+| `upstream_tests.py` | Runs the upstream test suites of the patched modules, and `diff` rebuilds their test patches. |
 | `profile_fixtures.py` | Compares the profile fingerprints with `tests/fixtures/profiles.json`. `--update` overwrites the reference. |
 | `browser_update.py` | Checks for new Chrome and Firefox releases and adds them as profiles. Windows x64 only. |
 | `browser_hellos.py` | Records the ClientHello and the first request of stock Chrome and Firefox builds and builds `native/chrome_hellos.json` and `native/firefox_hellos.json`. Windows x64 only. |
@@ -385,7 +405,7 @@ Five GitHub Actions workflows run the checks, the release, the Apple captures, a
 
 | Workflow | Trigger | Jobs |
 | --- | --- | --- |
-| `.github/workflows/test.yml` | Every push and pull request, and a manual run | `third_party.py check`, the native build, Go tests, and pytest on Windows, Linux, and Intel macOS. |
+| `.github/workflows/test.yml` | Every push and pull request, and a manual run | `third_party.py check`, the native build, Go tests, and pytest on Windows, Linux, and Intel macOS. `upstream_tests.py` on Windows and Linux. |
 | `.github/workflows/govulncheck.yml` | Every push and pull request, and every Monday | `govulncheck` on the native library. It fails when the code calls a function with a known vulnerability in a Go module or in the standard library of the Go version that CI uses. It does not check the upstream projects of the copies in `native/third_party`. |
 | `.github/workflows/release.yml` | A published GitHub Release, or a manual run with the `publish` input | Builds 4 wheels (Windows x64, manylinux2014 x86_64 and aarch64, macOS universal2) and runs `check_wheel.py`. Smoke-tests each wheel on 4 runners with Python 3.11 to 3.14 and on images with glibc 2.17, then publishes to PyPI through Trusted Publishing. A separate job smoke-tests the macOS wheel on Apple silicon; publishing does not wait for it. |
 | `.github/workflows/apple-capture.yml` | A push to a `capture/**` branch, or a manual run with the `runtimes`, `os`, and `args` inputs | Runs `apple_capture.sh` on macOS runner images, by default `macos-15-intel`, `macos-15`, and `macos-26`, and uploads the captures as artifacts. For more information, see [Capture an iPhone](#capture-an-iphone). |
