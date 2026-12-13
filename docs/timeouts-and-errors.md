@@ -253,7 +253,7 @@ A failed request is repeated in these cases:
 Retries follow these rules:
 
 * Every attempt gets the full `timeout`.
-* `r.attempts` on the response and `e.attempts` on the error tell how many times the request was sent.
+* `r.attempts` on the response and `e.attempts` on the error tell how many times the request was sent by `retries=`. The [built-in connection retries](#built-in-connection-retries) are not counted.
 * File objects in `files=` are read once, so every attempt sends the same content.
 * With `stream=True`, only failures before the headers arrive are repeated, not errors while reading the body.
 * Cancelling the task, pressing Ctrl+C, or closing the session during a pause ends the retries.
@@ -264,8 +264,9 @@ Regardless of `retries=`, tamamo repeats a request in the same situations as a b
 
 * Stale pooled connection: If the server already closed a connection from the pool, the request is sent again on a new connection. This happens for any method when nothing was written to the old connection (the body is sent again), and for idempotent requests otherwise.
 * HTTP/3 failure: With `http_version="3"`, if the HTTP/3 connection did not open or closed before the request was sent, the request goes through protocol racing again. For more information, see [HTTP/1.1, HTTP/2, and HTTP/3](protocols.md).
+* Failed HTTP/2 PING: Under the Chromium and Firefox profiles, a request on a connection that was closed because the server did not answer a PING is sent again on a new connection if its response has not begun: up to 2 times under the Chromium profiles and up to 9 times under the Firefox profiles. For more information, see [Known limitations](limitations.md#requests-time-out-on-a-silently-dropped-connection).
 
-The built-in retries repeat a request that may have reached the server only if it is idempotent: GET, HEAD, OPTIONS, TRACE, or a request with an `Idempotency-Key` header. This matches Go's `net/http`, so PUT and DELETE are not repeated by the built-in retries.
+The built-in retries repeat a request that may have reached the server only if it is idempotent: GET, HEAD, OPTIONS, TRACE, or a request with an `Idempotency-Key` header. This matches Go's `net/http`, so PUT and DELETE are not repeated by the built-in retries. The exception is a failed PING: Chrome and Firefox send every method again then, and so does tamamo.
 
 ## Exception hierarchy
 

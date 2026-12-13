@@ -233,14 +233,7 @@ func okhttpAndroidFixes(name string, p profiles.ClientProfile) profiles.ClientPr
    return s, nil
   }
  }
- q := profiles.NewClientProfile(id, p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
-  p.GetConnectionFlow(), p.GetPriorities(), p.GetHeaderPriority(), 3, p.GetAllowHTTP(),
-  p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(), p.GetHttp3PseudoHeaderOrder(),
-  p.GetHttp3SendGreaseFrames())
- if fp := p.GetHTTP3Fingerprint(); fp != nil {
-  q = q.WithHTTP3Fingerprint(fp)
- }
- return q
+ return p.WithClientHelloID(id).WithStreamID(3)
 }
 
 var extraProfiles = map[string]profiles.ClientProfile{
@@ -303,13 +296,7 @@ var extraProfiles = map[string]profiles.ClientProfile{
 // a priority (iPhone, Simulator and macOS captures; SETTINGS_NO_RFC7540_PRIORITIES). A zero PriorityParam
 // leaves the PRIORITY flag off, nil would be fhttp's exclusive weight 256.
 func noHeaderPriority(p profiles.ClientProfile) profiles.ClientProfile {
- q := profiles.NewClientProfile(p.GetClientHelloId(), p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
-  p.GetConnectionFlow(), p.GetPriorities(), &http2.PriorityParam{}, p.GetStreamID(), p.GetAllowHTTP(),
-  p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(), p.GetHttp3PseudoHeaderOrder(), p.GetHttp3SendGreaseFrames())
- if fp := p.GetHTTP3Fingerprint(); fp != nil {
-  q = q.WithHTTP3Fingerprint(fp)
- }
- return q
+ return p.WithHeaderPriority(&http2.PriorityParam{})
 }
 
 // cfnetworkProfile: URLSession in an iOS app (iPhone captures): the TLS of Safari,
@@ -386,16 +373,10 @@ func resolveProfile(name string) profiles.ClientProfile {
   p = noHeaderPriority(p)
  }
  if weight, has := safariHeaderPriority[name]; has {
-  p = profiles.NewClientProfile(p.GetClientHelloId(), p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
-   p.GetConnectionFlow(), p.GetPriorities(), &http2.PriorityParam{StreamDep: 0, Exclusive: false, Weight: weight},
-   p.GetStreamID(), p.GetAllowHTTP(), p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(),
-   p.GetHttp3PseudoHeaderOrder(), p.GetHttp3SendGreaseFrames())
+  p = p.WithHeaderPriority(&http2.PriorityParam{StreamDep: 0, Exclusive: false, Weight: weight})
  }
  if firefoxHeaderPriority[name] {
-  p = profiles.NewClientProfile(p.GetClientHelloId(), p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
-   p.GetConnectionFlow(), p.GetPriorities(), &http2.PriorityParam{StreamDep: 0, Exclusive: false, Weight: 41},
-   p.GetStreamID(), p.GetAllowHTTP(), p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(),
-   p.GetHttp3PseudoHeaderOrder(), p.GetHttp3SendGreaseFrames())
+  p = p.WithHeaderPriority(&http2.PriorityParam{StreamDep: 0, Exclusive: false, Weight: 41})
  }
  if spec, err := p.GetClientHelloSpec(); err == nil && fixKeyShares(&spec) {
   id := p.GetClientHelloId()
@@ -405,10 +386,7 @@ func resolveProfile(name string) profiles.ClientProfile {
    if err == nil { fixKeyShares(&s) }
    return s, err
   }
-  p = profiles.NewClientProfile(id, p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
-   p.GetConnectionFlow(), p.GetPriorities(), p.GetHeaderPriority(), p.GetStreamID(), p.GetAllowHTTP(),
-   p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(), p.GetHttp3PseudoHeaderOrder(),
-   p.GetHttp3SendGreaseFrames())
+  p = p.WithClientHelloID(id)
  }
  if c := h3CaptureFor(h3CaptureName(name)); c != nil {
   if hp, err := applyH3Capture(p, c, quicHelloFix(name)); err == nil { p = hp }

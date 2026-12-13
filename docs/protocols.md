@@ -154,7 +154,7 @@ HTTP/2 parameters come from the profile: the SETTINGS values and their order, th
 
 You can override these parameters only for a custom TLS fingerprint, with `ja3_string`, `h2_settings`, and related parameters. For more information, see [Custom TLS fingerprints](custom-tls.md).
 
-The Chromium and Firefox profiles also send the PINGs of their browser: Chrome's after a request on a connection that has received nothing for 10 seconds, and Firefox's on a connection that has received nothing for 58 seconds. A connection whose server does not answer is closed. For more information, see [Limitations](limitations.md#requests-time-out-on-a-silently-dropped-connection).
+The Chromium and Firefox profiles also send the PINGs of their browser: Chrome's after a request on a connection that has received nothing for 10 seconds, and Firefox's on a connection that has received nothing for 58 seconds. A connection whose server does not answer is closed, and a request on it that has not received its response is sent again on a new connection, as the browsers do. For more information, see [Limitations](limitations.md#requests-time-out-on-a-silently-dropped-connection).
 
 ## HTTP/3 and QUIC
 

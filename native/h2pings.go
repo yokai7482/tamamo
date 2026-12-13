@@ -21,9 +21,16 @@ import (
 // without a read (network.http.http2.ping-threshold), on a connection with
 // requests or without, a PING of zeros; when nothing is read within 8 s of it
 // (network.http.http2.ping-timeout), the session closes with NS_ERROR_NET_TIMEOUT.
+//
+// A request that the failed PING ended before its response goes out again on a new
+// connection, whatever its method: in Chrome twice at most
+// (HttpNetworkTransaction::HandleIOError, ERR_HTTP2_PING_FAILED, kMaxRetryAttempts),
+// in Firefox up to 9 times (Http2Session::ShutdownStream gives a stream with no
+// data NS_ERROR_NET_UNCLEAN_SHUTDOWN, which nsHttpTransaction::Close restarts on
+// an HTTP/2 connection, a reused one; network.http.request.max-attempts 10).
 var (
-	chromeH2Pings  = http2.PingPolicy{PrefaceAfter: 10 * time.Second, PrefaceTimeout: 10 * time.Second}
-	firefoxH2Pings = http2.PingPolicy{IdleAfter: 58 * time.Second, IdleTimeout: 8 * time.Second}
+	chromeH2Pings  = http2.PingPolicy{PrefaceAfter: 10 * time.Second, PrefaceTimeout: 10 * time.Second, Resends: 2}
+	firefoxH2Pings = http2.PingPolicy{IdleAfter: 58 * time.Second, IdleTimeout: 8 * time.Second, Resends: 9}
 )
 
 // h2PingsFor: the PINGs of the profile's browser. Safari's (CFNetwork) are not

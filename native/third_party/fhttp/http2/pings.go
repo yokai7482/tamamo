@@ -5,6 +5,7 @@ package http2
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +25,13 @@ type PingPolicy struct {
 	// without, a PING with a payload of zeros. The connection is lost when
 	// nothing is read within IdleTimeout of it.
 	IdleAfter, IdleTimeout time.Duration
+	// Resends: a request that a failed PING ended before its response goes out
+	// again at once, on a new connection, at most Resends times, as the browsers
+	// do: Chrome twice (HttpNetworkTransaction::HandleIOError, kMaxRetryAttempts),
+	// Firefox up to 9 times (nsHttpTransaction::Close, Restart and
+	// network.http.request.max-attempts 10), whatever its method. A body that
+	// cannot be read again (no GetBody) once it started to go out is not resent.
+	Resends int
 }
 
 // ErrPingFailed (tamamo): the connection was closed because the server did not
@@ -32,10 +40,10 @@ type PingPolicy struct {
 var ErrPingFailed = errors.New("http2: connection lost: the server did not answer a PING")
 
 // pingState is a connection's side of the PingPolicy. Lock order: cc.mu, cc.wmu,
-// mu; a timer never waits for cc.wmu while it holds mu.
+// mu; nothing waits for cc.mu, cc.wmu or a write while it holds mu.
 type pingState struct {
 	born     time.Time    // the base of the times below (monotonic)
-	lastRead atomic.Int64 // the last frame read, set by the read loop
+	lastRead atomic.Int64 // the last read from the socket (pingReader)
 	lost     atomic.Bool  // the connection was closed by a failed PING
 
 	mu      sync.Mutex
@@ -65,8 +73,24 @@ func (cc *ClientConn) startPings() {
 	}
 }
 
-// noteRead: the read loop read a frame.
+// noteRead: bytes were read from the socket.
 func (cc *ClientConn) noteRead() { cc.ping.lastRead.Store(int64(cc.ping.now())) }
+
+// pingReader notes each read from the socket of a connection with a PingPolicy:
+// the browsers take any bytes read for a sign of life, a frame still arriving
+// too (Chrome's SpdySession::DoReadComplete, Firefox's Http2Session::OnWriteSegment).
+type pingReader struct {
+	r  io.Reader
+	cc *ClientConn
+}
+
+func (r pingReader) Read(b []byte) (int, error) {
+	n, err := r.r.Read(b)
+	if n > 0 {
+		r.cc.noteRead()
+	}
+	return n, err
+}
 
 // stopPings: the read loop ended.
 func (cc *ClientConn) stopPings() {
@@ -82,12 +106,29 @@ func (cc *ClientConn) stopPings() {
 }
 
 // pingAcked: a PING acknowledgement that answers no Ping call. As in the
-// browsers, any acknowledgement answers the PING in flight.
-func (cc *ClientConn) pingAcked() {
+// browsers, any acknowledgement answers the PING in flight. One with no PING in
+// flight is Chrome's connection error (SpdySession::OnPing, "Unexpected PING
+// ACK."); Firefox ignores it (Http2Session::RecvPing). cc.mu is held.
+func (cc *ClientConn) pingAcked() error {
 	p := &cc.ping
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	if cc.t.Pings.PrefaceAfter > 0 && !p.prefaceInFlight {
+		return goAwayConnError{ErrCodeProtocol, "Unexpected PING ACK."}
+	}
 	p.prefaceInFlight, p.idleInFlight = false, false
-	p.mu.Unlock()
+	return nil
+}
+
+// goAwayConnError (tamamo) is a connection error whose GOAWAY carries a reason,
+// as Chrome's do (SpdySession::DoDrainSession).
+type goAwayConnError struct {
+	code   ErrCode
+	reason string
+}
+
+func (e goAwayConnError) Error() string {
+	return "http2: connection error: " + e.code.String() + ": " + e.reason
 }
 
 // maybePrefacePing (Chrome's SpdySession::MaybeSendPrefacePing): after a HEADERS
@@ -99,19 +140,29 @@ func (cc *ClientConn) maybePrefacePing() {
 	}
 	p := &cc.ping
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	now := p.now()
 	if p.prefaceInFlight || p.checking || p.stopped || now <= p.read()+after {
+		p.mu.Unlock()
 		return
 	}
 	p.prefaceID++
 	var data [8]byte
 	binary.BigEndian.PutUint64(data[:], p.prefaceID)
-	if cc.fr.WritePing(false, data) != nil || cc.bw.Flush() != nil {
+	// in flight before it goes out: its acknowledgement may come at once
+	p.prefaceInFlight, p.checking = true, true
+	p.mu.Unlock()
+	// written outside p.mu: a write that blocks does not hold the read loop back
+	failed := cc.fr.WritePing(false, data) != nil || cc.bw.Flush() != nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if failed {
+		// the connection is broken, its read loop ends
+		p.prefaceInFlight, p.checking = false, false
 		return
 	}
-	p.prefaceInFlight, p.checking = true, true
-	p.prefaceTimer = time.AfterFunc(cc.t.Pings.PrefaceTimeout, func() { cc.checkPrefacePing(now) })
+	if !p.stopped {
+		p.prefaceTimer = time.AfterFunc(cc.t.Pings.PrefaceTimeout, func() { cc.checkPrefacePing(now) })
+	}
 }
 
 // checkPrefacePing (Chrome's SpdySession::CheckPingStatus): planned is when the
@@ -179,10 +230,21 @@ func (cc *ClientConn) idlePingTick() {
 }
 
 // pingFailed closes the connection, with the browser's GOAWAY unless a write
-// holds the connection for 250 ms. The read loop ends, and its requests fail
-// with ErrPingFailed (cleanup).
+// holds the connection for 250 ms. The read loop ends, and its requests fail with
+// ErrPingFailed (cleanup).
 func (cc *ClientConn) pingFailed(code ErrCode, debug []byte) {
 	cc.ping.lost.Store(true)
+	cc.goAwayBeforeClose(code, debug)
+	cc.closeConn()
+}
+
+// goAwayBeforeClose (tamamo) writes the GOAWAY of a connection about to close,
+// unless a write holds the connection for 250 ms. The connection takes no new
+// request from then on, as the browsers' draining one.
+func (cc *ClientConn) goAwayBeforeClose(code ErrCode, debug []byte) {
+	cc.mu.Lock()
+	cc.closing = true // no new request (idleStateLocked), no other GOAWAY (sendGoAway)
+	cc.mu.Unlock()
 	wrote := make(chan struct{})
 	go func() {
 		defer close(wrote)
@@ -197,5 +259,4 @@ func (cc *ClientConn) pingFailed(code ErrCode, debug []byte) {
 	case <-wrote:
 	case <-time.After(250 * time.Millisecond):
 	}
-	cc.closeConn()
 }

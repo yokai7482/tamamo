@@ -2068,7 +2068,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  		return nil, cl.dialErr
  	}
  	defer cl.useCount.Add(-1)
-@@ -275,16 +294,27 @@
+@@ -275,16 +294,28 @@
  			return nil, err
  		default:
  		}
@@ -2084,7 +2084,8 @@ diff --git a/http3/transport.go b/http3/transport.go
 +		// tamamo: a rejected request is sent again on its connection. If the server is
 +		// shutting that connection down (a GOAWAY came with the rejection), opening the
 +		// stream fails, nothing is sent, the connection has just left the pool, and the
-+		// request gets a third try, on a new connection
++		// request gets a third try, on a new connection. So does a request whose stream
++		// failed to open twice (errConnUnusable): nothing was sent either time
 +		if retry == 2 || retry == 1 && unusable == nil {
  			return nil, err
  		}
@@ -2099,7 +2100,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	}
  	return rsp, nil
  }
-@@ -302,6 +332,11 @@
+@@ -302,6 +333,11 @@
  	if !errors.As(err, &e) || e.ErrorCode != ErrCodeRequestRejected {
  		return nil, err
  	}
@@ -2111,7 +2112,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	// if the body is nil (or http.NoBody), it's safe to reuse this request and its body
  	if req.Body == nil || req.Body == http.NoBody {
  		return req, nil
-@@ -393,6 +428,16 @@
+@@ -393,6 +429,16 @@
  	}
  	// Replace existing ALPNs by H3
  	tlsConf.NextProtos = []string{NextProtoH3}
@@ -2128,7 +2129,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  
  	dial := t.Dial
  	if dial == nil {
-@@ -446,13 +491,39 @@
+@@ -446,13 +492,39 @@
  	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
  }
  
@@ -2171,7 +2172,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  }
  
  // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.
-@@ -475,6 +546,8 @@
+@@ -475,6 +547,8 @@
  		t.MaxResponseHeaderBytes,
  		t.DisableCompression,
  		t.Logger,
@@ -2180,7 +2181,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	)
  }
  
-@@ -489,6 +562,10 @@
+@@ -489,6 +563,10 @@
  		}
  	}
  	t.clients = nil
@@ -2191,7 +2192,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	if t.transport != nil {
  		if err := t.transport.Close(); err != nil {
  			return err
-@@ -544,4 +621,10 @@
+@@ -544,4 +622,10 @@
  			delete(t.clients, hostname)
  		}
  	}

@@ -588,6 +588,7 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 	addr := authorityAddr(req.URL.Scheme, req.URL.Host)
 	goAwayRetried := false // tamamo: see below
 	http11Retried := false
+	pingResends := 0
 	for retry := 0; ; retry++ {
 		var cc *ClientConn
 		var err error
@@ -650,6 +651,16 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 				}
 			}
 			return nil, unprocessed.notProcessed()
+		}
+		if errors.Is(err, ErrPingFailed) && pingResends < t.Pings.Resends {
+			// tamamo: a request that a failed PING ended before its response goes out
+			// again at once, on a new connection (PingPolicy.Resends)
+			if again, rerr := shouldRetryRequest(req, errClientConnUnusable, gotErrAfterReqBodyWrite); rerr == nil {
+				pingResends++
+				req = again
+				retry--
+				continue
+			}
 		}
 		if err != nil && retry <= 6 {
 			if req, err = shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); err == nil {
@@ -891,6 +902,9 @@ func (t *Transport) newClientConn(c net.Conn, addr string, singleUse bool) (*Cli
 	// MTU + crypto/tls record padding.
 	cc.bw = bufio.NewWriter(stickyErrWriter{&cc.werr, c})
 	cc.br = bufio.NewReader(c)
+	if t.Pings != (PingPolicy{}) {
+		cc.br = bufio.NewReader(pingReader{c, cc}) // tamamo: the reads count for the PINGs (pings.go)
+	}
 	cc.fr = NewFramer(cc.bw, cc.br)
 
 	customHeaderTableSize, ok := t.Settings[SettingHeaderTableSize]
@@ -2337,10 +2351,12 @@ func (cc *ClientConn) readLoop() {
 	rl := &clientConnReadLoop{cc: cc}
 	defer rl.cleanup()
 	cc.readerErr = rl.run()
+	// tamamo: the GOAWAY goes out (upstream left it in the write buffer), with
+	// Chrome's reason where tamamo has it (goAwayConnError), as the browsers' do
 	if ce, ok := cc.readerErr.(ConnectionError); ok {
-		cc.wmu.Lock()
-		cc.fr.WriteGoAway(0, ErrCode(ce), nil)
-		cc.wmu.Unlock()
+		cc.goAwayBeforeClose(ErrCode(ce), nil)
+	} else if ge, ok := cc.readerErr.(goAwayConnError); ok {
+		cc.goAwayBeforeClose(ge.code, []byte(ge.reason))
 	}
 }
 
@@ -2418,7 +2434,6 @@ func (rl *clientConnReadLoop) run() error {
 	}
 	for {
 		f, err := cc.fr.ReadFrame()
-		cc.noteRead()
 		if t != nil {
 			t.Reset(readIdleTimeout)
 		}
@@ -3160,8 +3175,8 @@ func (rl *clientConnReadLoop) processPing(f *PingFrame) error {
 		if c, ok := cc.pings[f.Data]; ok {
 			close(c)
 			delete(cc.pings, f.Data)
-		} else {
-			cc.pingAcked() // tamamo: a PING of the PingPolicy
+		} else if err := cc.pingAcked(); err != nil { // tamamo: a PING of the PingPolicy
+			return err
 		}
 
 		return nil

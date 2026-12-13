@@ -78,12 +78,12 @@ These limitations concern connections, DNS, and protocol features.
 
 If a connection disappears without a reset, for example after a NAT timeout or a network change, requests on it end with a timeout until the OS kernel notices, and a timeout does not reset the connection. This applies to HTTP/1.1, and to HTTP/2 under the profiles of clients that do not check their connections, such as Safari, the iOS apps, and OkHttp. To recover, call `session.reset_connection()`.
 
-Over HTTP/2, the Chromium and Firefox profiles send PINGs as their browser does, and close a connection whose server stops answering:
+Over HTTP/2, the Chromium and Firefox profiles send PINGs as their browser does, and close a connection whose server stops answering. Any bytes received count as an answer, a part of a frame too, so a slow download keeps its connection:
 
-* `chrome_*` except `chrome_ios_*`, `edge_*`, `opera_*`, `brave_*`, and a custom JA3 with `fill_custom_with_chrome_defaults=True`: a request on a connection that has received nothing for 10 seconds is followed by a PING. When nothing arrives within 10 seconds of it, the connection is closed.
-* `firefox_*` and `tor_*`: a connection that has received nothing for 58 seconds sends a PING, also when no request is waiting. When nothing arrives within 8 seconds of it, the connection is closed.
+* `chrome_*` except `chrome_ios_*`, `edge_*`, `opera_*`, `brave_*`, and a custom JA3 with `fill_custom_with_chrome_defaults=True`: a request, or a part of its body, sent on a connection that has received nothing for 10 seconds is followed by a PING, at most one every 10 seconds. When nothing arrives within 10 seconds of it, the connection is closed with Chrome's GOAWAY.
+* `firefox_*` and `tor_*`: a connection that has received nothing for 58 seconds sends a PING, also when no request is waiting. When nothing arrives within 8 seconds of it, the connection is closed with Firefox's GOAWAY.
 
-The requests on a connection closed this way raise `ConnectionClosed` with `the server did not answer a PING`, and `retries=` repeats them like other dropped connections. The next request opens a new connection. Other periodic PINGs, like `ReadIdleTimeout` in Go, are not sent, because the browsers do not send them.
+As in the browsers, a request on a connection closed this way that has not received its response is sent again at once on a new connection, whatever its method: up to 2 times under the Chromium profiles and up to 9 times under the Firefox profiles. These sends are not counted in `attempts`. After the last of them, or once its response has begun, the request raises `ConnectionClosed` with `the server did not answer a PING`, and `retries=` repeats it under its rules for dropped connections: by default, only for idempotent methods. The next request opens a new connection. Other periodic PINGs, like `ReadIdleTimeout` in Go, are not sent, because the browsers do not send them.
 
 ### A certificate asked for after the handshake is not sent
 

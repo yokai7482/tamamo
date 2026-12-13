@@ -305,7 +305,8 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry in
 		// tamamo: a rejected request is sent again on its connection. If the server is
 		// shutting that connection down (a GOAWAY came with the rejection), opening the
 		// stream fails, nothing is sent, the connection has just left the pool, and the
-		// request gets a third try, on a new connection
+		// request gets a third try, on a new connection. So does a request whose stream
+		// failed to open twice (errConnUnusable): nothing was sent either time
 		if retry == 2 || retry == 1 && unusable == nil {
 			return nil, err
 		}

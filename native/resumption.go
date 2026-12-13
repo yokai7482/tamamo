@@ -95,10 +95,7 @@ func withResumption(p profiles.ClientProfile, on bool) profiles.ClientProfile {
 		setPreSharedKey(&spec, on)
 		return spec, nil
 	}
-	q := profiles.NewClientProfile(id, p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
-		p.GetConnectionFlow(), p.GetPriorities(), p.GetHeaderPriority(), p.GetStreamID(), p.GetAllowHTTP(),
-		p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(), p.GetHttp3PseudoHeaderOrder(),
-		p.GetHttp3SendGreaseFrames())
+	q := p.WithClientHelloID(id)
 	if fp != nil {
 		q = q.WithHTTP3Fingerprint(fp)
 	}

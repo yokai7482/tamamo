@@ -352,8 +352,5 @@ func applyH3Capture(p profiles.ClientProfile, c *h3Capture, fix func(*tls.Client
 	if len(pseudo) == 0 {
 		pseudo = p.GetHttp3PseudoHeaderOrder()
 	}
-	np := profiles.NewClientProfile(p.GetClientHelloId(), p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
-		p.GetConnectionFlow(), p.GetPriorities(), p.GetHeaderPriority(), p.GetStreamID(), p.GetAllowHTTP(),
-		settings, order, 0, pseudo, false)
-	return np.WithHTTP3Fingerprint(fp), nil
+	return p.WithHTTP3Settings(settings, order, 0, pseudo, false).WithHTTP3Fingerprint(fp), nil
 }

@@ -206,3 +206,33 @@ func (c ClientProfile) WithHTTP2Pings(p http2.PingPolicy) ClientProfile {
 func (c ClientProfile) GetHTTP2Pings() http2.PingPolicy {
 	return c.http2Pings
 }
+
+// The With* methods below (tamamo) copy the whole profile and change one part of it,
+// so options NewClientProfile does not take (the HTTP/3 fingerprint, the PINGs) stay.
+
+// WithClientHelloID returns the profile with another ClientHello.
+func (c ClientProfile) WithClientHelloID(id tls.ClientHelloID) ClientProfile {
+	c.clientHelloId = id
+	return c
+}
+
+// WithHeaderPriority returns the profile with another priority of its HEADERS frames.
+func (c ClientProfile) WithHeaderPriority(p *http2.PriorityParam) ClientProfile {
+	c.headerPriority = p
+	return c
+}
+
+// WithStreamID returns the profile with another first stream id.
+func (c ClientProfile) WithStreamID(id uint32) ClientProfile {
+	c.streamID = id
+	return c
+}
+
+// WithHTTP3Settings returns the profile with other HTTP/3 settings, priority, pseudo-header
+// order and GREASE frames.
+func (c ClientProfile) WithHTTP3Settings(settings map[uint64]uint64, order []uint64, priorityParam uint32,
+	pseudoHeaderOrder []string, sendGreaseFrames bool) ClientProfile {
+	c.http3Settings, c.http3SettingsOrder, c.http3PriorityParam = settings, order, priorityParam
+	c.http3PseudoHeaderOrder, c.http3SendGreaseFrames = pseudoHeaderOrder, sendGreaseFrames
+	return c
+}

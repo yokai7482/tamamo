@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	stdtls "crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"net"
 	stdhttp "net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,12 +27,14 @@ import (
 
 // tapConn: a server's TLS connection that keeps what the client sent. In a hole
 // (hole set) it goes dead without a reset: what the client sends is kept but not
-// delivered, and what the server sends is dropped.
+// delivered, and what the server sends is dropped. Slow (slow set), what the
+// server sends goes out 512 bytes every 25 ms.
 type tapConn struct {
 	*stdtls.Conn
 	mu   sync.Mutex
 	got  bytes.Buffer
 	hole atomic.Bool
+	slow atomic.Bool
 }
 
 func (c *tapConn) Read(p []byte) (int, error) {
@@ -49,7 +53,27 @@ func (c *tapConn) Write(p []byte) (int, error) {
 	if c.hole.Load() {
 		return len(p), nil
 	}
-	return c.Conn.Write(p)
+	if !c.slow.Load() {
+		return c.Conn.Write(p)
+	}
+	for i := 0; i < len(p); i += 512 {
+		if _, err := c.Conn.Write(p[i:min(i+512, len(p))]); err != nil {
+			return i, err
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return len(p), nil
+}
+
+// writeFrame writes a frame of the server's own, whole in one write.
+func (c *tapConn) writeFrame(t *testing.T, write func(*xhttp2.Framer) error) {
+	var buf bytes.Buffer
+	if err := write(xhttp2.NewFramer(&buf, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Write(buf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // frames: the frames the client sent so far, one word each ("HEADERS:3",
@@ -83,8 +107,16 @@ func (c *tapConn) frames(t *testing.T) []string {
 }
 
 // pingServer: an HTTP/2 server over TLS whose connections are kept in order;
-// /hang answers when the request ends.
+// /hang answers when the request ends, /echo with the body of the request.
 func pingServer(t *testing.T) (addr string, conns func() []*tapConn) {
+	addr, conns, _ = deadPingServer(t)
+	return addr, conns
+}
+
+// deadPingServer: pingServer whose new connections go dead after the TLS
+// handshake while deadNew is set.
+func deadPingServer(t *testing.T) (addr string, conns func() []*tapConn, deadNew *atomic.Bool) {
+	deadNew = new(atomic.Bool)
 	cert := httptest.NewTLSServer(nil)
 	cert.Close()
 	ln, err := stdtls.Listen("tcp", "127.0.0.1:0", &stdtls.Config{
@@ -102,6 +134,14 @@ func pingServer(t *testing.T) (addr string, conns func() []*tapConn) {
 			<-r.Context().Done()
 			return
 		}
+		if r.URL.Path == "/echo" {
+			_, _ = io.Copy(w, r.Body)
+			return
+		}
+		if r.URL.Path == "/big" {
+			_, _ = w.Write(bytes.Repeat([]byte("x"), 20000))
+			return
+		}
 		_, _ = io.WriteString(w, "ok")
 	})
 	go func() {
@@ -116,6 +156,7 @@ func pingServer(t *testing.T) (addr string, conns func() []*tapConn) {
 			mu.Unlock()
 			go func() {
 				if tc.Handshake() == nil {
+					tc.hole.Store(deadNew.Load())
 					(&xhttp2.Server{}).ServeConn(tc, &xhttp2.ServeConnOpts{Handler: handler})
 				}
 				_ = tc.Close()
@@ -126,7 +167,7 @@ func pingServer(t *testing.T) (addr string, conns func() []*tapConn) {
 		mu.Lock()
 		defer mu.Unlock()
 		return append([]*tapConn(nil), all...)
-	}
+	}, deadNew
 }
 
 func pingTransport(p http2.PingPolicy) *http2.Transport {
@@ -289,6 +330,203 @@ func TestFirefoxIdlePing(t *testing.T) {
 	}
 }
 
+// A request that a failed PING ended before its response goes out again at once,
+// on a new connection, a POST too (PingPolicy.Resends); a body that cannot be
+// read again, once it started to go out, does not.
+func TestPingResend(t *testing.T) {
+	addr, conns := pingServer(t)
+	tr := pingTransport(http2.PingPolicy{PrefaceAfter: 500 * time.Millisecond, PrefaceTimeout: 500 * time.Millisecond, Resends: 2})
+	defer tr.CloseIdleConnections()
+	base := "https://" + addr
+	post := func(body io.Reader) (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, "POST", base+"/echo", body)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		return string(b), err
+	}
+	if err := pingGet(t, tr, base+"/"); err != nil {
+		t.Fatal(err)
+	}
+	conns()[0].hole.Store(true)
+	time.Sleep(750 * time.Millisecond)
+	start := time.Now()
+	got, err := post(strings.NewReader("hello"))
+	took := time.Since(start)
+	if err != nil || got != "hello" {
+		t.Fatalf("got %q, %v; want hello", got, err)
+	}
+	if took < 450*time.Millisecond || took > 3*time.Second {
+		t.Errorf("answered after %v, want about 500 ms", took)
+	}
+	if n := len(conns()); n != 2 {
+		t.Fatalf("%d connections, want 2", n)
+	}
+	if got, want := conns()[1].frames(t), []string{"HEADERS:1"}; !equalWords(got, want) {
+		t.Fatalf("frames of the new connection %v, want %v", got, want)
+	}
+
+	// GetBody nil: the body went out and is not sent again
+	conns()[1].hole.Store(true)
+	time.Sleep(750 * time.Millisecond)
+	if _, err := post(struct{ io.Reader }{strings.NewReader("hello")}); !errors.Is(err, http2.ErrPingFailed) {
+		t.Fatalf("err %v, want ErrPingFailed", err)
+	}
+	if n := len(conns()); n != 2 {
+		t.Fatalf("%d connections, want 2", n)
+	}
+}
+
+// The whole call: a POST of a Chromium profile that a failed PING ended goes
+// out again with its body.
+func TestPingResendCall(t *testing.T) {
+	saved := chromeH2Pings
+	defer func() { chromeH2Pings = saved }()
+	chromeH2Pings = http2.PingPolicy{PrefaceAfter: 300 * time.Millisecond, PrefaceTimeout: 300 * time.Millisecond, Resends: 2}
+	addr, conns := pingServer(t)
+	call := func(method, path, body string) map[string]any {
+		payload, _ := json.Marshal(map[string]any{
+			"requestMethod": method, "requestUrl": "https://" + addr + path, "requestBody": body,
+			"tlsClientIdentifier": "chrome_160", "sessionId": "pings-resend-call",
+			"headers": map[string]string{}, "headerOrder": []string{}, "timeoutMilliseconds": 5000,
+			"insecureSkipVerify": true, "isByteResponse": true})
+		return runCall(payload)
+	}
+	defer removePatchedSession("pings-resend-call")
+	if out := call("GET", "/", ""); out["status"] != 200 {
+		t.Fatalf("%v", out)
+	}
+	conns()[0].hole.Store(true)
+	time.Sleep(450 * time.Millisecond)
+	out := call("POST", "/echo", "hello")
+	body, _ := base64.StdEncoding.DecodeString(fmt.Sprint(out["body"]))
+	if out["status"] != 200 || string(body) != "hello" {
+		t.Fatalf("%v %q", out, body)
+	}
+	if n := len(conns()); n != 2 {
+		t.Fatalf("%d connections, want 2", n)
+	}
+}
+
+// Resends bounds the resends: on connections that all go dead, the request
+// fails with ErrPingFailed after Resends+1 of them.
+func TestPingResendLimit(t *testing.T) {
+	addr, conns, deadNew := deadPingServer(t)
+	deadNew.Store(true)
+	tr := pingTransport(http2.PingPolicy{IdleAfter: 200 * time.Millisecond, IdleTimeout: 200 * time.Millisecond, Resends: 2})
+	defer tr.CloseIdleConnections()
+	if err := pingGet(t, tr, "https://"+addr+"/"); !errors.Is(err, http2.ErrPingFailed) {
+		t.Fatalf("err %v, want ErrPingFailed", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	all := conns()
+	if len(all) != 3 {
+		t.Fatalf("%d connections, want 3", len(all))
+	}
+	for i, c := range all {
+		got := c.frames(t)
+		if len(got) < 3 || got[0] != "HEADERS:1" || got[len(got)-1] != "GOAWAY:INTERNAL_ERROR:" ||
+			!allWords(got[1:len(got)-1], "PING:0000000000000000") {
+			t.Fatalf("connection %d: frames %v, want HEADERS:1, PINGs of zeros, GOAWAY:INTERNAL_ERROR:", i, got)
+		}
+	}
+}
+
+// A PING ACK that answers no PING: Chrome closes the connection with its GOAWAY,
+// Firefox goes on.
+func TestUnexpectedPingAck(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		policy http2.PingPolicy
+		want   []string // the frames of the connection
+	}{
+		{"chrome", http2.PingPolicy{PrefaceAfter: time.Minute, PrefaceTimeout: time.Minute},
+			[]string{"HEADERS:1", "GOAWAY:PROTOCOL_ERROR:Unexpected PING ACK."}},
+		{"firefox", http2.PingPolicy{IdleAfter: time.Minute, IdleTimeout: time.Minute},
+			[]string{"HEADERS:1", "HEADERS:3"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			addr, conns := pingServer(t)
+			tr := pingTransport(c.policy)
+			defer tr.CloseIdleConnections()
+			url := "https://" + addr + "/"
+			if err := pingGet(t, tr, url); err != nil {
+				t.Fatal(err)
+			}
+			conns()[0].writeFrame(t, func(fr *xhttp2.Framer) error { return fr.WritePing(true, [8]byte{1}) })
+			time.Sleep(200 * time.Millisecond)
+			if err := pingGet(t, tr, url); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(100 * time.Millisecond)
+			if got := conns()[0].frames(t); !equalWords(got, c.want) {
+				t.Fatalf("frames %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// Any bytes read are a sign of life, as in the browsers: a long frame that comes
+// slowly keeps the connection, and a request sent meanwhile is followed by no PING.
+func TestPingSlowFrame(t *testing.T) {
+	addr, conns := pingServer(t)
+	tr := pingTransport(http2.PingPolicy{PrefaceAfter: 300 * time.Millisecond, PrefaceTimeout: 300 * time.Millisecond})
+	defer tr.CloseIdleConnections()
+	base := "https://" + addr
+	if err := pingGet(t, tr, base+"/"); err != nil {
+		t.Fatal(err)
+	}
+	conns()[0].slow.Store(true)
+	done := make(chan error, 1)
+	go func() { done <- pingGet(t, tr, base+"/big") }() // a DATA frame of 16384 bytes takes about 800 ms
+	time.Sleep(400 * time.Millisecond)
+	if err := pingGet(t, tr, base+"/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if n := len(conns()); n != 1 {
+		t.Fatalf("%d connections", n)
+	}
+	if got, want := conns()[0].frames(t), []string{"HEADERS:1", "HEADERS:3", "HEADERS:5"}; !equalWords(got, want) {
+		t.Fatalf("frames %v, want %v", got, want)
+	}
+}
+
+// A connection error sends its GOAWAY, as the browsers do; Go's http2 leaves it
+// in the write buffer.
+func TestConnectionErrorGoAway(t *testing.T) {
+	addr, conns := pingServer(t)
+	tr := pingTransport(http2.PingPolicy{})
+	defer tr.CloseIdleConnections()
+	url := "https://" + addr + "/"
+	if err := pingGet(t, tr, url); err != nil {
+		t.Fatal(err)
+	}
+	conns()[0].writeFrame(t, func(fr *xhttp2.Framer) error {
+		return fr.WriteSettings(xhttp2.Setting{ID: xhttp2.SettingInitialWindowSize, Val: 1 << 31})
+	})
+	time.Sleep(200 * time.Millisecond)
+	if err := pingGet(t, tr, url); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(conns()); n != 2 {
+		t.Fatalf("%d connections, want 2", n)
+	}
+	if got, want := conns()[0].frames(t), []string{"HEADERS:1", "GOAWAY:FLOW_CONTROL_ERROR:"}; !equalWords(got, want) {
+		t.Fatalf("frames %v, want %v", got, want)
+	}
+}
+
+// testJa3PSK: testJa3 with pre_shared_key (41) last
+const testJa3PSK = "771,4865-4866-4867-49195-49199,0-23-65281-10-11-35-16-13-51-45-43-41,29-23-24,0"
+
 // The profiles: Chromium sends Chrome's PINGs, Firefox and Tor Firefox's, other
 // clients none; a custom TLS client filled from Chrome sends Chrome's.
 func TestProfilePings(t *testing.T) {
@@ -298,27 +536,36 @@ func TestProfilePings(t *testing.T) {
 	firefoxH2Pings = http2.PingPolicy{IdleAfter: 200 * time.Millisecond, IdleTimeout: 300 * time.Millisecond}
 	for _, c := range []struct {
 		identifier string
-		ja3        bool
+		ja3        string // a custom JA3 filled from the profile, "" for the profile itself
+		resumption string // tlsResumption: "on", "off", "" for none
 		want       string // the PING after the pause, "" for none
 	}{
-		{"chrome_160", false, "PING:0000000000000001"},
-		{"edge_latest", false, "PING:0000000000000001"},
-		{"firefox_147", false, "PING:0000000000000000"},
-		{"tor_15", false, "PING:0000000000000000"},
-		{"safari_ios_18_0", false, ""},
-		{"chrome_ios_141", false, ""},
-		{"okhttp4_android_13", false, ""},
-		{"chrome_160", true, "PING:0000000000000001"},
+		{"chrome_160", "", "", "PING:0000000000000001"},
+		{"chrome_160", "", "off", "PING:0000000000000001"},
+		{"edge_latest", "", "", "PING:0000000000000001"},
+		{"firefox_147", "", "", "PING:0000000000000000"},
+		{"firefox_147", "", "on", "PING:0000000000000000"},
+		{"tor_15", "", "", "PING:0000000000000000"},
+		{"safari_ios_18_0", "", "", ""},
+		{"chrome_ios_141", "", "", ""},
+		{"okhttp4_android_13", "", "", ""},
+		{"chrome_160", testJa3, "", "PING:0000000000000001"},
+		// tls_resumption= changes the hello of the JA3: the PINGs stay
+		{"chrome_160", testJa3, "on", "PING:0000000000000001"},
+		{"chrome_160", testJa3PSK, "off", "PING:0000000000000001"},
 	} {
-		t.Run(fmt.Sprintf("%s-ja3=%v", c.identifier, c.ja3), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%s-ja3=%v-resumption=%s", c.identifier, c.ja3 != "", c.resumption), func(t *testing.T) {
 			addr, conns := pingServer(t)
 			in := map[string]any{"requestMethod": "GET", "requestUrl": "https://" + addr + "/",
-				"tlsClientIdentifier": c.identifier, "sessionId": "pings-" + c.identifier + fmt.Sprint(c.ja3),
+				"tlsClientIdentifier": c.identifier, "sessionId": fmt.Sprintf("pings-%s-%v-%s", c.identifier, c.ja3 != "", c.resumption),
 				"headers": map[string]string{}, "headerOrder": []string{}, "timeoutMilliseconds": 5000,
 				"insecureSkipVerify": true, "followRedirects": false}
-			if c.ja3 {
+			if c.ja3 != "" {
 				in["tlsClientIdentifier"] = ""
-				in["customTlsClient"] = map[string]any{"ja3String": testJa3, "chromeDefaultsProfile": c.identifier}
+				in["customTlsClient"] = map[string]any{"ja3String": c.ja3, "chromeDefaultsProfile": c.identifier}
+			}
+			if c.resumption != "" {
+				in["tlsResumption"] = c.resumption == "on"
 			}
 			raw, _ := json.Marshal(in)
 			var req src.RequestInput

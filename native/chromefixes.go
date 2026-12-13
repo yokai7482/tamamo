@@ -131,14 +131,7 @@ func withSpecFix(p profiles.ClientProfile, fix func(*tls.ClientHelloSpec)) profi
 		}
 		return s, err
 	}
-	q := profiles.NewClientProfile(id, p.GetSettings(), p.GetSettingsOrder(), p.GetPseudoHeaderOrder(),
-		p.GetConnectionFlow(), p.GetPriorities(), p.GetHeaderPriority(), p.GetStreamID(), p.GetAllowHTTP(),
-		p.GetHttp3Settings(), p.GetHttp3SettingsOrder(), p.GetHttp3PriorityParam(), p.GetHttp3PseudoHeaderOrder(),
-		p.GetHttp3SendGreaseFrames())
-	if fp := p.GetHTTP3Fingerprint(); fp != nil {
-		q = q.WithHTTP3Fingerprint(fp)
-	}
-	return q
+	return p.WithClientHelloID(id)
 }
 
 func withoutProtocol(list []string, proto string) []string {
