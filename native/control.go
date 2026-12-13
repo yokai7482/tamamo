@@ -692,9 +692,8 @@ type hopTransport struct {
 }
 
 // inUse counts a session's requests, each from RoundTrip until its response body
-// is closed, so closing the session can wait for them: a session is removed after
-// any failed request, and closing its transports at once would break the other requests
-// still running on it.
+// is closed, so closing the session can wait for them: closing its transports at
+// once would break the other requests still running on it.
 type inUse struct {
 	mu      sync.Mutex
 	active  int

@@ -154,6 +154,8 @@ In an `AsyncSession`, use `await a.reset_connection()`. This is useful after a n
 
 `reset_connection()` also forgets the session tickets, so the next handshake is a full one.
 
+A failed request does not reset the session. As in a browser, only the connection that failed is closed, and the session keeps its other connections, its tickets, and the servers where HTTP/3 does not work (see [Protocol selection](protocols.md#about-protocol-selection)).
+
 ## Resume TLS sessions
 
 A browser that has connected to a server before keeps the session ticket the server sent and resumes the TLS session on the next connection: the ClientHello carries the ticket in the `pre_shared_key` extension, and the handshake is shorter. A session does the same when its profile's client does. Chrome, Edge, Brave, Opera, Firefox, and the Android profiles resume, except `okhttp4_android_8`: okhttp on Android 8.0 never offered a session. Safari, Chrome on iOS, and apps on CFNetwork never offer a session, and neither do Tor Browser and Python `requests` (`cloudscraper`), so their profiles always do a full handshake. To change this, set `tls_resumption`:

@@ -1075,7 +1075,16 @@ diff --git a/http2/transport.go b/http2/transport.go
  		return
  	}
  	var maxConcurrentOkay bool
-@@ -981,7 +1061,7 @@
+@@ -975,13 +1055,15 @@
+ 		// writing it.
+ 		maxConcurrentOkay = true
+ 	} else {
+-		maxConcurrentOkay = int64(len(cc.streams)+1) < int64(cc.maxConcurrentStreams)
++		// tamamo: up to the server's limit, not one below it (golang/go#49045): a
++		// server that allows one stream at a time got a new connection per request
++		maxConcurrentOkay = int64(len(cc.streams)+1) <= int64(cc.maxConcurrentStreams)
+ 	}
+ 
  	st.canTakeNewRequest = cc.goAway == nil && !cc.closed && !cc.closing && maxConcurrentOkay &&
  		int64(cc.nextStreamID)+2*int64(cc.pendingRequests) < math.MaxInt32 &&
  		!cc.tooIdleLocked()
@@ -1084,7 +1093,33 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  	return
  }
-@@ -1163,18 +1243,28 @@
+@@ -1027,7 +1109,25 @@
+ 	if VerboseLogs {
+ 		cc.vlogf("http2: Transport closing idle conn %p (forSingleUse=%v, maxStream=%v)", cc, cc.singleUse, nextID-2)
+ 	}
++	cc.closeConn()
++}
++
++// closeConn (tamamo, from x/net): closeIfIdle also runs on the caller's goroutine
++// (a response body closed, a timeout), and a TLS close can wait up to 5 s to send
++// its close_notify to a peer that stopped reading: after 250 ms the connection
++// under TLS is closed.
++func (cc *ClientConn) closeConn() {
++	t := time.AfterFunc(250*time.Millisecond, cc.forceCloseConn)
++	defer t.Stop()
+ 	cc.tconn.Close()
++}
++
++func (cc *ClientConn) forceCloseConn() {
++	if tc, ok := cc.tconn.(interface{ NetConn() net.Conn }); ok {
++		if nc := tc.NetConn(); nc != nil {
++			nc.Close()
++		}
++	}
+ }
+ 
+ var shutdownEnterWaitStateHook = func() {}
+@@ -1163,18 +1263,28 @@
  	return 0
  }
  
@@ -1116,7 +1151,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	}
  
  	return nil
-@@ -1196,6 +1286,12 @@
+@@ -1196,6 +1306,12 @@
  
  func (cc *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
  	resp, _, err := cc.roundTrip(req)
@@ -1129,7 +1164,19 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  	return resp, err
  }
-@@ -1270,7 +1366,7 @@
+@@ -1218,6 +1334,11 @@
+ 	cc.mu.Lock()
+ 	if err := cc.awaitOpenSlotForRequest(req); err != nil {
+ 		cc.mu.Unlock()
++		if cc.singleUse {
++			// tamamo: a single-use connection that cannot take its request (a
++			// GOAWAY before it) takes no other: closed, not left to the idle timer
++			cc.closeIfIdle()
++		}
+ 
+ 		return nil, false, err
+ 	}
+@@ -1270,7 +1391,7 @@
  		// no need to keep writing)
  		traceWroteRequest(cs.trace, werr)
  
@@ -1138,7 +1185,19 @@ diff --git a/http2/transport.go b/http2/transport.go
  	}
  
  	var respHeaderTimer <-chan time.Time
-@@ -1468,7 +1564,10 @@
+@@ -1356,6 +1477,11 @@
+ 			// processResetStream already removed the
+ 			// stream from the streams map; no need for
+ 			// forgetStreamID.
++			if cc.singleUse {
++				// tamamo: a single-use connection closes once its request is done:
++				// the read loop closes it only after a response
++				cc.closeIfIdle()
++			}
+ 			return nil, cs.getStartedWrite(), cs.resetErr
+ 		case err := <-bodyWriter.resc:
+ 			bodyWritten = true
+@@ -1468,7 +1594,10 @@
  
  func (cc *ClientConn) requestGzip(req *http.Request) bool {
  	// TODO(bradfitz): this is a copy of the logic in net/http. Unify somewhere?
@@ -1149,7 +1208,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		req.Header.Get("Accept-Encoding") == "" &&
  		req.Header.Get("Range") == "" &&
  		req.Method != "HEAD" {
-@@ -1707,6 +1806,46 @@
+@@ -1707,6 +1836,46 @@
  }
  
  // requires cc.mu be held.
@@ -1196,7 +1255,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64) ([]byte, error) {
  	cc.hbuf.Reset()
  
-@@ -1746,11 +1885,11 @@
+@@ -1746,11 +1915,11 @@
  				continue
  			}
  
@@ -1210,7 +1269,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  			}
  		}
  	}
-@@ -1823,6 +1962,13 @@
+@@ -1823,6 +1992,13 @@
  			hdrs["accept-encoding"] = []string{"gzip, deflate, br"}
  		}
  
@@ -1224,7 +1283,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		// Formats and writes headers with f function
  		var didUA bool
  		var kvs []http.HeaderKeyValues
-@@ -1843,6 +1989,11 @@
+@@ -1843,6 +2019,11 @@
  				// for skip auto headers
  				// header["User-Agent"] = make([]string, 0)
  				// header["User-Agent"] = []string{}
@@ -1236,7 +1295,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  				continue
  			} else if strings.EqualFold(kv.Key, "host") {
  				// Host is :authority, already sent.
-@@ -1899,6 +2050,23 @@
+@@ -1899,6 +2080,23 @@
  			}
  		}
  
@@ -1260,7 +1319,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		if !didUA {
  			f("user-agent", defaultUserAgent)
  		}
-@@ -2028,6 +2196,13 @@
+@@ -2028,6 +2226,13 @@
  
  func (cc *ClientConn) forgetStreamID(id uint32) {
  	cc.streamByID(id, true)
@@ -1274,7 +1333,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  func (cc *ClientConn) streamByID(id uint32, andRemove bool) *clientStream {
-@@ -2055,6 +2230,63 @@
+@@ -2055,6 +2260,63 @@
  	_             incomparable
  	cc            *ClientConn
  	closeWhenIdle bool

@@ -165,8 +165,8 @@ func runCall(rawInput []byte) map[string]any {
 		sessionProxy = *in.ProxyUrl
 	}
 	client, session, withSession, clientErr := createPatchedClient(in, rawInput)
-	// a session removed (by a failed request) right after the lookup is closing:
-	// its replacement is built on the next lookup
+	// a session closed (Session.close, reset_connection) right after the lookup:
+	// a new one is built on the next lookup
 	for tries := 0; clientErr == nil && !holdSession(client, ctl); tries++ {
 		if tries == 3 {
 			return failure("request", "session was closed concurrently", ctl)
@@ -231,23 +231,15 @@ func runCall(rawInput []byte) map[string]any {
 	}
 	req = req.WithContext(withControl(ctx, ctl))
 	resp, err := wrapClient(client, sessionProxy).Do(req)
-	// a redirect may end on the session of another route: its failure breaks that
-	// session, and its connection carries the fingerprint
-	hopSession, hopClient := ctl.router.lastHop(session, client)
+	// a redirect may end on the session of another route, whose connection carries
+	// the fingerprint
+	_, hopClient := ctl.router.lastHop(session, client)
 	if err != nil {
-		out := errorPayload(err, ctl)
-		// a broken session is rebuilt on the next call; a cancelled or timed-out
-		// request leaves the pool usable (the transport already dropped the conn),
-		// and so does one HTTP/2 refused to send, or one that marked HTTP/3 broken
-		// for the server (the session remembers that and uses TCP)
-		var headerErr *http2.RequestHeaderError
-		var h3Broken *tls_client.HTTP3BrokenError
-		if withSession && !isControlCause(ctl) && !errors.As(err, &headerErr) && !errors.As(err, &h3Broken) && !isRouteError(err) {
-			if !removePatchedSession(hopSession, hopClient) {
-				src.RemoveSession(hopSession) // an upstream-built session
-			}
-		}
-		return out
+		// the session stays as it is, as a browser's does: the transports drop a
+		// failed connection themselves, and the session keeps its other connections,
+		// its TLS tickets and the servers where HTTP/3 is broken (it was rebuilt
+		// after any failure that was not a timeout or a cancel)
+		return errorPayload(err, ctl)
 	}
 	ctl.headersDone(opts.Stream)
 	resp.Body = &controlledBody{ReadCloser: resp.Body, ctl: ctl}
@@ -280,13 +272,7 @@ func runCall(rawInput []byte) map[string]any {
 	data, readErr := io.ReadAll(body)
 	_ = body.Close()
 	if readErr != nil {
-		out := errorPayload(readErr, ctl)
-		if withSession && !isControlCause(ctl) {
-			if !removePatchedSession(hopSession, hopClient) {
-				src.RemoveSession(hopSession) // an upstream-built session
-			}
-		}
-		return out
+		return errorPayload(readErr, ctl)
 	}
 	ctl.mu.Lock()
 	if ctl.bodyDone.IsZero() {
@@ -300,17 +286,6 @@ func runCall(rawInput []byte) map[string]any {
 
 func withControl(ctx context.Context, ctl *reqControl) context.Context {
 	return context.WithValue(ctx, controlKey{}, ctl)
-}
-
-// isControlCause: the request ended because of our own cancel/timeout.
-func isControlCause(ctl *reqControl) bool {
-	cause := context.Cause(ctl.ctx)
-	if cause == nil {
-		return false
-	}
-	var st *stageTimeout
-	var big *bodyTooLarge
-	return errors.Is(cause, errCancelled) || errors.As(cause, &st) || errors.As(cause, &big)
 }
 
 func finishPayload(payload map[string]any, in src.RequestInput, rawInput []byte, client tls_client.HttpClient,

@@ -2011,7 +2011,19 @@ diff --git a/http3/transport.go b/http3/transport.go
  	// PriorityParam specifies the PRIORITY header field value to send with requests.
  	// Chrome sends this value in HTTP/3 requests to indicate request priority.
  	// If 0, no PRIORITY header is sent.
-@@ -148,7 +160,7 @@
+@@ -128,7 +140,10 @@
+ 
+ 	newClientConn func(*quic.Conn) clientConn
+ 
+-	clients   map[string]*roundTripperWithCount
++	clients map[string]*roundTripperWithCount
++	// tamamo: connections out of clients that may still be open (a GOAWAY), closed
++	// with the transport
++	retired   map[*roundTripperWithCount]struct{}
+ 	transport *quic.Transport
+ 	closed    bool
+ }
+@@ -148,7 +163,7 @@
  func (t *Transport) init() error {
  	if t.newClientConn == nil {
  		t.newClientConn = func(conn *quic.Conn) clientConn {
@@ -2020,7 +2032,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  				conn,
  				t.EnableDatagrams,
  				t.AdditionalSettings,
-@@ -161,7 +173,11 @@
+@@ -161,7 +176,11 @@
  				t.MaxResponseHeaderBytes,
  				t.DisableCompression,
  				t.Logger,
@@ -2032,7 +2044,36 @@ diff --git a/http3/transport.go b/http3/transport.go
  		}
  	}
  	if t.QUICConfig == nil {
-@@ -302,6 +318,11 @@
+@@ -262,7 +281,7 @@
+ 	}
+ 
+ 	if cl.dialErr != nil {
+-		t.removeClient(hostname)
++		t.removeClient(hostname, cl)
+ 		return nil, cl.dialErr
+ 	}
+ 	defer cl.useCount.Add(-1)
+@@ -275,11 +294,18 @@
+ 			return nil, err
+ 		default:
+ 		}
++		// tamamo: only a connection that takes no more requests leaves the pool, as in
++		// Chrome. Upstream dropped it after any error, a stream reset too, and kept it
++		// open, out of reach of Close, until the server closed it; the next request
++		// opened a new connection
++		var unusable *errConnUnusable
++		if errors.As(err, &unusable) || cl.conn.Context().Err() != nil {
++			t.retireClient(hostname, cl)
++		}
+ 		if isRetried {
+ 			return nil, err
+ 		}
+ 
+-		t.removeClient(hostname)
+ 		req, err = canRetryRequest(err, req)
+ 		if err != nil {
+ 			return nil, err
+@@ -302,6 +328,11 @@
  	if !errors.As(err, &e) || e.ErrorCode != ErrCodeRequestRejected {
  		return nil, err
  	}
@@ -2044,7 +2085,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	// if the body is nil (or http.NoBody), it's safe to reuse this request and its body
  	if req.Body == nil || req.Body == http.NoBody {
  		return req, nil
-@@ -393,6 +414,16 @@
+@@ -393,6 +424,16 @@
  	}
  	// Replace existing ALPNs by H3
  	tlsConf.NextProtos = []string{NextProtoH3}
@@ -2061,7 +2102,50 @@ diff --git a/http3/transport.go b/http3/transport.go
  
  	dial := t.Dial
  	if dial == nil {
-@@ -475,6 +506,8 @@
+@@ -446,13 +487,39 @@
+ 	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
+ }
+ 
+-func (t *Transport) removeClient(hostname string) {
++// removeClient (tamamo: only cl, not a connection dialed since) forgets the client.
++func (t *Transport) removeClient(hostname string, cl *roundTripperWithCount) {
+ 	t.mutex.Lock()
+ 	defer t.mutex.Unlock()
+-	if t.clients == nil {
++	if t.clients[hostname] == cl {
++		delete(t.clients, hostname)
++	}
++}
++
++// retireClient (tamamo) takes a connection that takes no more requests out of the
++// pool. A closed one is gone; one in graceful shutdown keeps serving its requests
++// until the server closes it, and is closed with the transport otherwise.
++func (t *Transport) retireClient(hostname string, cl *roundTripperWithCount) {
++	t.mutex.Lock()
++	defer t.mutex.Unlock()
++	if t.clients[hostname] == cl {
++		delete(t.clients, hostname)
++	}
++	if t.closed || cl.conn.Context().Err() != nil {
+ 		return
+ 	}
+-	delete(t.clients, hostname)
++	if _, ok := t.retired[cl]; ok {
++		return
++	}
++	if t.retired == nil {
++		t.retired = make(map[*roundTripperWithCount]struct{})
++	}
++	t.retired[cl] = struct{}{}
++	context.AfterFunc(cl.conn.Context(), func() {
++		t.mutex.Lock()
++		delete(t.retired, cl)
++		t.mutex.Unlock()
++	})
+ }
+ 
+ // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.
+@@ -475,6 +542,8 @@
  		t.MaxResponseHeaderBytes,
  		t.DisableCompression,
  		t.Logger,
@@ -2070,6 +2154,29 @@ diff --git a/http3/transport.go b/http3/transport.go
  	)
  }
  
+@@ -489,6 +558,10 @@
+ 		}
+ 	}
+ 	t.clients = nil
++	for cl := range t.retired {
++		_ = cl.Close()
++	}
++	t.retired = nil
+ 	if t.transport != nil {
+ 		if err := t.transport.Close(); err != nil {
+ 			return err
+@@ -544,4 +617,10 @@
+ 			delete(t.clients, hostname)
+ 		}
+ 	}
+-}
++	for cl := range t.retired {
++		if cl.useCount.Load() == 0 {
++			cl.Close()
++			delete(t.retired, cl)
++		}
++	}
++}
 diff --git a/interface.go b/interface.go
 --- a/interface.go
 +++ b/interface.go

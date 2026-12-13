@@ -34,9 +34,14 @@ def native():
 class H2Server:
     """Minimal HTTP/2 server: answers every request stream with 200 "ok".
     ``frames`` records what clients sent: (type, flags, stream, payload). In
-    ``_respond``, ``self.conn`` is of the connection being served: ``number`` (1 for
-    the first one), ``streams`` (its request streams so far, this one last) and
-    ``flags`` (of this request's HEADERS: 1 = END_STREAM, a request without a body)."""
+    ``_respond``, ``self.conn`` (a ``threading.local``, set once the TLS handshake of
+    the connection succeeds) is of the connection being served: ``number`` (1 for the
+    first one), ``request`` (1 for the first request to the server, over every
+    connection), ``streams`` (its request streams so far, this one last) and ``flags``
+    (of this request's HEADERS: 1 = END_STREAM, a request without a body).
+    ``settings``: the payload of the server's SETTINGS frame."""
+
+    settings = b""
 
     def __init__(self, port: int = 0, tls: bool = True):
         self.tls = tls  # False: HTTP/2 over cleartext with prior knowledge (h2c)
@@ -87,7 +92,7 @@ class H2Server:
                     self.connections += 1
                     self.conn.number, self.conn.streams = self.connections, []
                 self.preface = self._read(s, 24)  # client preface
-                s.sendall(self._frame(4, 0, 0))
+                s.sendall(self._frame(4, 0, 0, self.settings))
                 while True:
                     head = self._read(s, 9)
                     length = int.from_bytes(head[:3], "big")
@@ -100,6 +105,7 @@ class H2Server:
                     elif kind == 1:  # HEADERS (END_HEADERS assumed: small requests)
                         with self._count:
                             self.streams += 1
+                            self.conn.request = self.streams
                         self.conn.streams.append(stream)
                         self.conn.flags = flags
                         self._respond(s, stream)
@@ -230,7 +236,7 @@ def test_a_request_that_the_server_wants_over_http1_is_not_sent_again(native, cl
     # again when that is safe, but not this one (a GET went out twice, or four times)
     class Refusing(H2Server):
         def _respond(self, s, stream: int) -> None:
-            if http_version == "3" and self.streams == 1:  # the first request
+            if http_version == "3" and self.conn.request == 1:  # the first request
                 super()._respond(s, stream)
             elif close == "stream":
                 s.sendall(self._frame(3, 0, stream, struct.pack(">I", 0xD)))
@@ -314,28 +320,36 @@ def test_another_request_that_a_goaway_for_http1_did_not_process_is_sent_again(n
     assert (srv.connections, srv.streams) == ((2, 3) if last == "refused" else (3, 4))
 
 
+@pytest.mark.parametrize("end", ["closed", "reset"])
 @pytest.mark.parametrize("profile", [None, "okhttp4_android_13", "firefox_117", "h2c"])
-def test_a_request_that_asks_to_close_the_connection_gets_one_of_its_own(native, profile):
+def test_a_request_that_asks_to_close_the_connection_gets_one_of_its_own(native, profile, end):
     # "Connection: close" over HTTP/2: the request goes on a connection of its own,
     # which closes once the request is done, also when the client closes the response
-    # early (it stayed open until the idle timeout, and Session.close() left it).
-    # Before, with a profile whose first stream is not 1, it took no request and
-    # was dialed again until the request timed out
+    # early or the server resets the stream before its response (it stayed open until
+    # the idle timeout, and Session.close() left it). Before, with a profile whose
+    # first stream is not 1, it took no request and was dialed again until the
+    # request timed out
     class Streaming(H2Server):
         def _respond(self, s, stream: int) -> None:
-            if self.conn.number == 1:  # the headers and part of the body
-                s.sendall(self._frame(1, 4, stream, b"\x88") + self._frame(0, 0, stream, b"x" * 100))
-            else:
+            if self.conn.number != 1:
                 super()._respond(s, stream)
+            elif end == "closed":  # the headers and part of the body
+                s.sendall(self._frame(1, 4, stream, b"\x88") + self._frame(0, 0, stream, b"x" * 100))
+            else:  # RST_STREAM HTTP_1_1_REQUIRED
+                s.sendall(self._frame(3, 0, stream, struct.pack(">I", 0xD)))
 
     srv = Streaming(tls=profile != "h2c")
     url = f"{'http' if profile == 'h2c' else 'https'}://127.0.0.1:{srv.port}/"
     kwargs = {"http_version": "2"} if profile == "h2c" else {"client_identifier": profile} if profile else {}
     try:
         with Session(verify=False, timeout=5, **kwargs) as s:
-            with s.get(url, headers={"Connection": "close"}, stream=True) as r:
-                assert (r.status_code, r.used_protocol) == (200, "HTTP/2.0")
-                assert next(r.iter_bytes(10))
+            if end == "closed":
+                with s.get(url, headers={"Connection": "close"}, stream=True) as r:
+                    assert (r.status_code, r.used_protocol) == (200, "HTTP/2.0")
+                    assert next(r.iter_bytes(10))
+            else:
+                with pytest.raises(ProtocolError, match=r"http_version='1\.1'"):
+                    s.get(url, headers={"Connection": "close"})
             deadline = time.monotonic() + 5
             while srv.disconnected < 1 and time.monotonic() < deadline:
                 time.sleep(0.01)
@@ -386,6 +400,23 @@ def test_http2_works_and_is_reported_consistently(h2):
     assert first.connection_info["connection_reused"] is False
     assert second.connection_info["connection_reused"] is True
     assert h2.connections == 1 and h2.streams == 2
+
+
+def test_a_server_that_allows_one_stream_at_a_time_keeps_its_connection(native):
+    # SETTINGS_MAX_CONCURRENT_STREAMS = 1: the requests one after another share the
+    # connection, as in browsers. A connection took requests up to one below the
+    # server's limit, so every request here went on a new connection
+    class OneStream(H2Server):
+        settings = struct.pack(">HI", 3, 1)
+
+    srv = OneStream()
+    try:
+        with Session(verify=False, timeout=5, http_version="2") as s:
+            reused = [s.get(f"https://127.0.0.1:{srv.port}/").connection_info["connection_reused"]
+                      for _ in range(3)]
+        assert reused == [False, True, True] and (srv.connections, srv.streams) == (1, 3)
+    finally:
+        srv.close()
 
 
 @pytest.mark.parametrize("options", [{}, {"client_identifier": "okhttp4_conscrypt"}], ids=["chrome", "okhttp"])

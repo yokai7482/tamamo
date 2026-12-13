@@ -145,13 +145,26 @@ func retryRequest(req *http.Request, err error) *http.Request {
 	return again
 }
 
-// http11Refusal (tamamo): err is the refusal of an HTTP/2 server that serves the
-// request over HTTP/1.1 only (HTTP_1_1_REQUIRED, of the stream or the connection).
+// refusedOnly: err refuses this request only, and the protocol still serves the
+// host's other requests: HTTP/2 refused to send it (nothing wrong with the
+// connection), or the server asks for HTTP/1.1 and would refuse it again (fhttp
+// has sent it once more if the server did not process it).
+func refusedOnly(err error) bool {
+	var headerErr *http2.RequestHeaderError
+	return errors.As(err, &headerErr) || http11Refusal(err)
+}
+
+// http11Refusal (tamamo): err is the refusal of a server that serves the request
+// over HTTP/1.1 only: HTTP_1_1_REQUIRED of an HTTP/2 stream or connection, or
+// H3_VERSION_FALLBACK of an HTTP/3 stream. An HTTP/3 connection closed with it
+// marks HTTP/3 broken instead (http3Broke), and the request may go again over TCP.
 func http11Refusal(err error) bool {
 	var stream http2.StreamError
 	var away http2.GoAwayError
+	var h3 *http3.Error
 	return errors.As(err, &stream) && stream.Code == http2.ErrCodeHTTP11Required ||
-		errors.As(err, &away) && away.ErrCode == http2.ErrCodeHTTP11Required
+		errors.As(err, &away) && away.ErrCode == http2.ErrCodeHTTP11Required ||
+		errors.As(err, &h3) && h3.Remote && !h3.Connection && h3.ErrorCode == http3.ErrCodeVersionFallback
 }
 
 // errHTTP3Broken: the race left HTTP/3 out (see brokenHTTP3).
@@ -263,14 +276,7 @@ func (pr *protocolRacer) tryUseCachedProtocol(req *http.Request, addr string, ge
 	if err == nil {
 		return resp, nil, nil // Success!
 	}
-	var headerErr *http2.RequestHeaderError
-	if errors.As(err, &headerErr) {
-		return nil, err, nil // refused before sending: nothing wrong with the connection
-	}
-	if http11Refusal(err) {
-		// tamamo: the server refused this request over HTTP/2 and asks for HTTP/1.1.
-		// It would refuse it again, and the protocol still serves the host's other
-		// requests (fhttp has sent it once more if the server did not process it)
+	if refusedOnly(err) {
 		return nil, err, nil
 	}
 
@@ -466,6 +472,13 @@ func (pr *protocolRacer) attemptHTTP2(req *http.Request, addr string, getTranspo
 	}
 
 	resp, err := pr.roundTrip(h2Transport, req, addr)
+	if err != nil && req.Context().Err() == nil && !refusedOnly(err) {
+		// tamamo: as after a failure of the remembered protocol (tryUseCachedProtocol):
+		// the next race dials again instead of taking this transport for a working
+		// connection, which claimed the request without a handshake even while TCP
+		// kept failing and HTTP/3 would have connected
+		pr.discardTransport("h2", addr, h2Transport)
+	}
 	resultCh <- racingResult{protocol: "h2", response: resp, err: err}
 }
 

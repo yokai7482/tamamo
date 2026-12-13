@@ -1453,16 +1453,11 @@ func storePatchedSession(session string, client tls_client.HttpClient) tls_clien
 }
 
 // removePatchedSession forgets the session (later calls build a new client) and
-// closes its client once the calls still using it are done. With only set, the
-// session is removed only while it still has that client: a request that failed
-// on a client already replaced must not close the replacement. The close runs
+// closes its client once the calls still using it are done. The close runs
 // outside the sessions lock: it can wait for dials in progress.
-func removePatchedSession(session string, only ...tls_client.HttpClient) bool {
+func removePatchedSession(session string) bool {
  patchedSessions.Lock()
  client, ok := patchedSessions.m[session]
- if ok && len(only) > 0 && client != only[0] {
-  ok = false
- }
  if ok {
   delete(patchedSessions.m, session)
  }

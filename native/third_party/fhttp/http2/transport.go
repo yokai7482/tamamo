@@ -1055,7 +1055,9 @@ func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
 		// writing it.
 		maxConcurrentOkay = true
 	} else {
-		maxConcurrentOkay = int64(len(cc.streams)+1) < int64(cc.maxConcurrentStreams)
+		// tamamo: up to the server's limit, not one below it (golang/go#49045): a
+		// server that allows one stream at a time got a new connection per request
+		maxConcurrentOkay = int64(len(cc.streams)+1) <= int64(cc.maxConcurrentStreams)
 	}
 
 	st.canTakeNewRequest = cc.goAway == nil && !cc.closed && !cc.closing && maxConcurrentOkay &&
@@ -1107,7 +1109,25 @@ func (cc *ClientConn) closeIfIdle() {
 	if VerboseLogs {
 		cc.vlogf("http2: Transport closing idle conn %p (forSingleUse=%v, maxStream=%v)", cc, cc.singleUse, nextID-2)
 	}
+	cc.closeConn()
+}
+
+// closeConn (tamamo, from x/net): closeIfIdle also runs on the caller's goroutine
+// (a response body closed, a timeout), and a TLS close can wait up to 5 s to send
+// its close_notify to a peer that stopped reading: after 250 ms the connection
+// under TLS is closed.
+func (cc *ClientConn) closeConn() {
+	t := time.AfterFunc(250*time.Millisecond, cc.forceCloseConn)
+	defer t.Stop()
 	cc.tconn.Close()
+}
+
+func (cc *ClientConn) forceCloseConn() {
+	if tc, ok := cc.tconn.(interface{ NetConn() net.Conn }); ok {
+		if nc := tc.NetConn(); nc != nil {
+			nc.Close()
+		}
+	}
 }
 
 var shutdownEnterWaitStateHook = func() {}
@@ -1314,6 +1334,11 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 	cc.mu.Lock()
 	if err := cc.awaitOpenSlotForRequest(req); err != nil {
 		cc.mu.Unlock()
+		if cc.singleUse {
+			// tamamo: a single-use connection that cannot take its request (a
+			// GOAWAY before it) takes no other: closed, not left to the idle timer
+			cc.closeIfIdle()
+		}
 
 		return nil, false, err
 	}
@@ -1452,6 +1477,11 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 			// processResetStream already removed the
 			// stream from the streams map; no need for
 			// forgetStreamID.
+			if cc.singleUse {
+				// tamamo: a single-use connection closes once its request is done:
+				// the read loop closes it only after a response
+				cc.closeIfIdle()
+			}
 			return nil, cs.getStartedWrite(), cs.resetErr
 		case err := <-bodyWriter.resc:
 			bodyWritten = true

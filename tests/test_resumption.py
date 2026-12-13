@@ -218,6 +218,17 @@ def test_tls_resumption_on(sniffer):
     assert resumed == [False, True, True] and hellos[1]["order"][-1] == PSK
 
 
+def test_a_failed_request_keeps_the_tickets(sniffer):
+    # a request that fails, here to another server, leaves the session its tickets,
+    # as in browsers: the next connection resumes. The session was rebuilt after such
+    # a failure, and its next handshake was a full one
+    with Session(verify=False, timeout=10, client_identifier="chrome_133") as s:
+        assert s.get(f"https://localhost:{sniffer.port}/close0").fingerprint["tls_resumed"] is False
+        with pytest.raises(tamamo.RequestError):
+            s.get("https://localhost:1/")
+        assert s.get(f"https://localhost:{sniffer.port}/close1").fingerprint["tls_resumed"] is True
+
+
 def test_ja3_session_follows_tls_resumption(sniffer):
     ja3 = ("771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,"
            "0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17613,4588-29-23-24,0")

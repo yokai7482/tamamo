@@ -375,6 +375,29 @@ def test_broken_http3_falls_back_to_tcp(native):
         h3.close()
 
 
+def test_a_failed_request_leaves_the_session_as_it_is(native):
+    # a request that fails, here to another server, leaves the session its
+    # connections and the servers where HTTP/3 is broken, as in browsers. The session
+    # was rebuilt after such a failure: the next request opened a new connection,
+    # and a POST went again over the broken HTTP/3 and failed
+    h2, h3 = _servers_on_one_port()
+    try:
+        h3.fail = True
+        url = f"https://localhost:{h3.port}/"
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with Session(verify=False, timeout=8, http_version="3") as s:
+                assert s.get(url).used_protocol == "HTTP/2.0"
+                with pytest.raises(tamamo.RequestError):
+                    s.get("https://localhost:1/")
+                r = s.post(url, data=b"once")
+                assert (r.used_protocol, r.connection_info["connection_reused"]) == ("HTTP/2.0", True)
+        assert (len(h3.requests), h3.connections, h2.connections, h2.streams) == (1, 1, 1, 2)
+    finally:
+        h2.close()
+        h3.close()
+
+
 def test_closed_http3_sessions_release_their_sockets(h3):
     # a closed HTTP/3 session leaves no UDP socket, QUIC connection or goroutine behind
     # (the racing transport that won is closed with the session too)
@@ -435,7 +458,7 @@ def test_redirect_survives_a_failed_sibling_request(bad):
     # session between the hops (no "http3: transport is closed")
     class Redirecting(H2Server):
         def _respond(self, s, stream):
-            if self.streams == 2:
+            if self.conn.request == 2:
                 time.sleep(1.0)
                 # :status 302, location: /final (HPACK literals, static name indexes 8 and 46)
                 s.sendall(self._frame(1, 5, stream, b"\x08\x03302\x0f\x1f\x06/final"))
@@ -590,7 +613,7 @@ def test_http2_timeout_keeps_the_connection(native):
     # protocol — the next request reuses the connection instead of racing again
     class Slow(H2Server):
         def _respond(self, s, stream):
-            if self.streams == 2:
+            if self.conn.request == 2:
                 time.sleep(1.5)
             super()._respond(s, stream)
 
@@ -859,34 +882,95 @@ def test_a_close_after_the_request_is_told_by_its_code(native, close):
     assert error.stage in ("write", "read")
 
 
-@pytest.mark.parametrize("close", ["stream", "connection"])
-def test_a_request_that_the_server_wants_over_http1_is_not_sent_again(native, close):
+@pytest.mark.parametrize("method, close", [("POST", "stream"), ("POST", "connection"), ("GET", "stream")])
+def test_a_request_that_the_server_wants_over_http1_is_not_sent_again(native, method, close):
     # H3_VERSION_FALLBACK (0x110): the server cannot serve the request over HTTP/3 and
     # asks for HTTP/1.1, as HTTP_1_1_REQUIRED does over HTTP/2. A ProtocolError of its
-    # stage that says what to do, sent once. A POST, which does not fall back to TCP
-    from h3raw import RawH3Server
+    # stage that says what to do, sent once. A POST, which does not fall back to TCP,
+    # and a GET on the connection that won the race, refused by its stream: it was
+    # raced again (sent twice), and the session dropped its HTTP/3 connection, which
+    # serves the next request
+    from h3raw import STATUS_200, RawH3Server, frame
 
     requests = []
 
     def respond(proto, sid):
-        requests.append(sid)
-        if close == "stream":
+        requests.append((sid, id(proto)))
+        if method == "GET" and len(requests) != 2:  # the GET before the refused one, and after
+            proto._quic.send_stream_data(sid, frame(1, b"\x00\x00" + STATUS_200) + frame(0, b"ok"), end_stream=True)
+        elif close == "stream":
             proto._quic.reset_stream(sid, 0x110)
         else:
             proto._quic.close(error_code=0x110)
 
     srv = RawH3Server(respond)
+    url = f"https://127.0.0.1:{srv.port}/"
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             with Session(verify=False, timeout=10, http_version="3", retries=tamamo.Retry(total=2, backoff=0)) as s:
+                if method == "GET":
+                    assert s.get(url).used_protocol == "HTTP/3.0"
                 with pytest.raises(tamamo.ProtocolError, match=r"http_version='1\.1'") as info:
-                    s.post(f"https://127.0.0.1:{srv.port}/", data=b"pay=1")
+                    s.request(method, url, data=b"pay=1" if method == "POST" else None)
+                if method == "GET":
+                    assert s.get(url).used_protocol == "HTTP/3.0"
     finally:
         srv.close()
     error = info.value
-    assert (error.retryable, error.attempts, len(requests)) == (False, 1, 1), repr(error)
+    assert (error.retryable, error.attempts) == (False, 1), repr(error)
     assert error.stage in ("write", "read")
+    if method == "GET":
+        assert len(requests) == 3 and len({conn for _, conn in requests}) == 1, requests
+    else:
+        assert len(requests) == 1, requests
+
+
+@pytest.mark.parametrize("code, connections", [(0x10B, 1), (0x10C, 2), (0x110, 1)],
+                         ids=["rejected", "cancelled", "fallback"])
+def test_a_reset_request_leaves_no_connection_open(native, code, connections):
+    # the server resets the second request: H3_REQUEST_REJECTED (0x10b, not processed)
+    # sends it again on the same connection; H3_REQUEST_CANCELLED (0x10c) fails it, and
+    # the next request races on a new connection; H3_VERSION_FALLBACK (0x110) refuses it
+    # and the connection serves the next request. No connection stays open after
+    # Session.close(): a connection with a reset stream was taken out of the pool and
+    # left open until the server closed it, and the next request opened another one
+    from aioquic.quic.events import ConnectionTerminated
+    from h3raw import STATUS_200, RawH3Server, frame
+
+    requests, ended = [], set()
+
+    def respond(proto, sid):
+        requests.append(id(proto))
+        if len(requests) == 2:
+            proto._quic.reset_stream(sid, code)
+        else:
+            proto._quic.send_stream_data(sid, frame(1, b"\x00\x00" + STATUS_200) + frame(0, b"ok"), end_stream=True)
+
+    def on_event(proto, ev):
+        if isinstance(ev, ConnectionTerminated):
+            ended.add(id(proto))
+
+    srv = RawH3Server(respond, on_event=on_event)
+    url = f"https://127.0.0.1:{srv.port}/"
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with Session(verify=False, timeout=10, http_version="3") as s:
+                assert s.get(url).used_protocol == "HTTP/3.0"
+                if code == 0x10B:
+                    assert s.post(url, data=b"once").status_code == 200
+                else:
+                    with pytest.raises(tamamo.RequestError):
+                        s.post(url, data=b"once")
+                r = s.get(url)
+                assert (r.used_protocol, r.connection_info["connection_reused"]) == ("HTTP/3.0", connections == 1)
+        deadline = time.monotonic() + 5
+        while set(requests) - ended and time.monotonic() < deadline:
+            time.sleep(0.05)
+    finally:
+        srv.close()
+    assert len(set(requests)) == connections and set(requests) <= ended, (requests, ended)
 
 
 @pytest.mark.parametrize("field", ["upper", "eof", "pseudo", "content_length", "trailer"])

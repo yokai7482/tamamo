@@ -140,7 +140,10 @@ type Transport struct {
 
 	newClientConn func(*quic.Conn) clientConn
 
-	clients   map[string]*roundTripperWithCount
+	clients map[string]*roundTripperWithCount
+	// tamamo: connections out of clients that may still be open (a GOAWAY), closed
+	// with the transport
+	retired   map[*roundTripperWithCount]struct{}
 	transport *quic.Transport
 	closed    bool
 }
@@ -278,7 +281,7 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 	}
 
 	if cl.dialErr != nil {
-		t.removeClient(hostname)
+		t.removeClient(hostname, cl)
 		return nil, cl.dialErr
 	}
 	defer cl.useCount.Add(-1)
@@ -291,11 +294,18 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 			return nil, err
 		default:
 		}
+		// tamamo: only a connection that takes no more requests leaves the pool, as in
+		// Chrome. Upstream dropped it after any error, a stream reset too, and kept it
+		// open, out of reach of Close, until the server closed it; the next request
+		// opened a new connection
+		var unusable *errConnUnusable
+		if errors.As(err, &unusable) || cl.conn.Context().Err() != nil {
+			t.retireClient(hostname, cl)
+		}
 		if isRetried {
 			return nil, err
 		}
 
-		t.removeClient(hostname)
 		req, err = canRetryRequest(err, req)
 		if err != nil {
 			return nil, err
@@ -477,13 +487,39 @@ func (t *Transport) resolveUDPAddr(ctx context.Context, network, addr string) (*
 	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
 }
 
-func (t *Transport) removeClient(hostname string) {
+// removeClient (tamamo: only cl, not a connection dialed since) forgets the client.
+func (t *Transport) removeClient(hostname string, cl *roundTripperWithCount) {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
-	if t.clients == nil {
+	if t.clients[hostname] == cl {
+		delete(t.clients, hostname)
+	}
+}
+
+// retireClient (tamamo) takes a connection that takes no more requests out of the
+// pool. A closed one is gone; one in graceful shutdown keeps serving its requests
+// until the server closes it, and is closed with the transport otherwise.
+func (t *Transport) retireClient(hostname string, cl *roundTripperWithCount) {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if t.clients[hostname] == cl {
+		delete(t.clients, hostname)
+	}
+	if t.closed || cl.conn.Context().Err() != nil {
 		return
 	}
-	delete(t.clients, hostname)
+	if _, ok := t.retired[cl]; ok {
+		return
+	}
+	if t.retired == nil {
+		t.retired = make(map[*roundTripperWithCount]struct{})
+	}
+	t.retired[cl] = struct{}{}
+	context.AfterFunc(cl.conn.Context(), func() {
+		t.mutex.Lock()
+		delete(t.retired, cl)
+		t.mutex.Unlock()
+	})
 }
 
 // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.
@@ -522,6 +558,10 @@ func (t *Transport) Close() error {
 		}
 	}
 	t.clients = nil
+	for cl := range t.retired {
+		_ = cl.Close()
+	}
+	t.retired = nil
 	if t.transport != nil {
 		if err := t.transport.Close(); err != nil {
 			return err
@@ -575,6 +615,12 @@ func (t *Transport) CloseIdleConnections() {
 		if cl.useCount.Load() == 0 {
 			cl.Close()
 			delete(t.clients, hostname)
+		}
+	}
+	for cl := range t.retired {
+		if cl.useCount.Load() == 0 {
+			cl.Close()
+			delete(t.retired, cl)
 		}
 	}
 }
