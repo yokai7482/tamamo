@@ -1397,9 +1397,13 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 		return "protocol", "connect"
 	}
 	if stage != "body" && http11Required(err) {
-		// the same request over HTTP/2 or HTTP/3 meets it again. Not once its response
-		// has begun: a GOAWAY or QUIC close for another request fails every stream of
-		// the connection, and this one was served
+		// the same request over HTTP/2 or HTTP/3 meets it again. A GOAWAY or QUIC close
+		// does not say which request the server refuses, so every request of the
+		// connection that waits for its response gets it, as in Chrome
+		// (ERR_HTTP_1_1_REQUIRED, which it sends again over HTTP/1.1); one that the
+		// server did not process is sent once more first (fhttp setGoAway), and
+		// fails at the connect stage (NotSentError). Not once its response has begun:
+		// that one was served
 		return "protocol", stage
 	}
 	var pe *proxyDialError

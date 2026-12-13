@@ -325,22 +325,45 @@ func (c *legTLSConn) Write(p []byte) (int, error) {
 
 // legTLSFailure: err of the TLS connection to the proxy, an errLegTLS unless it has
 // a type: the end of the connection, a failure of the network under it (a reset, a
-// deadline), a TLS alert or a damaged record.
+// deadline), a cancellation, a TLS alert or a damaged record.
 func legTLSFailure(err error) error {
 	var network net.Error
 	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, net.ErrClosed) || errors.As(err, &network) || isTLSError(err, false) {
+		errors.Is(err, net.ErrClosed) || errors.As(err, &network) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isTLSError(err, false) {
 		return err
 	}
 	return &errLegTLS{err}
 }
 
+// proxyStreamFailure: a failure of the connection to an https:// proxy after its
+// handshake, the proxy's when it is a TLS failure (proxyLegFailure tells whether
+// it is final). Other failures stay as they are: the end of the connection or a
+// reset, which fhttp's own checks tell.
+func proxyStreamFailure(err error) error {
+	if err == nil || !isTLSError(err, false) {
+		return err
+	}
+	return &proxyStreamError{err: proxyLegFailure(err)}
+}
+
 // forwardLegConn: the legTLSConn of the transport that forwards http:// requests to
-// an https:// proxy. connection_info reports its TLS fields, as remote_address is
-// the proxy's.
+// an https:// proxy. Its TLS failures are the proxy's, also while the body of a
+// response is read, which forwardProxyTransport.send does not see.
+// connection_info reports its TLS fields, as remote_address is the proxy's.
 type forwardLegConn struct {
 	*legTLSConn
 	tls *tls.Conn
+}
+
+func (c *forwardLegConn) Read(p []byte) (int, error) {
+	n, err := c.legTLSConn.Read(p)
+	return n, proxyStreamFailure(err)
+}
+
+func (c *forwardLegConn) Write(p []byte) (int, error) {
+	n, err := c.legTLSConn.Write(p)
+	return n, proxyStreamFailure(err)
 }
 
 func (c *forwardLegConn) ConnectionState() tls.ConnectionState { return c.tls.ConnectionState() }
@@ -356,7 +379,10 @@ func (errProxyHandshakeTimeout) Temporary() bool { return true }
 // proxyTLSDialer: the DialTLSContext of the transport that forwards http://
 // requests to an https:// proxy. It does what fhttp would do (the transport's
 // dialer, its TLS config with the proxy's name, its handshake timeout) and gives
-// a forwardLegConn.
+// a forwardLegConn. Unlike fhttp, it offers http/1.1 in ALPN also for a request
+// with Upgrade (fhttp left ALPN out for those), so every connection to the proxy
+// has the same ClientHello; and responses have no TLS state (resp.TLS), which
+// nothing reads: connection_info takes the conn's ConnectionState.
 func proxyTLSDialer(t *http.Transport) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		raw, err := t.DialContext(ctx, network, addr)
@@ -376,7 +402,7 @@ func proxyTLSDialer(t *http.Transport) func(ctx context.Context, network, addr s
 		}
 		if err := conn.HandshakeContext(handshake); err != nil {
 			_ = raw.Close()
-			if ctx.Err() == nil && handshake.Err() != nil {
+			if ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 				return nil, errProxyHandshakeTimeout{}
 			}
 			return nil, err
@@ -491,10 +517,10 @@ func (t *tunneledConn) Write(p []byte) (int, error) {
 }
 
 func (t *tunneledConn) failure(err error) error {
-	if err == nil || !t.https || !isTLSError(err, false) {
+	if !t.https {
 		return err
 	}
-	return &proxyStreamError{err: proxyLegFailure(err)}
+	return proxyStreamFailure(err)
 }
 
 // proxyLeg: one connection to the proxy while the tunnel opens.
@@ -843,8 +869,8 @@ func (f *forwardProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 // http:// and https:// targets read alike), such as a refused dial, its
 // certificate or its alert for a client certificate (proxy_cert) during the
 // handshake. A TLS failure later is the proxy's too (http:// targets have no TLS),
-// but the request may have reached it (proxyStreamError); told by its type, as the
-// text can be that of a malformed answer.
+// but the request may have reached it (proxyStreamError, which forwardLegConn
+// gives already); told by its type, as the text can be that of a malformed answer.
 func (f *forwardProxyTransport) send(req *http.Request) (*http.Response, error) {
 	resp, err := f.forward.RoundTrip(req)
 	if err == nil {
@@ -859,8 +885,9 @@ func (f *forwardProxyTransport) send(req *http.Request) (*http.Response, error) 
 		}
 		return nil, &proxyDialError{err: op.Err}
 	}
-	if f.proxy.https() && isTLSError(err, false) {
-		return nil, &proxyStreamError{err: proxyLegFailure(err)}
+	var ps *proxyStreamError
+	if f.proxy.https() && !errors.As(err, &ps) {
+		return nil, proxyStreamFailure(err)
 	}
 	return nil, err
 }

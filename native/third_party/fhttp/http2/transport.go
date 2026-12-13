@@ -580,6 +580,7 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 
 	addr := authorityAddr(req.URL.Scheme, req.URL.Host)
 	goAwayRetried := false // tamamo: see below
+	http11Retried := false
 	for retry := 0; ; retry++ {
 		cc, err := t.connPool().GetClientConn(req, addr)
 		if err != nil {
@@ -618,6 +619,18 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 				}
 				return nil, &NotSentError{Err: dead}
 			}
+		}
+		if unprocessed, ok := err.(http11Unprocessed); ok {
+			// tamamo: a stream that a GOAWAY asking for HTTP/1.1 did not process
+			// (setGoAway): once more on a new connection, then its refusal
+			if !http11Retried {
+				http11Retried = true
+				if again, rerr := shouldRetryRequest(req, errClientConnGotGoAway, gotErrAfterReqBodyWrite); rerr == nil {
+					req = again
+					continue
+				}
+			}
+			return nil, unprocessed.notProcessed()
 		}
 		if err != nil && retry <= 6 {
 			if req, err = shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); err == nil {
@@ -970,12 +983,14 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 		cc.goAway.ErrCode = old.ErrCode
 	}
 	last := f.LastStreamID
-	// tamamo: a server that requires HTTP/1.1 on the connection refuses the streams
-	// that it did not process on every other HTTP/2 connection too; they fail with
-	// its GOAWAY instead of being sent again until the request times out
+	// tamamo: a GOAWAY that asks for HTTP/1.1 does not say which request the server
+	// refuses. The streams that it did not process are sent once more (RoundTripOpt):
+	// another request goes through on a new connection, and the refused one meets
+	// the refusal again and fails, rather than being sent until it times out
 	unprocessed := error(errClientConnGotGoAway)
-	if f.ErrCode == ErrCodeHTTP11Required {
-		unprocessed = GoAwayError{LastStreamID: last, ErrCode: f.ErrCode, DebugData: cc.goAwayDebug}
+	if cc.goAway.ErrCode == ErrCodeHTTP11Required {
+		unprocessed = http11Unprocessed{GoAwayError{LastStreamID: last, ErrCode: cc.goAway.ErrCode,
+			DebugData: cc.goAwayDebug}}
 	}
 	for streamID, cs := range cc.streams {
 		if streamID > last {
@@ -1255,6 +1270,9 @@ func (cc *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, _, err := cc.roundTrip(req)
 	if hw, ok := err.(headersNotWritten); ok {
 		err = hw.err
+	}
+	if unprocessed, ok := err.(http11Unprocessed); ok {
+		err = unprocessed.notProcessed()
 	}
 
 	return resp, err
@@ -2190,8 +2208,18 @@ type clientConnReadLoop struct {
 }
 
 // NotSentError (tamamo): the request did not go out, as the server ended the
-// new connection first; Err says how (a TLS alert, a reset, a GoAwayError).
+// new connection first, or the server did not process it (a GOAWAY that asks for
+// HTTP/1.1); Err says how (a TLS alert, a reset, a GoAwayError).
 type NotSentError struct{ Err error }
+
+// http11Unprocessed (tamamo): a stream above the LastStreamID of a GOAWAY that
+// asks for HTTP/1.1, which the server did not process; RoundTripOpt sends its
+// request once more.
+type http11Unprocessed struct{ GoAwayError }
+
+// notProcessed: the refusal as the failure of a request that the server did not
+// process, as of one that did not go out.
+func (e http11Unprocessed) notProcessed() error { return &NotSentError{Err: e.GoAwayError} }
 
 // headersNotWritten (tamamo): roundTrip failed to write the request's HEADERS, so
 // the server has not got the request (a header block it got only in part is not

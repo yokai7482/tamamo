@@ -106,8 +106,8 @@ class ConnectError(RequestError, ConnectionError):
 class ProxyError(ConnectError):
     """The proxy leg failed: connecting to the proxy, the https:// proxy's certificate or its
     refusal of ``proxy_cert``, a TLS failure with an https:// proxy after the handshake that
-    another attempt would meet again (a declined renegotiation), CONNECT / SOCKS negotiation,
-    proxy auth."""
+    another attempt would meet again (a declined or failed renegotiation, also while a body is
+    read), CONNECT / SOCKS negotiation, proxy auth."""
 class TLSError(ConnectError):
     """TLS handshake with the server or verification of its certificate failed, or the server
     refused the client certificate (``cert``), also after the handshake (TLS 1.3), or TLS failed
@@ -117,7 +117,8 @@ class ProtocolError(ConnectError):
     got HTTP/1.1 or does not speak h2c on http://; ``keep_alpn=True`` got h2). The connection
     is closed before the request is written. Also a request that the server refused over
     HTTP/2 or HTTP/3 with HTTP_1_1_REQUIRED or H3_VERSION_FALLBACK: the message says
-    ``http_version='1.1'``, and the stage tells whether the request went out."""
+    ``http_version='1.1'``; its stage is ``connect`` when the server did not process the
+    request."""
 class ConnectionClosed(RequestError, ConnectionError):
     """The connection was closed or reset after it had been established, or its TLS broke after
     the handshake (a damaged record, the server's internal_error alert, which usually means a

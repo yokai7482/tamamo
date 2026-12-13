@@ -10,6 +10,8 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -120,11 +122,16 @@ func TestForwardProxyFailures(t *testing.T) {
 		{"loaded proxy", &net.OpError{Op: "remote error", Err: alertTest(80)}, "connection_closed", "read", false},
 		{"malformed answer", errTest(`malformed HTTP status code "certificate"`), "request", "read", false},
 		{"malformed header", errTest(`malformed MIME header line: tls: x509: certificate`), "request", "read", false},
+		// as the connection gives it (forwardLegConn): as it is
+		{"told by the connection", &proxyStreamError{err: proxyLegFailure(legTest)}, "proxy", "read", true},
 	} {
 		f := &forwardProxyTransport{proxy: sp, forward: failingTransport{c.err}}
 		_, err := f.send(&http.Request{Method: http.MethodPost})
 		if kind, stage := classifyError(err, readingControl(t)); kind != c.kind || stage != c.stage {
 			t.Errorf("%s: %v: %s at %s, want %s at %s", c.name, err, kind, stage, c.kind, c.stage)
+		}
+		if strings.Count(err.Error(), "proxy: ") > 1 {
+			t.Errorf("%s: %v", c.name, err)
 		}
 		if final := finalProxyError(err); final != c.final {
 			t.Errorf("%s: %v final %v, want %v", c.name, err, final, c.final)
@@ -202,29 +209,46 @@ func TestProxyLegFailure(t *testing.T) {
 // crypto/tls and utls give without a type (a renegotiation that the proxy gets
 // wrong): the proxy's TLS failure, final. It was a RequestError when forwarded, a
 // retryable ProxyError while the tunnel opened. The end of the connection, a
-// failure of the network and typed TLS failures stay as they are.
+// failure of the network, a cancellation and typed TLS failures stay as they are.
+// On the connection that forwards http:// requests, every TLS failure is the
+// proxy's, also while the body of a response is read (it was a TLSError, as if the
+// server's), the others stay as they are for fhttp.
 func TestALegFailureWithoutAType(t *testing.T) {
 	identity := errors.New("tls: server's identity changed during renegotiation")
 	for _, c := range []struct {
-		name    string
-		err     error
-		wrapped bool
+		name           string
+		err            error
+		wrapped, proxy bool
 	}{
-		{"identity", identity, true},
-		{"extension", errors.New("tls: incorrect renegotiation extension contents"), true},
-		{"end", io.EOF, false},
-		{"cut", io.ErrUnexpectedEOF, false},
-		{"closed", fmt.Errorf("read: %w", net.ErrClosed), false},
-		{"reset", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, false},
-		{"alert", &net.OpError{Op: "remote error", Err: alertTest(40)}, false},
-		{"garbage", crandtls.RecordHeaderError{Msg: "bad record"}, false},
+		{"identity", identity, true, true},
+		{"extension", errors.New("tls: incorrect renegotiation extension contents"), true, true},
+		{"end", io.EOF, false, false},
+		{"cut", io.ErrUnexpectedEOF, false, false},
+		{"closed", fmt.Errorf("read: %w", net.ErrClosed), false, false},
+		{"reset", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, false, false},
+		{"deadline", &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}, false, false},
+		{"cancelled", context.Canceled, false, false},
+		{"context deadline", fmt.Errorf("read: %w", context.DeadlineExceeded), false, false},
+		{"alert", &net.OpError{Op: "remote error", Err: alertTest(40)}, false, true},
+		{"garbage", crandtls.RecordHeaderError{Msg: "bad record"}, false, true},
 	} {
 		conn := &legTLSConn{Conn: brokenConn{err: c.err}}
+		forward := &forwardLegConn{legTLSConn: conn}
 		for op, call := range map[string]func([]byte) (int, error){"read": conn.Read, "write": conn.Write} {
 			_, err := call(make([]byte, 1))
 			var leg *errLegTLS
 			if errors.As(err, &leg) != c.wrapped || !errors.Is(err, c.err) && c.name != "garbage" {
 				t.Errorf("%s %s: %#v", c.name, op, err)
+			}
+		}
+		for op, call := range map[string]func([]byte) (int, error){"read": forward.Read, "write": forward.Write} {
+			_, err := call(make([]byte, 1))
+			var ps *proxyStreamError
+			if errors.As(err, &ps) != c.proxy || !c.proxy && err != c.err {
+				t.Errorf("forward %s %s: %#v", c.name, op, err)
+			}
+			if c.proxy && finalProxyError(err) != (c.name != "garbage") {
+				t.Errorf("forward %s %s: %v final %v", c.name, op, err, finalProxyError(err))
 			}
 		}
 	}

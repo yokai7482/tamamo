@@ -44,12 +44,14 @@ class _Renegotiating:
     whether the client sent a certificate. As an https:// proxy, it answers a request
     for an http:// URL itself, and a CONNECT with a tunnel to a TLS server of its own,
     which answers so, after one more renegotiation if `again`. With `identity`, a
-    certificate file, the renegotiation presents that certificate instead."""
+    certificate file, the renegotiation presents that certificate instead. With
+    `midway`, one more renegotiation comes once the answer to a request for an http://
+    URL has begun (its headers and part of its body)."""
 
     def __init__(self, files, times: int = 1, ask: bool = False, again: bool = False,
-                 identity: str | None = None):
+                 identity: str | None = None, midway: bool = False):
         self.server, self.times, self.ask, self.again = files["server"], times, ask, again
-        self.identity = identity
+        self.identity, self.midway = identity, midway
         self.requests = 0
         self.listener = socket.create_server(("127.0.0.1", 0))
         threading.Thread(target=self._accept, daemon=True).start()
@@ -87,22 +89,10 @@ class _Renegotiating:
             self.requests += 1
             if self.ask:
                 conn.set_verify(SSL.VERIFY_PEER | SSL.VERIFY_FAIL_IF_NO_PEER_CERT, lambda *_: True)
-            if self.identity:
-                other = SSL.Context(SSL.TLS_SERVER_METHOD)
-                other.use_certificate_file(self.identity)
-                other.use_privatekey_file(self.identity)
-                conn.set_context(other)
+            if self.identity and not self.midway:
+                self._identify(conn)
             for _ in range(self.times):
-                conn.renegotiate()
-                conn.do_handshake()  # the HelloRequest
-                raw.setblocking(False)  # the new handshake runs in reads, until it ends
-                deadline = time.monotonic() + 5
-                while conn.renegotiate_pending() and time.monotonic() < deadline:
-                    try:
-                        conn.recv(1)
-                    except (SSL.WantReadError, SSL.WantWriteError):
-                        time.sleep(0.01)
-                raw.setblocking(True)
+                self._renegotiate(conn, raw)
             body = f"{conn.total_renegotiations()} {conn.get_peer_certificate() is not None}".encode()
             answer = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
             if head.startswith(b"CONNECT "):
@@ -111,6 +101,12 @@ class _Renegotiating:
                     conn.renegotiate()
                     conn.do_handshake()
                 self._tunnel(conn, answer)
+            elif self.midway:
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n" + b"x" * 10)
+                time.sleep(0.3)
+                if self.identity:
+                    self._identify(conn)
+                self._renegotiate(conn, raw)
             else:
                 conn.sendall(answer)
             time.sleep(0.3)
@@ -118,6 +114,25 @@ class _Renegotiating:
             pass
         finally:
             raw.close()
+
+    def _identify(self, conn) -> None:
+        other = SSL.Context(SSL.TLS_SERVER_METHOD)
+        other.use_certificate_file(self.identity)
+        other.use_privatekey_file(self.identity)
+        conn.set_context(other)
+
+    @staticmethod
+    def _renegotiate(conn, raw: socket.socket) -> None:
+        conn.renegotiate()
+        conn.do_handshake()  # the HelloRequest
+        raw.setblocking(False)  # the new handshake runs in reads, until it ends
+        deadline = time.monotonic() + 5
+        while conn.renegotiate_pending() and time.monotonic() < deadline:
+            try:
+                conn.recv(1)
+            except (SSL.WantReadError, SSL.WantWriteError):
+                time.sleep(0.01)
+        raw.setblocking(True)
 
     def _tunnel(self, outer, answer: bytes) -> None:
         # the server's TLS inside the tunnel, over memory BIOs; no ALPN, so HTTP/1.1
@@ -238,3 +253,23 @@ def test_a_proxy_renegotiation_that_fails_is_not_retried(native, files, path, ca
     wanted = {"no certificate": "handshake failure",
               "another certificate": "identity changed"}.get(case, "no renegotiation")
     assert wanted in str(error)
+
+
+@pytest.mark.parametrize("case", ["second", "another certificate"])
+def test_a_proxy_renegotiation_that_fails_in_a_body_is_the_proxys(native, files, case):
+    # once the proxy has begun to answer a request that it forwards: the body fails
+    # with the proxy's ProxyError of the body stage, not retried (it was a TLSError, as
+    # if the server's, or a RequestError for another certificate)
+    proxy = _Renegotiating(files, times=1 if case == "second" else 0, midway=True,
+                           identity=files["client"] if case == "another certificate" else None)
+    try:
+        with Session(verify=False, timeout=10, proxy=proxy.proxy(), proxy_verify=False,
+                     retries=Retry(total=2, backoff=0)) as s:
+            r = s.get(_THROUGH["forward"], stream=True)
+            with pytest.raises(tamamo.ProxyError) as info:
+                r.read()
+    finally:
+        proxy.close()
+    error = info.value
+    assert (error.stage, error.retryable, proxy.requests) == ("body", False, 1), error
+    assert ("identity changed" if case == "another certificate" else "no renegotiation") in str(error)

@@ -393,7 +393,8 @@ func TestTheServerAsksForHTTP11(t *testing.T) {
 		}
 	}
 	// a response that has begun: the GOAWAY or QUIC close that refused another
-	// request of the connection ends it too, and it was served
+	// request of the connection ends it too, and it was served (over HTTP/3 as any
+	// close of the connection by the server: request)
 	for _, c := range []struct {
 		err  error
 		kind string
