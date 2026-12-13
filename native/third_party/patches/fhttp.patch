@@ -909,6 +909,212 @@ diff --git a/http2/client_conn_pool.go b/http2/client_conn_pool.go
  }
  
  // addConnIfNeeded makes a NewClientConn out of c if a connection for key doesn't
+diff --git a/http2/pings.go b/http2/pings.go
+new file mode 100644
+--- /dev/null
++++ b/http2/pings.go
+@@ -0,0 +1,201 @@
++package http2
++
++// tamamo: the PINGs that a browser sends on its own (PingPolicy).
++
++import (
++	"encoding/binary"
++	"errors"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++// PingPolicy (tamamo) is when a connection sends PINGs of its own, as a browser
++// does. The zero value sends none.
++type PingPolicy struct {
++	// PrefaceAfter (Chrome's preface PING): a HEADERS frame of a request, or a
++	// DATA frame that carries data, written when nothing was read for longer
++	// than PrefaceAfter is followed by a PING whose payload counts the PINGs of
++	// the connection from 1, unless the last one is still being checked. The
++	// connection is lost when nothing is read within PrefaceTimeout of the PING,
++	// or, before its acknowledgement, within PrefaceTimeout of the last read.
++	PrefaceAfter, PrefaceTimeout time.Duration
++	// IdleAfter (Firefox): when nothing was read for IdleAfter, with requests or
++	// without, a PING with a payload of zeros. The connection is lost when
++	// nothing is read within IdleTimeout of it.
++	IdleAfter, IdleTimeout time.Duration
++}
++
++// ErrPingFailed (tamamo): the connection was closed because the server did not
++// answer a PING of the Transport's PingPolicy in time. The requests that wait
++// on it fail with this error.
++var ErrPingFailed = errors.New("http2: connection lost: the server did not answer a PING")
++
++// pingState is a connection's side of the PingPolicy. Lock order: cc.mu, cc.wmu,
++// mu; a timer never waits for cc.wmu while it holds mu.
++type pingState struct {
++	born     time.Time    // the base of the times below (monotonic)
++	lastRead atomic.Int64 // the last frame read, set by the read loop
++	lost     atomic.Bool  // the connection was closed by a failed PING
++
++	mu      sync.Mutex
++	stopped bool // the read loop ended
++	// Chrome: a PING waits for its acknowledgement, a check of it is planned, the
++	// payload of the last one
++	prefaceInFlight, checking bool
++	prefaceID                 uint64
++	prefaceTimer              *time.Timer
++	// Firefox: a PING waits for its acknowledgement, since sentAt
++	idleInFlight bool
++	sentAt       time.Duration
++	idleTimer    *time.Timer
++}
++
++func (p *pingState) now() time.Duration { return time.Since(p.born) }
++
++func (p *pingState) read() time.Duration { return time.Duration(p.lastRead.Load()) }
++
++// startPings: the connection is up, its read loop starts.
++func (cc *ClientConn) startPings() {
++	cc.ping.born = time.Now()
++	if after := cc.t.Pings.IdleAfter; after > 0 {
++		cc.ping.mu.Lock()
++		cc.ping.idleTimer = time.AfterFunc(after, cc.idlePingTick)
++		cc.ping.mu.Unlock()
++	}
++}
++
++// noteRead: the read loop read a frame.
++func (cc *ClientConn) noteRead() { cc.ping.lastRead.Store(int64(cc.ping.now())) }
++
++// stopPings: the read loop ended.
++func (cc *ClientConn) stopPings() {
++	p := &cc.ping
++	p.mu.Lock()
++	p.stopped = true
++	for _, t := range []*time.Timer{p.prefaceTimer, p.idleTimer} {
++		if t != nil {
++			t.Stop()
++		}
++	}
++	p.mu.Unlock()
++}
++
++// pingAcked: a PING acknowledgement that answers no Ping call. As in the
++// browsers, any acknowledgement answers the PING in flight.
++func (cc *ClientConn) pingAcked() {
++	p := &cc.ping
++	p.mu.Lock()
++	p.prefaceInFlight, p.idleInFlight = false, false
++	p.mu.Unlock()
++}
++
++// maybePrefacePing (Chrome's SpdySession::MaybeSendPrefacePing): after a HEADERS
++// frame of a request or a DATA frame with data went out. cc.wmu is held.
++func (cc *ClientConn) maybePrefacePing() {
++	after := cc.t.Pings.PrefaceAfter
++	if after <= 0 || cc.werr != nil {
++		return
++	}
++	p := &cc.ping
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	now := p.now()
++	if p.prefaceInFlight || p.checking || p.stopped || now <= p.read()+after {
++		return
++	}
++	p.prefaceID++
++	var data [8]byte
++	binary.BigEndian.PutUint64(data[:], p.prefaceID)
++	if cc.fr.WritePing(false, data) != nil || cc.bw.Flush() != nil {
++		return
++	}
++	p.prefaceInFlight, p.checking = true, true
++	p.prefaceTimer = time.AfterFunc(cc.t.Pings.PrefaceTimeout, func() { cc.checkPrefacePing(now) })
++}
++
++// checkPrefacePing (Chrome's SpdySession::CheckPingStatus): planned is when the
++// check was planned.
++func (cc *ClientConn) checkPrefacePing(planned time.Duration) {
++	p := &cc.ping
++	p.mu.Lock()
++	if !p.prefaceInFlight || p.stopped {
++		p.checking = false
++		p.mu.Unlock()
++		return
++	}
++	now, last, timeout := p.now(), p.read(), cc.t.Pings.PrefaceTimeout
++	if now > last+timeout || last < planned {
++		p.checking = false
++		p.mu.Unlock()
++		// Chrome: DoDrainSession(ERR_HTTP2_PING_FAILED, "Failed ping."), whose
++		// GOAWAY carries PROTOCOL_ERROR (MapNetErrorToGoAwayStatus)
++		cc.pingFailed(ErrCodeProtocol, []byte("Failed ping."))
++		return
++	}
++	p.prefaceTimer = time.AfterFunc(last+timeout-now, func() { cc.checkPrefacePing(now) })
++	p.mu.Unlock()
++}
++
++// idlePingTick (Firefox's Http2Session::ReadTimeoutTick).
++func (cc *ClientConn) idlePingTick() {
++	p := &cc.ping
++	pol := cc.t.Pings
++	p.mu.Lock()
++	if p.stopped {
++		p.mu.Unlock()
++		return
++	}
++	now := p.now()
++	if idle := now - p.read(); idle < pol.IdleAfter {
++		// a read since: the PING in flight, if any, is answered
++		p.idleInFlight = false
++		p.idleTimer = time.AfterFunc(pol.IdleAfter-idle, cc.idlePingTick)
++		p.mu.Unlock()
++		return
++	}
++	if p.idleInFlight {
++		if waited := now - p.sentAt; waited < pol.IdleTimeout {
++			p.idleTimer = time.AfterFunc(pol.IdleTimeout-waited, cc.idlePingTick)
++			p.mu.Unlock()
++			return
++		}
++		p.idleInFlight = false
++		p.mu.Unlock()
++		// Firefox: Close(NS_ERROR_NET_TIMEOUT), whose GOAWAY carries INTERNAL_ERROR
++		cc.pingFailed(ErrCodeInternal, nil)
++		return
++	}
++	p.idleInFlight, p.sentAt = true, now
++	p.idleTimer = time.AfterFunc(pol.IdleTimeout, cc.idlePingTick)
++	p.mu.Unlock()
++	// written outside p.mu: a write that blocks does not hold the check back
++	cc.wmu.Lock()
++	if cc.werr == nil {
++		cc.fr.WritePing(false, [8]byte{})
++		cc.bw.Flush()
++	}
++	cc.wmu.Unlock()
++}
++
++// pingFailed closes the connection, with the browser's GOAWAY unless a write
++// holds the connection for 250 ms. The read loop ends, and its requests fail
++// with ErrPingFailed (cleanup).
++func (cc *ClientConn) pingFailed(code ErrCode, debug []byte) {
++	cc.ping.lost.Store(true)
++	wrote := make(chan struct{})
++	go func() {
++		defer close(wrote)
++		cc.wmu.Lock()
++		defer cc.wmu.Unlock()
++		if cc.werr == nil {
++			cc.fr.WriteGoAway(0, code, debug)
++			cc.bw.Flush()
++		}
++	}()
++	select {
++	case <-wrote:
++	case <-time.After(250 * time.Millisecond):
++	}
++	cc.closeConn()
++}
 diff --git a/http2/transport.go b/http2/transport.go
 --- a/http2/transport.go
 +++ b/http2/transport.go
@@ -924,7 +1130,18 @@ diff --git a/http2/transport.go b/http2/transport.go
  	// DisableCompression, if true, prevents the Transport from
  	// requesting compression with an "Accept-Encoding: gzip"
  	// request header when the Request contains no existing
-@@ -339,6 +344,7 @@
+@@ -105,6 +110,10 @@
+ 	// if a response to Ping is not received.
+ 	// Defaults to 15s.
+ 	PingTimeout time.Duration
++
++	// Pings (tamamo) is when a connection sends PINGs of its own, as a browser
++	// (pings.go).
++	Pings PingPolicy
+ 
+ 	Priorities        []Priority
+ 	PseudoHeaderOrder []string
+@@ -339,6 +348,7 @@
  
  	mu                    sync.Mutex // guards following
  	nextStreamID          uint32
@@ -932,7 +1149,16 @@ diff --git a/http2/transport.go b/http2/transport.go
  	peerMaxHeaderListSize uint64
  	pendingRequests       int                       // requests blocked and waiting to be sent because len(streams) == maxConcurrentStreams
  	pings                 map[[8]byte]chan struct{} // in flight ping data to notification channel
-@@ -574,8 +580,20 @@
+@@ -360,6 +370,8 @@
+ 	wmu        sync.Mutex // held while writing; acquire AFTER mu if holding both
+ 	connFlow   uint32
+ 	streamFlow uint32
++
++	ping pingState // tamamo: the Transport's PingPolicy (pings.go)
+ }
+ 
+ // clientStream is the state for a single HTTP/2 stream. One of these
+@@ -574,8 +586,20 @@
  	}
  
  	addr := authorityAddr(req.URL.Scheme, req.URL.Host)
@@ -954,7 +1180,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		if err != nil {
  			t.vlogf("http2: Transport failed to get client conn for %s: %v", addr, err)
  
-@@ -584,6 +602,49 @@
+@@ -584,6 +608,49 @@
  		reused := !atomic.CompareAndSwapUint32(&cc.reused, 0, 1)
  		traceGotConn(req, cc, reused)
  		res, gotErrAfterReqBodyWrite, err := cc.roundTrip(req)
@@ -1004,7 +1230,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		if err != nil && retry <= 6 {
  			if req, err = shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); err == nil {
  				// After the first retry, do exponential backoff with 10% jitter.
-@@ -663,7 +724,7 @@
+@@ -663,7 +730,7 @@
  		return req, nil
  	}
  
@@ -1013,7 +1239,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  func canRetryError(err error) bool {
-@@ -677,12 +738,17 @@
+@@ -677,12 +744,17 @@
  	return false
  }
  
@@ -1033,7 +1259,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	if err != nil {
  		return nil, err
  	}
-@@ -885,6 +951,7 @@
+@@ -885,6 +957,7 @@
  		cc.fr.WritePriority(priority.StreamID, priority.PriorityParam)
  		cc.nextStreamID = priority.StreamID + 2
  	}
@@ -1041,7 +1267,15 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  	// Use the dynamic connection flow value we calculated earlier
  	cc.inflow.add(int32(cc.connFlow) + int32(initialWindowSize))
-@@ -930,10 +997,20 @@
+@@ -895,6 +968,7 @@
+ 		return nil, cc.werr
+ 	}
+ 
++	cc.startPings()
+ 	go cc.readLoop()
+ 
+ 	return cc, nil
+@@ -930,10 +1004,20 @@
  		cc.goAway.ErrCode = old.ErrCode
  	}
  	last := f.LastStreamID
@@ -1063,7 +1297,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  			default:
  			}
  		}
-@@ -964,7 +1041,10 @@
+@@ -964,7 +1048,10 @@
  }
  
  func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
@@ -1075,7 +1309,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		return
  	}
  	var maxConcurrentOkay bool
-@@ -975,13 +1055,15 @@
+@@ -975,13 +1062,15 @@
  		// writing it.
  		maxConcurrentOkay = true
  	} else {
@@ -1093,7 +1327,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  	return
  }
-@@ -1027,7 +1109,25 @@
+@@ -1027,7 +1116,25 @@
  	if VerboseLogs {
  		cc.vlogf("http2: Transport closing idle conn %p (forSingleUse=%v, maxStream=%v)", cc, cc.singleUse, nextID-2)
  	}
@@ -1119,7 +1353,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  var shutdownEnterWaitStateHook = func() {}
-@@ -1163,18 +1263,28 @@
+@@ -1163,18 +1270,28 @@
  	return 0
  }
  
@@ -1151,7 +1385,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	}
  
  	return nil
-@@ -1196,6 +1306,12 @@
+@@ -1196,6 +1313,12 @@
  
  func (cc *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
  	resp, _, err := cc.roundTrip(req)
@@ -1164,7 +1398,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  	return resp, err
  }
-@@ -1218,6 +1334,11 @@
+@@ -1218,6 +1341,11 @@
  	cc.mu.Lock()
  	if err := cc.awaitOpenSlotForRequest(req); err != nil {
  		cc.mu.Unlock()
@@ -1176,7 +1410,17 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  		return nil, false, err
  	}
-@@ -1270,7 +1391,7 @@
+@@ -1256,6 +1384,9 @@
+ 	cc.wmu.Lock()
+ 	endStream := !hasBody && !hasTrailers
+ 	werr := cc.writeHeaders(cs.ID, endStream, int(cc.maxFrameSize), hdrs)
++	if werr == nil {
++		cc.maybePrefacePing() // tamamo: Chrome's PING after the HEADERS frame
++	}
+ 	cc.wmu.Unlock()
+ 	traceWroteHeaders(cs.trace)
+ 	cc.mu.Unlock()
+@@ -1270,7 +1401,7 @@
  		// no need to keep writing)
  		traceWroteRequest(cs.trace, werr)
  
@@ -1185,7 +1429,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	}
  
  	var respHeaderTimer <-chan time.Time
-@@ -1356,6 +1477,11 @@
+@@ -1356,6 +1487,11 @@
  			// processResetStream already removed the
  			// stream from the streams map; no need for
  			// forgetStreamID.
@@ -1197,7 +1441,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  			return nil, cs.getStartedWrite(), cs.resetErr
  		case err := <-bodyWriter.resc:
  			bodyWritten = true
-@@ -1468,7 +1594,10 @@
+@@ -1468,7 +1604,10 @@
  
  func (cc *ClientConn) requestGzip(req *http.Request) bool {
  	// TODO(bradfitz): this is a copy of the logic in net/http. Unify somewhere?
@@ -1208,7 +1452,17 @@ diff --git a/http2/transport.go b/http2/transport.go
  		req.Header.Get("Accept-Encoding") == "" &&
  		req.Header.Get("Range") == "" &&
  		req.Method != "HEAD" {
-@@ -1707,6 +1836,46 @@
+@@ -1623,6 +1762,9 @@
+ 				// If we change this, see comment below.
+ 				err = cc.bw.Flush()
+ 			}
++			if err == nil && len(data) > 0 {
++				cc.maybePrefacePing() // tamamo: and after a DATA frame with data
++			}
+ 			cc.wmu.Unlock()
+ 		}
+ 		if err != nil {
+@@ -1707,6 +1849,46 @@
  }
  
  // requires cc.mu be held.
@@ -1255,7 +1509,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64) ([]byte, error) {
  	cc.hbuf.Reset()
  
-@@ -1746,11 +1915,11 @@
+@@ -1746,11 +1928,11 @@
  				continue
  			}
  
@@ -1269,7 +1523,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  			}
  		}
  	}
-@@ -1823,6 +1992,13 @@
+@@ -1823,6 +2005,13 @@
  			hdrs["accept-encoding"] = []string{"gzip, deflate, br"}
  		}
  
@@ -1283,7 +1537,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		// Formats and writes headers with f function
  		var didUA bool
  		var kvs []http.HeaderKeyValues
-@@ -1843,6 +2019,11 @@
+@@ -1843,6 +2032,11 @@
  				// for skip auto headers
  				// header["User-Agent"] = make([]string, 0)
  				// header["User-Agent"] = []string{}
@@ -1295,7 +1549,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  				continue
  			} else if strings.EqualFold(kv.Key, "host") {
  				// Host is :authority, already sent.
-@@ -1899,6 +2080,23 @@
+@@ -1899,6 +2093,23 @@
  			}
  		}
  
@@ -1319,7 +1573,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		if !didUA {
  			f("user-agent", defaultUserAgent)
  		}
-@@ -2028,6 +2226,13 @@
+@@ -2028,6 +2239,13 @@
  
  func (cc *ClientConn) forgetStreamID(id uint32) {
  	cc.streamByID(id, true)
@@ -1333,12 +1587,10 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  func (cc *ClientConn) streamByID(id uint32, andRemove bool) *clientStream {
-@@ -2055,6 +2260,63 @@
- 	_             incomparable
- 	cc            *ClientConn
+@@ -2057,6 +2275,63 @@
  	closeWhenIdle bool
-+}
-+
+ }
+ 
 +// NotSentError (tamamo): the request did not go out, as the server ended the
 +// new connection first, or the server did not process it (a GOAWAY that asks for
 +// HTTP/1.1); Err says how (a TLS alert, a reset, a GoAwayError).
@@ -1394,9 +1646,46 @@ diff --git a/http2/transport.go b/http2/transport.go
 +		return io.ErrUnexpectedEOF
 +	}
 +	return err
- }
- 
++}
++
  // readLoop runs in its own goroutine and reads and dispatches frames.
+ func (cc *ClientConn) readLoop() {
+ 	rl := &clientConnReadLoop{cc: cc}
+@@ -2100,13 +2375,16 @@
+ 	if cc.idleTimer != nil {
+ 		cc.idleTimer.Stop()
+ 	}
++	cc.stopPings()
+ 
+ 	// Close any response bodies if the server closes prematurely.
+ 	// TODO: also do this if we've written the headers but not
+ 	// gotten a response yet.
+ 	err := cc.readerErr
+ 	cc.mu.Lock()
+-	if cc.goAway != nil && isEOFOrNetReadError(err) {
++	if cc.ping.lost.Load() {
++		err = ErrPingFailed // tamamo: closed by a PING that got no answer (pings.go)
++	} else if cc.goAway != nil && isEOFOrNetReadError(err) {
+ 		err = GoAwayError{
+ 			LastStreamID: cc.goAway.LastStreamID,
+ 			ErrCode:      cc.goAway.ErrCode,
+@@ -2140,6 +2418,7 @@
+ 	}
+ 	for {
+ 		f, err := cc.fr.ReadFrame()
++		cc.noteRead()
+ 		if t != nil {
+ 			t.Reset(readIdleTimeout)
+ 		}
+@@ -2881,6 +3160,8 @@
+ 		if c, ok := cc.pings[f.Data]; ok {
+ 			close(c)
+ 			delete(cc.pings, f.Data)
++		} else {
++			cc.pingAcked() // tamamo: a PING of the PingPolicy
+ 		}
+ 
+ 		return nil
 diff --git a/httptrace/trace.go b/httptrace/trace.go
 --- a/httptrace/trace.go
 +++ b/httptrace/trace.go

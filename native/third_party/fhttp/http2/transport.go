@@ -111,6 +111,10 @@ type Transport struct {
 	// Defaults to 15s.
 	PingTimeout time.Duration
 
+	// Pings (tamamo) is when a connection sends PINGs of its own, as a browser
+	// (pings.go).
+	Pings PingPolicy
+
 	Priorities        []Priority
 	PseudoHeaderOrder []string
 
@@ -366,6 +370,8 @@ type ClientConn struct {
 	wmu        sync.Mutex // held while writing; acquire AFTER mu if holding both
 	connFlow   uint32
 	streamFlow uint32
+
+	ping pingState // tamamo: the Transport's PingPolicy (pings.go)
 }
 
 // clientStream is the state for a single HTTP/2 stream. One of these
@@ -962,6 +968,7 @@ func (t *Transport) newClientConn(c net.Conn, addr string, singleUse bool) (*Cli
 		return nil, cc.werr
 	}
 
+	cc.startPings()
 	go cc.readLoop()
 
 	return cc, nil
@@ -1377,6 +1384,9 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 	cc.wmu.Lock()
 	endStream := !hasBody && !hasTrailers
 	werr := cc.writeHeaders(cs.ID, endStream, int(cc.maxFrameSize), hdrs)
+	if werr == nil {
+		cc.maybePrefacePing() // tamamo: Chrome's PING after the HEADERS frame
+	}
 	cc.wmu.Unlock()
 	traceWroteHeaders(cs.trace)
 	cc.mu.Unlock()
@@ -1751,6 +1761,9 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 				// unless flow control tokens are low? For now, always.
 				// If we change this, see comment below.
 				err = cc.bw.Flush()
+			}
+			if err == nil && len(data) > 0 {
+				cc.maybePrefacePing() // tamamo: and after a DATA frame with data
 			}
 			cc.wmu.Unlock()
 		}
@@ -2362,13 +2375,16 @@ func (rl *clientConnReadLoop) cleanup() {
 	if cc.idleTimer != nil {
 		cc.idleTimer.Stop()
 	}
+	cc.stopPings()
 
 	// Close any response bodies if the server closes prematurely.
 	// TODO: also do this if we've written the headers but not
 	// gotten a response yet.
 	err := cc.readerErr
 	cc.mu.Lock()
-	if cc.goAway != nil && isEOFOrNetReadError(err) {
+	if cc.ping.lost.Load() {
+		err = ErrPingFailed // tamamo: closed by a PING that got no answer (pings.go)
+	} else if cc.goAway != nil && isEOFOrNetReadError(err) {
 		err = GoAwayError{
 			LastStreamID: cc.goAway.LastStreamID,
 			ErrCode:      cc.goAway.ErrCode,
@@ -2402,6 +2418,7 @@ func (rl *clientConnReadLoop) run() error {
 	}
 	for {
 		f, err := cc.fr.ReadFrame()
+		cc.noteRead()
 		if t != nil {
 			t.Reset(readIdleTimeout)
 		}
@@ -3143,6 +3160,8 @@ func (rl *clientConnReadLoop) processPing(f *PingFrame) error {
 		if c, ok := cc.pings[f.Data]; ok {
 			close(c)
 			delete(cc.pings, f.Data)
+		} else {
+			cc.pingAcked() // tamamo: a PING of the PingPolicy
 		}
 
 		return nil

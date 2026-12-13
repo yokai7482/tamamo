@@ -262,10 +262,10 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		}
 	}
 
-	return t.doRoundTripOpt(req, opt, false)
+	return t.doRoundTripOpt(req, opt, 0)
 }
 
-func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetried bool) (*http.Response, error) {
+func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry int) (*http.Response, error) {
 	hostname := authorityAddr(hostnameFromURL(req.URL))
 	trace := httptrace.ContextClientTrace(req.Context())
 	traceGetConn(trace, hostname)
@@ -302,7 +302,11 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 		if errors.As(err, &unusable) || cl.conn.Context().Err() != nil {
 			t.retireClient(hostname, cl)
 		}
-		if isRetried {
+		// tamamo: a rejected request is sent again on its connection. If the server is
+		// shutting that connection down (a GOAWAY came with the rejection), opening the
+		// stream fails, nothing is sent, the connection has just left the pool, and the
+		// request gets a third try, on a new connection
+		if retry == 2 || retry == 1 && unusable == nil {
 			return nil, err
 		}
 
@@ -310,7 +314,7 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 		if err != nil {
 			return nil, err
 		}
-		return t.doRoundTripOpt(req, opt, true)
+		return t.doRoundTripOpt(req, opt, retry+1)
 	}
 	return rsp, nil
 }

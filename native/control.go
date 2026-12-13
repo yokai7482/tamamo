@@ -1468,7 +1468,7 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 		errors.Is(err, syscall.Errno(wsaECONNABORTED)) || errors.Is(err, syscall.Errno(wsaENETRESET)) ||
 		(runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(errorNetnameDeleted))) ||
 		errors.Is(err, syscall.EPIPE) || (runtime.GOOS == "darwin" && errors.Is(err, syscall.Errno(darwinEPROTOTYPE))) ||
-		errors.Is(err, net.ErrClosed) || strings.Contains(text, "connection reset") ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, http2.ErrPingFailed) || strings.Contains(text, "connection reset") ||
 		strings.Contains(text, "broken pipe") || strings.Contains(text, "server closed") ||
 		strings.Contains(text, "forcibly closed") || strings.Contains(text, "connection abort") ||
 		strings.Contains(text, "connection was aborted") || strings.Contains(text, "goaway") ||

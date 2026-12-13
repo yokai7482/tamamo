@@ -154,6 +154,8 @@ HTTP/2 parameters come from the profile: the SETTINGS values and their order, th
 
 You can override these parameters only for a custom TLS fingerprint, with `ja3_string`, `h2_settings`, and related parameters. For more information, see [Custom TLS fingerprints](custom-tls.md).
 
+The Chromium and Firefox profiles also send the PINGs of their browser: Chrome's after a request on a connection that has received nothing for 10 seconds, and Firefox's on a connection that has received nothing for 58 seconds. A connection whose server does not answer is closed. For more information, see [Limitations](limitations.md#requests-time-out-on-a-silently-dropped-connection).
+
 ## HTTP/3 and QUIC
 
 With `http_version="3"`, tamamo uses QUIC and HTTP/3 the way Chrome does, including racing, fallback to TCP, and handling of broken HTTP/3 servers.
@@ -164,7 +166,7 @@ Each request goes through these steps:
 
 1. The session starts the QUIC handshake. After 300 ms, or right away if QUIC failed, it starts a TCP connection in parallel.
 1. The request is sent **once**, over the protocol that set up a connection first, or over a connection that is already open. The winning protocol is remembered for the host.
-1. After an error on the remembered protocol, the next requests race again on new connections. For HTTP/3, a timeout or a cancellation also resets the protocol, because UDP is often silently dropped. For HTTP/1.1 and HTTP/2, a timeout or a cancellation keeps the protocol and the connection.
+1. After an error on the remembered protocol, the next requests race again on new connections. A request that the server refuses with `HTTP_1_1_REQUIRED` or `H3_VERSION_FALLBACK`, and a request with a header that HTTP/2 cannot carry, which is not sent, keep the protocol and the connection; an HTTP/3 connection that the server closes with `H3_VERSION_FALLBACK` marks HTTP/3 as [broken](#broken-http3) instead. For HTTP/3, a timeout or a cancellation also resets the protocol, because UDP is often silently dropped. For HTTP/1.1 and HTTP/2, a timeout or a cancellation keeps the protocol and the connection.
 1. A failed request is sent again through racing if it is idempotent (GET, HEAD, OPTIONS, TRACE, or a request with an `Idempotency-Key` or `X-Idempotency-Key` header) and time is left, or if it was definitely not sent.
 
 ### Broken HTTP/3

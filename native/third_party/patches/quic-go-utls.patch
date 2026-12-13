@@ -2044,6 +2044,21 @@ diff --git a/http3/transport.go b/http3/transport.go
  		}
  	}
  	if t.QUICConfig == nil {
+@@ -243,10 +262,10 @@
+ 		}
+ 	}
+ 
+-	return t.doRoundTripOpt(req, opt, false)
+-}
+-
+-func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetried bool) (*http.Response, error) {
++	return t.doRoundTripOpt(req, opt, 0)
++}
++
++func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry int) (*http.Response, error) {
+ 	hostname := authorityAddr(hostnameFromURL(req.URL))
+ 	trace := httptrace.ContextClientTrace(req.Context())
+ 	traceGetConn(trace, hostname)
 @@ -262,7 +281,7 @@
  	}
  
@@ -2053,10 +2068,11 @@ diff --git a/http3/transport.go b/http3/transport.go
  		return nil, cl.dialErr
  	}
  	defer cl.useCount.Add(-1)
-@@ -275,11 +294,18 @@
+@@ -275,16 +294,27 @@
  			return nil, err
  		default:
  		}
+-		if isRetried {
 +		// tamamo: only a connection that takes no more requests leaves the pool, as in
 +		// Chrome. Upstream dropped it after any error, a stream reset too, and kept it
 +		// open, out of reach of Close, until the server closed it; the next request
@@ -2065,7 +2081,11 @@ diff --git a/http3/transport.go b/http3/transport.go
 +		if errors.As(err, &unusable) || cl.conn.Context().Err() != nil {
 +			t.retireClient(hostname, cl)
 +		}
- 		if isRetried {
++		// tamamo: a rejected request is sent again on its connection. If the server is
++		// shutting that connection down (a GOAWAY came with the rejection), opening the
++		// stream fails, nothing is sent, the connection has just left the pool, and the
++		// request gets a third try, on a new connection
++		if retry == 2 || retry == 1 && unusable == nil {
  			return nil, err
  		}
  
@@ -2073,7 +2093,13 @@ diff --git a/http3/transport.go b/http3/transport.go
  		req, err = canRetryRequest(err, req)
  		if err != nil {
  			return nil, err
-@@ -302,6 +328,11 @@
+ 		}
+-		return t.doRoundTripOpt(req, opt, true)
++		return t.doRoundTripOpt(req, opt, retry+1)
+ 	}
+ 	return rsp, nil
+ }
+@@ -302,6 +332,11 @@
  	if !errors.As(err, &e) || e.ErrorCode != ErrCodeRequestRejected {
  		return nil, err
  	}
@@ -2085,7 +2111,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	// if the body is nil (or http.NoBody), it's safe to reuse this request and its body
  	if req.Body == nil || req.Body == http.NoBody {
  		return req, nil
-@@ -393,6 +424,16 @@
+@@ -393,6 +428,16 @@
  	}
  	// Replace existing ALPNs by H3
  	tlsConf.NextProtos = []string{NextProtoH3}
@@ -2102,7 +2128,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  
  	dial := t.Dial
  	if dial == nil {
-@@ -446,13 +487,39 @@
+@@ -446,13 +491,39 @@
  	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
  }
  
@@ -2145,7 +2171,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  }
  
  // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.
-@@ -475,6 +542,8 @@
+@@ -475,6 +546,8 @@
  		t.MaxResponseHeaderBytes,
  		t.DisableCompression,
  		t.Logger,
@@ -2154,7 +2180,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	)
  }
  
-@@ -489,6 +558,10 @@
+@@ -489,6 +562,10 @@
  		}
  	}
  	t.clients = nil
@@ -2165,7 +2191,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	if t.transport != nil {
  		if err := t.transport.Close(); err != nil {
  			return err
-@@ -544,4 +617,10 @@
+@@ -544,4 +621,10 @@
  			delete(t.clients, hostname)
  		}
  	}

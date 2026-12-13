@@ -89,6 +89,7 @@ type roundTripper struct {
 	http3PseudoHeaderOrder []string
 	http3SendGreaseFrames  bool
 	http3Fingerprint       *profiles.HTTP3Fingerprint
+	http2Pings             http2.PingPolicy // tamamo: the browser's own PINGs
 
 	insecureSkipVerify          bool
 	withRandomTlsExtensionOrder bool
@@ -561,6 +562,7 @@ func (rt *roundTripper) dialTLS(ctx context.Context, network, addr string) (net.
 			IdleConnTimeout: idleConnectionTimeout,
 			InitialStreamID: rt.initialStreamID,
 			AllowHTTP:       rt.allowHTTP,
+			Pings:           rt.http2Pings, // tamamo
 		}
 
 		if rt.transportOptions != nil {
@@ -814,6 +816,7 @@ func newRoundTripper(clientProfile profiles.ClientProfile, transportOptions *Tra
 		http3PseudoHeaderOrder:      clientProfile.GetHttp3PseudoHeaderOrder(),
 		http3SendGreaseFrames:       clientProfile.GetHttp3SendGreaseFrames(),
 		http3Fingerprint:            clientProfile.GetHTTP3Fingerprint(),
+		http2Pings:                  clientProfile.GetHTTP2Pings(),
 		proxyURL:                    proxyURL,
 	}
 

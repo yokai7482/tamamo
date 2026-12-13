@@ -213,8 +213,8 @@ If you need the HTTP/3 of a specific browser, use its profile. `tamamo.profiles.
 
 | `fill_custom_with_chrome_defaults` | What fills the unset parts |
 | --- | --- |
-| `True` (default) | The values of `Profiles.LATEST_CHROME` (`chrome_160`): signature algorithms, versions, key shares (only for groups from the JA3), ALPN and ALPS, certificate compression, ECH GREASE, `trust_anchors`, HTTP/2 SETTINGS, WINDOW_UPDATE, HEADERS priority, pseudo-header order, the HTTP/3 fingerprint, and the `priority` header. |
-| `False` | Generic values: versions TLS 1.3 and 1.2, signatures `0403,0804,0805,0806,0401,0501,0601`, ALPN `h2,http/1.1`, HTTP/2 `1:65536;2:0;3:1000;4:6291456;6:262144\|15663105\|0\|m,a,s,p`, and quic-go values for HTTP/3. |
+| `True` (default) | The values of `Profiles.LATEST_CHROME` (`chrome_160`): signature algorithms, versions, key shares (only for groups from the JA3), ALPN and ALPS, certificate compression, ECH GREASE, `trust_anchors`, HTTP/2 SETTINGS, WINDOW_UPDATE, HEADERS priority, pseudo-header order, Chrome's HTTP/2 PINGs, the HTTP/3 fingerprint, and the `priority` header. |
+| `False` | Generic values: versions TLS 1.3 and 1.2, signatures `0403,0804,0805,0806,0401,0501,0601`, ALPN `h2,http/1.1`, HTTP/2 `1:65536;2:0;3:1000;4:6291456;6:262144\|15663105\|0\|m,a,s,p`, and quic-go values for HTTP/3. No HTTP/2 PINGs are sent. |
 
 ## ClientHello parameters
 

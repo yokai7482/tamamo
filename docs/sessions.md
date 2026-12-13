@@ -154,7 +154,7 @@ In an `AsyncSession`, use `await a.reset_connection()`. This is useful after a n
 
 `reset_connection()` also forgets the session tickets, so the next handshake is a full one.
 
-A failed request does not reset the session. As in a browser, only the connection that failed is closed, and the session keeps its other connections, its tickets, and the servers where HTTP/3 does not work (see [Protocol selection](protocols.md#about-protocol-selection)).
+A failed request does not reset the session. As in a browser, only the connection that failed is closed, and the session keeps its other connections, its tickets, and the servers where HTTP/3 does not work. With `http_version="3"` or `"auto"`, the next request to that host races the protocols again (see [Connection racing](protocols.md#connection-racing)).
 
 ## Resume TLS sessions
 

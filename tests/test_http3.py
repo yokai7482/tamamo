@@ -973,6 +973,59 @@ def test_a_reset_request_leaves_no_connection_open(native, code, connections):
     assert len(set(requests)) == connections and set(requests) <= ended, (requests, ended)
 
 
+def test_a_request_rejected_by_a_server_that_shuts_down_goes_on_a_new_connection(native):
+    # graceful shutdown (RFC 9114 5.2): while a GET is in flight, the server sends
+    # GOAWAY with the id of the POST and resets it with H3_REQUEST_REJECTED, so the POST
+    # was not processed. Sent again on its connection, it found the connection shutting
+    # down and failed; it goes on a new connection, the transport's own resend, and the
+    # GET is answered on the old one
+    import asyncio
+
+    from h3raw import STATUS_200, RawH3Server, frame, varint
+
+    requests = []
+
+    def ok(proto, sid):
+        proto._quic.send_stream_data(sid, frame(1, b"\x00\x00" + STATUS_200) + frame(0, b"ok"), end_stream=True)
+        proto.transmit()
+
+    def reject(proto, sid):
+        proto._quic.reset_stream(sid, 0x10B)
+        proto.transmit()
+
+    def respond(proto, sid):
+        requests.append(id(proto))
+        loop = asyncio.get_event_loop()
+        if len(requests) == 2:  # the GET, answered once the POST has been rejected
+            loop.call_later(1.5, ok, proto, sid)
+        elif len(requests) == 3:  # the POST
+            proto._quic.send_stream_data(3, frame(7, varint(sid)))  # GOAWAY, on the control stream
+            loop.call_later(0.2, reject, proto, sid)
+        else:
+            ok(proto, sid)
+
+    srv = RawH3Server(respond)
+    url = f"https://127.0.0.1:{srv.port}/"
+    slow = {}
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with Session(verify=False, timeout=10, http_version="3", retries=tamamo.Retry(total=0)) as s:
+                assert s.get(url).used_protocol == "HTTP/3.0"
+                get = threading.Thread(target=lambda: slow.update(r=s.get(url + "slow")))
+                get.start()
+                deadline = time.monotonic() + 5
+                while len(requests) < 2 and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                r = s.post(url, data=b"once")
+                assert (r.status_code, r.used_protocol, r.connection_info["connection_reused"]) == (200, "HTTP/3.0", False)
+                get.join(10)
+                assert slow["r"].status_code == 200
+    finally:
+        srv.close()
+    assert len(requests) == 4 and len(set(requests[:3])) == 1 and requests[3] != requests[0], requests
+
+
 @pytest.mark.parametrize("field", ["upper", "eof", "pseudo", "content_length", "trailer"])
 def test_a_malformed_response_names_no_failure(native, field):
     # the names and values of a malformed HTTP/3 response are the server's words: a

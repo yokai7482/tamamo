@@ -1001,6 +1001,8 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
 
  profile, _, adv, perr := customJa3Profile(in, rawPayload)
  if perr != nil { return nil, sessionId, false, src.NewTLSClientError(perr) }
+ // filled from Chrome: its HTTP/2 PINGs too
+ if adv != nil && adv.chromeDefaults != "" { profile = profile.WithHTTP2Pings(h2PingsFor(adv.chromeDefaults)) }
  // tls_resumption= given: pre_shared_key added or dropped; otherwise the JA3 decides (41),
  // over QUIC as well
  if on := tlsResumptionFrom(rawPayload); on != nil {
@@ -1273,6 +1275,7 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  profile := resolveProfile(in.TLSClientIdentifier)
  // tls_resumption: the profile's default or the user's choice (tamamo/profiles.py)
  if on := tlsResumptionFrom(rawPayload); on != nil { profile = withResumption(profile, *on) }
+ profile = profile.WithHTTP2Pings(h2PingsFor(in.TLSClientIdentifier))
 
  timeoutMs := in.TimeoutMilliseconds
  if timeoutMs == 0 && in.TimeoutSeconds != 0 { timeoutMs = in.TimeoutSeconds * 1000 }

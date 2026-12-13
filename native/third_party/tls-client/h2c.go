@@ -51,6 +51,7 @@ func (rt *roundTripper) newH2CTransport() *http2.Transport {
 		InitialStreamID: rt.initialStreamID,
 		Priorities:      rt.priorities,
 		PushHandler:     &http2.DefaultPushHandler{},
+		Pings:           rt.http2Pings,
 	}
 	if rt.transportOptions != nil {
 		t2.DisableCompression = rt.transportOptions.DisableCompression

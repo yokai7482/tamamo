@@ -76,7 +76,14 @@ These limitations concern connections, DNS, and protocol features.
 
 ### Requests time out on a silently dropped connection
 
-If a connection disappears without a reset, for example after a NAT timeout or a network change, requests on that HTTP/1.1 or HTTP/2 connection end with a timeout until the OS kernel notices. A timeout does not reset the connection. A periodic PING on idle connections, like `ReadIdleTimeout` in Go, is not enabled, because the server sees it and a browser does not send it. To recover, call `session.reset_connection()`.
+If a connection disappears without a reset, for example after a NAT timeout or a network change, requests on it end with a timeout until the OS kernel notices, and a timeout does not reset the connection. This applies to HTTP/1.1, and to HTTP/2 under the profiles of clients that do not check their connections, such as Safari, the iOS apps, and OkHttp. To recover, call `session.reset_connection()`.
+
+Over HTTP/2, the Chromium and Firefox profiles send PINGs as their browser does, and close a connection whose server stops answering:
+
+* `chrome_*` except `chrome_ios_*`, `edge_*`, `opera_*`, `brave_*`, and a custom JA3 with `fill_custom_with_chrome_defaults=True`: a request on a connection that has received nothing for 10 seconds is followed by a PING. When nothing arrives within 10 seconds of it, the connection is closed.
+* `firefox_*` and `tor_*`: a connection that has received nothing for 58 seconds sends a PING, also when no request is waiting. When nothing arrives within 8 seconds of it, the connection is closed.
+
+The requests on a connection closed this way raise `ConnectionClosed` with `the server did not answer a PING`, and `retries=` repeats them like other dropped connections. The next request opens a new connection. Other periodic PINGs, like `ReadIdleTimeout` in Go, are not sent, because the browsers do not send them.
 
 ### A certificate asked for after the handshake is not sent
 

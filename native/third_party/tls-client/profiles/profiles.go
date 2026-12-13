@@ -109,6 +109,7 @@ type ClientProfile struct {
 	http3PseudoHeaderOrder []string
 	http3SendGreaseFrames  bool
 	http3Fingerprint       *HTTP3Fingerprint
+	http2Pings             http2.PingPolicy // tamamo
 }
 
 func NewClientProfile(clientHelloId tls.ClientHelloID, settings map[http2.SettingID]uint32, settingsOrder []http2.SettingID, pseudoHeaderOrder []string, connectionFlow uint32, priorities []http2.Priority, headerPriority *http2.PriorityParam, streamID uint32, allowHTTP bool, http3Settings map[uint64]uint64, http3SettingsOrder []uint64, http3PriorityParam uint32, http3PseudoHeaderOrder []string, http3SendGreaseFrames bool) ClientProfile {
@@ -192,4 +193,16 @@ func (c ClientProfile) GetHttp3PseudoHeaderOrder() []string {
 
 func (c ClientProfile) GetHttp3SendGreaseFrames() bool {
 	return c.http3SendGreaseFrames
+}
+
+// WithHTTP2Pings (tamamo) returns the profile with the PINGs that its browser
+// sends on an HTTP/2 connection of its own.
+func (c ClientProfile) WithHTTP2Pings(p http2.PingPolicy) ClientProfile {
+	c.http2Pings = p
+	return c
+}
+
+// GetHTTP2Pings (tamamo) returns the profile's HTTP/2 PINGs, none by default.
+func (c ClientProfile) GetHTTP2Pings() http2.PingPolicy {
+	return c.http2Pings
 }
