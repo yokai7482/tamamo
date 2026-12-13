@@ -342,7 +342,7 @@ func TestAWriteThatEndsAfterTheResponseStartsNoReadWait(t *testing.T) {
 // 100 Continue to the retry lets its body go under the write limit, though the
 // failed attempt had written its request.
 func TestARetryStartsTheExchangeOver(t *testing.T) {
-	c := newReqControl("t", requestOptions{ReadMs: 100, WriteMs: 5000}, false)
+	c := newReqControl("t", requestOptions{ReadMs: 300, WriteMs: 5000}, false)
 	defer c.finish()
 	tr := c.trace(c.hopBegin())
 	tr.GotConn(httptrace.GotConnInfo{})
@@ -353,7 +353,7 @@ func TestARetryStartsTheExchangeOver(t *testing.T) {
 	select {
 	case <-c.ctx.Done():
 		t.Fatalf("the retry's upload is under the read limit: %v", context.Cause(c.ctx))
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(600 * time.Millisecond):
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

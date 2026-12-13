@@ -29,6 +29,7 @@ import (
 	"io"
 	"net"
 	"net/textproto"
+	"net/url"
 	"reflect"
 	"runtime"
 	"strings"
@@ -1347,6 +1348,10 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	if errors.As(err, &big) {
 		return "body_too_large", "body"
 	}
+	// dialing: the hop had not connected, so a failure that only a dial has can be
+	// told by its text. Later the text can come from the response (a malformed
+	// status line or header names anything), and the request may have gone out.
+	dialing := ctl == nil || stage == "connect"
 	var notSent *http2.NotSentError
 	if errors.As(err, &notSent) {
 		// the server ended the new HTTP/2 connection before the request went out
@@ -1393,18 +1398,21 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	if errors.As(err, &dnsErr) {
 		return "dns", "connect"
 	}
-	if isTLSError(err) || strings.Contains(strings.ToLower(err.Error()), "server gave http response to https client") {
+	// the failure's own text, without the URL that http.Client puts before it: a
+	// path such as /proxy/upload names no failure
+	text := strings.ToLower(errorText(err))
+	if isTLSError(err) || strings.Contains(text, "server gave http response to https client") {
 		return "tls", "connect"
 	}
-	text := strings.ToLower(err.Error())
-	if strings.Contains(text, "proxy") || strings.Contains(text, "socks") {
+	// a proxy that upstream's dialer reached (keepUpstreamProxy) fails with text
+	if dialing && (strings.Contains(text, "proxy") || strings.Contains(text, "socks")) {
 		return "proxy", "connect"
 	}
 	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.Errno(wsaECONNREFUSED)) ||
 		errors.Is(err, syscall.Errno(wsaENETUNREACH)) || errors.Is(err, syscall.Errno(wsaEHOSTUNREACH)) ||
-		strings.Contains(text, "connection refused") ||
-		strings.Contains(text, "no route to host") || strings.Contains(text, "network is unreachable") ||
-		strings.Contains(text, "actively refused") {
+		dialing && (strings.Contains(text, "connection refused") ||
+			strings.Contains(text, "no route to host") || strings.Contains(text, "network is unreachable") ||
+			strings.Contains(text, "actively refused")) {
 		return "connect", "connect"
 	}
 	// "connection abort": Linux's ECONNABORTED, "connection was aborted": Windows'
@@ -1468,6 +1476,16 @@ func isTLSError(err error) bool {
 		errors.As(err, &alert) || errors.As(err, &record) || errors.As(err, &verify) {
 		return true
 	}
-	text := err.Error()
+	text := errorText(err)
 	return strings.Contains(text, "tls:") || strings.Contains(text, "x509:") || strings.Contains(text, "certificate")
+}
+
+// errorText: the text of err without the `Get "URL": ` that http.Client puts
+// before a failure, which would let words in the URL name the failure.
+func errorText(err error) string {
+	var ue *url.Error
+	for errors.As(err, &ue) && ue.Err != nil {
+		err = ue.Err
+	}
+	return err.Error()
 }

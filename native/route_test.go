@@ -14,6 +14,7 @@ import (
 
 	http "github.com/bogdanfinn/fhttp"
 	"github.com/bogdanfinn/fhttp/http2"
+	"github.com/bogdanfinn/fhttp/httptrace"
 )
 
 // the cases of tamamo/_proxies.py NoProxy.matches, with its rules as Python sends them
@@ -152,6 +153,67 @@ type localizedErrno struct{ errno syscall.Errno }
 
 func (e localizedErrno) Error() string { return "Die Verbindung wurde vom Host beendet." }
 func (e localizedErrno) Unwrap() error { return e.errno }
+
+// Words in the URL name no failure: http.Client puts the URL before the error,
+// and a path such as /proxy/upload made any failure a retryable ProxyError of the
+// connect stage, so retries= sent a POST again.
+func TestTheURLNamesNoFailure(t *testing.T) {
+	malformed := errors.New(`malformed HTTP status code "2x0"`)
+	for _, path := range []string{"/proxy/upload", "/socks/", "/certificates/tls:x509:", "/connection%20refused"} {
+		err := &url.Error{Op: "Post", URL: "http://example.com" + path, Err: malformed}
+		if kind, stage := classifyError(err, readingControl(t)); kind != "request" || stage != "read" {
+			t.Errorf("%s: %s at %s, want request at read", path, kind, stage)
+		}
+		// and while the hop connects
+		c := newReqControl("t", requestOptions{}, false)
+		c.hopBegin()
+		err = &url.Error{Op: "Post", URL: "http://example.com" + path, Err: errors.New("dial tcp 127.0.0.1:1: failed")}
+		if kind, stage := classifyError(err, c); kind != "connect" || stage != "connect" {
+			t.Errorf("%s: %s at %s, want connect at connect", path, kind, stage)
+		}
+		c.finish()
+	}
+}
+
+// The text of a response (a malformed status line or header line) names no
+// failure of a dial once the request has gone out; while the hop connects, the
+// text of upstream's proxy dialer and of a refused dial still does.
+func TestAResponseNamesNoDialFailure(t *testing.T) {
+	for _, text := range []string{
+		`malformed HTTP status code "proxy"`,
+		`malformed MIME header line: socks`,
+		`malformed MIME header line: connection refused`,
+		`malformed MIME header line: no route to host`,
+	} {
+		err := &url.Error{Op: "Post", URL: "http://example.com/", Err: errors.New(text)}
+		if kind, stage := classifyError(err, readingControl(t)); kind != "request" || stage != "read" {
+			t.Errorf("%q: %s at %s, want request at read", text, kind, stage)
+		}
+	}
+	for text, want := range map[string]string{
+		"proxy responded with non 200 code: 407 Proxy Authentication Required": "proxy",
+		"socks connect tcp 127.0.0.1:1080->example.com:443: unknown error":     "proxy",
+		"dial tcp 127.0.0.1:1: connect: connection refused":                    "connect",
+	} {
+		c := newReqControl("t", requestOptions{}, false)
+		c.hopBegin()
+		err := &url.Error{Op: "Get", URL: "http://example.com/", Err: errors.New(text)}
+		if kind, stage := classifyError(err, c); kind != want || stage != "connect" {
+			t.Errorf("%q: %s at %s, want %s at connect", text, kind, stage, want)
+		}
+		c.finish()
+	}
+}
+
+// readingControl: a request whose hop wrote its request and waits for the answer.
+func readingControl(t *testing.T) *reqControl {
+	c := newReqControl("t", requestOptions{}, false)
+	t.Cleanup(c.finish)
+	tr := c.trace(c.hopBegin())
+	tr.GotConn(httptrace.GotConnInfo{})
+	tr.WroteRequest(httptrace.WroteRequestInfo{})
+	return c
+}
 
 // A new HTTP/2 connection the server ended before the request went out: stage
 // connect, so retries= repeats it for every method.

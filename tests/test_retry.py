@@ -17,8 +17,8 @@ from tamamo import AsyncSession, Retry, Session, SessionConfigurationError
 class ScriptedServer:
     """HTTP/1.1 server that answers request n with ``script[n]`` (the last entry repeats):
     "eof" (read the request, close), "slow:<s>" (wait, then 200), "status:<code>[:<retry-after>]",
-    "see:<url>" (303 to url), "ok" (200 with the request body echoed). Every connection serves one
-    request."""
+    "see:<url>" (303 to url), "ok" (200 with the request body echoed), "malformed" (a status line
+    that is not HTTP). Every connection serves one request."""
 
     def __init__(self, *script: str):
         self.script, self.requests, self.bodies, self.heads = list(script), 0, [], []
@@ -63,6 +63,9 @@ class ScriptedServer:
                 self.heads.append(head.decode("latin-1").lower())
             kind, _, arg = action.partition(":")
             if kind == "eof":
+                return
+            if kind == "malformed":
+                conn.sendall(b"HTTP/1.1 2x0 Bad\r\n\r\n")
                 return
             if kind == "slow":
                 time.sleep(float(arg))
@@ -114,6 +117,19 @@ def test_connection_drops_are_repeated(scripted):
     with Session(timeout=5, retries=Retry(total=3, backoff=0)) as s:
         r = s.get(srv.url)
     assert r.status_code == 200 and r.attempts == 3 and srv.requests == 3
+
+
+@pytest.mark.parametrize("path", ["/upload", "/proxy/upload", "/socks/", "/certificates/"])
+def test_words_in_the_url_name_no_failure(scripted, path):
+    # a malformed answer to a POST that went out: not retryable, sent once,
+    # whatever the URL says
+    srv = scripted("malformed")
+    with Session(timeout=5, retries=FAST) as s:
+        with pytest.raises(tamamo.RequestError) as info:
+            s.post(srv.url + path, data=b"pay=1")
+    assert type(info.value) is tamamo.RequestError
+    assert info.value.stage == "read" and not info.value.retryable
+    assert srv.requests == 1
 
 
 def test_retries_int_is_total(scripted):

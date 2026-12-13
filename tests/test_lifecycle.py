@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 import tracemalloc
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -655,8 +656,16 @@ def test_each_1xx_starts_the_read_timeout_over(expect):
     assert response.text == "ok"
 
 
+@pytest.mark.parametrize("protocol", ["1.1", "2", "3"])
 @pytest.mark.parametrize("count", [5, 6])
-def test_a_response_can_follow_at_most_five_1xx(count):
+def test_a_response_can_follow_at_most_five_1xx(protocol, count):
+    from test_protocol import H2Server
+
+    class EarlyHints(H2Server):
+        def _respond(self, s, stream):
+            hints = self._frame(1, 4, stream, b"\x08\x03103") * count  # :status 103, END_HEADERS
+            s.sendall(hints + self._frame(1, 4, stream, b"\x88") + self._frame(0, 1, stream, b"ok"))
+
     def serve(c: socket.socket) -> None:
         with c:
             buf = b""
@@ -665,19 +674,34 @@ def test_a_response_can_follow_at_most_five_1xx(count):
             c.sendall(b"HTTP/1.1 103 Early Hints\r\n\r\n" * count + b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
             time.sleep(0.5)
 
-    listener = socket.create_server(("127.0.0.1", 0))
-    threading.Thread(target=lambda: serve(listener.accept()[0]), daemon=True).start()
+    if protocol == "3":
+        from h3raw import STATUS_200, RawH3Server, frame
+
+        def respond(proto, sid):
+            hints = frame(1, b"\x00\x00" + bytes([0xC0 | 24])) * count  # QPACK: :status 103
+            proto._quic.send_stream_data(sid, hints + frame(1, b"\x00\x00" + STATUS_200) + frame(0, b"ok"),
+                                         end_stream=True)
+        h3 = RawH3Server(respond)
+        url, close = f"https://127.0.0.1:{h3.port}/", h3.close
+    elif protocol == "2":
+        h2 = EarlyHints()
+        url, close = f"https://127.0.0.1:{h2.port}/", h2.close
+    else:
+        listener = socket.create_server(("127.0.0.1", 0))
+        threading.Thread(target=lambda: serve(listener.accept()[0]), daemon=True).start()
+        url, close = f"http://127.0.0.1:{listener.getsockname()[1]}/", listener.close
     try:
-        with Session(timeout=5, http_version="1.1") as session:
-            url = f"http://127.0.0.1:{listener.getsockname()[1]}/"
-            if count <= 5:
-                assert session.get(url).text == "ok"
-            else:
-                with pytest.raises(RequestError, match="too many 1xx") as caught:
-                    session.get(url)
-                assert type(caught.value) is RequestError
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # verify=False
+            with Session(verify=False, timeout=5, http_version=protocol) as session:
+                if count <= 5:
+                    assert session.get(url).text == "ok"
+                else:
+                    with pytest.raises(RequestError, match="too many 1xx") as caught:
+                        session.get(url)
+                    assert type(caught.value) is RequestError and not caught.value.retryable
     finally:
-        listener.close()
+        close()
 
 
 @pytest.mark.parametrize("upload", [False, True])
