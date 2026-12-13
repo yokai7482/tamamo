@@ -26,7 +26,7 @@ type PingPolicy struct {
 	// nothing is read within IdleTimeout of it.
 	IdleAfter, IdleTimeout time.Duration
 	// Resends: a request that a failed PING ended before its response goes out
-	// again at once, on a new connection, at most Resends times, as the browsers
+	// again at once, on another connection, at most Resends times, as the browsers
 	// do: Chrome twice (HttpNetworkTransaction::HandleIOError, kMaxRetryAttempts),
 	// Firefox up to 9 times (nsHttpTransaction::Close, Restart and
 	// network.http.request.max-attempts 10), whatever its method. A body that
@@ -148,20 +148,23 @@ func (cc *ClientConn) maybePrefacePing() {
 	p.prefaceID++
 	var data [8]byte
 	binary.BigEndian.PutUint64(data[:], p.prefaceID)
-	// in flight before it goes out: its acknowledgement may come at once
+	// in flight before it goes out: its acknowledgement may come at once; its
+	// check is planned when it is queued, as Chrome's WritePingFrame does
+	// (PlanToCheckPingStatus): a write that blocks (a server that stopped reading)
+	// fails the PING too
 	p.prefaceInFlight, p.checking = true, true
+	timer := time.AfterFunc(cc.t.Pings.PrefaceTimeout, func() { cc.checkPrefacePing(now) })
+	p.prefaceTimer = timer
 	p.mu.Unlock()
-	// written outside p.mu: a write that blocks does not hold the read loop back
-	failed := cc.fr.WritePing(false, data) != nil || cc.bw.Flush() != nil
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if failed {
+	// written outside p.mu: its acknowledgement is taken (pingAcked) and its check
+	// runs while the write blocks
+	if cc.fr.WritePing(false, data) != nil || cc.bw.Flush() != nil {
 		// the connection is broken, its read loop ends
-		p.prefaceInFlight, p.checking = false, false
-		return
-	}
-	if !p.stopped {
-		p.prefaceTimer = time.AfterFunc(cc.t.Pings.PrefaceTimeout, func() { cc.checkPrefacePing(now) })
+		p.mu.Lock()
+		if timer.Stop() {
+			p.prefaceInFlight, p.checking = false, false
+		}
+		p.mu.Unlock()
 	}
 }
 
@@ -230,8 +233,10 @@ func (cc *ClientConn) idlePingTick() {
 }
 
 // pingFailed closes the connection, with the browser's GOAWAY unless a write
-// holds the connection for 250 ms. The read loop ends, and its requests fail with
-// ErrPingFailed (cleanup).
+// holds the connection for 250 ms. The read loop ends, and the requests with no
+// response yet fail with ErrPingFailed (cleanup, RoundTripOpt). It waits for no
+// lock but the PING's: a request can hold cc.mu while it waits for a write
+// stuck on a server that stopped reading, which only the close ends.
 func (cc *ClientConn) pingFailed(code ErrCode, debug []byte) {
 	cc.ping.lost.Store(true)
 	cc.goAwayBeforeClose(code, debug)
@@ -240,11 +245,13 @@ func (cc *ClientConn) pingFailed(code ErrCode, debug []byte) {
 
 // goAwayBeforeClose (tamamo) writes the GOAWAY of a connection about to close,
 // unless a write holds the connection for 250 ms. The connection takes no new
-// request from then on, as the browsers' draining one.
+// request from then on, as the browsers' draining one. It takes no cc.mu (see
+// pingFailed).
 func (cc *ClientConn) goAwayBeforeClose(code ErrCode, debug []byte) {
-	cc.mu.Lock()
-	cc.closing = true // no new request (idleStateLocked), no other GOAWAY (sendGoAway)
-	cc.mu.Unlock()
+	// no new request (idleStateLocked), no other GOAWAY (sendGoAway)
+	if !cc.goingAway.CompareAndSwap(false, true) {
+		return // one went out already (Shutdown) or goes out
+	}
 	wrote := make(chan struct{})
 	go func() {
 		defer close(wrote)

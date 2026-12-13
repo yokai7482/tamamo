@@ -106,6 +106,23 @@ func (c *tapConn) frames(t *testing.T) []string {
 	}
 }
 
+// waitFrames: the frames of c once ok takes them, or after 5 s.
+func (c *tapConn) waitFrames(t *testing.T, ok func([]string) bool) []string {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got := c.frames(t)
+		if ok(got) || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// ending: the frames end with w.
+func ending(w string) func([]string) bool {
+	return func(got []string) bool { return len(got) > 0 && got[len(got)-1] == w }
+}
+
 // pingServer: an HTTP/2 server over TLS whose connections are kept in order;
 // /hang answers when the request ends, /echo with the body of the request.
 func pingServer(t *testing.T) (addr string, conns func() []*tapConn) {
@@ -237,12 +254,11 @@ func TestChromePrefacePing(t *testing.T) {
 			t.Fatalf("request %d: %v", i, err)
 		}
 	}
-	time.Sleep(100 * time.Millisecond)
 	if n := len(conns()); n != 1 {
 		t.Fatalf("%d connections", n)
 	}
-	got := conns()[0].frames(t)
 	want := []string{"HEADERS:1", "HEADERS:3", "PING:0000000000000001", "HEADERS:5", "HEADERS:7", "PING:0000000000000002"}
+	got := conns()[0].waitFrames(t, func(got []string) bool { return len(got) >= len(want) })
 	if !equalWords(got, want) {
 		t.Fatalf("frames %v, want %v", got, want)
 	}
@@ -279,9 +295,8 @@ func TestChromePrefacePingLost(t *testing.T) {
 	if n := len(conns()); n != 2 {
 		t.Fatalf("%d connections, want 2", n)
 	}
-	time.Sleep(100 * time.Millisecond)
-	got := conns()[0].frames(t)
 	want := []string{"HEADERS:1", "HEADERS:3", "PING:0000000000000001", "GOAWAY:PROTOCOL_ERROR:Failed ping."}
+	got := conns()[0].waitFrames(t, ending(want[len(want)-1]))
 	if !equalWords(got, want) {
 		t.Fatalf("frames %v, want %v", got, want)
 	}
@@ -298,7 +313,7 @@ func TestFirefoxIdlePing(t *testing.T) {
 	if err := pingGet(t, tr, url); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(800 * time.Millisecond) // PINGs at about 300 and 600 ms
+	time.Sleep(1000 * time.Millisecond) // PINGs at about 300 and 600 ms
 	if err := pingGet(t, tr, url); err != nil {
 		t.Fatal(err)
 	}
@@ -322,8 +337,7 @@ func TestFirefoxIdlePing(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("the request did not end")
 	}
-	time.Sleep(100 * time.Millisecond)
-	got = conns()[0].frames(t)[before:]
+	got = conns()[0].waitFrames(t, ending("GOAWAY:INTERNAL_ERROR:"))[before:]
 	if len(got) < 3 || got[0] != "HEADERS:5" || got[len(got)-1] != "GOAWAY:INTERNAL_ERROR:" ||
 		!allWords(got[1:len(got)-1], "PING:0000000000000000") {
 		t.Fatalf("frames %v, want HEADERS:5, PINGs of zeros, GOAWAY:INTERNAL_ERROR:", got)
@@ -423,13 +437,12 @@ func TestPingResendLimit(t *testing.T) {
 	if err := pingGet(t, tr, "https://"+addr+"/"); !errors.Is(err, http2.ErrPingFailed) {
 		t.Fatalf("err %v, want ErrPingFailed", err)
 	}
-	time.Sleep(100 * time.Millisecond)
 	all := conns()
 	if len(all) != 3 {
 		t.Fatalf("%d connections, want 3", len(all))
 	}
 	for i, c := range all {
-		got := c.frames(t)
+		got := c.waitFrames(t, ending("GOAWAY:INTERNAL_ERROR:"))
 		if len(got) < 3 || got[0] != "HEADERS:1" || got[len(got)-1] != "GOAWAY:INTERNAL_ERROR:" ||
 			!allWords(got[1:len(got)-1], "PING:0000000000000000") {
 			t.Fatalf("connection %d: frames %v, want HEADERS:1, PINGs of zeros, GOAWAY:INTERNAL_ERROR:", i, got)
@@ -459,12 +472,15 @@ func TestUnexpectedPingAck(t *testing.T) {
 				t.Fatal(err)
 			}
 			conns()[0].writeFrame(t, func(fr *xhttp2.Framer) error { return fr.WritePing(true, [8]byte{1}) })
-			time.Sleep(200 * time.Millisecond)
+			if c.name == "chrome" {
+				conns()[0].waitFrames(t, ending(c.want[len(c.want)-1]))
+			} else {
+				time.Sleep(200 * time.Millisecond) // nothing to wait for: Firefox goes on
+			}
 			if err := pingGet(t, tr, url); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(100 * time.Millisecond)
-			if got := conns()[0].frames(t); !equalWords(got, c.want) {
+			if got := conns()[0].waitFrames(t, func(got []string) bool { return len(got) >= len(c.want) }); !equalWords(got, c.want) {
 				t.Fatalf("frames %v, want %v", got, c.want)
 			}
 		})
@@ -512,7 +528,7 @@ func TestConnectionErrorGoAway(t *testing.T) {
 	conns()[0].writeFrame(t, func(fr *xhttp2.Framer) error {
 		return fr.WriteSettings(xhttp2.Setting{ID: xhttp2.SettingInitialWindowSize, Val: 1 << 31})
 	})
-	time.Sleep(200 * time.Millisecond)
+	conns()[0].waitFrames(t, ending("GOAWAY:FLOW_CONTROL_ERROR:"))
 	if err := pingGet(t, tr, url); err != nil {
 		t.Fatal(err)
 	}
@@ -590,18 +606,154 @@ func TestProfilePings(t *testing.T) {
 				}
 			}
 			get()
-			time.Sleep(260 * time.Millisecond)
+			time.Sleep(500 * time.Millisecond) // Chrome's PrefaceAfter and Firefox's IdleAfter: 200 ms
 			get()
-			time.Sleep(50 * time.Millisecond)
-			var pings []string
-			for _, w := range conns()[0].frames(t) {
-				if len(w) > 5 && w[:5] == "PING:" {
-					pings = append(pings, w)
+			pingsOf := func(frames []string) (pings []string) {
+				for _, w := range frames {
+					if len(w) > 5 && w[:5] == "PING:" {
+						pings = append(pings, w)
+					}
 				}
+				return pings
+			}
+			var pings []string
+			if c.want == "" {
+				time.Sleep(100 * time.Millisecond)
+				pings = pingsOf(conns()[0].frames(t))
+			} else {
+				pings = pingsOf(conns()[0].waitFrames(t, func(f []string) bool { return len(pingsOf(f)) > 0 }))
 			}
 			if c.want == "" && len(pings) != 0 || c.want != "" && (len(pings) == 0 || !allWords(pings, c.want)) {
 				t.Fatalf("PINGs %v, want %q", pings, c.want)
 			}
 		})
+	}
+}
+
+// stallConn: a server's TLS connection that stops reading once stall is set, so
+// that the client's writes fill the socket buffers and block.
+type stallConn struct {
+	*stdtls.Conn
+	stall atomic.Bool
+	gate  chan struct{}
+}
+
+func (c *stallConn) Read(p []byte) (int, error) {
+	if c.stall.Load() {
+		<-c.gate
+		return 0, io.EOF
+	}
+	return c.Conn.Read(p)
+}
+
+// stallServer: an HTTP/2 server over TLS whose connections are kept in order;
+// it reads the body of a request and answers "ok". Its flow control windows let
+// a body fill the socket buffers.
+func stallServer(t *testing.T) (addr string, conns func() []*stallConn) {
+	cert := httptest.NewTLSServer(nil)
+	cert.Close()
+	ln, err := stdtls.Listen("tcp", "127.0.0.1:0", &stdtls.Config{
+		Certificates: cert.TLS.Certificates, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var all []*stallConn
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range all {
+			close(c.gate)
+			_ = c.Conn.Close()
+		}
+	})
+	handler := stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, "ok")
+	})
+	srv := &xhttp2.Server{MaxUploadBufferPerConnection: 1 << 30, MaxUploadBufferPerStream: 1 << 30}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			sc := &stallConn{Conn: c.(*stdtls.Conn), gate: make(chan struct{})}
+			mu.Lock()
+			all = append(all, sc)
+			mu.Unlock()
+			go func() {
+				if sc.Handshake() == nil {
+					srv.ServeConn(sc, &xhttp2.ServeConnOpts{Handler: handler})
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String(), func() []*stallConn {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]*stallConn(nil), all...)
+	}
+}
+
+// A server that stops reading: the body of a request blocks in its write, and a
+// second request waits for the write lock holding the connection's lock. The
+// PING sent after the first request's HEADERS still fails in time (its check is
+// planned when it is queued, as in Chrome), the connection closes without
+// waiting for either lock, and both requests, which saw a write error and a
+// closed connection, fail with ErrPingFailed and go out again on a new connection.
+func TestPingStuckWriter(t *testing.T) {
+	addr, conns := stallServer(t)
+	tr := pingTransport(http2.PingPolicy{PrefaceAfter: 300 * time.Millisecond, PrefaceTimeout: 300 * time.Millisecond, Resends: 2})
+	defer tr.CloseIdleConnections()
+	base := "https://" + addr
+	if err := pingGet(t, tr, base+"/"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(400 * time.Millisecond)
+	conns()[0].stall.Store(true)
+	type result struct {
+		name string
+		body string
+		err  error
+		took time.Duration
+	}
+	out := make(chan result, 2)
+	start := time.Now()
+	send := func(method string, body []byte) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var r io.Reader
+		if body != nil {
+			r = bytes.NewReader(body) // GetBody: it can go out again
+		}
+		req, _ := http.NewRequestWithContext(ctx, method, base+"/", r)
+		resp, err := tr.RoundTrip(req)
+		var got []byte
+		if err == nil {
+			got, err = io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+		}
+		out <- result{method, string(got), err, time.Since(start)}
+	}
+	go send("POST", make([]byte, 16<<20))
+	time.Sleep(150 * time.Millisecond)
+	go send("GET", nil)
+	for i := 0; i < 2; i++ {
+		select {
+		case r := <-out:
+			if r.err != nil || r.body != "ok" {
+				t.Errorf("%s: %q, %v", r.name, r.body, r.err)
+			}
+			if r.took > 5*time.Second {
+				t.Errorf("%s answered after %v", r.name, r.took)
+			}
+		case <-time.After(15 * time.Second):
+			t.Fatal("a request did not end: the connection was not closed")
+		}
+	}
+	if n := len(conns()); n != 2 {
+		t.Errorf("%d connections, want 2", n)
 	}
 }

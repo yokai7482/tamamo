@@ -372,6 +372,10 @@ type ClientConn struct {
 	streamFlow uint32
 
 	ping pingState // tamamo: the Transport's PingPolicy (pings.go)
+	// tamamo: a GOAWAY went out or goes out (sendGoAway, goAwayBeforeClose): no new
+	// request, no other GOAWAY. Atomic: a connection that a failed PING closes
+	// must not wait for mu, which a request can hold while it waits for a stuck write.
+	goingAway atomic.Bool
 }
 
 // clientStream is the state for a single HTTP/2 stream. One of these
@@ -609,6 +613,16 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		reused := !atomic.CompareAndSwapUint32(&cc.reused, 0, 1)
 		traceGotConn(req, cc, reused)
 		res, gotErrAfterReqBodyWrite, err := cc.roundTrip(req)
+		if err != nil && cc.ping.lost.Load() && req.Context().Err() == nil {
+			// tamamo: a failed PING ends each request of the connection that has no
+			// response yet with ErrPingFailed, as Chrome's DoDrainSession does, whatever
+			// it saw of the close: a write into the closed socket, the read loop's end,
+			// the close of a request whose write failed (ClientConn.Close)
+			if _, ok := err.(headersNotWritten); ok {
+				gotErrAfterReqBodyWrite = true // roundTrip closed the body: only GetBody resends it
+			}
+			err = ErrPingFailed
+		}
 		hw, headersFailed := err.(headersNotWritten)
 		if headersFailed {
 			err = hw.err
@@ -654,7 +668,7 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		}
 		if errors.Is(err, ErrPingFailed) && pingResends < t.Pings.Resends {
 			// tamamo: a request that a failed PING ended before its response goes out
-			// again at once, on a new connection (PingPolicy.Resends)
+			// again at once, on another connection (PingPolicy.Resends)
 			if again, rerr := shouldRetryRequest(req, errClientConnUnusable, gotErrAfterReqBodyWrite); rerr == nil {
 				pingResends++
 				req = again
@@ -902,7 +916,7 @@ func (t *Transport) newClientConn(c net.Conn, addr string, singleUse bool) (*Cli
 	// MTU + crypto/tls record padding.
 	cc.bw = bufio.NewWriter(stickyErrWriter{&cc.werr, c})
 	cc.br = bufio.NewReader(c)
-	if t.Pings != (PingPolicy{}) {
+	if t.Pings.PrefaceAfter > 0 || t.Pings.IdleAfter > 0 {
 		cc.br = bufio.NewReader(pingReader{c, cc}) // tamamo: the reads count for the PINGs (pings.go)
 	}
 	cc.fr = NewFramer(cc.bw, cc.br)
@@ -1081,7 +1095,7 @@ func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
 		maxConcurrentOkay = int64(len(cc.streams)+1) <= int64(cc.maxConcurrentStreams)
 	}
 
-	st.canTakeNewRequest = cc.goAway == nil && !cc.closed && !cc.closing && maxConcurrentOkay &&
+	st.canTakeNewRequest = cc.goAway == nil && !cc.closed && !cc.closing && !cc.goingAway.Load() && maxConcurrentOkay &&
 		int64(cc.nextStreamID)+2*int64(cc.pendingRequests) < math.MaxInt32 &&
 		!cc.tooIdleLocked()
 	st.freshConn = cc.nextStreamID == cc.firstStreamID && st.canTakeNewRequest
@@ -1196,8 +1210,8 @@ func (cc *ClientConn) sendGoAway() error {
 	defer cc.mu.Unlock()
 	cc.wmu.Lock()
 	defer cc.wmu.Unlock()
-	if cc.closing {
-		// GOAWAY sent already
+	if cc.closing || !cc.goingAway.CompareAndSwap(false, true) {
+		// GOAWAY sent already (tamamo: or being sent, goAwayBeforeClose)
 		return nil
 	}
 	// Send a graceful shutdown frame to server

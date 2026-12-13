@@ -253,7 +253,7 @@ A failed request is repeated in these cases:
 Retries follow these rules:
 
 * Every attempt gets the full `timeout`.
-* `r.attempts` on the response and `e.attempts` on the error tell how many times the request was sent by `retries=`. The [built-in connection retries](#built-in-connection-retries) are not counted.
+* `r.attempts` on the response and `e.attempts` on the error count the attempts: 1 for the first send, plus one for each repeat by `retries=`. The [built-in connection retries](#built-in-connection-retries) are not counted.
 * File objects in `files=` are read once, so every attempt sends the same content.
 * With `stream=True`, only failures before the headers arrive are repeated, not errors while reading the body.
 * Cancelling the task, pressing Ctrl+C, or closing the session during a pause ends the retries.
