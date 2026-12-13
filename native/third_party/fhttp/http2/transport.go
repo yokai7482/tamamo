@@ -344,6 +344,7 @@ type ClientConn struct {
 
 	mu                    sync.Mutex // guards following
 	nextStreamID          uint32
+	firstStreamID         uint32 // tamamo: nextStreamID before any request (above 1 with AllowHTTP, InitialStreamID, Priorities)
 	peerMaxHeaderListSize uint64
 	pendingRequests       int                       // requests blocked and waiting to be sent because len(streams) == maxConcurrentStreams
 	pings                 map[[8]byte]chan struct{} // in flight ping data to notification channel
@@ -950,6 +951,7 @@ func (t *Transport) newClientConn(c net.Conn, addr string, singleUse bool) (*Cli
 		cc.fr.WritePriority(priority.StreamID, priority.PriorityParam)
 		cc.nextStreamID = priority.StreamID + 2
 	}
+	cc.firstStreamID = cc.nextStreamID
 
 	// Use the dynamic connection flow value we calculated earlier
 	cc.inflow.add(int32(cc.connFlow) + int32(initialWindowSize))
@@ -996,9 +998,10 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 	}
 	last := f.LastStreamID
 	// tamamo: a GOAWAY that asks for HTTP/1.1 does not say which request the server
-	// refuses. The streams that it did not process are sent once more (RoundTripOpt):
-	// another request goes through on a new connection, and the refused one meets
-	// the refusal again and fails, rather than being sent until it times out
+	// refuses. The streams that it did not process are sent once more, each on a
+	// connection of its own (RoundTripOpt): another request goes through, and the
+	// refused one meets the refusal again and fails, rather than being sent until
+	// it times out
 	unprocessed := error(errClientConnGotGoAway)
 	if cc.goAway.ErrCode == ErrCodeHTTP11Required {
 		unprocessed = http11Unprocessed{GoAwayError{LastStreamID: last, ErrCode: cc.goAway.ErrCode,
@@ -1038,7 +1041,10 @@ func (cc *ClientConn) idleState() clientConnIdleState {
 }
 
 func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
-	if cc.singleUse && cc.nextStreamID > 1 {
+	// tamamo: whether a request went out by the first stream ID of the connection,
+	// not by 1 (a single-use connection with another first ID took no request, and
+	// its request was dialed again and again until it timed out)
+	if cc.singleUse && cc.nextStreamID > cc.firstStreamID {
 		return
 	}
 	var maxConcurrentOkay bool
@@ -1055,7 +1061,7 @@ func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
 	st.canTakeNewRequest = cc.goAway == nil && !cc.closed && !cc.closing && maxConcurrentOkay &&
 		int64(cc.nextStreamID)+2*int64(cc.pendingRequests) < math.MaxInt32 &&
 		!cc.tooIdleLocked()
-	st.freshConn = cc.nextStreamID == 1 && st.canTakeNewRequest
+	st.freshConn = cc.nextStreamID == cc.firstStreamID && st.canTakeNewRequest
 
 	return
 }
@@ -2190,6 +2196,13 @@ func (cc *ClientConn) newStream() *clientStream {
 
 func (cc *ClientConn) forgetStreamID(id uint32) {
 	cc.streamByID(id, true)
+	if cc.singleUse {
+		// tamamo: a single-use connection closes once its request is done, also
+		// when the client ends the stream (a response closed early, a timeout):
+		// the read loop closes it only on a frame from the server, and it is not
+		// in the pool that CloseIdleConnections closes
+		cc.closeIfIdle()
+	}
 }
 
 func (cc *ClientConn) streamByID(id uint32, andRemove bool) *clientStream {

@@ -924,7 +924,15 @@ diff --git a/http2/transport.go b/http2/transport.go
  	// DisableCompression, if true, prevents the Transport from
  	// requesting compression with an "Accept-Encoding: gzip"
  	// request header when the Request contains no existing
-@@ -574,8 +579,20 @@
+@@ -339,6 +344,7 @@
+ 
+ 	mu                    sync.Mutex // guards following
+ 	nextStreamID          uint32
++	firstStreamID         uint32 // tamamo: nextStreamID before any request (above 1 with AllowHTTP, InitialStreamID, Priorities)
+ 	peerMaxHeaderListSize uint64
+ 	pendingRequests       int                       // requests blocked and waiting to be sent because len(streams) == maxConcurrentStreams
+ 	pings                 map[[8]byte]chan struct{} // in flight ping data to notification channel
+@@ -574,8 +580,20 @@
  	}
  
  	addr := authorityAddr(req.URL.Scheme, req.URL.Host)
@@ -946,7 +954,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		if err != nil {
  			t.vlogf("http2: Transport failed to get client conn for %s: %v", addr, err)
  
-@@ -584,6 +601,49 @@
+@@ -584,6 +602,49 @@
  		reused := !atomic.CompareAndSwapUint32(&cc.reused, 0, 1)
  		traceGotConn(req, cc, reused)
  		res, gotErrAfterReqBodyWrite, err := cc.roundTrip(req)
@@ -996,7 +1004,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		if err != nil && retry <= 6 {
  			if req, err = shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); err == nil {
  				// After the first retry, do exponential backoff with 10% jitter.
-@@ -663,7 +723,7 @@
+@@ -663,7 +724,7 @@
  		return req, nil
  	}
  
@@ -1005,7 +1013,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  func canRetryError(err error) bool {
-@@ -677,12 +737,17 @@
+@@ -677,12 +738,17 @@
  	return false
  }
  
@@ -1025,14 +1033,23 @@ diff --git a/http2/transport.go b/http2/transport.go
  	if err != nil {
  		return nil, err
  	}
-@@ -930,10 +995,19 @@
+@@ -885,6 +951,7 @@
+ 		cc.fr.WritePriority(priority.StreamID, priority.PriorityParam)
+ 		cc.nextStreamID = priority.StreamID + 2
+ 	}
++	cc.firstStreamID = cc.nextStreamID
+ 
+ 	// Use the dynamic connection flow value we calculated earlier
+ 	cc.inflow.add(int32(cc.connFlow) + int32(initialWindowSize))
+@@ -930,10 +997,20 @@
  		cc.goAway.ErrCode = old.ErrCode
  	}
  	last := f.LastStreamID
 +	// tamamo: a GOAWAY that asks for HTTP/1.1 does not say which request the server
-+	// refuses. The streams that it did not process are sent once more (RoundTripOpt):
-+	// another request goes through on a new connection, and the refused one meets
-+	// the refusal again and fails, rather than being sent until it times out
++	// refuses. The streams that it did not process are sent once more, each on a
++	// connection of its own (RoundTripOpt): another request goes through, and the
++	// refused one meets the refusal again and fails, rather than being sent until
++	// it times out
 +	unprocessed := error(errClientConnGotGoAway)
 +	if cc.goAway.ErrCode == ErrCodeHTTP11Required {
 +		unprocessed = http11Unprocessed{GoAwayError{LastStreamID: last, ErrCode: cc.goAway.ErrCode,
@@ -1046,7 +1063,28 @@ diff --git a/http2/transport.go b/http2/transport.go
  			default:
  			}
  		}
-@@ -1163,18 +1237,28 @@
+@@ -964,7 +1041,10 @@
+ }
+ 
+ func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
+-	if cc.singleUse && cc.nextStreamID > 1 {
++	// tamamo: whether a request went out by the first stream ID of the connection,
++	// not by 1 (a single-use connection with another first ID took no request, and
++	// its request was dialed again and again until it timed out)
++	if cc.singleUse && cc.nextStreamID > cc.firstStreamID {
+ 		return
+ 	}
+ 	var maxConcurrentOkay bool
+@@ -981,7 +1061,7 @@
+ 	st.canTakeNewRequest = cc.goAway == nil && !cc.closed && !cc.closing && maxConcurrentOkay &&
+ 		int64(cc.nextStreamID)+2*int64(cc.pendingRequests) < math.MaxInt32 &&
+ 		!cc.tooIdleLocked()
+-	st.freshConn = cc.nextStreamID == 1 && st.canTakeNewRequest
++	st.freshConn = cc.nextStreamID == cc.firstStreamID && st.canTakeNewRequest
+ 
+ 	return
+ }
+@@ -1163,18 +1243,28 @@
  	return 0
  }
  
@@ -1078,7 +1116,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	}
  
  	return nil
-@@ -1196,6 +1280,12 @@
+@@ -1196,6 +1286,12 @@
  
  func (cc *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
  	resp, _, err := cc.roundTrip(req)
@@ -1091,7 +1129,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  
  	return resp, err
  }
-@@ -1270,7 +1360,7 @@
+@@ -1270,7 +1366,7 @@
  		// no need to keep writing)
  		traceWroteRequest(cs.trace, werr)
  
@@ -1100,7 +1138,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	}
  
  	var respHeaderTimer <-chan time.Time
-@@ -1468,7 +1558,10 @@
+@@ -1468,7 +1564,10 @@
  
  func (cc *ClientConn) requestGzip(req *http.Request) bool {
  	// TODO(bradfitz): this is a copy of the logic in net/http. Unify somewhere?
@@ -1111,7 +1149,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		req.Header.Get("Accept-Encoding") == "" &&
  		req.Header.Get("Range") == "" &&
  		req.Method != "HEAD" {
-@@ -1707,6 +1800,46 @@
+@@ -1707,6 +1806,46 @@
  }
  
  // requires cc.mu be held.
@@ -1158,7 +1196,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64) ([]byte, error) {
  	cc.hbuf.Reset()
  
-@@ -1746,11 +1879,11 @@
+@@ -1746,11 +1885,11 @@
  				continue
  			}
  
@@ -1172,7 +1210,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  			}
  		}
  	}
-@@ -1823,6 +1956,13 @@
+@@ -1823,6 +1962,13 @@
  			hdrs["accept-encoding"] = []string{"gzip, deflate, br"}
  		}
  
@@ -1186,7 +1224,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		// Formats and writes headers with f function
  		var didUA bool
  		var kvs []http.HeaderKeyValues
-@@ -1843,6 +1983,11 @@
+@@ -1843,6 +1989,11 @@
  				// for skip auto headers
  				// header["User-Agent"] = make([]string, 0)
  				// header["User-Agent"] = []string{}
@@ -1198,7 +1236,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  				continue
  			} else if strings.EqualFold(kv.Key, "host") {
  				// Host is :authority, already sent.
-@@ -1899,6 +2044,23 @@
+@@ -1899,6 +2050,23 @@
  			}
  		}
  
@@ -1222,7 +1260,21 @@ diff --git a/http2/transport.go b/http2/transport.go
  		if !didUA {
  			f("user-agent", defaultUserAgent)
  		}
-@@ -2055,6 +2217,63 @@
+@@ -2028,6 +2196,13 @@
+ 
+ func (cc *ClientConn) forgetStreamID(id uint32) {
+ 	cc.streamByID(id, true)
++	if cc.singleUse {
++		// tamamo: a single-use connection closes once its request is done, also
++		// when the client ends the stream (a response closed early, a timeout):
++		// the read loop closes it only on a frame from the server, and it is not
++		// in the pool that CloseIdleConnections closes
++		cc.closeIfIdle()
++	}
+ }
+ 
+ func (cc *ClientConn) streamByID(id uint32, andRemove bool) *clientStream {
+@@ -2055,6 +2230,63 @@
  	_             incomparable
  	cc            *ClientConn
  	closeWhenIdle bool

@@ -404,7 +404,7 @@ class _ScriptedTlsProxy:
                     if not data:
                         return
                     head += data
-                length = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+                length = re.search(rb"(?im)^content-length:\s*(\d+)", head.partition(b"\r\n\r\n")[0])
                 while length and len(head.partition(b"\r\n\r\n")[2]) < int(length[1]):
                     data = conn.recv(65536)
                     if not data:

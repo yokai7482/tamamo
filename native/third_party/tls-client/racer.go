@@ -131,13 +131,11 @@ func (pr *protocolRacer) race(req *http.Request, addr string, getTransportFunc f
 }
 
 // retryRequest: the request to send again after err, or nil when it must not be
-// (cancelled or timed out, or not idempotent and maybe processed) or there is no
-// use (tamamo: the server refused it over HTTP/2 and asks for HTTP/1.1, which it
-// would do again; fhttp has sent it once more if the server did not process it).
+// (cancelled or timed out, or not idempotent and maybe processed).
 func retryRequest(req *http.Request, err error) *http.Request {
 	var unsent *http2.NotSentError // a new HTTP/2 connection the server ended first
 	notSent := errors.Is(err, http3.ErrTransportClosed) || errors.As(err, &unsent)
-	if req.Context().Err() != nil || !(notSent || replayable(req)) || http11Refusal(err) {
+	if req.Context().Err() != nil || !(notSent || replayable(req)) {
 		return nil
 	}
 	again, rewindErr := rewound(req)
@@ -268,6 +266,12 @@ func (pr *protocolRacer) tryUseCachedProtocol(req *http.Request, addr string, ge
 	var headerErr *http2.RequestHeaderError
 	if errors.As(err, &headerErr) {
 		return nil, err, nil // refused before sending: nothing wrong with the connection
+	}
+	if http11Refusal(err) {
+		// tamamo: the server refused this request over HTTP/2 and asks for HTTP/1.1.
+		// It would refuse it again, and the protocol still serves the host's other
+		// requests (fhttp has sent it once more if the server did not process it)
+		return nil, err, nil
 	}
 
 	if cachedProtocol == "h3" && http3Broke(req, err) {

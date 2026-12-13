@@ -33,7 +33,10 @@ def native():
 
 class H2Server:
     """Minimal HTTP/2 server: answers every request stream with 200 "ok".
-    ``frames`` records what clients sent: (type, flags, stream, payload)."""
+    ``frames`` records what clients sent: (type, flags, stream, payload). In
+    ``_respond``, ``self.conn`` is of the connection being served: ``number`` (1 for
+    the first one), ``streams`` (its request streams so far, this one last) and
+    ``flags`` (of this request's HEADERS: 1 = END_STREAM, a request without a body)."""
 
     def __init__(self, port: int = 0, tls: bool = True):
         self.tls = tls  # False: HTTP/2 over cleartext with prior knowledge (h2c)
@@ -46,6 +49,8 @@ class H2Server:
         self.connections = 0
         self.disconnected = 0  # connections the client closed (or that ended)
         self.streams = 0
+        self.conn = threading.local()
+        self._count = threading.Lock()
         self.frames: list[tuple[int, int, int, bytes]] = []
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", port))
@@ -78,7 +83,9 @@ class H2Server:
     def _serve(self, c):
         try:
             with (self.ctx.wrap_socket(c, server_side=True) if self.tls else c) as s:
-                self.connections += 1
+                with self._count:
+                    self.connections += 1
+                    self.conn.number, self.conn.streams = self.connections, []
                 self.preface = self._read(s, 24)  # client preface
                 s.sendall(self._frame(4, 0, 0))
                 while True:
@@ -91,14 +98,18 @@ class H2Server:
                     if kind == 4 and not flags & 1:
                         s.sendall(self._frame(4, 1, 0))  # SETTINGS ACK
                     elif kind == 1:  # HEADERS (END_HEADERS assumed: small requests)
-                        self.streams += 1
+                        with self._count:
+                            self.streams += 1
+                        self.conn.streams.append(stream)
+                        self.conn.flags = flags
                         self._respond(s, stream)
                     elif kind == 7:
                         return
         except (OSError, ConnectionError, ssl.SSLError):
             pass
         finally:
-            self.disconnected += 1
+            with self._count:
+                self.disconnected += 1
 
     def _respond(self, s, stream: int) -> None:
         s.sendall(self._frame(1, 4, stream, b"\x88")  # :status 200 (static index 8)
@@ -246,37 +257,45 @@ def test_a_request_that_the_server_wants_over_http1_is_not_sent_again(native, cl
         ("connect" if close == "unprocessed" else "read", False, 1, sent, sent), error
 
 
+@pytest.mark.parametrize("profile", [None, "okhttp4_android_13", "firefox_117", "h2c"])
 @pytest.mark.parametrize("last", ["refused", "none"])
-def test_another_request_that_a_goaway_for_http1_did_not_process_is_sent_again(native, last):
+def test_another_request_that_a_goaway_for_http1_did_not_process_is_sent_again(native, last, profile):
     # a GOAWAY with HTTP_1_1_REQUIRED does not say which request it refuses (a POST
-    # here, stream 1; the server refuses it on every connection). One that it let
-    # through fails with it; one that it did not process is sent once more, on a
-    # connection of its own: the GET (stream 3) goes through, the POST meets the
-    # refusal again. Both went on one new connection, where the refusal of the POST
-    # failed the GET too, unless the GET came first; before, the GET failed with it
+    # here, the first request; the server refuses it on every connection). One that
+    # it let through fails with it; one that it did not process is sent once more,
+    # on a connection of its own: the GET goes through, the POST meets the refusal
+    # again. Both went on one new connection, where the refusal of the POST failed
+    # the GET too, unless the GET came first; before, the GET failed with it. A
+    # connection of its own whose first stream is not 1 (okhttp 3, Firefox 15 after
+    # its PRIORITY frames, h2c 3) took no request: it was dialed again until the
+    # request timed out
     class Refusing(H2Server):
         def _respond(self, s, stream: int) -> None:
-            if self.connections == 1 and stream == 1:
+            first = self.conn.number == 1
+            if first and len(self.conn.streams) == 1:
                 return  # held until the GET comes
-            if self.connections > 1 and self.frames[-1][1] & 1:  # END_STREAM: the GET
+            if not first and self.conn.flags & 1:  # END_STREAM: the GET
                 super()._respond(s, stream)
                 return
-            s.sendall(self._frame(7, 0, 0, struct.pack(">II", 1 if last == "refused" and stream == 3 else 0, 0xD)))
+            processed = self.conn.streams[0] if last == "refused" and first else 0
+            s.sendall(self._frame(7, 0, 0, struct.pack(">II", processed, 0xD)))
             time.sleep(0.3)
             raise ConnectionError
 
-    srv = Refusing()
+    srv = Refusing(tls=profile != "h2c")
+    scheme = "http" if profile == "h2c" else "https"
+    kwargs = {"http_version": "2"} if profile == "h2c" else {"client_identifier": profile} if profile else {}
     results = {}
 
     def send(method, path):
         try:
-            results[path] = s.request(method, f"https://127.0.0.1:{srv.port}{path}",
+            results[path] = s.request(method, f"{scheme}://127.0.0.1:{srv.port}{path}",
                                       data=b"x" if method == "POST" else None)
         except tamamo.RequestError as e:
             results[path] = e
 
     try:
-        with Session(verify=False, timeout=5, retries=tamamo.Retry(total=2, backoff=0)) as s:
+        with Session(verify=False, timeout=5, retries=tamamo.Retry(total=2, backoff=0), **kwargs) as s:
             first = threading.Thread(target=send, args=("POST", "/cert"))
             first.start()
             deadline = time.monotonic() + 5
@@ -293,6 +312,39 @@ def test_another_request_that_a_goaway_for_http1_did_not_process_is_sent_again(n
     assert isinstance(served, tamamo.Response), repr(served)
     assert (served.status_code, served.text, served.connection_info["connection_reused"]) == (200, "ok", False)
     assert (srv.connections, srv.streams) == ((2, 3) if last == "refused" else (3, 4))
+
+
+@pytest.mark.parametrize("profile", [None, "okhttp4_android_13", "firefox_117", "h2c"])
+def test_a_request_that_asks_to_close_the_connection_gets_one_of_its_own(native, profile):
+    # "Connection: close" over HTTP/2: the request goes on a connection of its own,
+    # which closes once the request is done, also when the client closes the response
+    # early (it stayed open until the idle timeout, and Session.close() left it).
+    # Before, with a profile whose first stream is not 1, it took no request and
+    # was dialed again until the request timed out
+    class Streaming(H2Server):
+        def _respond(self, s, stream: int) -> None:
+            if self.conn.number == 1:  # the headers and part of the body
+                s.sendall(self._frame(1, 4, stream, b"\x88") + self._frame(0, 0, stream, b"x" * 100))
+            else:
+                super()._respond(s, stream)
+
+    srv = Streaming(tls=profile != "h2c")
+    url = f"{'http' if profile == 'h2c' else 'https'}://127.0.0.1:{srv.port}/"
+    kwargs = {"http_version": "2"} if profile == "h2c" else {"client_identifier": profile} if profile else {}
+    try:
+        with Session(verify=False, timeout=5, **kwargs) as s:
+            with s.get(url, headers={"Connection": "close"}, stream=True) as r:
+                assert (r.status_code, r.used_protocol) == (200, "HTTP/2.0")
+                assert next(r.iter_bytes(10))
+            deadline = time.monotonic() + 5
+            while srv.disconnected < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert srv.disconnected == 1
+            r = s.get(url, headers={"Connection": "close"})
+            assert (r.status_code, r.text, r.connection_info["connection_reused"]) == (200, "ok", False)
+        assert (srv.connections, srv.streams) == (2, 2)
+    finally:
+        srv.close()
 
 
 def test_a_response_under_way_is_not_blamed_for_another_request_that_the_server_wants_over_http1(native):

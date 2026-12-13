@@ -103,7 +103,7 @@ class ConnectError(RequestError, ConnectionError):
     ProxyError of TLS after the handshake (TLS 1.3 refuses a client certificate so, a TLS 1.2
     renegotiation fails) has ``stage`` ``write``, ``read`` or ``body``, and the request may
     have gone out; so has a ProtocolError of a server that asks for HTTP/1.1 (one of the
-    ``connect`` stage went out too, but the server did not process it)."""
+    ``connect`` stage may have gone out, but the server did not process it)."""
 class ProxyError(ConnectError):
     """The proxy leg failed: connecting to the proxy, the https:// proxy's certificate or its
     refusal of ``proxy_cert``, a TLS failure with an https:// proxy after the handshake that
@@ -465,10 +465,11 @@ class Retry:
     * ``total`` - how many times a request is repeated after the first attempt (0 = never);
     * errors: a request is repeated after a :class:`RequestError` with ``retryable=True``
       (timeouts, connection failures, ``ConnectionClosed``, proxy and DNS errors). A failure while
-      connecting (``stage == "connect"``: nothing was sent) is retried for every method; any
-      other failure, and a connect failure after a redirect (the request already reached the
-      first server), only for ``methods`` (``None`` = every method, POST and PATCH included: the
-      server may then process a request twice) or a request with an ``Idempotency-Key`` header;
+      connecting (``stage == "connect"``: the server did not process the request) is retried
+      for every method; any other failure, and a connect failure after a redirect (the request
+      already reached the first server), only for ``methods`` (``None`` = every method, POST and
+      PATCH included: the server may then process a request twice) or a request with an
+      ``Idempotency-Key`` header;
     * ``statuses`` - responses with these codes are repeated too (same method rule), for example
       ``{429, 502, 503, 504}``; when the retries run out the last response is returned;
     * ``backoff`` - the pause before retry n is ``backoff * 2 ** (n - 1)`` seconds with jitter
