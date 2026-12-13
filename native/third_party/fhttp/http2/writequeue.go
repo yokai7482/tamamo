@@ -6,6 +6,7 @@ package http2
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // maxQueuedWrites bounds the queue: past it the read loop reads no more until
@@ -16,8 +17,8 @@ const maxQueuedWrites = 10000
 // frameQueue (tamamo) holds the frames that the read loop sends, the
 // acknowledgements of SETTINGS and PING, WINDOW_UPDATEs and RST_STREAMs, and the
 // frames decided under cc.mu: a request's HEADERS, whose stream ID and HPACK
-// state are taken there, a response body's WINDOW_UPDATE and RST_STREAM, the
-// GOAWAY of Shutdown. A write can take long: a request body written to a server
+// state are taken as they go out (openStream), a response body's WINDOW_UPDATE
+// and RST_STREAM, the GOAWAY of Shutdown. A write can take long: a request body written to a server
 // that reads slowly holds cc.wmu for as long as a DATA frame takes, and one that
 // stopped reading holds it until the connection is closed. A read loop waiting
 // for it reads nothing meanwhile, and a PING of the PingPolicy fails on a
@@ -27,8 +28,9 @@ const maxQueuedWrites = 10000
 // of its frames: Chrome's reads never wait for writes, and its write queue sends
 // such frames ahead of the requests' DATA (SpdyWriteQueue).
 //
-// Lock order: cc.mu, cc.wmu, mu. Nothing waits for another lock, or writes,
-// while it holds mu.
+// Lock order: cc.wmu, cc.mu, mu: a queued write may take cc.mu (openStream),
+// and nothing holds cc.mu while it waits for cc.wmu. Nothing waits for another
+// lock, or writes, while it holds mu.
 type frameQueue struct {
 	mu      sync.Mutex
 	taken   sync.Cond // on mu: writes were taken from the queue
@@ -157,16 +159,28 @@ func (cc *ClientConn) waitQueueRoom() {
 }
 
 // failedWriter notes the first write error of a connection where it is read
-// without cc.wmu (writeFailed).
+// without cc.wmu (writeFailed), and when the write in progress began
+// (noteStuck).
 type failedWriter struct {
 	stickyErrWriter
 	failed *atomic.Bool
+	since  *atomic.Int64
 }
 
 func (w failedWriter) Write(p []byte) (int, error) {
+	w.since.Store(monoNow())
 	n, err := w.stickyErrWriter.Write(p)
+	w.since.Store(0)
 	if err != nil {
 		w.failed.Store(true)
 	}
 	return n, err
+}
+
+// monoBase is the origin of monoNow.
+var monoBase = time.Now()
+
+// monoNow is the monotonic time in nanoseconds since monoBase, never 0.
+func monoNow() int64 {
+	return int64(time.Since(monoBase)) + 1
 }

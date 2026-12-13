@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	stdhttp "net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
@@ -221,15 +222,24 @@ func TestH2ReadLoopWaitsForNoWrite(t *testing.T) {
 }
 
 // A request ends by its context when its connection's writes are stuck behind
-// a server that stopped reading: the HEADERS of a GET wait behind the body of a
-// POST, whose write holds the connection's write lock, and the body's writer
+// a server that stopped reading: the HEADERS of a DELETE wait behind the body of
+// a POST, whose write holds the connection's write lock, and the body's writer
 // stays blocked in that write. Both requests end at their deadlines, as Chrome's
-// end with their frames still queued. The GET's HEADERS, which hold the HPACK
-// state of the connection, stay queued and go out once the server reads again,
-// followed by a RST_STREAM: a request on the same connection refers to the
-// header field they added to the HPACK table, and is answered.
+// end with their frames still queued, and the DELETE, whose HEADERS did not go
+// out, is never sent, also once the server reads again: as in Chrome, a stream
+// takes its ID and the HPACK state as its HEADERS go out, and a request that
+// ended drops them. The connection, whose write has blocked for long, takes no
+// new request: a GET goes out at once on a new connection, rather than waiting
+// behind the write until its own timeout, and the stuck one closes once its last
+// stream ends.
 func TestH2RequestEndsByItsContextBehindAStuckWrite(t *testing.T) {
-	addr, conns := stallServer(t)
+	var deletes atomic.Int32
+	addr, conns := stallServerH(t, stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		if r.Method == "DELETE" {
+			deletes.Add(1)
+		}
+		stallHandler(w, r)
+	}))
 	tr := pingTransport(http2.PingPolicy{})
 	defer tr.CloseIdleConnections()
 	base := "https://" + addr
@@ -252,9 +262,6 @@ func TestH2RequestEndsByItsContextBehindAStuckWrite(t *testing.T) {
 				r = bytes.NewReader(body)
 			}
 			req, _ := http.NewRequestWithContext(ctx, method, base+path, r)
-			if method == "GET" {
-				req.Header.Set("X-Probe", "a value the HPACK table holds")
-			}
 			start := time.Now()
 			resp, err := tr.RoundTrip(req)
 			if err == nil {
@@ -264,41 +271,54 @@ func TestH2RequestEndsByItsContextBehindAStuckWrite(t *testing.T) {
 		}()
 		return done
 	}
-	post := ends("POST", "/", make([]byte, 64<<20), 2*time.Second)
-	time.Sleep(500 * time.Millisecond)
-	get := ends("GET", "/probe", nil, time.Second)
-	for _, r := range []struct {
-		name string
-		ch   <-chan end
-	}{{"GET", get}, {"POST", post}} {
+	wantDeadline := func(name string, ch <-chan end) {
+		t.Helper()
 		select {
-		case e := <-r.ch:
+		case e := <-ch:
 			if !errors.Is(e.err, context.DeadlineExceeded) {
-				t.Errorf("%s: %v, want context.DeadlineExceeded", r.name, e.err)
+				t.Errorf("%s: %v, want context.DeadlineExceeded", name, e.err)
 			}
 			if e.late > time.Second {
-				t.Errorf("%s ended %v after its deadline", r.name, e.late)
+				t.Errorf("%s ended %v after its deadline", name, e.late)
 			}
 		case <-time.After(10 * time.Second):
-			t.Fatalf("%s still running 10 s after its deadline", r.name)
+			t.Fatalf("%s still running 10 s after its deadline", name)
 		}
 	}
+	post := ends("POST", "/", make([]byte, 64<<20), 4*time.Second)
+	time.Sleep(500 * time.Millisecond)
+	wantDeadline("DELETE", ends("DELETE", "/probe", nil, time.Second))
 
-	conns()[0].resume()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, "GET", base+"/probe", nil)
-	req.Header.Set("X-Probe", "a value the HPACK table holds")
+	req.Header.Set("X-Probe", "on a new connection")
+	start := time.Now()
 	resp, err := tr.RoundTrip(req)
 	if err != nil {
-		t.Fatalf("GET once the server reads again: %v", err)
+		t.Fatalf("GET behind the stuck connection: %v", err)
 	}
 	got, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if err != nil || string(got) != "a value the HPACK table holds" {
-		t.Errorf("GET once the server reads again: %q, %v", got, err)
+	if err != nil || string(got) != "on a new connection" {
+		t.Errorf("GET behind the stuck connection: %q, %v", got, err)
 	}
-	if n := len(conns()); n != 1 {
-		t.Errorf("%d connections, want 1", n)
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("GET behind the stuck connection took %v", took)
+	}
+	if n := len(conns()); n != 2 {
+		t.Errorf("%d connections, want 2", n)
+	}
+
+	wantDeadline("POST", post)
+	conns()[0].resume()
+	select {
+	case <-conns()[0].served:
+	case <-time.After(10 * time.Second):
+		t.Error("the stuck connection is still open once its last stream ended")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := deletes.Load(); n != 0 {
+		t.Errorf("the DELETE that ended before its HEADERS went out was sent %d times", n)
 	}
 }

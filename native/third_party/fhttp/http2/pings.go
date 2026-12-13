@@ -39,7 +39,7 @@ type PingPolicy struct {
 // on it fail with this error.
 var ErrPingFailed = errors.New("http2: connection lost: the server did not answer a PING")
 
-// pingState is a connection's side of the PingPolicy. Lock order: cc.mu, cc.wmu,
+// pingState is a connection's side of the PingPolicy. Lock order: cc.wmu, cc.mu,
 // mu; nothing waits for cc.mu, cc.wmu or a write while it holds mu.
 type pingState struct {
 	born     time.Time    // the base of the times below (monotonic)

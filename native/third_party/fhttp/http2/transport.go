@@ -367,13 +367,24 @@ type ClientConn struct {
 	wantSettingsAck bool                 // we sent a SETTINGS frame and haven't heard back
 	werr            error                // first write error that has occurred
 
-	wmu        sync.Mutex // held while writing; acquire AFTER mu if holding both
+	// held while writing. tamamo: acquire BEFORE mu if holding both (a queued
+	// write takes mu, openStream); nothing holds mu while it waits for wmu
+	wmu        sync.Mutex
 	connFlow   uint32
 	streamFlow uint32
 
 	// tamamo: the frames written without the read loop, or a holder of mu, waiting
-	// for a write (writequeue.go). Nothing holds mu while it waits for wmu.
+	// for a write (writequeue.go).
 	wq frameQueue
+	// tamamo: the requests whose HEADERS wait in the frame queue. They have no
+	// stream ID, nor a header block, until their HEADERS go out (openStream), and
+	// count as streams. Guarded by mu.
+	unsent map[*clientStream]struct{}
+	// tamamo: a request ended before its response while a write had blocked for a
+	// second or more (noteStuck): no new request, closed once idle
+	stuck atomic.Bool
+	// tamamo: when the socket write in progress began (monoNow), 0 with none
+	writingSince atomic.Int64
 	// tamamo: werr is set, read without wmu (failedWriter)
 	wfailed atomic.Bool
 
@@ -419,6 +430,13 @@ type clientStream struct {
 	startedWrite bool                   // started request body write; guarded by cc.mu
 	stopReqBody  error                  // if non-nil, stop writing req body; guarded by cc.mu
 	trace        *httptrace.ClientTrace // or nil
+
+	// tamamo: closed when the request's queued HEADERS will not go out (refuseLocked),
+	// refuseErr says why; sentReset: a RST_STREAM of the request's stream is queued
+	// (resetStream). Guarded by cc.mu.
+	refused   chan struct{}
+	refuseErr error
+	sentReset bool
 
 	trailer http.Header // accumulated trailers
 }
@@ -477,6 +495,21 @@ func (cs *clientStream) cancelStream() {
 	}
 }
 
+// bodyStopped (tamamo) tells why the request body's writer, which holds cc.wmu,
+// writes no more: the request stopped it (stopBodyWrite), the stream was reset or
+// is done. A frame of the stream after its RST_STREAM would be a protocol error.
+func (cs *clientStream) bodyStopped() error {
+	cs.cc.mu.Lock()
+	defer cs.cc.mu.Unlock()
+	if cs.stopReqBody != nil {
+		return cs.stopReqBody
+	}
+	if cs.sentReset {
+		return errStreamClosed
+	}
+	return cs.checkResetOrDone()
+}
+
 // checkResetOrDone reports any error sent in a RST_STREAM frame by the
 // server, or errStreamClosed if the stream is complete.
 func (cs *clientStream) checkResetOrDone() error {
@@ -496,17 +529,6 @@ func (cs *clientStream) getStartedWrite() bool {
 	defer cc.mu.Unlock()
 
 	return cs.startedWrite
-}
-
-func (cs *clientStream) abortRequestBodyWrite(err error) {
-	if err == nil {
-		panic("nil error")
-	}
-	cc := cs.cc
-	cc.mu.Lock()
-	cs.stopReqBody = err
-	cc.cond.Broadcast()
-	cc.mu.Unlock()
 }
 
 type stickyErrWriter struct {
@@ -590,7 +612,32 @@ func authorityAddr(scheme string, authority string) (addr string) {
 }
 
 // RoundTripOpt is like RoundTrip, but takes options.
-func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Response, error) {
+func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.Response, err error) {
+	// tamamo: a request that fails with its body unread, as no writer took it
+	// (roundTrip), closes it, as the RoundTripper contract asks; a writer closes the
+	// body that it took. One that got no connection leaves it as it was, as x/net
+	// does: net/http sends it on a connection of its own on ErrNoCachedConn
+	// (noDialH2RoundTripper)
+	bodyKept := false
+	closeKept := func() {
+		if bodyKept && req.Body != nil && req.Body != http.NoBody {
+			req.Body.Close()
+		}
+	}
+	defer func() {
+		if err != nil {
+			closeKept()
+		}
+	}()
+	// retryWith: the request goes out again as again: itself, with its body
+	// unread, or a copy with another body (GetBody, shouldRetryRequest), and the
+	// body it leaves is closed
+	retryWith := func(again *http.Request) {
+		if again != req {
+			closeKept()
+		}
+		req, bodyKept = again, true
+	}
 	if !(req.URL.Scheme == "https" || (req.URL.Scheme == "http" && t.AllowHTTP)) {
 		return nil, errors.New("http2: unsupported scheme")
 	}
@@ -613,20 +660,19 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		}
 		if err != nil {
 			t.vlogf("http2: Transport failed to get client conn for %s: %v", addr, err)
+			bodyKept = false
 
 			return nil, err
 		}
 		reused := !atomic.CompareAndSwapUint32(&cc.reused, 0, 1)
 		traceGotConn(req, cc, reused)
 		res, gotErrAfterReqBodyWrite, err := cc.roundTrip(req)
+		bodyKept = !gotErrAfterReqBodyWrite
 		if err != nil && cc.ping.lost.Load() && req.Context().Err() == nil {
 			// tamamo: a failed PING ends each request of the connection that has no
 			// response yet with ErrPingFailed, as Chrome's DoDrainSession does, whatever
 			// it saw of the close: a write into the closed socket, the read loop's end,
 			// the close of a request whose write failed (ClientConn.Close)
-			if _, ok := err.(headersNotWritten); ok {
-				gotErrAfterReqBodyWrite = true // roundTrip closed the body: only GetBody resends it
-			}
 			err = ErrPingFailed
 		}
 		hw, headersFailed := err.(headersNotWritten)
@@ -649,9 +695,8 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 				var goAway GoAwayError
 				if errors.As(dead, &goAway) && !goAwayRetried {
 					goAwayRetried = true
-					// headersFailed: roundTrip closed the body, so only GetBody can resend one
-					if again, rerr := shouldRetryRequest(req, errClientConnUnusable, headersFailed); rerr == nil {
-						req = again
+					if again, rerr := shouldRetryRequest(req, errClientConnUnusable, gotErrAfterReqBodyWrite); rerr == nil {
+						retryWith(again)
 						retry-- // at once, and not counted for the backoff of later retries
 						continue
 					}
@@ -665,7 +710,7 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 			if !http11Retried {
 				http11Retried = true
 				if again, rerr := shouldRetryRequest(req, errClientConnGotGoAway, gotErrAfterReqBodyWrite); rerr == nil {
-					req = again
+					retryWith(again)
 					retry--
 					continue
 				}
@@ -677,13 +722,16 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 			// again at once, on another connection (PingPolicy.Resends)
 			if again, rerr := shouldRetryRequest(req, errClientConnUnusable, gotErrAfterReqBodyWrite); rerr == nil {
 				pingResends++
-				req = again
+				retryWith(again)
 				retry--
 				continue
 			}
 		}
 		if err != nil && retry <= 6 {
-			if req, err = shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); err == nil {
+			if again, rerr := shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); rerr != nil {
+				err = rerr
+			} else {
+				retryWith(again)
 				// After the first retry, do exponential backoff with 10% jitter.
 				if retry == 0 {
 					continue
@@ -920,7 +968,7 @@ func (t *Transport) newClientConn(c net.Conn, addr string, singleUse bool) (*Cli
 
 	// TODO: adjust this writer size to account for frame size +
 	// MTU + crypto/tls record padding.
-	cc.bw = bufio.NewWriter(failedWriter{stickyErrWriter{&cc.werr, c}, &cc.wfailed})
+	cc.bw = bufio.NewWriter(failedWriter{stickyErrWriter{&cc.werr, c}, &cc.wfailed, &cc.writingSince})
 	cc.br = bufio.NewReader(c)
 	if t.Pings.PrefaceAfter > 0 || t.Pings.IdleAfter > 0 {
 		cc.br = bufio.NewReader(pingReader{c, cc}) // tamamo: the reads count for the PINGs (pings.go)
@@ -1056,6 +1104,12 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 			}
 		}
 	}
+	// tamamo: a request whose HEADERS wait in the queue goes on a new connection, at
+	// once, as Chrome's created streams fail with ERR_HTTP2_SERVER_REFUSED_STREAM
+	// (SpdySession::StartGoingAway) and are retried
+	for cs := range cc.unsent {
+		cc.refuseLocked(cs, headersNotWritten{err: errClientConnGotGoAway})
+	}
 }
 
 // CanTakeNewRequest reports whether the connection can take a new request,
@@ -1084,8 +1138,9 @@ func (cc *ClientConn) idleState() clientConnIdleState {
 func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
 	// tamamo: whether a request went out by the first stream ID of the connection,
 	// not by 1 (a single-use connection with another first ID took no request, and
-	// its request was dialed again and again until it timed out)
-	if cc.singleUse && cc.nextStreamID > cc.firstStreamID {
+	// its request was dialed again and again until it timed out), or waits in the
+	// queue
+	if cc.singleUse && (cc.nextStreamID > cc.firstStreamID || len(cc.unsent) > 0) {
 		return
 	}
 	var maxConcurrentOkay bool
@@ -1098,13 +1153,13 @@ func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
 	} else {
 		// tamamo: up to the server's limit, not one below it (golang/go#49045): a
 		// server that allows one stream at a time got a new connection per request
-		maxConcurrentOkay = int64(len(cc.streams)+1) <= int64(cc.maxConcurrentStreams)
+		maxConcurrentOkay = int64(len(cc.streams)+len(cc.unsent)+1) <= int64(cc.maxConcurrentStreams)
 	}
 
 	st.canTakeNewRequest = cc.goAway == nil && !cc.closed && !cc.closing && !cc.goingAway.Load() && maxConcurrentOkay &&
-		int64(cc.nextStreamID)+2*int64(cc.pendingRequests) < math.MaxInt32 &&
-		!cc.tooIdleLocked()
-	st.freshConn = cc.nextStreamID == cc.firstStreamID && st.canTakeNewRequest
+		int64(cc.nextStreamID)+2*int64(cc.pendingRequests+len(cc.unsent)) < math.MaxInt32 &&
+		!cc.tooIdleLocked() && !cc.stuck.Load()
+	st.freshConn = cc.nextStreamID == cc.firstStreamID && len(cc.unsent) == 0 && st.canTakeNewRequest
 
 	return
 }
@@ -1137,7 +1192,7 @@ func (cc *ClientConn) onIdleTimeout() {
 
 func (cc *ClientConn) closeIfIdle() {
 	cc.mu.Lock()
-	if len(cc.streams) > 0 {
+	if len(cc.streams) > 0 || len(cc.unsent) > 0 {
 		cc.mu.Unlock()
 
 		return
@@ -1185,7 +1240,7 @@ func (cc *ClientConn) Shutdown(ctx context.Context) error {
 		cc.mu.Lock()
 		defer cc.mu.Unlock()
 		for {
-			if len(cc.streams) == 0 || cc.closed {
+			if len(cc.streams) == 0 && len(cc.unsent) == 0 || cc.closed {
 				cc.closed = true
 				done <- cc.tconn.Close()
 
@@ -1211,19 +1266,174 @@ func (cc *ClientConn) Shutdown(ctx context.Context) error {
 	}
 }
 
-// abandonHeaders (tamamo) ends a request whose HEADERS are queued still: they
-// stay queued, as the connection's HPACK state holds them, and a RST_STREAM
-// follows them. The request's body, not written, is closed.
-func (cs *clientStream) abandonHeaders(hasBody bool, bodyWriter bodyWriterState, err error) error {
-	cc := cs.cc
-	cc.writeStreamReset(cs.ID, ErrCodeCancel, nil)
-	if hasBody {
-		bodyWriter.cancel()
-		cs.req.Body.Close()
+// newQueuedStream (tamamo): a request whose HEADERS are queued (openStream).
+// cc.mu is held.
+func (cc *ClientConn) newQueuedStream() *clientStream {
+	cs := &clientStream{
+		cc:        cc,
+		resc:      make(chan resAndError, 1),
+		peerReset: make(chan struct{}),
+		done:      make(chan struct{}),
+		refused:   make(chan struct{}),
 	}
-	cc.forgetStreamID(cs.ID)
+	if cc.unsent == nil {
+		cc.unsent = make(map[*clientStream]struct{})
+	}
+	cc.unsent[cs] = struct{}{}
+	return cs
+}
+
+// openStream (tamamo), a queued write: the request's stream takes its ID, and
+// its header block the HPACK state, as its HEADERS go out, as Chrome's do
+// (SpdySession::DoWrite, CreateHeaders): a request that ended before (abandon),
+// or that the connection refused (a GOAWAY, its end), sends nothing, and the
+// next one takes the ID. cc.wmu is held.
+func (cs *clientStream) openStream(trailers string, contentLen int64, endStream bool) error {
+	cc := cs.cc
+	cc.mu.Lock()
+	if _, ok := cc.unsent[cs]; !ok {
+		cc.mu.Unlock()
+		return nil // ended or refused already
+	}
+	var hdrs []byte
+	var err error
+	switch {
+	case cc.goAway != nil:
+		err = headersNotWritten{err: errClientConnGotGoAway}
+	case cc.closed || cc.ping.lost.Load():
+		err = headersNotWritten{err: errClientConnUnusable}
+	case cc.werr != nil:
+		err = headersNotWritten{err: cc.werr}
+	default:
+		// checked by roundTrip: an error here (a SETTINGS since) left the HPACK state as it was
+		hdrs, err = cc.encodeHeaders(cs.req, cs.requestedGzip, trailers, contentLen)
+	}
+	if err != nil {
+		cc.refuseLocked(cs, err)
+		cc.mu.Unlock()
+		return nil
+	}
+	delete(cc.unsent, cs)
+	cc.initStreamLocked(cs, cc.nextStreamID)
+	cc.nextStreamID += 2
+	maxFrameSize := int(cc.maxFrameSize)
+	cc.mu.Unlock()
+	// hdrs is cc.hbuf's, which only an encoder under cc.wmu takes (openStream,
+	// writeRequestBody's trailers)
+	err = cc.writeHeaders(cs.ID, endStream, maxFrameSize, hdrs)
+	if err == nil {
+		cc.maybePrefacePing() // Chrome's PING after the HEADERS frame
+	}
+	return err
+}
+
+// refuseLocked (tamamo): the request's queued HEADERS will not go out; err, a
+// headersNotWritten for a connection that cannot take it, is the request's.
+// cc.mu is held.
+func (cc *ClientConn) refuseLocked(cs *clientStream, err error) {
+	delete(cc.unsent, cs)
+	cs.refuseErr = err
+	close(cs.refused)
+	cc.streamGoneLocked()
+}
+
+// streamGoneLocked (tamamo): a stream, or a queued one, is gone: the requests
+// that wait for a slot wake up, and the idle timer starts when none is left.
+// cc.mu is held.
+func (cc *ClientConn) streamGoneLocked() {
+	if len(cc.streams) == 0 && len(cc.unsent) == 0 && cc.idleTimer != nil && !cc.closed {
+		cc.idleTimer.Reset(cc.idleTimeout)
+		cc.lastIdle = time.Now()
+	}
+	cc.cond.Broadcast()
+}
+
+// abandon (tamamo): the request ends (its context, a cancel) before its HEADERS
+// were seen written. Still queued, it sends nothing, as Chrome drops the queued
+// frames of a stream that it deletes (SpdySession::DeleteStream,
+// RemovePendingWritesForStream), its stream having no ID yet: its body, unread,
+// is closed. Open, its HEADERS going out, it is reset after them (resetRequest).
+func (cs *clientStream) abandon(hasBody bool, bodyWriter bodyWriterState, err error) error {
+	cc := cs.cc
+	cc.mu.Lock()
+	open := cs.ID != 0
+	if _, ok := cc.unsent[cs]; ok {
+		delete(cc.unsent, cs)
+		cc.streamGoneLocked()
+	}
+	cc.mu.Unlock()
+	cc.noteStuck()
+	if open {
+		cs.resetRequest(hasBody, bodyWriter)
+	} else {
+		if hasBody {
+			// no writer took it: one starts after the HEADERS (scheduleBodyWrite, on100)
+			bodyWriter.cancel()
+			cs.req.Body.Close()
+		}
+		if cc.singleUse || cc.stuck.Load() {
+			cc.closeIfIdle()
+		}
+	}
 	traceWroteRequest(cs.trace, err)
 	return err
+}
+
+// resetRequest (tamamo): a request whose stream is open ends before its
+// response (its context, its timeout, a cancel): its body's writer stops before
+// its next frame, the stream is reset, and the body is closed, by its writer if
+// one started.
+func (cs *clientStream) resetRequest(hasBody bool, bodyWriter bodyWriterState) {
+	if hasBody && !cs.stopBodyWrite(bodyWriter) {
+		cs.req.Body.Close()
+	}
+	cs.resetStream(ErrCodeCancel, nil)
+	cs.cc.forgetStreamID(cs.ID)
+}
+
+// resetStream (tamamo) queues a RST_STREAM of the request's stream, once: its
+// body's writer and the end of the request may both reset it.
+func (cs *clientStream) resetStream(code ErrCode, err error) {
+	cc := cs.cc
+	cc.mu.Lock()
+	sent := cs.sentReset
+	cs.sentReset = true
+	cc.mu.Unlock()
+	if !sent {
+		cc.writeStreamReset(cs.ID, code, err)
+	}
+}
+
+// stopBodyWrite (tamamo) stops the request body's writer before its next frame,
+// for good, and tells whether it started: one that started closes the body as it
+// ends, one that did not never starts (getBodyWriterState) and leaves the body
+// unread.
+func (cs *clientStream) stopBodyWrite(bodyWriter bodyWriterState) (started bool) {
+	cc := cs.cc
+	cc.mu.Lock()
+	if cs.stopReqBody == nil {
+		cs.stopReqBody = errStopReqBodyWrite
+	}
+	started = cs.startedWrite
+	cc.cond.Broadcast()
+	cc.mu.Unlock()
+	bodyWriter.cancel()
+	return started
+}
+
+// stuckWriteAfter: a socket write blocked this long tells a server that stopped
+// reading (noteStuck).
+const stuckWriteAfter = time.Second
+
+// noteStuck (tamamo): a request ends before its response while a socket write
+// has blocked for stuckWriteAfter or more: the server stopped reading, and every
+// new request would wait behind the write until its own timeout, as on Chrome's
+// connection. The connection takes no new request, and closes once it has no
+// stream (forgetStreamID); nothing of it goes on the wire.
+func (cc *ClientConn) noteStuck() {
+	if since := cc.writingSince.Load(); since != 0 && monoNow()-since >= int64(stuckWriteAfter) {
+		cc.stuck.Store(true)
+	}
 }
 
 func (cc *ClientConn) sendGoAway() error {
@@ -1234,10 +1444,13 @@ func (cc *ClientConn) sendGoAway() error {
 		return nil
 	}
 	// Send a graceful shutdown frame to server
-	maxStreamID := cc.nextStreamID
-	// tamamo: queued under mu, after the HEADERS of the requests before it, and
-	// written without mu (frameQueue)
+	// tamamo: queued under mu, after the HEADERS of the requests before it, which
+	// take their stream IDs as they go out (openStream), and written without mu
+	// (frameQueue)
 	w := cc.queueWrite(func() error {
+		cc.mu.Lock()
+		maxStreamID := cc.nextStreamID
+		cc.mu.Unlock()
 		if err := cc.fr.WriteGoAway(maxStreamID, ErrCodeNo, nil); err != nil {
 			return err
 		}
@@ -1271,6 +1484,9 @@ func (cc *ClientConn) closeForError(err error) error {
 		delete(cc.streams, id)
 	}
 	cc.closed = true
+	for cs := range cc.unsent {
+		cc.refuseLocked(cs, headersNotWritten{err: err}) // tamamo: queued, see openStream
+	}
 
 	return cc.tconn.Close()
 }
@@ -1368,7 +1584,10 @@ func actualContentLength(req *http.Request) int64 {
 }
 
 func (cc *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, _, err := cc.roundTrip(req)
+	resp, bodyTaken, err := cc.roundTrip(req)
+	if err != nil && !bodyTaken && req.Body != nil && req.Body != http.NoBody {
+		req.Body.Close() // tamamo: as RoundTripOpt does
+	}
 	if hw, ok := err.(headersNotWritten); ok {
 		err = hw.err
 	}
@@ -1414,14 +1633,14 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 	// we send: HEADERS{1}, CONTINUATION{0,} + DATA{0,} (DATA is
 	// sent by writeRequestBody below, along with any Trailers,
 	// again in form HEADERS{1}, CONTINUATION{0,})
-	hdrs, err := cc.encodeHeaders(req, requestedGzip, trailers, contentLen)
-	if err != nil {
+	// tamamo: checked here, encoded as they go out (openStream)
+	if err := cc.checkHeaders(req, requestedGzip, trailers, contentLen); err != nil {
 		cc.mu.Unlock()
 
 		return nil, false, err
 	}
 
-	cs := cc.newStream()
+	cs := cc.newQueuedStream()
 	cs.req = req
 	cs.trace = httptrace.ContextClientTrace(req.Context())
 	cs.requestedGzip = requestedGzip
@@ -1436,43 +1655,39 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 	}()
 
 	endStream := !hasBody && !hasTrailers
-	// tamamo: queued under mu, in the order of the stream IDs and of the HPACK
-	// state, and written without mu (frameQueue); the request waits for them,
-	// or ends by its context meanwhile (abandonHeaders); hdrs is cc.hbuf's,
-	// which the next request takes
-	hdrs = append([]byte(nil), hdrs...)
-	id, maxFrameSize := cs.ID, int(cc.maxFrameSize)
-	w := cc.queueWaited(func() error {
-		err := cc.writeHeaders(id, endStream, maxFrameSize, hdrs)
-		if err == nil {
-			cc.maybePrefacePing() // tamamo: Chrome's PING after the HEADERS frame
-		}
-		return err
-	})
+	// tamamo: queued under mu and written without it (frameQueue); the stream
+	// takes its ID and the HPACK state as its HEADERS go out (openStream). The
+	// request waits for them, or ends meanwhile: by its context or a cancel
+	// (abandon), or as the connection refuses it (a GOAWAY, its end: refused).
+	w := cc.queueWaited(func() error { return cs.openStream(trailers, contentLen, endStream) })
 	cc.mu.Unlock()
 	ctx := req.Context()
 	var werr error
 	select {
 	case <-w.done:
 		werr = w.err
+	case <-cs.refused:
+		return nil, false, cs.refuseErr // the body is left unread
 	case <-ctx.Done():
-		return nil, false, cs.abandonHeaders(hasBody, bodyWriter, ctx.Err())
+		return nil, hasBody, cs.abandon(hasBody, bodyWriter, ctx.Err())
 	case <-req.Cancel:
-		return nil, false, cs.abandonHeaders(hasBody, bodyWriter, errRequestCanceled)
+		return nil, hasBody, cs.abandon(hasBody, bodyWriter, errRequestCanceled)
+	}
+	if cs.ID == 0 {
+		// refused as it was to go out (openStream, which set refuseErr)
+		return nil, false, cs.refuseErr
 	}
 	traceWroteHeaders(cs.trace)
 
 	if werr != nil {
-		if hasBody {
-			req.Body.Close() // per RoundTripper contract
-			bodyWriter.cancel()
-		}
-		cc.forgetStreamID(cs.ID)
 		// Don't bother sending a RST_STREAM (our write already failed;
 		// no need to keep writing)
+		// tamamo: a body that no writer took is left unread, for a retry
+		started := hasBody && cs.stopBodyWrite(bodyWriter)
+		cc.forgetStreamID(cs.ID)
 		traceWroteRequest(cs.trace, werr)
 
-		return nil, false, headersNotWritten{werr}
+		return nil, started, headersNotWritten{werr}
 	}
 
 	var respHeaderTimer <-chan time.Time
@@ -1502,14 +1717,17 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 			// doesn't, they'll RST_STREAM us soon enough. This is a
 			// heuristic to avoid adding knobs to Transport. Hopefully
 			// we can keep it.
-			bodyWriter.cancel()
-			cs.abortRequestBodyWrite(errStopReqBodyWrite)
 			// tamamo: a response does not wait for the body's writer, which a
 			// write to a server that stopped reading holds until the connection
-			// is closed; it closes the body when it ends, as x/net's does. An
-			// error waits, as the request may be retried with its body, until
-			// the request ends.
-			if hasBody && !bodyWritten && re.err != nil {
+			// is closed; it closes the body when it ends, as x/net's does, and a
+			// body that no writer took is closed here. An error waits, as the
+			// request may be retried with its body, until the request ends; a
+			// body that no writer took is left unread for that.
+			started := hasBody && cs.stopBodyWrite(bodyWriter)
+			if hasBody && !started && re.err == nil {
+				req.Body.Close()
+			}
+			if started && !bodyWritten && re.err != nil {
 				select {
 				case <-bodyWriter.resc:
 				case <-ctx.Done():
@@ -1537,38 +1755,18 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 		case re := <-readLoopResCh:
 			return handleReadLoopResponse(re)
 		case <-respHeaderTimer:
-			if !hasBody || bodyWritten {
-				cc.writeStreamReset(cs.ID, ErrCodeCancel, nil)
-			} else {
-				// tamamo: without waiting for the body's writer, which resets
-				// the stream and closes the body (writeRequestBody)
-				bodyWriter.cancel()
-				cs.abortRequestBodyWrite(errStopReqBodyWriteAndCancel)
-			}
-			cc.forgetStreamID(cs.ID)
-			return nil, cs.getStartedWrite(), errTimeout
+			// tamamo: without waiting for the body's writer (resetRequest)
+			cc.noteStuck()
+			cs.resetRequest(hasBody, bodyWriter)
+			return nil, hasBody, errTimeout
 		case <-ctx.Done():
-			if !hasBody || bodyWritten {
-				cc.writeStreamReset(cs.ID, ErrCodeCancel, nil)
-			} else {
-				// tamamo: without waiting for the body's writer, which resets
-				// the stream and closes the body (writeRequestBody)
-				bodyWriter.cancel()
-				cs.abortRequestBodyWrite(errStopReqBodyWriteAndCancel)
-			}
-			cc.forgetStreamID(cs.ID)
-			return nil, cs.getStartedWrite(), ctx.Err()
+			cc.noteStuck()
+			cs.resetRequest(hasBody, bodyWriter)
+			return nil, hasBody, ctx.Err()
 		case <-req.Cancel:
-			if !hasBody || bodyWritten {
-				cc.writeStreamReset(cs.ID, ErrCodeCancel, nil)
-			} else {
-				// tamamo: without waiting for the body's writer, which resets
-				// the stream and closes the body (writeRequestBody)
-				bodyWriter.cancel()
-				cs.abortRequestBodyWrite(errStopReqBodyWriteAndCancel)
-			}
-			cc.forgetStreamID(cs.ID)
-			return nil, cs.getStartedWrite(), errRequestCanceled
+			cc.noteStuck()
+			cs.resetRequest(hasBody, bodyWriter)
+			return nil, hasBody, errRequestCanceled
 		case <-cs.peerReset:
 			// processResetStream already removed the
 			// stream from the streams map; no need for
@@ -1578,7 +1776,9 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 				// the read loop closes it only after a response
 				cc.closeIfIdle()
 			}
-			return nil, cs.getStartedWrite(), cs.resetErr
+			// tamamo: a body that no writer took is left unread, for a retry
+			started := hasBody && cs.stopBodyWrite(bodyWriter)
+			return nil, started, cs.resetErr
 		case err := <-bodyWriter.resc:
 			bodyWritten = true
 			// Prefer the read loop's response, if available. Issue 16102.
@@ -1616,7 +1816,7 @@ func (cc *ClientConn) awaitOpenSlotForRequest(req *http.Request) error {
 			return errClientConnUnusable
 		}
 		cc.lastIdle = time.Time{}
-		if int64(len(cc.streams))+1 <= int64(cc.maxConcurrentStreams) {
+		if int64(len(cc.streams)+len(cc.unsent))+1 <= int64(cc.maxConcurrentStreams) {
 			if waitingForConn != nil {
 				close(waitingForConn)
 			}
@@ -1719,10 +1919,8 @@ func (cc *ClientConn) requestGzip(req *http.Request) bool {
 var (
 	errReqBodyTooLong = errors.New("http2: request body larger than specified content length")
 	// abort request body write; don't send cancel
+	// tamamo: the end of the request resets the stream itself (resetRequest)
 	errStopReqBodyWrite = errors.New("http2: aborting request body write")
-
-	// abort request body write, but send stream reset of cancel.
-	errStopReqBodyWriteAndCancel = errors.New("http2: canceling request")
 )
 
 // frameScratchBufferLen returns the length of a buffer to use for
@@ -1807,7 +2005,7 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 			}
 			if remainLen < 0 {
 				err = errReqBodyTooLong
-				cc.writeStreamReset(cs.ID, ErrCodeCancel, err)
+				cs.resetStream(ErrCodeCancel, err)
 
 				return err
 			}
@@ -1816,7 +2014,7 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 			sawEOF = true
 			err = nil
 		} else if err != nil {
-			cc.writeStreamReset(cs.ID, ErrCodeCancel, err)
+			cs.resetStream(ErrCodeCancel, err)
 
 			return err
 		}
@@ -1825,16 +2023,14 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 		for len(remain) > 0 && err == nil {
 			var allowed int32
 			allowed, err = cs.awaitFlowControl(len(remain))
-			switch {
-			case err == errStopReqBodyWrite:
-				return err
-			case err == errStopReqBodyWriteAndCancel:
-				cc.writeStreamReset(cs.ID, ErrCodeCancel, nil)
-				return err
-			case err != nil:
+			if err != nil {
 				return err
 			}
 			cc.lockWrite() // tamamo: the queued frames first (frameQueue)
+			if err = cs.bodyStopped(); err != nil {
+				cc.wmu.Unlock()
+				return err
+			}
 			data := remain[:allowed]
 			remain = remain[allowed:]
 			sentEnd = sawEOF && len(remain) == 0 && !hasTrailers
@@ -1865,33 +2061,33 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 		return nil
 	}
 
-	// tamamo: trailers are encoded and queued under mu, in the order of the HPACK
-	// state, and written without mu (frameQueue)
-	var trls *queuedWrite
+	cc.lockWrite()
+	if err = cs.bodyStopped(); err != nil {
+		cc.wmu.Unlock()
+		return err
+	}
+	// tamamo: trailers are encoded as they go out, in the order of the HPACK
+	// state, as HEADERS are (openStream)
+	var trls []byte
 	if hasTrailers {
 		cc.mu.Lock()
-		var hdrs []byte
-		hdrs, err = cc.encodeTrailers(req)
-		if err == nil && len(hdrs) > 0 {
-			hdrs = append([]byte(nil), hdrs...)
-			trls = cc.queueWrite(func() error { return cc.writeHeaders(cs.ID, true, maxFrameSize, hdrs) }, true)
-		}
+		trls, err = cc.encodeTrailers(req)
+		maxFrameSize = int(cc.maxFrameSize)
 		cc.mu.Unlock()
 		if err != nil {
-			cc.writeStreamReset(cs.ID, ErrCodeInternal, err)
+			cc.wmu.Unlock()
+			cs.resetStream(ErrCodeInternal, err)
 			cc.forgetStreamID(cs.ID)
 
 			return err
 		}
 	}
-
-	cc.lockWrite()
 	defer cc.wmu.Unlock()
 
 	// Two ways to send END_STREAM: either with trailers, or
 	// with an empty DATA frame.
-	if trls != nil {
-		err = trls.err
+	if len(trls) > 0 {
+		err = cc.writeHeaders(cs.ID, true, maxFrameSize, trls)
 	} else {
 		err = cc.fr.WriteData(cs.ID, true, nil)
 	}
@@ -1983,8 +2179,20 @@ func addExtraHeadersInOrder(hdrs http.Header, extra [][2]string) {
 }
 
 func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64) ([]byte, error) {
-	cc.hbuf.Reset()
+	return cc.encodeHeadersOpt(req, addGzipHeader, trailers, contentLength, false)
+}
 
+// checkHeaders (tamamo) tells whether encodeHeaders would encode the request's
+// headers, without encoding them: a request's HEADERS are encoded as they go
+// out (openStream), and a request that has invalid ones fails at once.
+func (cc *ClientConn) checkHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64) error {
+	_, err := cc.encodeHeadersOpt(req, addGzipHeader, trailers, contentLength, true)
+	return err
+}
+
+// encodeHeadersOpt encodes the request's headers into cc.hbuf with the HPACK
+// state, or, if dryRun (tamamo), checks them only and touches neither.
+func (cc *ClientConn) encodeHeadersOpt(req *http.Request, addGzipHeader bool, trailers string, contentLength int64, dryRun bool) ([]byte, error) {
 	host := req.Host
 	if host == "" {
 		host = req.URL.Host
@@ -2221,9 +2429,13 @@ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trail
 	if hlSize > cc.peerMaxHeaderListSize {
 		return nil, errRequestHeaderListSize
 	}
+	if dryRun {
+		return nil, nil
+	}
 
 	trace := httptrace.ContextClientTrace(req.Context())
 	traceHeaders := traceHasWroteHeaderField(trace)
+	cc.hbuf.Reset()
 
 	// Header list size is ok. Write the headers.
 	enumerateHeaders(func(name, value string) {
@@ -2264,7 +2476,8 @@ func shouldSendReqContentLength(method string, contentLength int64) bool {
 	}
 }
 
-// requires cc.mu be held.
+// requires cc.mu be held. tamamo: and cc.wmu, as the HPACK state is the
+// writer's (openStream)
 func (cc *ClientConn) encodeTrailers(req *http.Request) ([]byte, error) {
 	cc.hbuf.Reset()
 
@@ -2308,16 +2521,11 @@ type resAndError struct {
 func (cc *ClientConn) newStreamWithID(streamID uint32, incNext bool) *clientStream {
 	cs := &clientStream{
 		cc:        cc,
-		ID:        streamID,
 		resc:      make(chan resAndError, 1),
 		peerReset: make(chan struct{}),
 		done:      make(chan struct{}),
 	}
-	cs.flow.add(int32(cc.initialWindowSize))
-	cs.flow.setConnFlow(&cc.flow)
-	cs.inflow.add(int32(cc.streamFlow))
-	cs.inflow.setConnFlow(&cc.inflow)
-	cc.streams[cs.ID] = cs
+	cc.initStreamLocked(cs, streamID)
 
 	if incNext {
 		cc.nextStreamID += 2
@@ -2330,13 +2538,25 @@ func (cc *ClientConn) newStream() *clientStream {
 	return cc.newStreamWithID(cc.nextStreamID, true)
 }
 
+// initStreamLocked (tamamo): the stream takes its ID, and its flow control, and
+// is open. cc.mu is held.
+func (cc *ClientConn) initStreamLocked(cs *clientStream, streamID uint32) {
+	cs.ID = streamID
+	cs.flow.add(int32(cc.initialWindowSize))
+	cs.flow.setConnFlow(&cc.flow)
+	cs.inflow.add(int32(cc.streamFlow))
+	cs.inflow.setConnFlow(&cc.inflow)
+	cc.streams[cs.ID] = cs
+}
+
 func (cc *ClientConn) forgetStreamID(id uint32) {
 	cc.streamByID(id, true)
-	if cc.singleUse {
+	if cc.singleUse || cc.stuck.Load() {
 		// tamamo: a single-use connection closes once its request is done, also
 		// when the client ends the stream (a response closed early, a timeout):
 		// the read loop closes it only on a frame from the server, and it is not
-		// in the pool that CloseIdleConnections closes
+		// in the pool that CloseIdleConnections closes; a stuck one (noteStuck)
+		// as well
 		cc.closeIfIdle()
 	}
 }
@@ -2348,14 +2568,11 @@ func (cc *ClientConn) streamByID(id uint32, andRemove bool) *clientStream {
 	if andRemove && cs != nil && !cc.closed {
 		cc.lastActive = time.Now()
 		delete(cc.streams, id)
-		if len(cc.streams) == 0 && cc.idleTimer != nil {
-			cc.idleTimer.Reset(cc.idleTimeout)
-			cc.lastIdle = time.Now()
-		}
 		close(cs.done)
 		// Wake up checkResetOrDone via clientStream.awaitFlowControl and
 		// wake up RoundTrip if there is a pending request.
-		cc.cond.Broadcast()
+		// tamamo: the idle timer starts once no queued stream is left either
+		cc.streamGoneLocked()
 	}
 
 	return cs
@@ -2497,6 +2714,11 @@ func (rl *clientConnReadLoop) cleanup() {
 		close(cs.done)
 	}
 	cc.closed = true
+	// tamamo: the requests whose HEADERS wait in the queue were not sent, and go
+	// on another connection (openStream)
+	for cs := range cc.unsent {
+		cc.refuseLocked(cs, headersNotWritten{err: err})
+	}
 	cc.cond.Broadcast()
 	cc.mu.Unlock()
 }
@@ -3232,27 +3454,47 @@ func (cc *ClientConn) Ping(ctx context.Context) error {
 		cc.mu.Unlock()
 	}
 	// tamamo: queued, and written without the caller, which waits for its context
-	// even when a write is stuck (frameQueue)
+	// even when a write is stuck (frameQueue). A PING whose caller gave up before it
+	// went out is not sent, and is removed from cc.pings; one that went out stays
+	// there for its ACK, which would otherwise be unexpected (pingAcked).
+	sent := false // guarded by cc.mu
 	w := cc.queueWaited(func() error {
+		cc.mu.Lock()
+		_, wanted := cc.pings[p]
+		sent = wanted
+		cc.mu.Unlock()
+		if !wanted {
+			return nil
+		}
 		if err := cc.fr.WritePing(false, p); err != nil {
 			return err
 		}
 		return cc.bw.Flush()
 	})
+	forget := func(always bool) {
+		cc.mu.Lock()
+		if always || !sent {
+			delete(cc.pings, p)
+		}
+		cc.mu.Unlock()
+	}
 	written := w.done
 	for {
 		select {
 		case <-written:
 			if w.err != nil {
+				forget(true)
 				return w.err
 			}
 			written = nil
 		case <-c:
 			return nil
 		case <-ctx.Done():
+			forget(false)
 			return ctx.Err()
 		case <-cc.readerDone:
 			// connection closed
+			forget(true)
 			return cc.readerErr
 		}
 	}
@@ -3431,10 +3673,19 @@ func (t *Transport) getBodyWriterState(cs *clientStream, body io.Reader) (s body
 	if body == nil {
 		return
 	}
-	resc := make(chan error, 1)
+	// tamamo: room for cancel's nil and fn's result, as fn may still run once
+	// cancel stopped the timer (on100)
+	resc := make(chan error, 2)
 	s.resc = resc
 	s.fn = func() {
 		cs.cc.mu.Lock()
+		// tamamo: a request that stopped its body's writer before it started
+		// (stopBodyWrite) keeps its body unread, and closes it, or retries with it
+		if stop := cs.stopReqBody; stop != nil {
+			cs.cc.mu.Unlock()
+			resc <- stop
+			return
+		}
 		cs.startedWrite = true
 		cs.cc.mu.Unlock()
 		resc <- cs.writeRequestBody(body, cs.req.Body)
@@ -3551,7 +3802,7 @@ func traceGotConn(req *http.Request, cc *ClientConn, reused bool) {
 	ci := httptrace.GotConnInfo{Conn: cc.tconn}
 	ci.Reused = reused
 	cc.mu.Lock()
-	ci.WasIdle = len(cc.streams) == 0 && reused
+	ci.WasIdle = len(cc.streams) == 0 && len(cc.unsent) == 0 && reused
 	if ci.WasIdle && !cc.lastActive.IsZero() {
 		ci.IdleTime = time.Now().Sub(cc.lastActive)
 	}

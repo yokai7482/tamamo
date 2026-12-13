@@ -293,6 +293,37 @@ func TestFreshConnHeadersResetIsNotSent(t *testing.T) {
 	}
 }
 
+// closeCounter is a request body that counts its Close calls and its reads.
+type closeCounter struct {
+	io.Reader
+	closes, reads atomic.Int32
+}
+
+func (c *closeCounter) Read(p []byte) (int, error) {
+	c.reads.Add(1)
+	return c.Reader.Read(p)
+}
+
+func (c *closeCounter) Close() error {
+	c.closes.Add(1)
+	return nil
+}
+
+// The request that is not sent closes its body, which no writer read, once, as
+// the RoundTripper contract asks.
+func TestFreshConnHeadersResetClosesTheBody(t *testing.T) {
+	reset := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.ECONNRESET)}
+	body := &closeCounter{Reader: bytes.NewReader([]byte("body"))}
+	_, err := failedHeadersPost(t, newFailingConn(reset, nil), body)
+	var notSent *http2.NotSentError
+	if !errors.As(err, &notSent) {
+		t.Fatalf("%T: %v", err, err)
+	}
+	if n, r := body.closes.Load(), body.reads.Load(); n != 1 || r != 0 {
+		t.Errorf("body closed %d times, read %d times; want 1, 0", n, r)
+	}
+}
+
 // ... or as the server refused the client certificate (TLS 1.3 sends the alert
 // after the handshake): not sent, with the alert the read loop got rather than
 // the write's "use of closed network connection".
@@ -313,7 +344,7 @@ func TestFreshConnHeadersAfterAlertIsNotSent(t *testing.T) {
 }
 
 // ... or as the server drained it (GOAWAY): tried once more on a new connection,
-// a body by GetBody - and without GetBody (roundTrip closed the body), not sent.
+// a body by GetBody, and without GetBody the body itself, which no writer read.
 func TestFreshConnHeadersAfterGoAway(t *testing.T) {
 	var frames bytes.Buffer
 	if err := http2.NewFramer(&frames, nil).WriteGoAway(0, http2.ErrCodeNo, nil); err != nil {
@@ -330,9 +361,7 @@ func TestFreshConnHeadersAfterGoAway(t *testing.T) {
 		t.Errorf("GetBody: %d connections, %T: %v", dials, err, err)
 	}
 	dials, err = failedHeadersPost(t, goAwayConn(), io.MultiReader(bytes.NewReader([]byte("body"))))
-	var notSent *http2.NotSentError
-	var goAway http2.GoAwayError
-	if !errors.As(err, &notSent) || !errors.As(err, &goAway) || dials != 1 {
+	if !errors.Is(err, errSecondConn) || dials != 2 {
 		t.Errorf("no GetBody: %d connections, %T: %v", dials, err, err)
 	}
 }

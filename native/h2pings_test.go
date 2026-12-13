@@ -637,6 +637,7 @@ type stallConn struct {
 	stall   atomic.Bool
 	gate    chan struct{}
 	resumed chan struct{} // closed by resume
+	served  chan struct{} // closed once the server is done with the connection
 }
 
 func (c *stallConn) Read(p []byte) (int, error) {
@@ -658,9 +659,30 @@ func (c *stallConn) resume() {
 
 // stallServer: an HTTP/2 server over TLS whose connections are kept in order;
 // it reads the body of a request and answers "ok", on /stream it sends "part"
-// and holds the response open, and on /probe it answers the X-Probe header. Its flow control windows let a body fill
-// the socket buffers.
+// and holds the response open, and on /probe it answers the X-Probe header. Its
+// flow control windows let a body fill the socket buffers.
 func stallServer(t *testing.T) (addr string, conns func() []*stallConn) {
+	return stallServerH(t, stallHandler)
+}
+
+// stallHandler is stallServer's handler.
+var stallHandler = stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+	if r.URL.Path == "/probe" {
+		_, _ = io.WriteString(w, r.Header.Get("X-Probe"))
+		return
+	}
+	if r.URL.Path == "/stream" {
+		_, _ = io.WriteString(w, "part")
+		w.(stdhttp.Flusher).Flush()
+		<-r.Context().Done()
+		return
+	}
+	_, _ = io.Copy(io.Discard, r.Body)
+	_, _ = io.WriteString(w, "ok")
+})
+
+// stallServerH: stallServer with another handler.
+func stallServerH(t *testing.T, handler stdhttp.Handler) (addr string, conns func() []*stallConn) {
 	cert := httptest.NewTLSServer(nil)
 	cert.Close()
 	ln, err := stdtls.Listen("tcp", "127.0.0.1:0", &stdtls.Config{
@@ -679,20 +701,6 @@ func stallServer(t *testing.T) (addr string, conns func() []*stallConn) {
 			_ = c.Conn.Close()
 		}
 	})
-	handler := stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
-		if r.URL.Path == "/probe" {
-			_, _ = io.WriteString(w, r.Header.Get("X-Probe"))
-			return
-		}
-		if r.URL.Path == "/stream" {
-			_, _ = io.WriteString(w, "part")
-			w.(stdhttp.Flusher).Flush()
-			<-r.Context().Done()
-			return
-		}
-		_, _ = io.Copy(io.Discard, r.Body)
-		_, _ = io.WriteString(w, "ok")
-	})
 	srv := &xhttp2.Server{MaxUploadBufferPerConnection: 1 << 30, MaxUploadBufferPerStream: 1 << 30}
 	go func() {
 		for {
@@ -700,11 +708,13 @@ func stallServer(t *testing.T) (addr string, conns func() []*stallConn) {
 			if err != nil {
 				return
 			}
-			sc := &stallConn{Conn: c.(*stdtls.Conn), gate: make(chan struct{}), resumed: make(chan struct{})}
+			sc := &stallConn{Conn: c.(*stdtls.Conn), gate: make(chan struct{}), resumed: make(chan struct{}),
+				served: make(chan struct{})}
 			mu.Lock()
 			all = append(all, sc)
 			mu.Unlock()
 			go func() {
+				defer close(sc.served)
 				if sc.Handshake() == nil {
 					srv.ServeConn(sc, &xhttp2.ServeConnOpts{Handler: handler})
 				}

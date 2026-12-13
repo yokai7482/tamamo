@@ -1,7 +1,9 @@
 {
   "fhttp": {
     "./http2": {
-      "TestTransportRejectsConnHeaders": "fails on pristine upstream fhttp v0.6.9 too: fhttp's encodeHeaders forwards a caller-set Content-Length ('got = Accept-Encoding,Content-Length,User-Agent; want Accept-Encoding,User-Agent'); not touched by the patch"
+      "TestTransportRejectsConnHeaders": "fails on pristine upstream fhttp v0.6.9 too: fhttp's encodeHeaders forwards a caller-set Content-Length ('got = Accept-Encoding,Content-Length,User-Agent; want Accept-Encoding,User-Agent'); not touched by the patch",
+      "TestTransportReusesConn_RequestClose": "-race only, pristine upstream too: the server's ConnState hook in the test's onSameConn (transport_test.go) calls t.Logf after the test has returned, a data race in the test (-count=300 -run '^TestTransportReusesConn': 6 races on pristine fhttp v0.6.9, 5 on the patched tree)",
+      "TestTransportReusesConns": "-race only, pristine upstream too: the server's ConnState hook in the test's onSameConn (transport_test.go) calls t.Logf after the test has returned, a data race in the test (-count=300 -run '^TestTransportReusesConn': 6 races on pristine fhttp v0.6.9, 5 on the patched tree)"
     },
     ".": {
       "TestCancelRequestWhenSharingConnection": "flaky on Windows, pristine upstream too: 10 s of cancelled requests churning loopback connections; the main loop's dial then fails with 'connectex: A connection attempt failed because the connected party did not properly respond...' (failed in 1 of 2 runs on pristine, 1 of 2 on patched)",

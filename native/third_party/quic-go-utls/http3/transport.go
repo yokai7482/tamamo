@@ -262,10 +262,11 @@ func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		}
 	}
 
-	return t.doRoundTripOpt(req, opt, 0)
+	return t.doRoundTripOpt(req, opt, 0, nil)
 }
 
-func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry int) (*http.Response, error) {
+// tamamo: rejectedOn is the connection that rejected the previous try, if it did
+func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry int, rejectedOn *roundTripperWithCount) (*http.Response, error) {
 	hostname := authorityAddr(hostnameFromURL(req.URL))
 	trace := httptrace.ContextClientTrace(req.Context())
 	traceGetConn(trace, hostname)
@@ -305,7 +306,8 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry in
 		// down, and its GOAWAY, which would have said so, may come later than the
 		// second rejection (a lost packet)
 		var reset *Error
-		rejectedAgain := retry == 1 && errors.As(err, &reset) && reset.ErrorCode == ErrCodeRequestRejected
+		rejected := errors.As(err, &reset) && reset.ErrorCode == ErrCodeRequestRejected
+		rejectedAgain := rejected && rejectedOn == cl
 		if errors.As(err, &unusable) || errors.As(err, &unprocessed) || rejectedAgain || cl.conn.Context().Err() != nil {
 			t.retireClient(hostname, cl)
 		}
@@ -316,8 +318,9 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry in
 		// failed to open twice (errConnUnusable): nothing was sent either time. And so
 		// does a request that the server's GOAWAY says it did not process
 		// (errUnprocessed): the resend may have gone out before the client read the
-		// GOAWAY, which came with the rejection; and a request rejected twice
-		if retry == 2 || retry == 1 && unusable == nil && unprocessed == nil && !rejectedAgain {
+		// GOAWAY, which came with the rejection; and a request rejected on its second
+		// try, on a new connection if its connection rejected it twice
+		if retry == 2 || retry == 1 && unusable == nil && unprocessed == nil && !rejected {
 			return nil, err
 		}
 
@@ -325,7 +328,11 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry in
 		if err != nil {
 			return nil, err
 		}
-		return t.doRoundTripOpt(req, opt, retry+1)
+		var rejecting *roundTripperWithCount
+		if rejected {
+			rejecting = cl
+		}
+		return t.doRoundTripOpt(req, opt, retry+1, rejecting)
 	}
 	return rsp, nil
 }

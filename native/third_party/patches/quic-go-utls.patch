@@ -400,7 +400,7 @@ diff --git a/connection.go b/connection.go
  	if len(tlsConf.ServerName) > 0 {
  		s.tokenStoreKey = tlsConf.ServerName
  	} else {
-@@ -854,7 +877,14 @@
+@@ -854,7 +877,16 @@
  		return 0
  	}
  	keepAliveInterval := max(c.keepAliveInterval, c.rttStats.PTO(true)*3/2)
@@ -408,15 +408,17 @@ diff --git a/connection.go b/connection.go
 +	t := c.lastPacketReceivedTime.Add(keepAliveInterval)
 +	// tamamo: the 1 s floor (applyTransportParameters) can put the keep-alive after
 +	// the idle timeout; the connection then times out, it does not wait for the
-+	// keep-alive (maybeResetTimer) and PING a peer that has dropped it
-+	if !t.Before(c.nextIdleTimeoutTime()) {
++	// keep-alive (maybeResetTimer) and PING a peer that has dropped it. Nor does it
++	// send one that would reach the peer after the peer's idle timeout, which runs
++	// from about half an RTT before ours, the PING taking another half
++	if !t.Add(c.rttStats.SmoothedRTT()).Before(c.nextIdleTimeoutTime()) {
 +		return 0
 +	}
 +	return t
  }
  
  func (c *Conn) maybeResetTimer() {
-@@ -2424,6 +2454,8 @@
+@@ -2424,6 +2456,8 @@
  		c.idleTimeout = min(c.idleTimeout, params.MaxIdleTimeout)
  	}
  	c.keepAliveInterval = min(c.config.KeepAlivePeriod, c.idleTimeout/2)
@@ -2165,7 +2167,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  		}
  	}
  	if t.QUICConfig == nil {
-@@ -243,10 +262,10 @@
+@@ -243,10 +262,11 @@
  		}
  	}
  
@@ -2173,14 +2175,15 @@ diff --git a/http3/transport.go b/http3/transport.go
 -}
 -
 -func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetried bool) (*http.Response, error) {
-+	return t.doRoundTripOpt(req, opt, 0)
++	return t.doRoundTripOpt(req, opt, 0, nil)
 +}
 +
-+func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry int) (*http.Response, error) {
++// tamamo: rejectedOn is the connection that rejected the previous try, if it did
++func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry int, rejectedOn *roundTripperWithCount) (*http.Response, error) {
  	hostname := authorityAddr(hostnameFromURL(req.URL))
  	trace := httptrace.ContextClientTrace(req.Context())
  	traceGetConn(trace, hostname)
-@@ -262,7 +281,7 @@
+@@ -262,7 +282,7 @@
  	}
  
  	if cl.dialErr != nil {
@@ -2189,7 +2192,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  		return nil, cl.dialErr
  	}
  	defer cl.useCount.Add(-1)
-@@ -275,21 +294,48 @@
+@@ -275,21 +295,54 @@
  			return nil, err
  		default:
  		}
@@ -2205,7 +2208,8 @@ diff --git a/http3/transport.go b/http3/transport.go
 +		// down, and its GOAWAY, which would have said so, may come later than the
 +		// second rejection (a lost packet)
 +		var reset *Error
-+		rejectedAgain := retry == 1 && errors.As(err, &reset) && reset.ErrorCode == ErrCodeRequestRejected
++		rejected := errors.As(err, &reset) && reset.ErrorCode == ErrCodeRequestRejected
++		rejectedAgain := rejected && rejectedOn == cl
 +		if errors.As(err, &unusable) || errors.As(err, &unprocessed) || rejectedAgain || cl.conn.Context().Err() != nil {
 +			t.retireClient(hostname, cl)
 +		}
@@ -2216,8 +2220,9 @@ diff --git a/http3/transport.go b/http3/transport.go
 +		// failed to open twice (errConnUnusable): nothing was sent either time. And so
 +		// does a request that the server's GOAWAY says it did not process
 +		// (errUnprocessed): the resend may have gone out before the client read the
-+		// GOAWAY, which came with the rejection; and a request rejected twice
-+		if retry == 2 || retry == 1 && unusable == nil && unprocessed == nil && !rejectedAgain {
++		// GOAWAY, which came with the rejection; and a request rejected on its second
++		// try, on a new connection if its connection rejected it twice
++		if retry == 2 || retry == 1 && unusable == nil && unprocessed == nil && !rejected {
  			return nil, err
  		}
  
@@ -2227,7 +2232,11 @@ diff --git a/http3/transport.go b/http3/transport.go
  			return nil, err
  		}
 -		return t.doRoundTripOpt(req, opt, true)
-+		return t.doRoundTripOpt(req, opt, retry+1)
++		var rejecting *roundTripperWithCount
++		if rejected {
++			rejecting = cl
++		}
++		return t.doRoundTripOpt(req, opt, retry+1, rejecting)
  	}
  	return rsp, nil
  }
@@ -2241,7 +2250,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	// error occurred while opening the stream, we can be sure that the request wasn't sent out
  	var connErr *errConnUnusable
  	if errors.As(err, &connErr) {
-@@ -302,6 +348,11 @@
+@@ -302,6 +355,11 @@
  	if !errors.As(err, &e) || e.ErrorCode != ErrCodeRequestRejected {
  		return nil, err
  	}
@@ -2253,7 +2262,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	// if the body is nil (or http.NoBody), it's safe to reuse this request and its body
  	if req.Body == nil || req.Body == http.NoBody {
  		return req, nil
-@@ -393,6 +444,16 @@
+@@ -393,6 +451,16 @@
  	}
  	// Replace existing ALPNs by H3
  	tlsConf.NextProtos = []string{NextProtoH3}
@@ -2270,7 +2279,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  
  	dial := t.Dial
  	if dial == nil {
-@@ -446,13 +507,39 @@
+@@ -446,13 +514,39 @@
  	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
  }
  
@@ -2313,7 +2322,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  }
  
  // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.
-@@ -475,6 +562,8 @@
+@@ -475,6 +569,8 @@
  		t.MaxResponseHeaderBytes,
  		t.DisableCompression,
  		t.Logger,
@@ -2322,7 +2331,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	)
  }
  
-@@ -489,6 +578,10 @@
+@@ -489,6 +585,10 @@
  		}
  	}
  	t.clients = nil
@@ -2333,7 +2342,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	if t.transport != nil {
  		if err := t.transport.Close(); err != nil {
  			return err
-@@ -544,4 +637,10 @@
+@@ -544,4 +644,10 @@
  			delete(t.clients, hostname)
  		}
  	}

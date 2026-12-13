@@ -880,8 +880,10 @@ func (c *Conn) nextKeepAliveTime() monotime.Time {
 	t := c.lastPacketReceivedTime.Add(keepAliveInterval)
 	// tamamo: the 1 s floor (applyTransportParameters) can put the keep-alive after
 	// the idle timeout; the connection then times out, it does not wait for the
-	// keep-alive (maybeResetTimer) and PING a peer that has dropped it
-	if !t.Before(c.nextIdleTimeoutTime()) {
+	// keep-alive (maybeResetTimer) and PING a peer that has dropped it. Nor does it
+	// send one that would reach the peer after the peer's idle timeout, which runs
+	// from about half an RTT before ours, the PING taking another half
+	if !t.Add(c.rttStats.SmoothedRTT()).Before(c.nextIdleTimeoutTime()) {
 		return 0
 	}
 	return t

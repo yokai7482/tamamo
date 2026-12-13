@@ -9,10 +9,10 @@ changes to upstream tests that follow tamamo's deliberate changes (each marked w
 `tamamo:` comment), and runs `go test` per package, skipping the tests listed in
 native/third_party/upstream-tests/skips.json ({"module": {"package": {"Test or
 Test/Sub": "reason"}}}; a reason that starts with "-race only" skips the test only
-with --race).
+with --race, one that starts with "flaky on Windows" only on Windows).
 
     python scripts/upstream_tests.py [run] [--modules fhttp,qpack] [--race] [--repeat N]
-                                           [--work DIR] [--keep] [--timeout 20m]
+                                           [--work DIR | --keep] [--timeout 20m]
     python scripts/upstream_tests.py diff --work DIR   # rewrite the test patches from
                                                        # the _test.go files of a kept tree
 
@@ -74,8 +74,11 @@ RUN_ONLY = {
 
 
 def _rmtree(path: Path) -> None:
-    def retry(func, p, _exc):  # module cache files are read-only (Windows refuses to delete them)
-        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+    def retry(func, p, _exc):
+        # module cache files and folders are read-only: Windows refuses to delete such a
+        # file, other systems a file in such a folder
+        os.chmod(os.path.dirname(p), stat.S_IRWXU)
+        os.chmod(p, stat.S_IWRITE | stat.S_IREAD | (stat.S_IEXEC if os.path.isdir(p) else 0))
         func(p)
     if path.exists():
         if sys.version_info >= (3, 12):
@@ -106,7 +109,12 @@ def build_tree(name: str, dest: Path) -> None:
     with open(dest / "go.mod", "a", encoding="utf-8", newline="\n") as fh:
         for other, mod in tp.MODULES.items():
             if other != name:
-                fh.write(f"\nreplace {mod} => {(tp.THIRD / other).as_posix()}\n")
+                fh.write(f"\nreplace {mod} => {_go_quote((tp.THIRD / other).as_posix())}\n")
+
+
+def _go_quote(text: str) -> str:
+    """A Go string literal, for a go.mod path that may hold spaces."""
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
 def apply_tests_patch(name: str, tree: Path) -> None:
@@ -163,6 +171,8 @@ def run_package(name: str, tree: Path, pkg: str, skips: dict[str, str], args) ->
         cmd.append("-race")
     else:
         skips = {t: why for t, why in skips.items() if not why.startswith("-race only")}
+    if sys.platform != "win32":
+        skips = {t: why for t, why in skips.items() if not why.startswith("flaky on Windows")}
     run_only = RUN_ONLY.get((name, pkg))
     if run_only:
         cmd += ["-run", _pattern(run_only)]
@@ -185,8 +195,9 @@ def main() -> int:
     parser.add_argument("--race", action="store_true", help="go test -race (needs cgo)")
     parser.add_argument("--repeat", type=int, default=1, help="run the suites N times")
     parser.add_argument("--timeout", default="20m", help="go test -timeout per package")
-    parser.add_argument("--work", type=Path, help="directory for the trees (default: a temp dir)")
-    parser.add_argument("--keep", action="store_true", help="keep the trees")
+    parser.add_argument("--work", type=Path,
+                        help="directory for the trees, which are kept (default: a temp dir, removed)")
+    parser.add_argument("--keep", action="store_true", help="keep the temp dir of the trees, and print its path")
     args = parser.parse_args()
 
     names = args.modules.split(",") if args.modules else list(PACKAGES)
@@ -227,7 +238,9 @@ def main() -> int:
                     ok, took = run_package(name, work / name, pkg, skips.get(name, {}).get(pkg, {}), args)
                     results.append((round_, name, pkg, ok, took))
     finally:
-        if not args.keep and not args.work:
+        if args.work or args.keep:
+            print(f"\ntrees kept in {work}", flush=True)
+        else:
             _rmtree(work)
 
     print("\n=== summary")

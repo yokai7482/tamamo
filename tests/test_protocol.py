@@ -637,8 +637,9 @@ class _StopsReading:
 @pytest.mark.parametrize("alpn", ["http/1.1", "h2"])
 def test_an_upload_to_a_server_that_stops_reading_ends_at_the_timeout(native, alpn):
     # the write of the body blocks for good, and the request ends at its timeout all the
-    # same. Over HTTP/2 the connection stays, its writes stuck: the next request, whose
-    # HEADERS wait behind the body's frame, ends at its timeout too
+    # same. The next request goes to a new connection, over HTTP/2 too: the stuck
+    # connection takes no new request, whose HEADERS would wait behind the body's frame.
+    # This server answers none, so it ends at its timeout too
     srv = _StopsReading(alpn)
     try:
         with warnings.catch_warnings():
@@ -650,6 +651,6 @@ def test_an_upload_to_a_server_that_stops_reading_ends_at_the_timeout(native, al
                     with pytest.raises(tamamo.Timeout):
                         send()
                     assert time.monotonic() - t0 < 3
-        assert len(srv.conns) == (2 if alpn == "http/1.1" else 1)
+        assert len(srv.conns) == 2
     finally:
         srv.close()
