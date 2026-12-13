@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bogdanfinn/fhttp/http2"
+	"github.com/bogdanfinn/fhttp/httptrace"
 )
 
 type directDialer struct {
@@ -199,7 +200,7 @@ func (c *connectDialer) DialContext(ctx context.Context, network, address string
 		URL:    &url.URL{Host: address},
 		Header: make(http.Header),
 		Host:   address,
-	}).WithContext(ctx)
+	}).WithContext(httptrace.WithoutClientTrace(ctx)) // tamamo: not the request's events
 
 	for k, v := range c.DefaultHeader {
 		req.Header[k] = v

@@ -108,13 +108,18 @@ type captureDialer struct {
 }
 
 func (d *captureDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	if c := controlFrom(ctx); c != nil && d.proxied {
-		c.dialing.Add(1)
-		defer c.dialing.Add(-1)
-		c.proxyDial(true)
-		defer c.proxyDial(false)
+	inner := ctx
+	if d.proxied {
+		if c := controlFrom(ctx); c != nil {
+			c.proxyDial(true)
+			defer c.proxyDial(false)
+		}
+		// the proxy's CONNECT reports nothing to the request's trace: its events
+		// are not the request's, and the dial can outlast the hop's wait for a
+		// connection (the hop took an idle one)
+		inner = httptrace.WithoutClientTrace(ctx)
 	}
-	conn, err := dialWithContext(ctx, func(ctx context.Context) (net.Conn, error) { return d.inner.DialContext(ctx, network, addr) })
+	conn, err := dialWithContext(inner, func(ctx context.Context) (net.Conn, error) { return d.inner.DialContext(ctx, network, addr) })
 	if err != nil {
 		if d.proxied && ctx.Err() == nil {
 			return nil, &proxyDialError{err: err}

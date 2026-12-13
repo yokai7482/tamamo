@@ -28,6 +28,14 @@ func ContextClientTrace(ctx context.Context) *ClientTrace {
 	return trace
 }
 
+// WithoutClientTrace returns a new context based on the provided parent ctx
+// with no ClientTrace: a request made with it, such as a proxy's CONNECT on
+// the way to the request's connection, reports nothing to the hooks of ctx.
+// (tamamo)
+func WithoutClientTrace(ctx context.Context) context.Context {
+	return context.WithValue(ctx, clientEventContextKey{}, (*ClientTrace)(nil))
+}
+
 // WithClientTrace returns a new context based on the provided parent
 // ctx. HTTP client requests made with the returned context will use
 // the provided trace hooks, in addition to any previous hooks

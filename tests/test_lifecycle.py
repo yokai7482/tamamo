@@ -520,6 +520,57 @@ def test_an_upload_answered_early_has_its_write_in_the_timings(protocol):
     assert abs(phases - timings["total"]) < 0.01
 
 
+@pytest.mark.parametrize("protocol, status, expect", [
+    ("1.1", 100, True), ("1.1", 100, False), ("1.1", 103, False), ("2", 100, True), ("2", 103, False),
+])
+def test_an_upload_after_a_1xx_is_under_the_write_timeout(protocol, status, expect):
+    # a 1xx (100 Continue, 103 Early Hints) and then a server that reads nothing:
+    # the rest of the body stalls in the write stage, so the write timeout ends it
+    from test_protocol import H2Server
+
+    class Informational(H2Server):
+        def _respond(self, s, stream):
+            # :status 1xx as a literal (name index 8), END_HEADERS
+            s.sendall(self._frame(1, 4, stream, b"\x08\x03" + str(status).encode()))
+
+    done = threading.Event()
+
+    def serve(c: socket.socket) -> None:
+        with c:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += c.recv(65536)
+            c.sendall(f"HTTP/1.1 {status} Informational\r\n\r\n".encode())
+            done.wait(10)
+
+    if protocol == "2":
+        h2 = Informational()
+        url, close = f"https://127.0.0.1:{h2.port}/", h2.close
+    else:
+        listener = socket.create_server(("127.0.0.1", 0))
+
+        def accept() -> None:
+            while True:
+                try:
+                    c, _ = listener.accept()
+                except OSError:
+                    return
+                threading.Thread(target=serve, args=(c,), daemon=True).start()
+        threading.Thread(target=accept, daemon=True).start()
+        url, close = f"http://127.0.0.1:{listener.getsockname()[1]}/", listener.close
+    headers = {"Expect": "100-continue"} if expect else {}
+    started = time.monotonic()
+    try:
+        with Session(verify=False, timeout=TimeoutConfig(total=8, write=1), http_version=protocol) as session:
+            with pytest.raises(tamamo.WriteTimeout) as caught:
+                session.post(url, data=b"x" * (16 << 20), headers=headers)
+    finally:
+        done.set()
+        close()
+    assert caught.value.stage == "write"
+    assert time.monotonic() - started < 5
+
+
 # -- proxy isolation -------------------------------------------------------------------
 
 def test_per_request_proxy_is_not_ignored_by_an_existing_session(server, raw):

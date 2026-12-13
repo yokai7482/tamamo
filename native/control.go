@@ -28,11 +28,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/textproto"
 	"reflect"
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -228,10 +228,7 @@ type reqControl struct {
 	hop        uint64 // the current hop's number: its trace drops an earlier hop's events
 	totalTimer *time.Timer
 	finished   bool
-
-	// dialing>0 while a proxy dialer runs: upstream's CONNECT request reuses the
-	// request context, so its trace events must not advance our stages
-	dialing atomic.Int32
+	got1xx     bool // the hop got a 1xx response (100 Continue, 103 Early Hints)
 
 	start, hopStart, gotConn, wrote, firstByte, hopEnd, bodyDone time.Time
 	proxyStart, proxyDone                                        time.Time
@@ -297,9 +294,10 @@ func (c *reqControl) headersDone(stream bool) {
 	if c.wrote.IsZero() && !c.gotConn.IsZero() {
 		// the response came while the request went out (an early answer to an
 		// upload; WroteRequest comes after it or with HTTP/2's stopped body): the
-		// write counts up to the response, so the timings add up
+		// write counts up to the response (after a 1xx, up to its end), so the
+		// timings add up
 		c.wrote = c.firstByte
-		if c.wrote.IsZero() {
+		if c.wrote.IsZero() || c.got1xx {
 			c.wrote = c.hopEnd
 		}
 	}
@@ -354,7 +352,7 @@ func (c *reqControl) addRelease(fn func()) {
 func (c *reqControl) trace(hop uint64) *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			if c.dialing.Load() > 0 || c.oldHop(hop) {
+			if c.oldHop(hop) {
 				return
 			}
 			// plain http:// connections carry no ALPN and stay HTTP/1.1 (no h2c)
@@ -397,9 +395,6 @@ func (c *reqControl) trace(hop uint64) *httptrace.ClientTrace {
 			c.armLocked("write", c.write)
 		},
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if c.dialing.Load() > 0 {
-				return
-			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if c.hop != hop {
@@ -413,21 +408,26 @@ func (c *reqControl) trace(hop uint64) *httptrace.ClientTrace {
 				c.armLocked("read", c.read)
 			} // a write that failed: its error belongs to the write stage
 		},
-		Got100Continue: func() {
-			if c.dialing.Load() > 0 {
-				return
-			}
+		Got1xxResponse: func(int, textproto.MIMEHeader) error {
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			if c.hop == hop && c.stage == "headers" && c.wrote.IsZero() {
-				// the body goes out now: under the write timeout, as the head did
-				c.armLocked("write", c.write)
+			if c.hop != hop {
+				return nil
 			}
+			c.got1xx = true
+			if c.stage == "headers" && c.wrote.IsZero() {
+				// the request is still going out (its body after a 100 Continue, or
+				// as a 103 came): back to the write stage, with what is left of
+				// the write timeout, which covers the head and the body
+				left := c.write
+				if left > 0 {
+					left = max(c.write-time.Since(c.gotConn), time.Nanosecond)
+				}
+				c.armLocked("write", left)
+			}
+			return nil
 		},
 		GotFirstResponseByte: func() {
-			if c.dialing.Load() > 0 {
-				return
-			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if c.hop != hop {
@@ -452,6 +452,7 @@ func (c *reqControl) hopBegin() uint64 {
 	c.hop++
 	c.hopStart = time.Now()
 	c.gotConn, c.wrote, c.firstByte = time.Time{}, time.Time{}, time.Time{}
+	c.got1xx = false
 	c.proxyStart, c.proxyDone = time.Time{}, time.Time{}
 	c.remote, c.local = "", ""
 	c.armLocked("connect", c.connect)
@@ -1388,6 +1389,7 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.Errno(wsaECONNRESET)) ||
 		errors.Is(err, syscall.Errno(wsaECONNABORTED)) || errors.Is(err, syscall.Errno(wsaENETRESET)) ||
 		(runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(errorNetnameDeleted))) ||
+		errors.Is(err, syscall.EPIPE) || (runtime.GOOS == "darwin" && errors.Is(err, syscall.Errno(darwinEPROTOTYPE))) ||
 		errors.Is(err, net.ErrClosed) || strings.Contains(text, "connection reset") ||
 		strings.Contains(text, "broken pipe") || strings.Contains(text, "server closed") ||
 		strings.Contains(text, "forcibly closed") || strings.Contains(text, "connection abort") ||
@@ -1418,6 +1420,9 @@ const (
 	// ERROR_NETNAME_DELETED: a connection reset, as Windows reports it for an
 	// overlapped read or write (I/O completion); 64 is another error on other systems
 	errorNetnameDeleted = 64
+	// EPROTOTYPE: macOS's error for a write that races the peer's reset; 41 is
+	// another error on other systems
+	darwinEPROTOTYPE = 41
 )
 
 func isTimeout(err error) bool {

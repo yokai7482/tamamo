@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -10,8 +12,8 @@ import (
 
 // WroteRequest moves a request whose write ended to the read stage - a write
 // that failed keeps its own stage, and an answer that came during the write keeps
-// the response's stage, with the write counted up to that answer. A 100 Continue
-// puts the body under the write stage.
+// the response's stage, with the write counted up to that answer. A 1xx that
+// comes during the write puts the rest under the write stage.
 func TestWroteRequestStages(t *testing.T) {
 	step := func(c *reqControl) { time.Sleep(2 * time.Millisecond) }
 	for _, tc := range []struct {
@@ -29,7 +31,7 @@ func TestWroteRequestStages(t *testing.T) {
 		}, "write", false, ""},
 		{"after 100 Continue", func(c *reqControl, tr *httptrace.ClientTrace) {
 			tr.GotFirstResponseByte()
-			tr.Got100Continue()
+			_ = tr.Got1xxResponse(100, nil)
 			if stage := c.currentStage(); stage != "write" {
 				t.Errorf("after 100 Continue: stage %s, want write", stage)
 			}
@@ -38,7 +40,13 @@ func TestWroteRequestStages(t *testing.T) {
 		}, "read", true, ""},
 		{"the body failed after 100 Continue", func(c *reqControl, tr *httptrace.ClientTrace) {
 			tr.GotFirstResponseByte()
-			tr.Got100Continue()
+			_ = tr.Got1xxResponse(100, nil)
+			step(c)
+			tr.WroteRequest(httptrace.WroteRequestInfo{Err: errors.New("reset")})
+		}, "write", false, ""},
+		{"the body failed after 103 Early Hints", func(c *reqControl, tr *httptrace.ClientTrace) {
+			tr.GotFirstResponseByte()
+			_ = tr.Got1xxResponse(103, nil)
 			step(c)
 			tr.WroteRequest(httptrace.WroteRequestInfo{Err: errors.New("reset")})
 		}, "write", false, ""},
@@ -46,8 +54,14 @@ func TestWroteRequestStages(t *testing.T) {
 			tr.WroteRequest(httptrace.WroteRequestInfo{})
 			step(c)
 			tr.GotFirstResponseByte()
-			tr.Got100Continue()
+			_ = tr.Got1xxResponse(100, nil)
 		}, "headers", true, ""},
+		{"answered early after a 1xx", func(c *reqControl, tr *httptrace.ClientTrace) {
+			tr.GotFirstResponseByte()
+			_ = tr.Got1xxResponse(100, nil)
+			step(c)
+			c.headersDone(false)
+		}, "body", true, "headers"},
 		{"answered early", func(c *reqControl, tr *httptrace.ClientTrace) {
 			tr.GotFirstResponseByte()
 			step(c)
@@ -101,6 +115,10 @@ func TestWroteRequestStages(t *testing.T) {
 		if tc.writeUpTo == "first byte" && !wrote.Equal(firstByte) {
 			t.Errorf("%s: wrote %v, want the first byte's %v", tc.name, wrote, firstByte)
 		}
+		if c.mu.Lock(); tc.writeUpTo == "headers" && !wrote.Equal(c.hopEnd) {
+			t.Errorf("%s: wrote %v, want the headers' %v", tc.name, wrote, c.hopEnd)
+		}
+		c.mu.Unlock()
 		if tc.stage == "body" {
 			c.bodyDone = time.Now()
 			timings := c.timings()
@@ -118,4 +136,62 @@ func TestWroteRequestStages(t *testing.T) {
 		}
 		c.finish()
 	}
+}
+
+// A 1xx during the write leaves the write timeout what is left of it: the limit
+// covers the head and the body.
+func TestA1xxKeepsTheWriteTimeLeft(t *testing.T) {
+	c := newReqControl("t", requestOptions{WriteMs: 300}, false)
+	defer c.finish()
+	tr := c.trace(c.hopBegin())
+	tr.GotConn(httptrace.GotConnInfo{})
+	time.Sleep(200 * time.Millisecond)
+	tr.GotFirstResponseByte()
+	_ = tr.Got1xxResponse(100, nil)
+	select {
+	case <-c.ctx.Done():
+		var timeout *stageTimeout
+		if !errors.As(context.Cause(c.ctx), &timeout) || timeout.stage != "write" {
+			t.Fatalf("%v", context.Cause(c.ctx))
+		}
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("the write timeout started over")
+	}
+}
+
+// The proxy leg of a dial reports nothing to the request's trace, and a dial
+// that outlasts the hop's wait (the hop took an idle connection) leaves the
+// hop's events alone.
+func TestProxyDialLeavesTheTraceAlone(t *testing.T) {
+	c := newReqControl("t", requestOptions{}, false)
+	defer c.finish()
+	tr := c.trace(c.hopBegin())
+	ctx := httptrace.WithClientTrace(context.WithValue(c.ctx, controlKey{}, c), tr)
+	release := make(chan struct{})
+	traced := make(chan bool, 1)
+	d := &captureDialer{proxied: true, sink: &helloSink{}, inner: dialerFunc(func(ctx context.Context, _, _ string) (net.Conn, error) {
+		traced <- httptrace.ContextClientTrace(ctx) != nil
+		<-release
+		return nil, errors.New("no proxy")
+	})}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = d.DialContext(ctx, "tcp", "example.test:443")
+	}()
+	if <-traced {
+		t.Error("the proxy dial got the request's trace")
+	}
+	tr.GotConn(httptrace.GotConnInfo{}) // the hop took an idle connection
+	if stage := c.currentStage(); stage != "write" {
+		t.Errorf("stage %s while the proxy dial runs, want write", stage)
+	}
+	close(release)
+	<-done
+}
+
+type dialerFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+
+func (f dialerFunc) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return f(ctx, network, addr)
 }

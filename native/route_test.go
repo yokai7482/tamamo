@@ -134,6 +134,12 @@ func TestClosedConnectionsAreConnectionClosed(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		want[errorNetnameDeleted] = "connection_closed"
 	}
+	// and the reset errors of the other systems (their texts are English, but
+	// macOS's EPROTOTYPE says nothing of a reset)
+	want[syscall.EPIPE] = "connection_closed"
+	if runtime.GOOS == "darwin" {
+		want[darwinEPROTOTYPE] = "connection_closed"
+	}
 	for errno, want := range want {
 		err := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("wsasend", localizedErrno{errno})}
 		if kind, _ := classifyError(err, nil); kind != want {

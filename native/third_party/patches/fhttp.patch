@@ -1222,6 +1222,24 @@ diff --git a/http2/transport.go b/http2/transport.go
  }
  
  // readLoop runs in its own goroutine and reads and dispatches frames.
+diff --git a/httptrace/trace.go b/httptrace/trace.go
+--- a/httptrace/trace.go
++++ b/httptrace/trace.go
+@@ -26,6 +26,14 @@
+ func ContextClientTrace(ctx context.Context) *ClientTrace {
+ 	trace, _ := ctx.Value(clientEventContextKey{}).(*ClientTrace)
+ 	return trace
++}
++
++// WithoutClientTrace returns a new context based on the provided parent ctx
++// with no ClientTrace: a request made with it, such as a proxy's CONNECT on
++// the way to the request's connection, reports nothing to the hooks of ctx.
++// (tamamo)
++func WithoutClientTrace(ctx context.Context) context.Context {
++	return context.WithValue(ctx, clientEventContextKey{}, (*ClientTrace)(nil))
+ }
+ 
+ // WithClientTrace returns a new context based on the provided parent
 diff --git a/request.go b/request.go
 --- a/request.go
 +++ b/request.go

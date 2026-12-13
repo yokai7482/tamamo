@@ -132,6 +132,26 @@ diff --git a/client_options.go b/client_options.go
  	}
  }
  
+diff --git a/connect.go b/connect.go
+--- a/connect.go
++++ b/connect.go
+@@ -18,6 +18,7 @@
+ 	"time"
+ 
+ 	"github.com/bogdanfinn/fhttp/http2"
++	"github.com/bogdanfinn/fhttp/httptrace"
+ )
+ 
+ type directDialer struct {
+@@ -199,7 +200,7 @@
+ 		URL:    &url.URL{Host: address},
+ 		Header: make(http.Header),
+ 		Host:   address,
+-	}).WithContext(ctx)
++	}).WithContext(httptrace.WithoutClientTrace(ctx)) // tamamo: not the request's events
+ 
+ 	for k, v := range c.DefaultHeader {
+ 		req.Header[k] = v
 diff --git a/h2c.go b/h2c.go
 new file mode 100644
 --- /dev/null
