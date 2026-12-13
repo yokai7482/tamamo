@@ -574,7 +574,7 @@ def test_an_upload_after_a_1xx_is_under_the_write_timeout(protocol, status, expe
 @pytest.mark.parametrize("protocol, first", [
     pytest.param("1.1", b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n", id="1.1-103"),
     pytest.param("1.1", b"HTTP/1.1 2", id="1.1-first-bytes"),
-    pytest.param("2", b"", id="2-103"),
+    pytest.param("2", b"", id="2-103"),  # the h2 server sends its own 103
 ])
 def test_the_final_headers_are_under_the_read_timeout(protocol, first):
     # a 103 Early Hints, or the first bytes of the headers, and then nothing: the
@@ -620,6 +620,80 @@ def test_the_final_headers_are_under_the_read_timeout(protocol, first):
         close()
     assert caught.value.stage == "read"
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("expect", [False, True])
+def test_each_1xx_starts_the_read_timeout_over(expect):
+    # 102 Processing every 0.6 s and the final answer after 1.8 s, read=1.5: each
+    # 1xx ends one wait, also after the 100 Continue that let the body go
+    def serve(c: socket.socket) -> None:
+        with c:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += c.recv(65536)
+            body = buf.partition(b"\r\n\r\n")[2]
+            if expect:
+                c.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+            while len(body) < 10:
+                body += c.recv(65536)
+            for _ in range(2):
+                time.sleep(0.6)
+                c.sendall(b"HTTP/1.1 102 Processing\r\n\r\n")
+            time.sleep(0.6)
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            time.sleep(1)
+
+    listener = socket.create_server(("127.0.0.1", 0))
+    threading.Thread(target=lambda: serve(listener.accept()[0]), daemon=True).start()
+    headers = {"Expect": "100-continue"} if expect else {}
+    try:
+        with Session(timeout=TimeoutConfig(total=10, read=1.5), http_version="1.1") as session:
+            response = session.post(f"http://127.0.0.1:{listener.getsockname()[1]}/", data=b"0123456789",
+                                    headers=headers)
+    finally:
+        listener.close()
+    assert response.text == "ok"
+
+
+def test_a_slow_redirect_body_is_not_under_the_wait_for_its_headers():
+    # a 302 whose body comes in pieces, each pause under the read timeout but the
+    # whole body slower than it: the redirect is followed, its body kept
+    def serve(c: socket.socket) -> None:
+        with c:
+            f = c.makefile("rb")
+            while True:
+                line = f.readline()
+                if not line:
+                    return
+                path = line.split()[1]
+                while f.readline() not in (b"\r\n", b""):
+                    pass
+                if path == b"/final":
+                    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    continue
+                c.sendall(b"HTTP/1.1 302 Found\r\nLocation: /final\r\nTransfer-Encoding: chunked\r\n\r\n")
+                for _ in range(5):
+                    time.sleep(0.3)
+                    c.sendall(b"400\r\n" + b"a" * 0x400 + b"\r\n")
+                c.sendall(b"0\r\n\r\n")
+
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def accept() -> None:
+        while True:
+            try:
+                c, _ = listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=serve, args=(c,), daemon=True).start()
+    threading.Thread(target=accept, daemon=True).start()
+    try:
+        with Session(timeout=TimeoutConfig(total=10, read=1), http_version="1.1") as session:
+            response = session.get(f"http://127.0.0.1:{listener.getsockname()[1]}/start")
+    finally:
+        listener.close()
+    assert response.text == "ok"
+    assert [len(hop.content) for hop in response.history] == [5 * 0x400]
 
 
 # -- proxy isolation -------------------------------------------------------------------

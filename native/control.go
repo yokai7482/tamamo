@@ -418,10 +418,8 @@ func (c *reqControl) trace(hop uint64) *httptrace.ClientTrace {
 				return nil
 			}
 			c.got1xx = true
-			if c.stage != "headers" {
-				return nil
-			}
-			if c.wrote.IsZero() {
+			switch {
+			case c.stage == "headers" && c.wrote.IsZero():
 				// the request is still going out (its body after a 100 Continue, or
 				// as a 103 came): back to the write stage, with what is left of
 				// the write timeout, which covers the head and the body
@@ -430,9 +428,9 @@ func (c *reqControl) trace(hop uint64) *httptrace.ClientTrace {
 					left = max(c.write-time.Since(c.gotConn), time.Nanosecond)
 				}
 				c.armLocked("write", left)
-			} else {
+			case (c.stage == "headers" || c.stage == "read") && !c.wrote.IsZero():
 				// the 1xx ends one wait: the final headers are the next, under the
-				// read limit
+				// read limit ("read": a 1xx after the one that let the body go)
 				c.armLocked("headers", c.read)
 			}
 			return nil
@@ -444,8 +442,15 @@ func (c *reqControl) trace(hop uint64) *httptrace.ClientTrace {
 				return
 			}
 			c.firstByte = time.Now()
-			// the rest of the headers (or of a 1xx) under the read limit
-			c.armLocked("headers", c.read)
+			if c.stage == "read" {
+				// the wait for the headers goes on: the read limit counts from
+				// the end of the write
+				c.stage = "headers"
+			} else {
+				// the response began during the write (an early answer, or a
+				// 1xx): the rest of its headers under the read limit
+				c.armLocked("headers", c.read)
+			}
 		},
 	}
 }
@@ -484,8 +489,10 @@ func (c *reqControl) proxyDial(start bool) {
 func (c *reqControl) hopReturned() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.stage == "connect" || c.stage == "write" || c.stage == "read" {
-		c.armLocked("headers", 0) // transport without trace events (h3)
+	// the headers are in: the wait for them is over (a redirect's body is read
+	// under the capture's own limits), also on a transport without trace events
+	if c.stage != "body" {
+		c.armLocked("headers", 0)
 	}
 }
 

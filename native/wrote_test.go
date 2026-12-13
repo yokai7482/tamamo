@@ -200,8 +200,8 @@ func (f dialerFunc) DialContext(ctx context.Context, network, addr string) (net.
 	return f(ctx, network, addr)
 }
 
-// After the first byte of the response, the rest of the headers is under the
-// read limit, and so are the final headers after a 1xx that came once the
+// The wait for the response headers is under the read limit, also after their
+// first byte, and so are the final headers after a 1xx that came once the
 // request was written: a 103 and then nothing is a read timeout.
 func TestTheHeadersAreUnderTheReadLimit(t *testing.T) {
 	for _, tc := range []struct {
@@ -209,17 +209,27 @@ func TestTheHeadersAreUnderTheReadLimit(t *testing.T) {
 		events func(tr *httptrace.ClientTrace)
 	}{
 		{"the first byte", func(tr *httptrace.ClientTrace) {
+			tr.WroteRequest(httptrace.WroteRequestInfo{})
+			tr.GotFirstResponseByte()
+		}},
+		{"the first byte during the write", func(tr *httptrace.ClientTrace) {
 			tr.GotFirstResponseByte()
 		}},
 		{"a 1xx after the write", func(tr *httptrace.ClientTrace) {
+			tr.WroteRequest(httptrace.WroteRequestInfo{})
 			tr.GotFirstResponseByte()
+			_ = tr.Got1xxResponse(103, nil)
+		}},
+		{"a 1xx after a 100 Continue", func(tr *httptrace.ClientTrace) {
+			tr.GotFirstResponseByte()
+			_ = tr.Got1xxResponse(100, nil)
+			tr.WroteRequest(httptrace.WroteRequestInfo{})
 			_ = tr.Got1xxResponse(103, nil)
 		}},
 	} {
 		c := newReqControl("t", requestOptions{ReadMs: 100}, false)
 		tr := c.trace(c.hopBegin())
 		tr.GotConn(httptrace.GotConnInfo{})
-		tr.WroteRequest(httptrace.WroteRequestInfo{})
 		tc.events(tr)
 		select {
 		case <-c.ctx.Done():
@@ -233,20 +243,69 @@ func TestTheHeadersAreUnderTheReadLimit(t *testing.T) {
 	}
 }
 
+// The first byte of the response does not start the read limit over: it counts
+// from the end of the write up to the whole headers.
+func TestTheFirstByteKeepsTheReadWait(t *testing.T) {
+	c := newReqControl("t", requestOptions{ReadMs: 400}, false)
+	defer c.finish()
+	tr := c.trace(c.hopBegin())
+	tr.GotConn(httptrace.GotConnInfo{})
+	tr.WroteRequest(httptrace.WroteRequestInfo{})
+	time.Sleep(300 * time.Millisecond)
+	tr.GotFirstResponseByte()
+	select {
+	case <-c.ctx.Done():
+	case <-time.After(250 * time.Millisecond):
+		t.Fatal("the first byte started the read limit over")
+	}
+}
+
 // A 1xx after the write starts the wait for the final headers over (a server
-// can send 102 Processing to show a long request is alive).
+// can send 102 Processing to show a long request is alive), also after the
+// 100 Continue that let the body go.
 func TestA1xxStartsTheReadWaitOver(t *testing.T) {
-	c := newReqControl("t", requestOptions{ReadMs: 500}, false)
+	for _, tc := range []struct {
+		name   string
+		before func(tr *httptrace.ClientTrace)
+	}{
+		{"after the write", func(tr *httptrace.ClientTrace) {
+			tr.WroteRequest(httptrace.WroteRequestInfo{})
+			tr.GotFirstResponseByte()
+		}},
+		{"after a 100 Continue", func(tr *httptrace.ClientTrace) {
+			tr.GotFirstResponseByte()
+			_ = tr.Got1xxResponse(100, nil)
+			tr.WroteRequest(httptrace.WroteRequestInfo{})
+		}},
+	} {
+		c := newReqControl("t", requestOptions{ReadMs: 500}, false)
+		tr := c.trace(c.hopBegin())
+		tr.GotConn(httptrace.GotConnInfo{})
+		tc.before(tr)
+		time.Sleep(250 * time.Millisecond)
+		_ = tr.Got1xxResponse(102, nil)
+		select {
+		case <-c.ctx.Done():
+			t.Errorf("%s: the read limit was not started over: %v", tc.name, context.Cause(c.ctx))
+		case <-time.After(300 * time.Millisecond):
+		}
+		c.finish()
+	}
+}
+
+// Once the hop has its headers, the wait for them is over: a redirect's body is
+// read under the capture's own limits, not the read limit of the headers.
+func TestTheHeadersEndTheReadWait(t *testing.T) {
+	c := newReqControl("t", requestOptions{ReadMs: 100}, false)
 	defer c.finish()
 	tr := c.trace(c.hopBegin())
 	tr.GotConn(httptrace.GotConnInfo{})
 	tr.WroteRequest(httptrace.WroteRequestInfo{})
 	tr.GotFirstResponseByte()
-	time.Sleep(250 * time.Millisecond)
-	_ = tr.Got1xxResponse(102, nil)
+	c.hopReturned()
 	select {
 	case <-c.ctx.Done():
-		t.Fatalf("the read limit counted from the first byte: %v", context.Cause(c.ctx))
+		t.Fatalf("the hop's headers came, but: %v", context.Cause(c.ctx))
 	case <-time.After(300 * time.Millisecond):
 	}
 }
