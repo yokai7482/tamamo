@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	crandtls "crypto/tls"
+	"crypto/x509"
+	"errors"
 	"net"
+	"net/url"
+	"syscall"
 	"testing"
 	"time"
 
@@ -106,6 +111,8 @@ func TestForwardProxyFailures(t *testing.T) {
 			"proxy", "connect", true},
 		{"late alert", &net.OpError{Op: "remote error", Err: alertTest(116)}, "proxy", "read", true},
 		{"renegotiation", &net.OpError{Op: "local error", Err: alertTest(10)}, "proxy", "read", true},
+		{"second renegotiation", &net.OpError{Op: "local error", Err: alertTest(100)}, "proxy", "read", true},
+		{"certificate in a renegotiation", x509.UnknownAuthorityError{}, "proxy", "read", true},
 		{"damaged record", &net.OpError{Op: "local error", Err: alertTest(20)}, "connection_closed", "read", false},
 		{"loaded proxy", &net.OpError{Op: "remote error", Err: alertTest(80)}, "connection_closed", "read", false},
 		{"malformed answer", errTest(`malformed HTTP status code "certificate"`), "request", "read", false},
@@ -121,6 +128,78 @@ func TestForwardProxyFailures(t *testing.T) {
 		}
 	}
 }
+
+// The tunnel through an https:// proxy runs over the TLS connection to the proxy: a
+// failure of that connection is the proxy's, final unless the connection broke, as
+// for a request that the proxy forwards. It was the server's TLS failure (a
+// renegotiation of the proxy that tamamo declines: TLSError); one that the server's
+// TLS gives, or a reset, stays as it is.
+func TestATunnelFailureIsTheProxys(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		err         error
+		https       bool
+		kind, stage string
+		final       bool
+	}{
+		{"second renegotiation", &net.OpError{Op: "local error", Err: alertTest(100)}, true, "proxy", "read", true},
+		{"refusal", &net.OpError{Op: "remote error", Err: alertTest(40)}, true, "proxy", "read", true},
+		{"certificate in a renegotiation", &crandtls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}},
+			true, "proxy", "read", true},
+		{"damaged record", &net.OpError{Op: "local error", Err: alertTest(20)}, true, "connection_closed", "read", false},
+		{"garbage", crandtls.RecordHeaderError{Msg: "bad record"}, true, "connection_closed", "read", false},
+		{"loaded proxy", &net.OpError{Op: "remote error", Err: alertTest(80)}, true, "connection_closed", "read", false},
+		{"reset", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, true, "connection_closed", "read", false},
+		{"http proxy", &net.OpError{Op: "local error", Err: alertTest(100)}, false, "tls", "read", false},
+	} {
+		conn := &tunneledConn{Conn: brokenConn{err: c.err}, r: bufio.NewReader(brokenConn{err: c.err}), https: c.https}
+		for op, call := range map[string]func([]byte) (int, error){"read": conn.Read, "write": conn.Write} {
+			_, err := call(make([]byte, 1))
+			var ps *proxyStreamError
+			if errors.As(err, &ps) != (c.https && c.name != "reset") { // the proxy's TLS failures only
+				t.Errorf("%s %s: %v", c.name, op, err)
+			}
+			err = &url.Error{Op: "Get", URL: "https://example.com/", Err: err}
+			if kind, stage := classifyError(err, readingControl(t)); kind != c.kind || stage != c.stage {
+				t.Errorf("%s %s: %v: %s at %s, want %s at %s", c.name, op, err, kind, stage, c.kind, c.stage)
+			}
+			if final := finalProxyError(err); final != c.final {
+				t.Errorf("%s %s: %v final %v, want %v", c.name, op, err, final, c.final)
+			}
+		}
+	}
+}
+
+// The answer to CONNECT, after the handshake with the proxy: final unless the
+// connection broke.
+func TestProxyLegFailure(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		err   error
+		final bool
+	}{
+		{"late alert", &net.OpError{Op: "remote error", Err: alertTest(116)}, true},
+		{"second renegotiation", &net.OpError{Op: "local error", Err: alertTest(100)}, true},
+		{"undecodable", &net.OpError{Op: "remote error", Err: alertTest(50)}, true},
+		{"certificate in a renegotiation", &crandtls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, true},
+		{"damaged record", &net.OpError{Op: "local error", Err: alertTest(20)}, false},
+		{"garbage", crandtls.RecordHeaderError{Msg: "bad record"}, false},
+		{"loaded proxy", &net.OpError{Op: "remote error", Err: alertTest(80)}, false},
+		{"malformed answer", errTest(`malformed HTTP status code "tls: certificate"`), false},
+	} {
+		if final := finalProxyError(proxyLegFailure(c.err)); final != c.final {
+			t.Errorf("%s: final %v, want %v", c.name, final, c.final)
+		}
+	}
+}
+
+type brokenConn struct {
+	net.Conn
+	err error
+}
+
+func (f brokenConn) Read([]byte) (int, error)  { return 0, f.err }
+func (f brokenConn) Write([]byte) (int, error) { return 0, f.err }
 
 type failingTransport struct{ err error }
 

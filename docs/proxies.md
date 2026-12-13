@@ -134,7 +134,7 @@ A certificate that fails the check raises `ProxyError`, and the message contains
 
 ## Present a client certificate to an HTTPS proxy
 
-An `https://` proxy can ask for a client certificate in the TLS handshake with it. Pass the certificate and its key as `proxy_cert=`, in the same forms as `cert=`: the path of one PEM file with both, or a `(certificate file, key file)` pair:
+An `https://` proxy can ask for a client certificate in the TLS handshake with it, or over TLS 1.2 by a renegotiation after it has read the request, once per connection. Pass the certificate and its key as `proxy_cert=`, in the same forms as `cert=`: the path of one PEM file with both, or a `(certificate file, key file)` pair:
 
 ```python
 from tamamo import Session

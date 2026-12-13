@@ -105,8 +105,11 @@ func (p *plainRoutes) transport(h2c bool) (http.RoundTripper, error) {
 			// proxy behave alike; the URL keeps its credentials for Basic only
 			u := p.proxy.forwardURL()
 			t.Proxy = func(*http.Request) (*url.URL, error) { return u, nil }
+			// TLS 1.2: proxy_cert also when the proxy asks for it by a renegotiation,
+			// once, as for the server's cert= (tls-client's profiles)
 			t.TLSClientConfig = &tls.Config{InsecureSkipVerify: !p.proxy.verify, RootCAs: p.proxy.roots,
-				Certificates: utlsCerts(p.proxy.cert), NextProtos: []string{"http/1.1"}}
+				Certificates: utlsCerts(p.proxy.cert), NextProtos: []string{"http/1.1"},
+				Renegotiation: tls.RenegotiateOnceAsClient}
 		}
 		d := &net.Dialer{Timeout: p.dialTimeout, KeepAlive: 30 * time.Second}
 		if p.localAddr != nil {

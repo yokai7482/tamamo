@@ -2,7 +2,8 @@
 that ask for a client certificate only on some paths. tamamo takes part in one, as the
 profile's renegotiation_info extension allows; it declines a second one, or one under a
 JA3 string without that extension or under a profile that renegotiates never, and the
-request raises a TLSError that is not retried."""
+request raises a TLSError that is not retried. The connection to an https:// proxy
+renegotiates once too, for proxy_cert, and fails with a ProxyError so."""
 import socket
 import threading
 import time
@@ -40,16 +41,21 @@ def files(tmp_path_factory):
 class _Renegotiating:
     """A TLS 1.2 server that reads a request, renegotiates `times` times, asking for a
     client certificate if `ask`, then answers with the number of renegotiations and
-    whether the client sent a certificate."""
+    whether the client sent a certificate. As an https:// proxy, it answers a request
+    for an http:// URL itself, and a CONNECT with a tunnel to a TLS server of its own,
+    which answers so, after one more renegotiation if `again`."""
 
-    def __init__(self, files, times: int = 1, ask: bool = False):
-        self.server, self.times, self.ask = files["server"], times, ask
+    def __init__(self, files, times: int = 1, ask: bool = False, again: bool = False):
+        self.server, self.times, self.ask, self.again = files["server"], times, ask, again
         self.requests = 0
         self.listener = socket.create_server(("127.0.0.1", 0))
         threading.Thread(target=self._accept, daemon=True).start()
 
     def url(self) -> str:
         return f"https://127.0.0.1:{self.listener.getsockname()[1]}/"
+
+    def proxy(self) -> str:
+        return f"https://127.0.0.1:{self.listener.getsockname()[1]}"
 
     def close(self) -> None:
         self.listener.close()
@@ -90,12 +96,50 @@ class _Renegotiating:
                         time.sleep(0.01)
                 raw.setblocking(True)
             body = f"{conn.total_renegotiations()} {conn.get_peer_certificate() is not None}".encode()
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+            answer = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+            if head.startswith(b"CONNECT "):
+                conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                if self.again:
+                    conn.renegotiate()
+                    conn.do_handshake()
+                self._tunnel(conn, answer)
+            else:
+                conn.sendall(answer)
             time.sleep(0.3)
         except (SSL.Error, OSError):
             pass
         finally:
             raw.close()
+
+    def _tunnel(self, outer, answer: bytes) -> None:
+        # the server's TLS inside the tunnel, over memory BIOs; no ALPN, so HTTP/1.1
+        ctx = SSL.Context(SSL.TLS_SERVER_METHOD)
+        ctx.use_certificate_file(self.server)
+        ctx.use_privatekey_file(self.server)
+        inner = SSL.Connection(ctx, None)
+        inner.set_accept_state()
+
+        def flush():
+            while True:
+                try:
+                    outer.sendall(inner.bio_read(65536))
+                except SSL.WantReadError:
+                    return
+
+        def call(op):
+            while True:
+                try:
+                    return op()
+                except SSL.WantReadError:
+                    flush()
+                    inner.bio_write(outer.recv(65536))
+
+        call(inner.do_handshake)
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += call(lambda: inner.recv(65536))
+        inner.sendall(answer)
+        flush()
 
 
 def test_a_server_renegotiates_once(native, files):
@@ -135,5 +179,50 @@ def test_a_renegotiation_that_fails_is_not_retried(native, files, case):
         server.close()
     error = info.value
     assert (error.stage, error.retryable, error.attempts, server.requests) == ("read", False, 1, 1), error
+    wanted = "handshake failure" if case == "no certificate" else "no renegotiation"
+    assert wanted in str(error)
+
+
+# an http:// URL goes to the proxy, which answers it; an https:// one through its tunnel
+_THROUGH = {"forward": "http://127.0.0.1:9/", "tunnel": "https://127.0.0.1:9/"}
+
+
+@pytest.mark.parametrize("path", ["forward", "tunnel"])
+def test_an_https_proxy_that_asks_for_a_client_certificate_by_renegotiation(native, files, path):
+    # as a server does for cert=, on the connection to the proxy of either path (before,
+    # both declined every renegotiation, so proxy_cert went only into a handshake)
+    proxy = _Renegotiating(files, ask=True)
+    try:
+        with Session(verify=False, timeout=10, proxy=proxy.proxy(), proxy_verify=False,
+                     proxy_cert=files["client"]) as s:
+            r = s.get(_THROUGH[path])
+    finally:
+        proxy.close()
+    assert (r.status_code, r.text, proxy.requests) == (200, "1 True", 1)
+
+
+@pytest.mark.parametrize("path", ["forward", "tunnel"])
+@pytest.mark.parametrize("case", ["no certificate", "second", "in the tunnel"])
+def test_a_proxy_renegotiation_that_fails_is_not_retried(native, files, path, case):
+    # the proxy's handshake_failure for the missing proxy_cert, tamamo's no_renegotiation
+    # for a second renegotiation, also one in the tunnel once it is open (unless the
+    # tunnel tells its failures, that one is a TLSError, as if the server's): a
+    # ProxyError, which repeats on another connection.
+    # Of the stage that the request was in: read when the proxy forwards it, connect
+    # while the tunnel opens and while the server's handshake runs inside it
+    if case == "in the tunnel" and path == "forward":
+        pytest.skip("a tunnel only")
+    proxy = _Renegotiating(files, times=2 if case == "second" else 1, ask=case == "no certificate",
+                           again=case == "in the tunnel")
+    try:
+        with Session(verify=False, timeout=10, proxy=proxy.proxy(), proxy_verify=False,
+                     retries=Retry(total=2, backoff=0)) as s:
+            with pytest.raises(tamamo.ProxyError) as info:
+                s.get(_THROUGH[path])
+    finally:
+        proxy.close()
+    error = info.value
+    stage = "read" if path == "forward" else "connect"
+    assert (error.stage, error.retryable, error.attempts, proxy.requests) == (stage, False, 1, 1), error
     wanted = "handshake failure" if case == "no certificate" else "no renegotiation"
     assert wanted in str(error)

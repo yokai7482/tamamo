@@ -286,6 +286,19 @@ func proxyTLSFailure(err error) (failure error, ok bool) {
 	return err, false
 }
 
+// proxyLegFailure: err as a failure of the connection to an https:// proxy after
+// its handshake (the answer to CONNECT, the tunnel, a request that the proxy
+// forwards), final (errProxyTLS: a refusal, a renegotiation that we decline, the
+// proxy's certificate that a renegotiation checks again) unless it is no TLS
+// failure or the connection broke (tlsBreak), when another attempt may pass. As a
+// TLS failure after the handshake with the server.
+func proxyLegFailure(err error) error {
+	if isTLSError(err, false) && !tlsBreak(err) {
+		return &errProxyTLS{err}
+	}
+	return err
+}
+
 // isTLSRefusal: a TLS failure that a retry would repeat - the peer does not speak
 // TLS, or its alert is about the certificates or the versions and ciphers both
 // sides support. Not alerts such as internal_error (a loaded proxy) or a local
@@ -372,13 +385,31 @@ type proxyConnectDialer struct {
 	localAddr *net.TCPAddr // local_address binds the connection to the proxy
 }
 
-// tunneledConn serves bytes buffered during the CONNECT handshake first.
+// tunneledConn serves bytes buffered during the CONNECT handshake first. A TLS
+// failure of the connection to an https:// proxy (https) is the proxy's: the
+// server's TLS runs inside the tunnel, and fails with errors of its own.
 type tunneledConn struct {
 	net.Conn
-	r *bufio.Reader
+	r     *bufio.Reader
+	https bool
 }
 
-func (t *tunneledConn) Read(p []byte) (int, error) { return t.r.Read(p) }
+func (t *tunneledConn) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	return n, t.failure(err)
+}
+
+func (t *tunneledConn) Write(p []byte) (int, error) {
+	n, err := t.Conn.Write(p)
+	return n, t.failure(err)
+}
+
+func (t *tunneledConn) failure(err error) error {
+	if err == nil || !t.https || !isTLSError(err, false) {
+		return err
+	}
+	return &proxyStreamError{err: proxyLegFailure(err)}
+}
 
 // proxyLeg: one connection to the proxy while the tunnel opens.
 type proxyLeg struct {
@@ -417,6 +448,9 @@ func (d *proxyConnectDialer) open(ctx context.Context) (*proxyLeg, error) {
 			InsecureSkipVerify:   !d.proxy.verify,
 			RootCAs:              d.proxy.roots,
 			GetClientCertificate: stdClientCert(d.proxy.cert),
+			// TLS 1.2: proxy_cert also when the proxy asks for it by a renegotiation,
+			// once, as for the server's cert= (tls-client's profiles)
+			Renegotiation: crandtls.RenegotiateOnceAsClient,
 		})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			leg.close()
@@ -481,8 +515,9 @@ func (d *proxyConnectDialer) connect(ctx context.Context, address string) (net.C
 			leg.close()
 			if d.proxy.https() {
 				// TLS 1.3: the proxy checks proxy_cert after the handshake, and its
-				// alert arrives with the answer to CONNECT
-				err, _ = proxyTLSFailure(err)
+				// alert arrives with the answer to CONNECT; TLS 1.2: it asks for
+				// proxy_cert by a renegotiation
+				err = proxyLegFailure(err)
 			}
 			return nil, err
 		}
@@ -496,7 +531,7 @@ func (d *proxyConnectDialer) connect(ctx context.Context, address string) (net.C
 			if x != nil {
 				x.accepted()
 			}
-			return &tunneledConn{Conn: leg.conn, r: leg.reader}, nil
+			return &tunneledConn{Conn: leg.conn, r: leg.reader, https: d.proxy.https()}, nil
 		}
 		// the same text as upstream's CONNECT dialer (docs/proxies.md quotes it)
 		failure := fmt.Errorf("Proxy responded with non 200 code: %s", resp.Status)
@@ -739,10 +774,7 @@ func (f *forwardProxyTransport) send(req *http.Request) (*http.Response, error) 
 		return nil, &proxyDialError{err: op.Err}
 	}
 	if f.proxy.https() && isTLSError(err, false) {
-		if tlsBreak(err) {
-			return nil, &proxyStreamError{err: err}
-		}
-		return nil, &proxyStreamError{err: &errProxyTLS{err}}
+		return nil, &proxyStreamError{err: proxyLegFailure(err)}
 	}
 	return nil, err
 }

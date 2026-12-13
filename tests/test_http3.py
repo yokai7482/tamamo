@@ -859,6 +859,36 @@ def test_a_close_after_the_request_is_told_by_its_code(native, close):
     assert error.stage in ("write", "read")
 
 
+@pytest.mark.parametrize("close", ["stream", "connection"])
+def test_a_request_that_the_server_wants_over_http1_is_not_sent_again(native, close):
+    # H3_VERSION_FALLBACK (0x110): the server cannot serve the request over HTTP/3 and
+    # asks for HTTP/1.1, as HTTP_1_1_REQUIRED does over HTTP/2. A ProtocolError of its
+    # stage that says what to do, sent once. A POST, which does not fall back to TCP
+    from h3raw import RawH3Server
+
+    requests = []
+
+    def respond(proto, sid):
+        requests.append(sid)
+        if close == "stream":
+            proto._quic.reset_stream(sid, 0x110)
+        else:
+            proto._quic.close(error_code=0x110)
+
+    srv = RawH3Server(respond)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with Session(verify=False, timeout=10, http_version="3", retries=tamamo.Retry(total=2, backoff=0)) as s:
+                with pytest.raises(tamamo.ProtocolError, match=r"http_version='1\.1'") as info:
+                    s.post(f"https://127.0.0.1:{srv.port}/", data=b"pay=1")
+    finally:
+        srv.close()
+    error = info.value
+    assert (error.retryable, error.attempts, len(requests)) == (False, 1, 1), repr(error)
+    assert error.stage in ("write", "read")
+
+
 @pytest.mark.parametrize("field", ["upper", "eof", "pseudo", "content_length", "trailer"])
 def test_a_malformed_response_names_no_failure(native, field):
     # the names and values of a malformed HTTP/3 response are the server's words: a

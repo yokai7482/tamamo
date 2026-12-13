@@ -100,11 +100,14 @@ class RequestCancelled(RequestError):
     """The native request was cancelled (task cancellation, session close)."""
 class ConnectError(RequestError, ConnectionError):
     """DNS resolution, TCP connect, proxy negotiation or the TLS handshake failed. A TLSError or
-    ProxyError of TLS after the handshake (TLS 1.3 refuses a client certificate so, TLS 1.2
-    renegotiates) has ``stage`` ``write`` or ``read``, and the request may have gone out."""
+    ProxyError of TLS after the handshake (TLS 1.3 refuses a client certificate so, a TLS 1.2
+    renegotiation fails) has ``stage`` ``write`` or ``read``, and the request may have gone
+    out; so has a ProtocolError of a server that asks for HTTP/1.1."""
 class ProxyError(ConnectError):
     """The proxy leg failed: connecting to the proxy, the https:// proxy's certificate or its
-    refusal of ``proxy_cert``, CONNECT / SOCKS negotiation, proxy auth."""
+    refusal of ``proxy_cert``, a TLS failure with an https:// proxy after the handshake that
+    another attempt would meet again (a declined renegotiation), CONNECT / SOCKS negotiation,
+    proxy auth."""
 class TLSError(ConnectError):
     """TLS handshake with the server or verification of its certificate failed, or the server
     refused the client certificate (``cert``), also after the handshake (TLS 1.3), or TLS failed
@@ -112,10 +115,13 @@ class TLSError(ConnectError):
 class ProtocolError(ConnectError):
     """The server negotiated an HTTP version the session does not allow (``http_version='2'``
     got HTTP/1.1 or does not speak h2c on http://; ``keep_alpn=True`` got h2). The connection
-    is closed before the request is written."""
+    is closed before the request is written. Also a request that the server refused over
+    HTTP/2 or HTTP/3 with HTTP_1_1_REQUIRED or H3_VERSION_FALLBACK, after it went out: the
+    message says ``http_version='1.1'``."""
 class ConnectionClosed(RequestError, ConnectionError):
     """The connection was closed or reset after it had been established, or its TLS broke after
-    the handshake (a damaged record, the server's internal_error alert)."""
+    the handshake (a damaged record, the server's internal_error alert, which usually means a
+    loaded server)."""
 class Timeout(RequestError, TimeoutError):
     """Base class of every timeout; raised itself when the total deadline expires."""
 class ConnectTimeout(Timeout, ConnectError):

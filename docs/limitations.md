@@ -84,7 +84,11 @@ A server can ask for a client certificate after a TLS 1.3 handshake, for example
 
 ### TLS 1.2 renegotiates once per connection
 
-A TLS 1.2 server can renegotiate the connection after it has read the request, for example to ask for a client certificate only for some paths, as IIS does, and Apache with `SSLVerifyClient` inside a `<Location>` block. tamamo takes part in the first renegotiation of a connection and sends the `cert=` certificate in it. It declines a second one, every one under a JA3 string without extension 65281 (`renegotiation_info`), and every one under the profiles `cloudscraper`, `confirmed_android`, `okhttp4_android_7` to `okhttp4_android_13`, and `urlconnection_android_7` to `urlconnection_android_9`. The request then raises `TLSError` with `stage="read"`, which is not retried.
+A TLS 1.2 server can renegotiate the connection after it has read the request, for example to ask for a client certificate only for some paths, as IIS does, and Apache with `SSLVerifyClient` inside a `<Location>` block. tamamo takes part in the first renegotiation of a connection and sends the `cert=` certificate in it. It declines a second one on the same connection, every one under a JA3 string without extension 65281 (`renegotiation_info`), and every one under the profiles `cloudscraper`, `confirmed_android`, `okhttp4_android_7` to `okhttp4_android_13`, and `urlconnection_android_7` to `urlconnection_android_9`. The request then raises `TLSError` with `stage="read"`, which is not retried. One exception: when a server renegotiates for every request, the next request on a kept-alive connection meets the second renegotiation, and a `GET`, `HEAD`, `OPTIONS`, or `TRACE` request, or one with an `Idempotency-Key` header, is sent again on a new connection without an error.
+
+HTTP/2 does not allow renegotiation. Over HTTP/2, such servers refuse the request with the `HTTP_1_1_REQUIRED` error, and tamamo raises `ProtocolError`, which is not retried. Browsers then send the request again over HTTP/1.1 by themselves; tamamo does not. For such a server, pass `http_version="1.1"`.
+
+The connection to an `https://` proxy renegotiates once too, under every profile, and sends the `proxy_cert=` certificate in it. A renegotiation that fails there raises `ProxyError`, which is not retried.
 
 ### h2c works only with prior knowledge
 

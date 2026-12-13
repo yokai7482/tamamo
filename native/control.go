@@ -21,6 +21,7 @@ import "C"
 import (
 	"bytes"
 	"context"
+	crandtls "crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -1315,6 +1316,9 @@ func errorPayload(err error, ctl *reqControl) map[string]any {
 			}
 		}
 	}
+	if kind == "protocol" && http11Required(err) {
+		msg += " (the server serves this request over HTTP/1.1 only: http_version='1.1')"
+	}
 	out := map[string]any{"status": 0, "body": msg, "errorKind": kind, "errorStage": stage}
 	if kind == "proxy" && finalProxyError(err) {
 		out["errorFinal"] = true // not retryable, unlike the other proxy failures
@@ -1391,6 +1395,9 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	var h2cRefused *tls_client.H2CRefusedError
 	if errors.As(err, &refused) || errors.As(err, &h2cRefused) {
 		return "protocol", "connect"
+	}
+	if http11Required(err) {
+		return "protocol", stage // the same request over HTTP/2 or HTTP/3 meets it again
 	}
 	var pe *proxyDialError
 	if errors.As(err, &pe) {
@@ -1509,8 +1516,12 @@ func isTLSError(err error, dialing bool) bool {
 	var alert tls.AlertError
 	var record tls.RecordHeaderError
 	var verify *tls.CertificateVerificationError
+	// crypto/tls's: the connection to an https:// proxy that carries a CONNECT tunnel
+	var stdRecord crandtls.RecordHeaderError
+	var stdVerify *crandtls.CertificateVerificationError
 	if errors.As(err, &unknownAuthority) || errors.As(err, &hostname) || errors.As(err, &invalid) ||
-		errors.As(err, &alert) || errors.As(err, &record) || errors.As(err, &verify) {
+		errors.As(err, &alert) || errors.As(err, &record) || errors.As(err, &verify) ||
+		errors.As(err, &stdRecord) || errors.As(err, &stdVerify) {
 		return true
 	}
 	// a QUIC connection closed with a TLS alert (0x100 + the alert): it names no
@@ -1533,13 +1544,17 @@ func isTLSError(err error, dialing bool) bool {
 }
 
 // tlsBreak: a TLS failure after the handshake that another attempt may not meet:
-// a record damaged on the way (bad_record_mac, either side's; bytes that are no
-// TLS record) or the peer's internal_error (a loaded server), also as the close of
-// a QUIC connection. The connection broke, as by a reset, and the request may have
-// gone out. Any other failure repeats: a refusal (TLS 1.3 refuses a client
-// certificate after the handshake), a certificate that fails the check (a handshake
-// that a 0-RTT request went ahead of), a renegotiation (TLS 1.2: unexpected_message
-// or no_renegotiation), a message that the peer cannot decode.
+// a record damaged on the way (bad_record_mac, either side's; bytes that we read
+// and that are no TLS record) or the peer's internal_error (mostly a loaded
+// server), also as the close of a QUIC connection. The connection broke, as by a
+// reset, and the request may have gone out. Any other failure repeats: a refusal
+// (TLS 1.3 refuses a client certificate after the handshake), a certificate that
+// fails the check (a handshake that a 0-RTT request went ahead of, a
+// renegotiation), a renegotiation that we decline (TLS 1.2: unexpected_message or
+// no_renegotiation), a message that the peer cannot decode. A record of ours whose
+// header is damaged on the way gets the peer's unexpected_message, record_overflow
+// or protocol_version instead of bad_record_mac: failures that repeat give those
+// alerts too, so they count as such.
 func tlsBreak(err error) bool {
 	if isCertificateError(err) {
 		return false
@@ -1548,7 +1563,21 @@ func tlsBreak(err error) bool {
 		return alert == 20 || remote && alert == 80 // bad_record_mac, internal_error
 	}
 	var record tls.RecordHeaderError
-	return errors.As(err, &record)
+	var stdRecord crandtls.RecordHeaderError // the connection to an https:// proxy (CONNECT)
+	return errors.As(err, &record) || errors.As(err, &stdRecord)
+}
+
+// http11Required: the server refused the request over HTTP/2 or HTTP/3 and asks
+// for HTTP/1.1 (HTTP_1_1_REQUIRED, H3_VERSION_FALLBACK): IIS and Apache do so for
+// a TLS 1.2 renegotiation, which HTTP/2 forbids (RFC 9113 9.2.1), as to ask for a
+// client certificate only for some paths, and IIS for Windows authentication.
+func http11Required(err error) bool {
+	var stream http2.StreamError
+	var away http2.GoAwayError
+	var h3 *http3.Error
+	return errors.As(err, &stream) && stream.Code == http2.ErrCodeHTTP11Required ||
+		errors.As(err, &away) && away.ErrCode == http2.ErrCodeHTTP11Required ||
+		errors.As(err, &h3) && h3.Remote && h3.ErrorCode == http3.ErrCodeVersionFallback
 }
 
 // tlsAlert: the TLS alert that ended the connection, sent (remote = false) or

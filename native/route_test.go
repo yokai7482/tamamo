@@ -1,6 +1,7 @@
 package main
 
 import (
+	crandtls "crypto/tls"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -274,6 +275,7 @@ func TestATLSAlertKeepsItsStage(t *testing.T) {
 		"damaged":            {local(20), "connection_closed"},
 		"damaged there":      {remote(20), "connection_closed"},
 		"garbage":            {tls.RecordHeaderError{Msg: "received record with version 9 when expecting version 303"}, "connection_closed"},
+		"proxy's garbage":    {crandtls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}, "connection_closed"},
 		"loaded":             {remote(80), "connection_closed"},
 		"joined loaded":      {fmt.Errorf("%w; %w", errors.New("read failed"), remote(80)), "connection_closed"},
 		"quic loaded":        {&quic.TransportError{Remote: true, ErrorCode: 0x150}, "connection_closed"},
@@ -359,6 +361,37 @@ func readingControl(t *testing.T) *reqControl {
 	tr.GotConn(httptrace.GotConnInfo{})
 	tr.WroteRequest(httptrace.WroteRequestInfo{})
 	return c
+}
+
+// A server that refuses the request over HTTP/2 or HTTP/3 and asks for HTTP/1.1
+// (as for a TLS 1.2 renegotiation, which HTTP/2 forbids): a protocol failure of
+// its stage, which says what to do; a GOAWAY of it was a retryable
+// connection_closed, so a GET was sent again to meet it again.
+func TestTheServerAsksForHTTP11(t *testing.T) {
+	for _, c := range []struct {
+		err         error
+		kind, stage string
+	}{
+		{http2.StreamError{StreamID: 1, Code: http2.ErrCodeHTTP11Required}, "protocol", "read"},
+		{http2.GoAwayError{LastStreamID: 1, ErrCode: http2.ErrCodeHTTP11Required}, "protocol", "read"},
+		{&http2.NotSentError{Err: http2.GoAwayError{ErrCode: http2.ErrCodeHTTP11Required}}, "protocol", "connect"},
+		{fmt.Errorf("HTTP/3 request failed: %w", &http3.Error{Remote: true, ErrorCode: http3.ErrCodeVersionFallback}),
+			"protocol", "read"},
+		{&http3.Error{Remote: true, ErrorCode: http3.ErrCodeVersionFallback, Connection: true}, "protocol", "read"},
+		// other codes, our own close
+		{http2.StreamError{StreamID: 1, Code: http2.ErrCodeRefusedStream}, "request", "read"},
+		{http2.GoAwayError{LastStreamID: 1, ErrCode: http2.ErrCodeNo}, "connection_closed", "read"},
+		{&http3.Error{ErrorCode: http3.ErrCodeVersionFallback}, "request", "read"},
+	} {
+		err := &url.Error{Op: "Get", URL: "https://example.com/", Err: c.err}
+		if kind, stage := classifyError(err, readingControl(t)); kind != c.kind || stage != c.stage {
+			t.Errorf("%v: %s at %s, want %s at %s", err, kind, stage, c.kind, c.stage)
+		}
+		msg := errorPayload(err, readingControl(t))["body"].(string)
+		if hint := strings.Contains(msg, "http_version='1.1'"); hint != (c.kind == "protocol") {
+			t.Errorf("%v: message %q", err, msg)
+		}
+	}
 }
 
 // A new HTTP/2 connection the server ended before the request went out: stage
