@@ -299,24 +299,33 @@ def test_cert_does_not_go_to_the_proxy(native, files, https_proxy, targets, aski
     assert len(proxy.peers) >= 2 and set(proxy.peers) == {None}
 
 
+@pytest.mark.parametrize("method", ["GET", "POST"])
 @pytest.mark.parametrize("version, alert", [
     (ssl.TLSVersion.TLSv1_2, "handshake failure"),
     (ssl.TLSVersion.TLSv1_3, "certificate required"),
 ])
-def test_a_proxy_that_refuses_raises_a_final_proxy_error(native, files, https_proxy, targets, version, alert):
+def test_a_proxy_that_refuses_raises_a_final_proxy_error(native, files, https_proxy, targets, version, alert, method):
     # TLS 1.2: the proxy refuses during the handshake; TLS 1.3: after it, and its
-    # alert can come before or after the request goes out. The same for http:// and
-    # https:// targets, and not retried: the same certificate, or none, again. A
-    # reset can discard the alert (Windows does, for data the proxy did not read):
-    # that one is retried, as any reset
+    # alert can come before, after or while the request (and its body) goes out.
+    # The same for http:// and https:// targets, and not retried: the same
+    # certificate, or none, again. A reset can discard the alert (Windows does, for
+    # data the proxy did not read): that one is retryable, as any reset — retried
+    # for a GET; a POST raises it, as the request may have gone out. Never the
+    # write to the connection that the alert closed ("use of closed network connection")
     proxy = https_proxy(version=version)
     with Session(verify=False, timeout=10, retries=3, proxy=proxy.url(), proxy_verify=False,
                  cert=files["ec.pem"]) as s:
         for _ in range(10):
             for url in [f"{targets}/", "https://127.0.0.1:9/"]:
-                with pytest.raises(tamamo.ProxyError, match=rf"proxy: remote error: tls: {alert} \[GET ") as info:
-                    s.get(url)
-                assert not info.value.retryable
+                with pytest.raises(tamamo.RequestError) as info:
+                    s.request(method, url, data=b"x" * 65536 if method == "POST" else None)
+                error = info.value
+                if method == "GET" or isinstance(error, tamamo.ProxyError):
+                    assert isinstance(error, tamamo.ProxyError), repr(error)
+                    assert f"proxy: remote error: tls: {alert} [{method} " in str(error)
+                    assert not error.retryable
+                else:
+                    assert error.retryable and "use of closed" not in str(error), repr(error)
     assert 20 <= proxy.conns <= 25 and proxy.log == []
 
 

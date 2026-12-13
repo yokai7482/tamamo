@@ -451,16 +451,29 @@ func (t *transferWriter) writeBody(w io.Writer) (err error) {
 	return err
 }
 
-// doBodyCopy wraps a copy operation, with any resulting error also
-// being saved in bodyReadError.
+// doBodyCopy wraps a copy operation, with any error from reading src
+// saved in bodyReadError.
 //
 // This function is only intended for use in writeBody.
 func (t *transferWriter) doBodyCopy(dst io.Writer, src io.Reader) (n int64, err error) {
-	n, err = io.Copy(dst, src)
+	return io.Copy(dst, bodyReader{src, t})
+}
+
+// bodyReader (tamamo) saves the errors of reading the body in bodyReadError. Before,
+// doBodyCopy saved any error of the copy, so a write to a connection that the read
+// loop had closed (a TLS 1.3 proxy refusing the client certificate) counted as the
+// body's error and hid the read loop's reason.
+type bodyReader struct {
+	r io.Reader
+	t *transferWriter
+}
+
+func (b bodyReader) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
 	if err != nil && err != io.EOF {
-		t.bodyReadError = err
+		b.t.bodyReadError = err
 	}
-	return
+	return n, err
 }
 
 // unwrapBodyReader unwraps the body's inner reader if it's a

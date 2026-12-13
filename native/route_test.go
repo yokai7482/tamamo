@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"runtime"
 	"sort"
 	"strings"
 	"syscall"
@@ -121,13 +122,19 @@ func TestClosedConnectionsAreConnectionClosed(t *testing.T) {
 		}
 	}
 	// Windows' errors by number, in the words of a German system
-	for errno, want := range map[syscall.Errno]string{
+	want := map[syscall.Errno]string{
 		wsaECONNABORTED: "connection_closed",
 		wsaECONNRESET:   "connection_closed",
+		wsaENETRESET:    "connection_closed",
 		wsaECONNREFUSED: "connect",
 		wsaENETUNREACH:  "connect",
 		wsaEHOSTUNREACH: "connect",
-	} {
+		wsaETIMEDOUT:    "read_timeout", // no stage without a request: read
+	}
+	if runtime.GOOS == "windows" {
+		want[errorNetnameDeleted] = "connection_closed"
+	}
+	for errno, want := range want {
 		err := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("wsasend", localizedErrno{errno})}
 		if kind, _ := classifyError(err, nil); kind != want {
 			t.Errorf("%d: %s, want %s", errno, kind, want)

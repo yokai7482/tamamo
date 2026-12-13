@@ -293,7 +293,8 @@ func proxyTLSFailure(err error) (failure error, ok bool) {
 func isTLSRefusal(err error) bool {
 	var record tls.RecordHeaderError
 	var stdRecord crandtls.RecordHeaderError
-	if errors.As(err, &record) || errors.As(err, &stdRecord) {
+	if errors.As(err, &record) || errors.As(err, &stdRecord) ||
+		strings.Contains(err.Error(), "tls: server selected unsupported protocol version") {
 		return true
 	}
 	for e := err; e != nil; e = errors.Unwrap(e) {
@@ -306,9 +307,14 @@ func isTLSRefusal(err error) bool {
 			switch v.Uint() {
 			case 40, // handshake_failure
 				42, 43, 44, 45, 46, // bad, unsupported, revoked, expired, unknown certificate
+				47,     // illegal_parameter
 				48, 49, // unknown_ca, access_denied
+				51,     // decrypt_error (a CertificateVerify it refuses)
 				70, 71, // protocol_version, insufficient_security
-				116: // certificate_required
+				109, 110, // missing_extension, unsupported_extension
+				112, // unrecognized_name
+				116, // certificate_required
+				120: // no_application_protocol
 				return true
 			}
 		}

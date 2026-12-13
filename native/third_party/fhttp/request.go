@@ -726,7 +726,9 @@ func (r *Request) write(w io.Writer, usingProxy bool, extraHeaders Header, waitF
 	closed = true
 	err = tw.writeBody(w)
 	if err != nil {
-		if tw.bodyReadError == err {
+		// tamamo: errors.Is, as bodyReader saves the reader's own error and a plain TCP
+		// connection's ReadFrom wraps it in an OpError
+		if tw.bodyReadError != nil && errors.Is(err, tw.bodyReadError) {
 			err = requestBodyReadError{err}
 		}
 		return err

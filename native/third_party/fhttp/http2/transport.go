@@ -579,6 +579,7 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 	}
 
 	addr := authorityAddr(req.URL.Scheme, req.URL.Host)
+	goAwayRetried := false // tamamo: see below
 	for retry := 0; ; retry++ {
 		cc, err := t.connPool().GetClientConn(req, addr)
 		if err != nil {
@@ -589,19 +590,33 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		reused := !atomic.CompareAndSwapUint32(&cc.reused, 0, 1)
 		traceGotConn(req, cc, reused)
 		res, gotErrAfterReqBodyWrite, err := cc.roundTrip(req)
-		if err == errClientConnUnusable && !reused {
+		hw, headersFailed := err.(headersNotWritten)
+		if headersFailed {
+			err = hw.err
+		}
+		if !reused && (err == errClientConnUnusable || headersFailed) {
 			// tamamo: the first request to take a new connection, which the server
-			// ended before the request went out: a TLS alert (a client certificate
-			// it lacks or refuses) or a reset fails at once, as in Go's http2 and
-			// Chrome, rather than on new connections with backoff (1, 2, 4... s)
-			// until the timeout; a GOAWAY (a server that drains) is tried once more,
-			// on a new connection. net.ErrClosed: this client closed it
-			// (CloseIdleConnections), tried again as before.
-			if dead := cc.deadReason(req.Context()); dead != nil && !errors.Is(dead, net.ErrClosed) {
+			// ended before the request went out (or while its HEADERS were being
+			// written): a TLS alert (a client certificate it lacks or refuses) or a
+			// reset fails at once, as in Go's http2 and Chrome, rather than on new
+			// connections with backoff (1, 2, 4... s) until the timeout; a GOAWAY (a
+			// server that drains) is tried once more at once, on a new connection.
+			// net.ErrClosed: this client closed it (CloseIdleConnections), as before.
+			dead := cc.deadReason(req.Context())
+			if headersFailed && errors.Is(dead, net.ErrClosed) {
+				dead = err // the read loop saw only the close: the write's error tells
+			}
+			if dead != nil && !errors.Is(dead, net.ErrClosed) {
 				var goAway GoAwayError
-				if !errors.As(dead, &goAway) || retry > 0 {
-					return nil, &NotSentError{Err: dead}
+				if errors.As(dead, &goAway) && !goAwayRetried {
+					goAwayRetried = true
+					// headersFailed: roundTrip closed the body, so only GetBody can resend one
+					if again, rerr := shouldRetryRequest(req, errClientConnUnusable, headersFailed); rerr == nil {
+						req = again
+						continue
+					}
 				}
+				return nil, &NotSentError{Err: dead}
 			}
 		}
 		if err != nil && retry <= 6 {
@@ -1231,6 +1246,9 @@ func actualContentLength(req *http.Request) int64 {
 
 func (cc *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp, _, err := cc.roundTrip(req)
+	if hw, ok := err.(headersNotWritten); ok {
+		err = hw.err
+	}
 
 	return resp, err
 }
@@ -1305,7 +1323,7 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 		// no need to keep writing)
 		traceWroteRequest(cs.trace, werr)
 
-		return nil, false, werr
+		return nil, false, headersNotWritten{werr}
 	}
 
 	var respHeaderTimer <-chan time.Time
@@ -2167,6 +2185,13 @@ type clientConnReadLoop struct {
 // NotSentError (tamamo): the request did not go out, as the server ended the
 // new connection first; Err says how (a TLS alert, a reset, a GoAwayError).
 type NotSentError struct{ Err error }
+
+// headersNotWritten (tamamo): roundTrip failed to write the request's HEADERS, so
+// the server has not got the request (a header block it got only in part is not
+// processed); RoundTripOpt and ClientConn.RoundTrip unwrap it.
+type headersNotWritten struct{ err error }
+
+func (e headersNotWritten) Error() string { return e.err.Error() }
 
 func (e *NotSentError) Error() string { return e.Err.Error() }
 func (e *NotSentError) Unwrap() error { return e.Err }

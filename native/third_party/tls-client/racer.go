@@ -133,7 +133,8 @@ func (pr *protocolRacer) race(req *http.Request, addr string, getTransportFunc f
 // retryRequest: the request to send again after err, or nil when it must not be
 // (cancelled or timed out, or not idempotent and maybe processed).
 func retryRequest(req *http.Request, err error) *http.Request {
-	notSent := errors.Is(err, http3.ErrTransportClosed)
+	var unsent *http2.NotSentError // a new HTTP/2 connection the server ended first
+	notSent := errors.Is(err, http3.ErrTransportClosed) || errors.As(err, &unsent)
 	if req.Context().Err() != nil || !(notSent || replayable(req)) {
 		return nil
 	}

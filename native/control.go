@@ -383,13 +383,29 @@ func (c *reqControl) trace() *httptrace.ClientTrace {
 			c.armLocked("write", c.write)
 		},
 		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if c.dialing.Load() > 0 || info.Err != nil {
-				return // a write that failed: its error belongs to the write stage
+			if c.dialing.Load() > 0 {
+				return
 			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			c.wrote = time.Now()
-			c.armLocked("read", c.read)
+			switch c.stage {
+			case "write", "headers": // "headers": a 100 Continue came before the body
+				if info.Err != nil {
+					return // a write that failed: its error belongs to the write stage
+				}
+				c.wrote = time.Now()
+				c.armLocked("read", c.read)
+			case "body":
+				// the response came while the body went out (an early answer to an
+				// upload; HTTP/2 then stops the body): the response's stage stays, and
+				// the write counts up to the response, so the timings add up
+				if c.wrote.IsZero() {
+					c.wrote = c.firstByte
+					if c.wrote.IsZero() {
+						c.wrote = c.hopEnd
+					}
+				}
+			}
 		},
 		GotFirstResponseByte: func() {
 			if c.dialing.Load() > 0 {
@@ -1340,7 +1356,9 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	// WSAECONNABORTED (a write after the peer's reset)
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.Errno(wsaECONNRESET)) ||
-		errors.Is(err, syscall.Errno(wsaECONNABORTED)) || errors.Is(err, net.ErrClosed) || strings.Contains(text, "connection reset") ||
+		errors.Is(err, syscall.Errno(wsaECONNABORTED)) || errors.Is(err, syscall.Errno(wsaENETRESET)) ||
+		(runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(errorNetnameDeleted))) ||
+		errors.Is(err, net.ErrClosed) || strings.Contains(text, "connection reset") ||
 		strings.Contains(text, "broken pipe") || strings.Contains(text, "server closed") ||
 		strings.Contains(text, "forcibly closed") || strings.Contains(text, "connection abort") ||
 		strings.Contains(text, "connection was aborted") || strings.Contains(text, "goaway") ||
@@ -1358,17 +1376,22 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 
 // Windows Sockets error numbers (winerror.h), matched by number: they are not
 // syscall.ECONNRESET and the like on Windows, and their text follows the language
-// of the system
+// of the system. Other systems' errno numbers stay below 10000.
 const (
 	wsaENETUNREACH  = 10051
+	wsaENETRESET    = 10052
 	wsaECONNABORTED = 10053
 	wsaECONNRESET   = 10054
+	wsaETIMEDOUT    = 10060 // not a Timeout() on Windows, unlike ETIMEDOUT elsewhere
 	wsaECONNREFUSED = 10061
 	wsaEHOSTUNREACH = 10065
+	// ERROR_NETNAME_DELETED: a reset seen by an overlapped read (Go's
+	// internal/poll/fd_windows.go); 64 is another error on other systems
+	errorNetnameDeleted = 64
 )
 
 func isTimeout(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, syscall.Errno(wsaETIMEDOUT)) {
 		return true
 	}
 	var t interface{ Timeout() bool }

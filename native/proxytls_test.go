@@ -53,6 +53,9 @@ func TestProxyTLSRefusalsThatAreFinal(t *testing.T) {
 		{"handshake_failure", []byte{21, 3, 3, 0, 2, 2, 40}, true},
 		{"unknown_ca", []byte{21, 3, 3, 0, 2, 2, 48}, true},
 		{"protocol_version", []byte{21, 3, 3, 0, 2, 2, 70}, true},
+		{"decrypt_error", []byte{21, 3, 3, 0, 2, 2, 51}, true},
+		{"unrecognized_name", []byte{21, 3, 3, 0, 2, 2, 112}, true},
+		{"no_application_protocol", []byte{21, 3, 3, 0, 2, 2, 120}, true},
 		{"not TLS", []byte("HTTP/1.1 400 Bad Request\r\n\r\n"), true},
 		{"internal_error", []byte{21, 3, 3, 0, 2, 2, 80}, false},
 		{"decode_error", []byte{21, 3, 3, 0, 2, 2, 50}, false},
@@ -66,6 +69,10 @@ func TestProxyTLSRefusalsThatAreFinal(t *testing.T) {
 		if final := finalProxyError(failure); final != c.final {
 			t.Errorf("%s: %v final %v, want %v", c.name, err, final, c.final)
 		}
+	}
+	// a TLS version that this client does not speak: the proxy picks it again
+	if failure, _ := proxyTLSFailure(errTest("tls: server selected unsupported protocol version 300")); !finalProxyError(failure) {
+		t.Errorf("%v is not final", failure)
 	}
 	// a malformed answer to CONNECT that names a certificate stays retryable
 	if failure, _ := proxyTLSFailure(&net.OpError{Op: "read", Err: errTest("malformed HTTP response \"certificate\"")}); finalProxyError(failure) {

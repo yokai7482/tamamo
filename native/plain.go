@@ -92,6 +92,9 @@ func (p *plainRoutes) transport(h2c bool) (http.RoundTripper, error) {
 	defer p.mu.Unlock()
 	if p.h1 == nil {
 		t := http.DefaultTransport.(*http.Transport).Clone()
+		// HTTP/1.1 only: its only TLS is to an https:// proxy, offered http/1.1 alone
+		// as for CONNECT (proxydial.go); h2 there would take fhttp's h2_bundle
+		t.ForceAttemptHTTP2 = false
 		// the session's proxy only: the https:// transport does not read
 		// HTTP_PROXY / HTTPS_PROXY from the environment either
 		t.Proxy = proxyFuncFromUrl(p.proxyUrl)
@@ -103,7 +106,7 @@ func (p *plainRoutes) transport(h2c bool) (http.RoundTripper, error) {
 			u := p.proxy.forwardURL()
 			t.Proxy = func(*http.Request) (*url.URL, error) { return u, nil }
 			t.TLSClientConfig = &tls.Config{InsecureSkipVerify: !p.proxy.verify, RootCAs: p.proxy.roots,
-				Certificates: utlsCerts(p.proxy.cert)}
+				Certificates: utlsCerts(p.proxy.cert), NextProtos: []string{"http/1.1"}}
 		}
 		d := &net.Dialer{Timeout: p.dialTimeout, KeepAlive: 30 * time.Second}
 		if p.localAddr != nil {

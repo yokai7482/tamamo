@@ -8,7 +8,10 @@ import (
 	"net"
 	stdhttp "net/http"
 	"net/http/httptest"
+	"os"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -20,8 +23,8 @@ import (
 )
 
 // freshConnServer: an HTTP/2 server that ends its first `bad` connections right
-// after the TLS handshake, as `end` says (a GOAWAY, a reset), and serves the rest;
-// conns counts the connections.
+// after the TLS handshake, as `end` says (a GOAWAY, a reset; "late-goaway": the
+// first after the request), and serves the rest; conns counts the connections.
 func freshConnServer(t *testing.T, end string, bad int32) (addr string, conns *atomic.Int32) {
 	cert := httptest.NewTLSServer(nil)
 	cert.Close()
@@ -50,8 +53,7 @@ func freshConnServer(t *testing.T, end string, bad int32) (addr string, conns *a
 					_ = c.Close()
 					return
 				}
-				switch end {
-				case "goaway":
+				goAway := func() {
 					fr := xhttp2.NewFramer(tc, tc)
 					_ = fr.WriteSettings()
 					_ = fr.WriteGoAway(0, xhttp2.ErrCodeNo, []byte("draining"))
@@ -59,6 +61,22 @@ func freshConnServer(t *testing.T, end string, bad int32) (addr string, conns *a
 					_ = tc.SetReadDeadline(time.Now().Add(time.Second))
 					_, _ = io.Copy(io.Discard, tc)
 					_ = tc.Close()
+				}
+				switch end {
+				case "goaway":
+					goAway()
+				case "late-goaway": // the first one after the request's HEADERS
+					if i == 1 {
+						_, _ = io.ReadFull(tc, make([]byte, len(xhttp2.ClientPreface)))
+						fr := xhttp2.NewFramer(nil, tc)
+						for {
+							f, err := fr.ReadFrame()
+							if _, ok := f.(*xhttp2.HeadersFrame); ok || err != nil {
+								break
+							}
+						}
+					}
+					goAway()
 				case "reset":
 					_ = tc.NetConn().(*net.TCPConn).SetLinger(0)
 					_ = tc.NetConn().Close()
@@ -70,8 +88,9 @@ func freshConnServer(t *testing.T, end string, bad int32) (addr string, conns *a
 }
 
 // freshConnPost: a POST over a new connection; the pause after GotConn lets the
-// read loop see the server's end before the request goes out.
-func freshConnPost(t *testing.T, addr string) (time.Duration, error) {
+// read loop see the server's end before the request goes out. got: GotConn came
+// (else the connection failed to set up, in tamamo's connect stage).
+func freshConnPost(t *testing.T, addr string) (took time.Duration, got bool, err error) {
 	tr := &http2.Transport{
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		DialTLSContext: func(ctx context.Context, network, address string, cfg *tls.Config) (net.Conn, error) {
@@ -91,7 +110,7 @@ func freshConnPost(t *testing.T, addr string) (time.Duration, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { time.Sleep(100 * time.Millisecond) },
+		GotConn: func(httptrace.GotConnInfo) { got = true; time.Sleep(100 * time.Millisecond) },
 	})
 	req, err := http.NewRequestWithContext(ctx, "POST", "https://"+addr+"/", nil)
 	if err != nil {
@@ -102,13 +121,13 @@ func freshConnPost(t *testing.T, addr string) (time.Duration, error) {
 	if err == nil {
 		_ = resp.Body.Close()
 	}
-	return time.Since(start), err
+	return time.Since(start), got, err
 }
 
 // A server that drains (GOAWAY) a new connection gets the request on the next one.
 func TestFreshConnGoAwayIsTriedOnceMore(t *testing.T) {
 	addr, conns := freshConnServer(t, "goaway", 1)
-	if took, err := freshConnPost(t, addr); err != nil {
+	if took, _, err := freshConnPost(t, addr); err != nil {
 		t.Fatalf("after %v: %v", took, err)
 	}
 	if n := conns.Load(); n != 2 {
@@ -116,11 +135,24 @@ func TestFreshConnGoAwayIsTriedOnceMore(t *testing.T) {
 	}
 }
 
+// The once more does not depend on retries for other reasons: the request that a
+// GOAWAY refused after it went out (retried at once) still gets it on the next
+// new connection, which the server drains before the request.
+func TestFreshConnGoAwayTriedOnceMoreAfterARetry(t *testing.T) {
+	addr, conns := freshConnServer(t, "late-goaway", 2)
+	if took, _, err := freshConnPost(t, addr); err != nil || took > 900*time.Millisecond {
+		t.Fatalf("after %v: %v", took, err)
+	}
+	if n := conns.Load(); n != 3 {
+		t.Errorf("%d connections, want 3", n)
+	}
+}
+
 // A server that drains every new connection: its GOAWAY after the second, at once
 // (no backoff of 1, 2, 4... s), as not sent.
 func TestFreshConnGoAwayTwiceFails(t *testing.T) {
 	addr, conns := freshConnServer(t, "goaway", 1000)
-	took, err := freshConnPost(t, addr)
+	took, _, err := freshConnPost(t, addr)
 	var notSent *http2.NotSentError
 	var goAway http2.GoAwayError
 	if !errors.As(err, &notSent) || !errors.As(err, &goAway) || goAway.DebugData != "draining" {
@@ -132,18 +164,138 @@ func TestFreshConnGoAwayTwiceFails(t *testing.T) {
 }
 
 // A reset of a new connection (as by a TLS 1.3 server that refuses the client
-// certificate): its error at once, as not sent.
+// certificate): its error at once, as not sent. A reset before the preface went
+// out fails to set the connection up, before GotConn, so in the connect stage.
 func TestFreshConnResetFails(t *testing.T) {
 	addr, conns := freshConnServer(t, "reset", 1000)
-	took, err := freshConnPost(t, addr)
+	took, got, err := freshConnPost(t, addr)
 	var notSent *http2.NotSentError
-	if !errors.As(err, &notSent) {
+	if got != errors.As(err, &notSent) || err == nil {
+		t.Fatalf("GotConn %v, %T: %v", got, err, err)
+	}
+	if kind, stage := classifyError(err, nil); got && (kind != "connect" || stage != "connect") {
+		t.Errorf("%v: %s at %s, want connect", err, kind, stage)
+	}
+	if n := conns.Load(); n != 1 || took > 900*time.Millisecond {
+		t.Errorf("%d connections in %v, want 1 at once", n, took)
+	}
+}
+
+// failingConn: one end of a pipe whose writes fail with writeErr once fail is
+// set; its reads then end with readErr, or (readErr nil) wait for the close and
+// end with net.ErrClosed, as a socket's.
+type failingConn struct {
+	net.Conn
+	fail     atomic.Bool
+	writeErr error
+	readErr  error
+	failed   chan struct{}
+	closed   chan struct{}
+	once     sync.Once
+	close    sync.Once
+}
+
+func newFailingConn(writeErr, readErr error) *failingConn {
+	client, server := net.Pipe()
+	go func() { _, _ = io.Copy(io.Discard, server) }()
+	return &failingConn{Conn: client, writeErr: writeErr, readErr: readErr,
+		failed: make(chan struct{}), closed: make(chan struct{})}
+}
+
+func (c *failingConn) Write(p []byte) (int, error) {
+	if c.fail.Load() {
+		c.once.Do(func() { close(c.failed) })
+		return 0, c.writeErr
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *failingConn) Read(p []byte) (int, error) {
+	if c.readErr != nil {
+		select {
+		case <-c.failed:
+		case <-c.closed:
+		}
+		select {
+		case <-c.failed: // the alert came before the close
+			return 0, c.readErr
+		default:
+			return 0, net.ErrClosed
+		}
+	}
+	n, err := c.Conn.Read(p)
+	if errors.Is(err, io.ErrClosedPipe) {
+		err = net.ErrClosed
+	}
+	return n, err
+}
+
+func (c *failingConn) Close() error {
+	c.close.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+// failedHeadersPost: a POST over conn, a new connection whose writes fail from
+// GotConn on, so at the request's HEADERS; dials counts the connections.
+func failedHeadersPost(t *testing.T, conn *failingConn) (dials int32, err error) {
+	var n atomic.Int32
+	tr := &http2.Transport{
+		DialTLSContext: func(context.Context, string, string, *tls.Config) (net.Conn, error) {
+			if n.Add(1) > 1 {
+				return nil, errors.New("a second connection")
+			}
+			return conn, nil
+		},
+	}
+	defer tr.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { conn.fail.Store(true) },
+	})
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://example.test/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := tr.RoundTrip(req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	return n.Load(), err
+}
+
+// The HEADERS of the first request on a new connection fail to go out, as the
+// server reset it: not sent, with the write's error (the read loop saw only the close).
+func TestFreshConnHeadersResetIsNotSent(t *testing.T) {
+	reset := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.ECONNRESET)}
+	dials, err := failedHeadersPost(t, newFailingConn(reset, nil))
+	var notSent *http2.NotSentError
+	if !errors.As(err, &notSent) || !errors.Is(err, syscall.ECONNRESET) {
 		t.Fatalf("%T: %v", err, err)
 	}
 	if kind, stage := classifyError(err, nil); kind != "connect" || stage != "connect" {
 		t.Errorf("%v: %s at %s, want connect", err, kind, stage)
 	}
-	if n := conns.Load(); n != 1 || took > 900*time.Millisecond {
-		t.Errorf("%d connections in %v, want 1 at once", n, took)
+	if dials != 1 {
+		t.Errorf("%d connections, want 1", dials)
+	}
+}
+
+// ... or as the server refused the client certificate (TLS 1.3 sends the alert
+// after the handshake): not sent, with the alert the read loop got rather than
+// the write's "use of closed network connection".
+func TestFreshConnHeadersAfterAlertIsNotSent(t *testing.T) {
+	alert := errors.New("remote error: tls: certificate required")
+	closed := &net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed}
+	dials, err := failedHeadersPost(t, newFailingConn(closed, alert))
+	var notSent *http2.NotSentError
+	if !errors.As(err, &notSent) || !errors.Is(err, alert) {
+		t.Fatalf("%T: %v", err, err)
+	}
+	if kind, stage := classifyError(err, nil); kind != "tls" || stage != "connect" {
+		t.Errorf("%v: %s at %s, want tls at connect", err, kind, stage)
+	}
+	if dials != 1 {
+		t.Errorf("%d connections, want 1", dials)
 	}
 }
