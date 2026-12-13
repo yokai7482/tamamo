@@ -78,16 +78,18 @@ func parseHeaders(decodeFn qpack.DecodeFunc, isRequest bool, sizeLimit int, head
 			}
 		}
 		// field names need to be lowercase, see section 4.2 of RFC 9114
+		// (tamamo: the peer's names and values quoted, %q, as fhttp's HTTP/2 does: tamamo
+		// tells a failure by the words outside quotes, and these are the peer's)
 		if strings.ToLower(h.Name) != h.Name {
-			return header{}, fmt.Errorf("header field is not lower-case: %s", h.Name)
+			return header{}, fmt.Errorf("header field is not lower-case: %q", h.Name)
 		}
 		if !httpguts.ValidHeaderFieldValue(h.Value) {
-			return header{}, fmt.Errorf("invalid header field value for %s: %q", h.Name, h.Value)
+			return header{}, fmt.Errorf("invalid header field value for %q: %q", h.Name, h.Value)
 		}
 		if h.IsPseudo() {
 			if readFirstRegularHeader {
 				// all pseudo headers must appear before regular header fields, see section 4.3 of RFC 9114
-				return header{}, fmt.Errorf("received pseudo header %s after a regular header field", h.Name)
+				return header{}, fmt.Errorf("received pseudo header %q after a regular header field", h.Name)
 			}
 			var isResponsePseudoHeader bool  // pseudo headers are either valid for requests or for responses
 			var isDuplicatePseudoHeader bool // pseudo headers are allowed to appear exactly once
@@ -112,16 +114,16 @@ func parseHeaders(decodeFn qpack.DecodeFunc, isRequest bool, sizeLimit int, head
 				hdr.Status = h.Value
 				isResponsePseudoHeader = true
 			default:
-				return header{}, fmt.Errorf("unknown pseudo header: %s", h.Name)
+				return header{}, fmt.Errorf("unknown pseudo header: %q", h.Name)
 			}
 			if isDuplicatePseudoHeader {
-				return header{}, fmt.Errorf("duplicate pseudo header: %s", h.Name)
+				return header{}, fmt.Errorf("duplicate pseudo header: %q", h.Name)
 			}
 			if isRequest && isResponsePseudoHeader {
-				return header{}, fmt.Errorf("invalid request pseudo header: %s", h.Name)
+				return header{}, fmt.Errorf("invalid request pseudo header: %q", h.Name)
 			}
 			if !isRequest && !isResponsePseudoHeader {
-				return header{}, fmt.Errorf("invalid response pseudo header: %s", h.Name)
+				return header{}, fmt.Errorf("invalid response pseudo header: %q", h.Name)
 			}
 		} else {
 			if !httpguts.ValidHeaderFieldName(h.Name) {
@@ -144,7 +146,7 @@ func parseHeaders(decodeFn qpack.DecodeFunc, isRequest bool, sizeLimit int, head
 					readContentLength = true
 					contentLengthStr = h.Value
 				} else if contentLengthStr != h.Value {
-					return header{}, fmt.Errorf("contradicting content lengths (%s and %s)", contentLengthStr, h.Value)
+					return header{}, fmt.Errorf("contradicting content lengths (%q and %q)", contentLengthStr, h.Value)
 				}
 			default:
 				hdr.Headers.Add(h.Name, h.Value)
@@ -185,7 +187,7 @@ func parseTrailers(decodeFn qpack.DecodeFunc, sizeLimit int, headerFields *[]qpa
 			}
 		}
 		if hf.IsPseudo() {
-			return nil, fmt.Errorf("http3: received pseudo header in trailer: %s", hf.Name)
+			return nil, fmt.Errorf("http3: received pseudo header in trailer: %q", hf.Name) // %q (tamamo)
 		}
 		h.Add(hf.Name, hf.Value)
 	}

@@ -113,7 +113,8 @@ class ProtocolError(ConnectError):
     got HTTP/1.1 or does not speak h2c on http://; ``keep_alpn=True`` got h2). The connection
     is closed before the request is written."""
 class ConnectionClosed(RequestError, ConnectionError):
-    """The connection was closed or reset after it had been established."""
+    """The connection was closed or reset after it had been established, or its TLS failed
+    after the handshake without refusing anything (a damaged record, an internal_error alert)."""
 class Timeout(RequestError, TimeoutError):
     """Base class of every timeout; raised itself when the total deadline expires."""
 class ConnectTimeout(Timeout, ConnectError):

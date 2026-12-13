@@ -454,6 +454,24 @@ def test_an_https_proxy_that_breaks_after_the_request(native, files, version, me
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("version", [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3])
+def test_a_server_that_breaks_after_the_request(native, files, version, method):
+    # the same damaged record from a server (the scripted proxy serves https:// too): the
+    # connection broke, as through the proxy. A GET is sent again, a POST is not
+    server = _ScriptedTlsProxy(files, "damage", version)
+    try:
+        with Session(verify=False, timeout=10, retries=Retry(total=2, backoff=0)) as s:
+            with pytest.raises(tamamo.ConnectionClosed) as info:
+                s.request(method, f"{server.url()}/upload", data=b"pay=1" if method == "POST" else None)
+    finally:
+        server.close()
+    error = info.value
+    assert "local error: tls: bad record MAC" in str(error) and not isinstance(error, tamamo.ConnectError)
+    assert error.stage == "read" and error.retryable
+    assert error.attempts == server.requests == (3 if method == "GET" else 1)
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
 def test_an_https_proxy_answer_that_names_a_certificate(native, files, method):
     # a malformed answer is no TLS failure of the proxy, whatever it says: sent once
     proxy = _ScriptedTlsProxy(files, "certificate", ssl.TLSVersion.TLSv1_3)

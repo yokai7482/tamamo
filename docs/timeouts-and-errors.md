@@ -219,7 +219,7 @@ Each `TimeoutConfig` field limits one stage of the exchange.
 These rules also apply:
 
 * Streaming: With `stream=True`, `total` ends when the headers arrive. After that, each pause in the body is limited by `read` or, if `read` is not set, by a pause as long as `total`. The total download time is not limited.
-* Protocols: The stages are the same for HTTP/1.1, HTTP/2, and HTTP/3. For HTTP/3, `connect` is the QUIC handshake. When HTTP/3 races TCP (`http_version="3"`), the TCP connection starts after 300 ms, so a `connect` limit below 300 ms expires before TCP can start.
+* Protocols: The stages are the same for HTTP/1.1, HTTP/2, and HTTP/3. For HTTP/3, `connect` is the QUIC handshake. A connection that resumes a session with early data (0-RTT) ends `connect` once it can send the early data, so the rest of its handshake, and an error in it, falls in the `write` and `read` stages. When HTTP/3 races TCP (`http_version="3"`), the TCP connection starts after 300 ms, so a `connect` limit below 300 ms expires before TCP can start.
 * Reused connections: A request on a connection from the pool skips the `connect` stage.
 * Built-in cap: Even without timeouts, opening a TCP connection (with DNS) and the CONNECT exchange with an HTTP or HTTPS proxy each take at most 240 seconds. A `connect` limit above 240 seconds does not extend these steps.
 
@@ -301,7 +301,7 @@ The `kind` attribute of a `RequestError` names the failure. Each kind maps to on
 | `ProxyError` | `proxy` | The proxy is unreachable, the TLS handshake with an `https://` proxy failed, for example because its certificate failed the check or it wants a client certificate (`proxy_cert`), or the proxy refused the CONNECT request or SOCKS handshake, rejected the credentials, or asks for a scheme that `proxy_auth` does not answer. |
 | `TLSError` | `tls` | The handshake failed, the server's certificate failed verification, the server rejected the ClientHello, or the server wants a client certificate (`cert`) that it did not get or does not accept. When the server closes the connection before its alert is read, the request raises `ConnectionClosed` or `ConnectError` instead. |
 | `ProtocolError` | `protocol` | The server picked a protocol the session does not allow: HTTP/1.1 with `http_version="2"`, `h2` with `keep_alpn`, or no h2c support. The request was not sent. |
-| `ConnectionClosed` | `connection_closed` | The connection was closed or reset after it was established, or the server cut off the response. |
+| `ConnectionClosed` | `connection_closed` | The connection was closed or reset after it was established, its TLS failed after the handshake without a refusal (a damaged record, or an alert such as `internal_error`), or the server cut off the response. |
 | `Timeout` | `timeout` | The `total` limit expired. |
 | `ConnectTimeout` | `connect_timeout` | The `connect` limit expired. |
 | `ReadTimeout` | `read_timeout` | The `read` limit expired. |

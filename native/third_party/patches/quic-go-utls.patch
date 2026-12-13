@@ -1312,7 +1312,59 @@ diff --git a/http3/error.go b/http3/error.go
 diff --git a/http3/headers.go b/http3/headers.go
 --- a/http3/headers.go
 +++ b/http3/headers.go
-@@ -164,7 +164,7 @@
+@@ -78,16 +78,18 @@
+ 			}
+ 		}
+ 		// field names need to be lowercase, see section 4.2 of RFC 9114
++		// (tamamo: the peer's names and values quoted, %q, as fhttp's HTTP/2 does: tamamo
++		// tells a failure by the words outside quotes, and these are the peer's)
+ 		if strings.ToLower(h.Name) != h.Name {
+-			return header{}, fmt.Errorf("header field is not lower-case: %s", h.Name)
++			return header{}, fmt.Errorf("header field is not lower-case: %q", h.Name)
+ 		}
+ 		if !httpguts.ValidHeaderFieldValue(h.Value) {
+-			return header{}, fmt.Errorf("invalid header field value for %s: %q", h.Name, h.Value)
++			return header{}, fmt.Errorf("invalid header field value for %q: %q", h.Name, h.Value)
+ 		}
+ 		if h.IsPseudo() {
+ 			if readFirstRegularHeader {
+ 				// all pseudo headers must appear before regular header fields, see section 4.3 of RFC 9114
+-				return header{}, fmt.Errorf("received pseudo header %s after a regular header field", h.Name)
++				return header{}, fmt.Errorf("received pseudo header %q after a regular header field", h.Name)
+ 			}
+ 			var isResponsePseudoHeader bool  // pseudo headers are either valid for requests or for responses
+ 			var isDuplicatePseudoHeader bool // pseudo headers are allowed to appear exactly once
+@@ -112,16 +114,16 @@
+ 				hdr.Status = h.Value
+ 				isResponsePseudoHeader = true
+ 			default:
+-				return header{}, fmt.Errorf("unknown pseudo header: %s", h.Name)
++				return header{}, fmt.Errorf("unknown pseudo header: %q", h.Name)
+ 			}
+ 			if isDuplicatePseudoHeader {
+-				return header{}, fmt.Errorf("duplicate pseudo header: %s", h.Name)
++				return header{}, fmt.Errorf("duplicate pseudo header: %q", h.Name)
+ 			}
+ 			if isRequest && isResponsePseudoHeader {
+-				return header{}, fmt.Errorf("invalid request pseudo header: %s", h.Name)
++				return header{}, fmt.Errorf("invalid request pseudo header: %q", h.Name)
+ 			}
+ 			if !isRequest && !isResponsePseudoHeader {
+-				return header{}, fmt.Errorf("invalid response pseudo header: %s", h.Name)
++				return header{}, fmt.Errorf("invalid response pseudo header: %q", h.Name)
+ 			}
+ 		} else {
+ 			if !httpguts.ValidHeaderFieldName(h.Name) {
+@@ -144,7 +146,7 @@
+ 					readContentLength = true
+ 					contentLengthStr = h.Value
+ 				} else if contentLengthStr != h.Value {
+-					return header{}, fmt.Errorf("contradicting content lengths (%s and %s)", contentLengthStr, h.Value)
++					return header{}, fmt.Errorf("contradicting content lengths (%q and %q)", contentLengthStr, h.Value)
+ 				}
+ 			default:
+ 				hdr.Headers.Add(h.Name, h.Value)
+@@ -164,7 +166,7 @@
  	return hdr, nil
  }
  
@@ -1321,20 +1373,23 @@ diff --git a/http3/headers.go b/http3/headers.go
  	h := make(http.Header)
  	for {
  		hf, err := decodeFn()
-@@ -176,6 +176,13 @@
- 		}
+@@ -177,8 +179,15 @@
  		if headerFields != nil {
  			*headerFields = append(*headerFields, hf)
-+		}
+ 		}
 +		// the same field section size limit as the headers (tamamo)
 +		if sizeLimit >= 0 {
 +			sizeLimit -= len(hf.Name) + len(hf.Value) + 32
 +			if sizeLimit < 0 {
 +				return nil, errHeaderTooLarge
 +			}
- 		}
++		}
  		if hf.IsPseudo() {
- 			return nil, fmt.Errorf("http3: received pseudo header in trailer: %s", hf.Name)
+-			return nil, fmt.Errorf("http3: received pseudo header in trailer: %s", hf.Name)
++			return nil, fmt.Errorf("http3: received pseudo header in trailer: %q", hf.Name) // %q (tamamo)
+ 		}
+ 		h.Add(hf.Name, hf.Value)
+ 	}
 diff --git a/http3/qpack_streams.go b/http3/qpack_streams.go
 new file mode 100644
 --- /dev/null

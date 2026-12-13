@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"github.com/bogdanfinn/fhttp/httptrace"
 	quic "github.com/bogdanfinn/quic-go-utls"
 	"github.com/bogdanfinn/quic-go-utls/http3"
+	tls "github.com/bogdanfinn/utls"
 )
 
 // the cases of tamamo/_proxies.py NoProxy.matches, with its rules as Python sends them
@@ -238,23 +240,46 @@ func TestQuotedWordsNameNoFailure(t *testing.T) {
 	}
 }
 
-// A TLS alert after the handshake (TLS 1.3 refuses a client certificate so), or a
-// record that fails, is told by its type: a TLS failure of the stage it came in.
-// Over HTTP/3 the alert closes the QUIC connection with CRYPTO_ERROR (0x100 + the
-// alert), which unwraps to net.ErrClosed: it was a retryable connection_closed.
+// A TLS refusal after the handshake (TLS 1.3 refuses a client certificate so) is
+// told by its type: a TLS failure of the stage it came in, also behind an error
+// that wraps two (where errors.Unwrap stops) and over HTTP/3, whose alert closes
+// the QUIC connection with CRYPTO_ERROR (0x100 + the alert) and unwraps to
+// net.ErrClosed. A TLS failure after the handshake that refuses nothing - a record
+// that fails, a loaded server's internal_error - is a broken connection, as it is
+// through an https:// proxy (TestForwardProxyFailures).
 func TestATLSAlertKeepsItsStage(t *testing.T) {
-	for name, inner := range map[string]error{
-		"remote error": &net.OpError{Op: "remote error", Err: errors.New("tls: certificate required")},
-		"local error":  &net.OpError{Op: "local error", Err: errors.New("tls: bad record MAC")},
-		// behind an error that wraps two, where errors.Unwrap stops
-		"joined": fmt.Errorf("%w; %w", errors.New("read failed"),
-			&net.OpError{Op: "remote error", Err: errors.New("tls: alert")}),
-		"quic":        fmt.Errorf("HTTP/3 request failed: %w", &quic.TransportError{Remote: true, ErrorCode: 0x174}),
-		"quic reason": &quic.TransportError{Remote: true, ErrorCode: 0x12a, FrameType: 6, ErrorMessage: "bye"},
+	for name, c := range map[string]struct {
+		err  error
+		kind string
+	}{
+		"refused":       {&net.OpError{Op: "remote error", Err: alertTest(116)}, "tls"},
+		"bad cert":      {&net.OpError{Op: "remote error", Err: alertTest(42)}, "tls"},
+		"joined":        {fmt.Errorf("%w; %w", errors.New("read failed"), &net.OpError{Op: "remote error", Err: alertTest(116)}), "tls"},
+		"quic":          {fmt.Errorf("HTTP/3 request failed: %w", &quic.TransportError{Remote: true, ErrorCode: 0x174}), "tls"},
+		"quic reason":   {&quic.TransportError{Remote: true, ErrorCode: 0x12a, FrameType: 6, ErrorMessage: "bye"}, "tls"},
+		"certificate":   {x509.UnknownAuthorityError{}, "tls"}, // a resumed HTTP/3 handshake ends after the request went out
+		"damaged":       {&net.OpError{Op: "local error", Err: alertTest(20)}, "connection_closed"},
+		"garbage":       {tls.RecordHeaderError{Msg: "received record with version 9 when expecting version 303"}, "connection_closed"},
+		"loaded":        {&net.OpError{Op: "remote error", Err: alertTest(80)}, "connection_closed"},
+		"joined loaded": {fmt.Errorf("%w; %w", errors.New("read failed"), &net.OpError{Op: "remote error", Err: alertTest(80)}), "connection_closed"},
+		"quic loaded":   {&quic.TransportError{Remote: true, ErrorCode: 0x150}, "connection_closed"},
+		"quic local":    {&quic.TransportError{ErrorCode: 0x10a}, "connection_closed"},
+		"quic refusing": {&quic.TransportError{ErrorCode: 0x178}, "tls"}, // our no_application_protocol
+		// quic-go's own bad_certificate, unwrapping to the certificate's failure
+		"quic certificate": {fmt.Errorf("%w: %w", &quic.TransportError{ErrorCode: 0x150}, x509.UnknownAuthorityError{}), "tls"},
 	} {
-		err := &url.Error{Op: "Get", URL: "https://example.com/", Err: inner}
-		if kind, stage := classifyError(err, readingControl(t)); kind != "tls" || stage != "read" {
-			t.Errorf("%s: %v: %s at %s, want tls at read", name, err, kind, stage)
+		err := &url.Error{Op: "Get", URL: "https://example.com/", Err: c.err}
+		if kind, stage := classifyError(err, readingControl(t)); kind != c.kind || stage != "read" {
+			t.Errorf("%s: %v: %s at %s, want %s at read", name, err, kind, stage, c.kind)
+		}
+	}
+	// while the hop connects, each is a TLS failure
+	ctl := newReqControl("t", requestOptions{}, false)
+	defer ctl.finish()
+	ctl.hopBegin()
+	for _, err := range []error{&net.OpError{Op: "local error", Err: alertTest(20)}, &quic.TransportError{Remote: true, ErrorCode: 0x150}} {
+		if kind, stage := classifyError(err, ctl); kind != "tls" || stage != "connect" {
+			t.Errorf("%v: %s at %s, want tls at connect", err, kind, stage)
 		}
 	}
 }
@@ -268,7 +293,8 @@ func TestAPeersReasonNamesNoFailure(t *testing.T) {
 		err         error
 		kind, stage string
 	}{
-		{&http3.Error{Remote: true, ErrorCode: 0x10c, ErrorMessage: "connection reset"}, "request", "read"},
+		{&http3.Error{Remote: true, ErrorCode: 0x10c, ErrorMessage: "connection reset", Connection: true},
+			"request", "read"},
 		{&http3.Error{Remote: true, ErrorCode: 0x101, ErrorMessage: "goaway: server closed", Connection: true},
 			"request", "read"},
 		{&quic.ApplicationError{Remote: true, ErrorCode: 0x100, ErrorMessage: "tls: x509: certificate"},

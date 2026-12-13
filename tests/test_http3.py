@@ -815,16 +815,19 @@ def test_graceful_close_does_not_break_http3(native, close):
         srv.close()
 
 
-@pytest.mark.parametrize("close", ["alert", "alert_and_reason", "reason"])
+@pytest.mark.parametrize("close", ["alert", "alert_and_reason", "loaded", "reason"])
 def test_a_close_after_the_request_is_told_by_its_code(native, close):
     # a server that closes the connection once the request has gone out. With a TLS
-    # alert (CRYPTO_ERROR 0x100 + the alert, as TLS 1.3 refuses a client certificate
-    # after the handshake): TLSError of that stage, not retried (the same refusal
-    # again). Its reason phrase is the server's words: "connection reset" makes it no
-    # ConnectionClosed. A POST, which does not fall back to TCP
+    # alert (CRYPTO_ERROR 0x100 + the alert) that refuses, as TLS 1.3 refuses a client
+    # certificate after the handshake: TLSError of that stage, not retried (the same
+    # refusal again). With one that refuses nothing (internal_error of a loaded
+    # server): the connection broke, ConnectionClosed. Its reason phrase is the
+    # server's words: "connection reset" makes it no ConnectionClosed. A POST, which
+    # does not fall back to TCP and is not sent again
     from h3raw import RawH3Server
 
     code, reason = {"alert": (0x174, ""), "alert_and_reason": (0x174, "tls: certificate required"),
+                    "loaded": (0x150, ""),
                     "reason": (0x10C, "connection reset")}[close]  # 0x10C: H3_REQUEST_CANCELLED
     requests = []
 
@@ -845,12 +848,49 @@ def test_a_close_after_the_request_is_told_by_its_code(native, close):
     finally:
         srv.close()
     error = info.value
-    assert not error.retryable and error.attempts == 1 and len(requests) == 1
+    assert error.attempts == 1 and len(requests) == 1
     if close == "reason":
         assert type(error) is tamamo.RequestError and "connection reset" in str(error), repr(error)
+    elif close == "loaded":
+        assert isinstance(error, tamamo.ConnectionClosed) and error.retryable, repr(error)
     else:
         assert isinstance(error, tamamo.TLSError) and "certificate required" in str(error), repr(error)
-        assert error.stage in ("write", "read")
+    assert error.retryable == (close == "loaded")
+    assert error.stage in ("write", "read")
+
+
+@pytest.mark.parametrize("field", ["upper", "eof", "pseudo", "content_length", "trailer"])
+def test_a_malformed_response_names_no_failure(native, field):
+    # the names and values of a malformed HTTP/3 response are the server's words: a
+    # header named "Connection reset" made the failure a retryable ConnectionClosed, so a
+    # GET was sent again. A RequestError of its stage, sent once
+    from h3raw import STATUS_200, RawH3Server, frame, literal
+
+    def respond(proto, sid):
+        if field == "trailer":
+            data = frame(1, b"\x00\x00" + STATUS_200) + frame(0, b"ok") + frame(1, b"\x00\x00" + literal(b":server closed", b"x"))
+        else:
+            data = frame(1, b"\x00\x00" + STATUS_200 + {
+                "upper": literal(b"Connection reset", b"x"),
+                "eof": literal(b"EOF", b"x"),
+                "pseudo": literal(b":connection reset", b"x"),
+                "content_length": literal(b"content-length", b"1") + literal(b"content-length", b"2 broken pipe"),
+            }[field])
+        proto._quic.send_stream_data(sid, data, end_stream=True)
+
+    srv = RawH3Server(respond)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with Session(verify=False, timeout=10, http_version="3", retries=tamamo.Retry(total=2, backoff=0)) as s:
+                with pytest.raises(tamamo.RequestError) as info:
+                    s.get(f"https://127.0.0.1:{srv.port}/").content
+    finally:
+        srv.close()
+    error = info.value
+    assert type(error) is tamamo.RequestError and not error.retryable, repr(error)
+    assert error.stage == ("body" if field == "trailer" else "read") and error.attempts == 1
+    assert srv.requests == 1
 
 
 def test_aborted_response_cancels_its_qpack_stream(native):

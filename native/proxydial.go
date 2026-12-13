@@ -304,28 +304,32 @@ func isTLSRefusal(err error) bool {
 // ciphers both sides support (isTLSRefusal). TLS 1.3 sends the one about a client
 // certificate after the handshake.
 func isRefusalAlert(err error) bool {
-	for e := err; e != nil; e = errors.Unwrap(e) {
+	return inChain(err, func(e error) bool {
 		op, ok := e.(*net.OpError)
 		if !ok || op.Op != "remote error" {
-			continue
+			return false
 		}
 		// crypto/tls and utls: the alert as their unexported "type alert uint8"
-		if v := reflect.ValueOf(op.Err); v.IsValid() && v.Kind() == reflect.Uint8 {
-			switch v.Uint() {
-			case 40, // handshake_failure
-				42, 43, 44, 45, 46, // bad, unsupported, revoked, expired, unknown certificate
-				47,     // illegal_parameter
-				48, 49, // unknown_ca, access_denied
-				51,     // decrypt_error (a CertificateVerify it refuses)
-				70, 71, // protocol_version, insufficient_security
-				109, 110, // missing_extension, unsupported_extension
-				112, // unrecognized_name
-				116, // certificate_required
-				120: // no_application_protocol
-				return true
-			}
-		}
-		return false
+		v := reflect.ValueOf(op.Err)
+		return v.IsValid() && v.Kind() == reflect.Uint8 && refusalAlert(v.Uint())
+	})
+}
+
+// refusalAlert: a TLS alert about the certificates or the versions and ciphers
+// both sides support.
+func refusalAlert(alert uint64) bool {
+	switch alert {
+	case 40, // handshake_failure
+		42, 43, 44, 45, 46, // bad, unsupported, revoked, expired, unknown certificate
+		47,     // illegal_parameter
+		48, 49, // unknown_ca, access_denied
+		51,     // decrypt_error (a CertificateVerify it refuses)
+		70, 71, // protocol_version, insufficient_security
+		109, 110, // missing_extension, unsupported_extension
+		112, // unrecognized_name
+		116, // certificate_required
+		120: // no_application_protocol
+		return true
 	}
 	return false
 }

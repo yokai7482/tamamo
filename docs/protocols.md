@@ -200,7 +200,7 @@ For responses over HTTP/3, with or without a proxy, `r.fingerprint["source"]` is
 
 ### Timeouts with HTTP/3
 
-Timeout stages are the same for HTTP/1.1, HTTP/2, and HTTP/3. For HTTP/3, `connect` is the QUIC handshake. During racing, TCP starts after 300 ms, so a `connect` limit below 300 ms expires before TCP can start. For more information, see [Timeouts, retries, and errors](timeouts-and-errors.md).
+Timeout stages are the same for HTTP/1.1, HTTP/2, and HTTP/3. For HTTP/3, `connect` is the QUIC handshake. A connection that resumes a session with early data (0-RTT) ends `connect` once it can send the early data, so the rest of its handshake, and an error in it, falls in the `write` and `read` stages. During racing, TCP starts after 300 ms, so a `connect` limit below 300 ms expires before TCP can start. For more information, see [Timeouts, retries, and errors](timeouts-and-errors.md).
 
 ## Further reading
 

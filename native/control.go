@@ -213,7 +213,8 @@ type reqControl struct {
 	router *hopRouter
 
 	// stage limits; HTTP/3 reports the same trace events as HTTP/1.1 and HTTP/2
-	// (quic-go's http3: GotConn after the QUIC handshake, WroteRequest,
+	// (quic-go's http3: GotConn after the QUIC handshake - or, for a connection
+	// that resumes with 0-RTT, once it can send early data - WroteRequest,
 	// GotFirstResponseByte), so they apply to every protocol
 	connect, write, read, total time.Duration
 	// jar: per-request cookie jar consulted by hopTransport on every hop
@@ -1425,10 +1426,13 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	// sent (errorText): a path such as /proxy/upload names no failure
 	text := strings.ToLower(errorText(err))
 	if isTLSError(err, dialing) || dialing && strings.Contains(text, "server gave http response to https client") {
-		if dialing {
+		switch {
+		case dialing:
 			return "tls", "connect"
+		case tlsBreak(err):
+			return "connection_closed", stage
 		}
-		return "tls", stage // an alert after the handshake (TLS 1.3 refuses a client certificate so)
+		return "tls", stage // a refusal after the handshake (TLS 1.3 refuses a client certificate so)
 	}
 	// a proxy that tls-client's own dialer reached (keepUpstreamProxy: SOCKS5 while
 	// HTTP/3 races) fails with text alone
@@ -1524,6 +1528,25 @@ func isTLSError(err error, dialing bool) bool {
 	}
 	text := errorText(err)
 	return strings.Contains(text, "tls:") || strings.Contains(text, "x509:") || strings.Contains(text, "certificate")
+}
+
+// tlsBreak: a TLS failure after the handshake that refuses nothing - a record
+// that fails (a "local error" such as bad_record_mac, a malformed record header),
+// an alert of the peer that is no refusal (internal_error of a loaded server), a
+// QUIC close with such an alert. The connection broke, as by a reset, and the
+// request may have gone out. A refusal (TLS 1.3 refuses a client certificate after
+// the handshake) or a certificate that fails the check (a handshake that a 0-RTT
+// request went ahead of) stays a TLS failure: another attempt repeats it.
+func tlsBreak(err error) bool {
+	if isCertificateError(err) || isRefusalAlert(err) {
+		return false
+	}
+	var transport *quic.TransportError
+	if errors.As(err, &transport) && transport.ErrorCode.IsCryptoError() {
+		// either side's refusal: quic-go closes so on its own refusal too
+		return !refusalAlert(uint64(transport.ErrorCode - 0x100))
+	}
+	return true
 }
 
 // inChain: whether match holds for err or for an error that it wraps, also
