@@ -229,6 +229,7 @@ type reqControl struct {
 	totalTimer *time.Timer
 	finished   bool
 	got1xx     bool // the hop got a 1xx response (100 Continue, 103 Early Hints)
+	returned   bool // the hop's transport returned its response headers
 
 	start, hopStart, gotConn, wrote, firstByte, hopEnd, bodyDone time.Time
 	proxyStart, proxyDone                                        time.Time
@@ -382,6 +383,8 @@ func (c *reqControl) trace(hop uint64) *httptrace.ClientTrace {
 				return
 			}
 			c.gotConn = time.Now()
+			// a retry of the request (on another connection) starts its exchange over
+			c.wrote, c.firstByte, c.got1xx = time.Time{}, time.Time{}, false
 			if info.Reused {
 				// a dial this hop started may have lost the race to a freed idle
 				// connection: its proxy time does not belong to the connection used
@@ -404,9 +407,10 @@ func (c *reqControl) trace(hop uint64) *httptrace.ClientTrace {
 				return
 			}
 			// "headers": the response's first byte came before the end of the
-			// write (a 1xx); "body": the response came during an upload
-			// (headersDone set wrote), its stage stays
-			if (c.stage == "write" || c.stage == "headers") && info.Err == nil {
+			// write (a 1xx). Once the response is in (an early answer to an
+			// upload, whose write goes on), its stage stays, and headersDone counts
+			// the write up to the response
+			if (c.stage == "write" || c.stage == "headers") && !c.returned && info.Err == nil {
 				c.wrote = time.Now()
 				c.armLocked("read", c.read)
 			} // a write that failed: its error belongs to the write stage
@@ -468,7 +472,7 @@ func (c *reqControl) hopBegin() uint64 {
 	c.hop++
 	c.hopStart = time.Now()
 	c.gotConn, c.wrote, c.firstByte = time.Time{}, time.Time{}, time.Time{}
-	c.got1xx = false
+	c.got1xx, c.returned = false, false
 	c.proxyStart, c.proxyDone = time.Time{}, time.Time{}
 	c.remote, c.local = "", ""
 	c.armLocked("connect", c.connect)
@@ -490,7 +494,9 @@ func (c *reqControl) hopReturned() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	// the headers are in: the wait for them is over (a redirect's body is read
-	// under the capture's own limits), also on a transport without trace events
+	// under the capture's own limits, also when the write ends during it), also
+	// on a transport without trace events
+	c.returned = true
 	if c.stage != "body" {
 		c.armLocked("headers", 0)
 	}

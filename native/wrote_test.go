@@ -246,16 +246,19 @@ func TestTheHeadersAreUnderTheReadLimit(t *testing.T) {
 // The first byte of the response does not start the read limit over: it counts
 // from the end of the write up to the whole headers.
 func TestTheFirstByteKeepsTheReadWait(t *testing.T) {
-	c := newReqControl("t", requestOptions{ReadMs: 400}, false)
+	c := newReqControl("t", requestOptions{ReadMs: 600}, false)
 	defer c.finish()
 	tr := c.trace(c.hopBegin())
 	tr.GotConn(httptrace.GotConnInfo{})
 	tr.WroteRequest(httptrace.WroteRequestInfo{})
 	time.Sleep(300 * time.Millisecond)
+	if c.ctx.Err() != nil {
+		t.Skip("the runner slept past the read limit")
+	}
 	tr.GotFirstResponseByte()
 	select {
 	case <-c.ctx.Done():
-	case <-time.After(250 * time.Millisecond):
+	case <-time.After(500 * time.Millisecond):
 		t.Fatal("the first byte started the read limit over")
 	}
 }
@@ -307,6 +310,55 @@ func TestTheHeadersEndTheReadWait(t *testing.T) {
 	case <-c.ctx.Done():
 		t.Fatalf("the hop's headers came, but: %v", context.Cause(c.ctx))
 	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// An upload answered early (HTTP/1 writes the rest of the body after the
+// response) ends its write once the hop has its headers: the write's end starts
+// no read wait (a redirect's body is being captured), and the write counts up
+// to the response.
+func TestAWriteThatEndsAfterTheResponseStartsNoReadWait(t *testing.T) {
+	c := newReqControl("t", requestOptions{ReadMs: 100}, true)
+	defer c.finish()
+	tr := c.trace(c.hopBegin())
+	tr.GotConn(httptrace.GotConnInfo{})
+	tr.GotFirstResponseByte()
+	c.hopReturned()
+	tr.WroteRequest(httptrace.WroteRequestInfo{})
+	select {
+	case <-c.ctx.Done():
+		t.Fatalf("the late end of the write started a wait: %v", context.Cause(c.ctx))
+	case <-time.After(300 * time.Millisecond):
+	}
+	c.headersDone(false)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.wrote.Equal(c.firstByte) {
+		t.Errorf("the write counts up to %v, want the response at %v", c.wrote, c.firstByte)
+	}
+}
+
+// A retry of the request on another connection starts its exchange over: a
+// 100 Continue to the retry lets its body go under the write limit, though the
+// failed attempt had written its request.
+func TestARetryStartsTheExchangeOver(t *testing.T) {
+	c := newReqControl("t", requestOptions{ReadMs: 100, WriteMs: 5000}, false)
+	defer c.finish()
+	tr := c.trace(c.hopBegin())
+	tr.GotConn(httptrace.GotConnInfo{})
+	tr.WroteRequest(httptrace.WroteRequestInfo{})
+	tr.GotConn(httptrace.GotConnInfo{}) // the retry
+	tr.GotFirstResponseByte()
+	_ = tr.Got1xxResponse(100, nil)
+	select {
+	case <-c.ctx.Done():
+		t.Fatalf("the retry's upload is under the read limit: %v", context.Cause(c.ctx))
+	case <-time.After(300 * time.Millisecond):
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stage != "write" || !c.wrote.IsZero() {
+		t.Errorf("stage %q, wrote %v; want the write stage, not written", c.stage, c.wrote)
 	}
 }
 

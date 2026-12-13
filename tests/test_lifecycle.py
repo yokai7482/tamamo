@@ -655,9 +655,37 @@ def test_each_1xx_starts_the_read_timeout_over(expect):
     assert response.text == "ok"
 
 
-def test_a_slow_redirect_body_is_not_under_the_wait_for_its_headers():
+@pytest.mark.parametrize("count", [5, 6])
+def test_a_response_can_follow_at_most_five_1xx(count):
+    def serve(c: socket.socket) -> None:
+        with c:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += c.recv(65536)
+            c.sendall(b"HTTP/1.1 103 Early Hints\r\n\r\n" * count + b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            time.sleep(0.5)
+
+    listener = socket.create_server(("127.0.0.1", 0))
+    threading.Thread(target=lambda: serve(listener.accept()[0]), daemon=True).start()
+    try:
+        with Session(timeout=5, http_version="1.1") as session:
+            url = f"http://127.0.0.1:{listener.getsockname()[1]}/"
+            if count <= 5:
+                assert session.get(url).text == "ok"
+            else:
+                with pytest.raises(RequestError, match="too many 1xx") as caught:
+                    session.get(url)
+                assert type(caught.value) is RequestError
+    finally:
+        listener.close()
+
+
+@pytest.mark.parametrize("upload", [False, True])
+def test_a_slow_redirect_body_is_not_under_the_wait_for_its_headers(upload):
     # a 302 whose body comes in pieces, each pause under the read timeout but the
-    # whole body slower than it: the redirect is followed, its body kept
+    # whole body slower than it: the redirect is followed, its body kept. With an
+    # upload the 302 comes first and the server reads the request body after it,
+    # so the write ends while the 302's body is being read
     def serve(c: socket.socket) -> None:
         with c:
             f = c.makefile("rb")
@@ -665,17 +693,32 @@ def test_a_slow_redirect_body_is_not_under_the_wait_for_its_headers():
                 line = f.readline()
                 if not line:
                     return
-                path = line.split()[1]
-                while f.readline() not in (b"\r\n", b""):
-                    pass
-                if path == b"/final":
+                head = [line]
+                while head[-1] not in (b"\r\n", b""):
+                    head.append(f.readline())
+                if line.split()[1] == b"/final":
                     c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                     continue
-                c.sendall(b"HTTP/1.1 302 Found\r\nLocation: /final\r\nTransfer-Encoding: chunked\r\n\r\n")
-                for _ in range(5):
-                    time.sleep(0.3)
+                c.sendall(b"HTTP/1.1 302 Found\r\nLocation: /final\r\nConnection: close\r\n"
+                          b"Transfer-Encoding: chunked\r\n\r\n")
+                length = next((int(h.split(b":")[1]) for h in head if h.lower().startswith(b"content-length:")), 0)
+
+                def drain() -> None:
+                    time.sleep(0.2)
+                    left = length
+                    while left > 0:
+                        data = f.read1(1 << 16)
+                        if not data:
+                            return
+                        left -= len(data)
+                reader = threading.Thread(target=drain, daemon=True)
+                reader.start()
+                for _ in range(8):
+                    time.sleep(0.15)
                     c.sendall(b"400\r\n" + b"a" * 0x400 + b"\r\n")
                 c.sendall(b"0\r\n\r\n")
+                reader.join()
+                return
 
     listener = socket.create_server(("127.0.0.1", 0))
 
@@ -687,13 +730,14 @@ def test_a_slow_redirect_body_is_not_under_the_wait_for_its_headers():
                 return
             threading.Thread(target=serve, args=(c,), daemon=True).start()
     threading.Thread(target=accept, daemon=True).start()
+    url = f"http://127.0.0.1:{listener.getsockname()[1]}/start"
     try:
-        with Session(timeout=TimeoutConfig(total=10, read=1), http_version="1.1") as session:
-            response = session.get(f"http://127.0.0.1:{listener.getsockname()[1]}/start")
+        with Session(timeout=TimeoutConfig(total=10, read=0.6), http_version="1.1") as session:
+            response = session.post(url, data=b"x" * (16 << 20)) if upload else session.get(url)
     finally:
         listener.close()
     assert response.text == "ok"
-    assert [len(hop.content) for hop in response.history] == [5 * 0x400]
+    assert [len(hop.content) for hop in response.history] == [8 * 0x400]
 
 
 # -- proxy isolation -------------------------------------------------------------------
