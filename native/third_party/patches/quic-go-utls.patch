@@ -2189,7 +2189,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  		return nil, cl.dialErr
  	}
  	defer cl.useCount.Add(-1)
-@@ -275,21 +294,42 @@
+@@ -275,21 +294,48 @@
  			return nil, err
  		default:
  		}
@@ -2200,7 +2200,13 @@ diff --git a/http3/transport.go b/http3/transport.go
 +		// opened a new connection
 +		var unusable *errConnUnusable
 +		var unprocessed *errUnprocessed
-+		if errors.As(err, &unusable) || errors.As(err, &unprocessed) || cl.conn.Context().Err() != nil {
++		// tamamo: a request rejected again on its connection (H3_REQUEST_REJECTED: not
++		// processed, RFC 9114 4.1.1) leaves it too. The server is likely shutting it
++		// down, and its GOAWAY, which would have said so, may come later than the
++		// second rejection (a lost packet)
++		var reset *Error
++		rejectedAgain := retry == 1 && errors.As(err, &reset) && reset.ErrorCode == ErrCodeRequestRejected
++		if errors.As(err, &unusable) || errors.As(err, &unprocessed) || rejectedAgain || cl.conn.Context().Err() != nil {
 +			t.retireClient(hostname, cl)
 +		}
 +		// tamamo: a rejected request is sent again on its connection. If the server is
@@ -2210,8 +2216,8 @@ diff --git a/http3/transport.go b/http3/transport.go
 +		// failed to open twice (errConnUnusable): nothing was sent either time. And so
 +		// does a request that the server's GOAWAY says it did not process
 +		// (errUnprocessed): the resend may have gone out before the client read the
-+		// GOAWAY, which came with the rejection
-+		if retry == 2 || retry == 1 && unusable == nil && unprocessed == nil {
++		// GOAWAY, which came with the rejection; and a request rejected twice
++		if retry == 2 || retry == 1 && unusable == nil && unprocessed == nil && !rejectedAgain {
  			return nil, err
  		}
  
@@ -2235,7 +2241,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	// error occurred while opening the stream, we can be sure that the request wasn't sent out
  	var connErr *errConnUnusable
  	if errors.As(err, &connErr) {
-@@ -302,6 +342,11 @@
+@@ -302,6 +348,11 @@
  	if !errors.As(err, &e) || e.ErrorCode != ErrCodeRequestRejected {
  		return nil, err
  	}
@@ -2247,7 +2253,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	// if the body is nil (or http.NoBody), it's safe to reuse this request and its body
  	if req.Body == nil || req.Body == http.NoBody {
  		return req, nil
-@@ -393,6 +438,16 @@
+@@ -393,6 +444,16 @@
  	}
  	// Replace existing ALPNs by H3
  	tlsConf.NextProtos = []string{NextProtoH3}
@@ -2264,7 +2270,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  
  	dial := t.Dial
  	if dial == nil {
-@@ -446,13 +501,39 @@
+@@ -446,13 +507,39 @@
  	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
  }
  
@@ -2307,7 +2313,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  }
  
  // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.
-@@ -475,6 +556,8 @@
+@@ -475,6 +562,8 @@
  		t.MaxResponseHeaderBytes,
  		t.DisableCompression,
  		t.Logger,
@@ -2316,7 +2322,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	)
  }
  
-@@ -489,6 +572,10 @@
+@@ -489,6 +578,10 @@
  		}
  	}
  	t.clients = nil
@@ -2327,7 +2333,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	if t.transport != nil {
  		if err := t.transport.Close(); err != nil {
  			return err
-@@ -544,4 +631,10 @@
+@@ -544,4 +637,10 @@
  			delete(t.clients, hostname)
  		}
  	}

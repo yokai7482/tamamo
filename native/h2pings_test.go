@@ -634,21 +634,32 @@ func TestProfilePings(t *testing.T) {
 // that the client's writes fill the socket buffers and block.
 type stallConn struct {
 	*stdtls.Conn
-	stall atomic.Bool
-	gate  chan struct{}
+	stall   atomic.Bool
+	gate    chan struct{}
+	resumed chan struct{} // closed by resume
 }
 
 func (c *stallConn) Read(p []byte) (int, error) {
 	if c.stall.Load() {
-		<-c.gate
-		return 0, io.EOF
+		select {
+		case <-c.gate:
+			return 0, io.EOF
+		case <-c.resumed:
+		}
 	}
 	return c.Conn.Read(p)
 }
 
+// resume: the connection reads again.
+func (c *stallConn) resume() {
+	c.stall.Store(false)
+	close(c.resumed)
+}
+
 // stallServer: an HTTP/2 server over TLS whose connections are kept in order;
-// it reads the body of a request and answers "ok". Its flow control windows let
-// a body fill the socket buffers.
+// it reads the body of a request and answers "ok", on /stream it sends "part"
+// and holds the response open, and on /probe it answers the X-Probe header. Its flow control windows let a body fill
+// the socket buffers.
 func stallServer(t *testing.T) (addr string, conns func() []*stallConn) {
 	cert := httptest.NewTLSServer(nil)
 	cert.Close()
@@ -669,6 +680,16 @@ func stallServer(t *testing.T) (addr string, conns func() []*stallConn) {
 		}
 	})
 	handler := stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		if r.URL.Path == "/probe" {
+			_, _ = io.WriteString(w, r.Header.Get("X-Probe"))
+			return
+		}
+		if r.URL.Path == "/stream" {
+			_, _ = io.WriteString(w, "part")
+			w.(stdhttp.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
 		_, _ = io.Copy(io.Discard, r.Body)
 		_, _ = io.WriteString(w, "ok")
 	})
@@ -679,7 +700,7 @@ func stallServer(t *testing.T) (addr string, conns func() []*stallConn) {
 			if err != nil {
 				return
 			}
-			sc := &stallConn{Conn: c.(*stdtls.Conn), gate: make(chan struct{})}
+			sc := &stallConn{Conn: c.(*stdtls.Conn), gate: make(chan struct{}), resumed: make(chan struct{})}
 			mu.Lock()
 			all = append(all, sc)
 			mu.Unlock()
@@ -755,5 +776,55 @@ func TestPingStuckWriter(t *testing.T) {
 	}
 	if n := len(conns()); n != 2 {
 		t.Errorf("%d connections, want 2", n)
+	}
+}
+
+// The same stuck writer while a response body is being read: the request whose
+// write failed closes the connection again (roundTrip), and the body still ends
+// with ErrPingFailed, which the caller may resend, not with the error of that
+// close ("force closed via ClientConn.Close").
+func TestPingFailureEndsAResponseBodyBeingRead(t *testing.T) {
+	for i := 0; i < 3; i++ {
+		func() {
+			addr, conns := stallServer(t)
+			tr := pingTransport(http2.PingPolicy{PrefaceAfter: 300 * time.Millisecond, PrefaceTimeout: 300 * time.Millisecond, Resends: 2})
+			defer tr.CloseIdleConnections()
+			base := "https://" + addr
+			if err := pingGet(t, tr, base+"/"); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, "GET", base+"/stream", nil)
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(resp.Body, make([]byte, 4)); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(400 * time.Millisecond)
+			conns()[0].stall.Store(true)
+			done := make(chan error, 2)
+			go func() {
+				req, _ := http.NewRequestWithContext(ctx, "POST", base+"/", bytes.NewReader(make([]byte, 16<<20)))
+				resp, err := tr.RoundTrip(req)
+				if err == nil {
+					_, err = io.ReadAll(resp.Body)
+					_ = resp.Body.Close()
+				}
+				done <- err
+			}()
+			time.Sleep(150 * time.Millisecond)
+			go func() { done <- pingGet(t, tr, base+"/") }()
+			if _, err := io.ReadAll(resp.Body); !errors.Is(err, http2.ErrPingFailed) {
+				t.Errorf("round %d: the response body ended with %v, want ErrPingFailed", i, err)
+			}
+			for j := 0; j < 2; j++ {
+				if err := <-done; err != nil {
+					t.Errorf("round %d: %v", i, err)
+				}
+			}
+		}()
 	}
 }

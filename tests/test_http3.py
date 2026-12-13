@@ -795,6 +795,33 @@ def test_peer_withholding_stream_credit_does_not_hold_requests(native):
         srv.close()
 
 
+def test_an_upload_the_server_takes_no_more_of_ends_at_the_timeout(native):
+    # the server grants a request stream 64 KB and never more (HTTP/2's and HTTP/1.1's
+    # server that stops reading: tests/test_protocol.py): the body's write blocks for
+    # good, and the request ends at its timeout all the same
+    from h3raw import RawH3Server
+
+    def on_init(proto):
+        quic = proto._quic
+        quic._local_max_stream_data_bidi_remote = 65536
+        quic._write_stream_limits = lambda builder, space, stream: None
+        quic._write_connection_limits = lambda builder, space: None
+
+    streams = []
+    srv = RawH3Server(lambda proto, sid: streams.append(sid), on_init=on_init)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with Session(verify=False, http_version="3", timeout=1.5) as s:
+                t0 = time.monotonic()
+                with pytest.raises(tamamo.Timeout):
+                    s.post(f"https://127.0.0.1:{srv.port}/", data=b"x" * (8 << 20))
+                assert time.monotonic() - t0 < 3
+        assert streams == [0]
+    finally:
+        srv.close()
+
+
 @pytest.mark.parametrize("close", ["quic_no_error", "quic_application_error", "app_zero", "app_reserved", "h3_no_error"])
 def test_graceful_close_does_not_break_http3(native, close):
     # a server closing the connection without an error (QUIC NO_ERROR, application code
@@ -1026,21 +1053,33 @@ def test_a_request_rejected_by_a_server_that_shuts_down_goes_on_a_new_connection
     assert len(requests) == 4 and len(set(requests[:3])) == 1 and requests[3] != requests[0], requests
 
 
-@pytest.mark.parametrize("goaway_first", [True, False])
-def test_a_request_rejected_together_with_a_goaway_goes_on_a_new_connection(native, goaway_first):
+@pytest.mark.parametrize("goaway", ["first", "second", "late"])
+def test_a_request_rejected_together_with_a_goaway_goes_on_a_new_connection(native, goaway):
     # a server shutting down sends GOAWAY and rejects the request in the same flush.
     # The client reads the two on different goroutines, so the rejection could win:
     # the request went again on the dying connection, was rejected again and failed,
     # about 1 time in 5. A request that the GOAWAY says the server did not process
-    # goes on a new connection, whichever comes first
+    # goes on a new connection, whichever comes first. "late": the GOAWAY comes only
+    # after the second rejection (its packet was lost), and a request rejected twice
+    # goes on a new connection too
+    import asyncio
+
     from h3raw import STATUS_200, RawH3Server, frame, varint
+
+    def send_goaway(proto):
+        proto._quic.send_stream_data(3, frame(7, varint(0)))
+        proto.transmit()
 
     def respond(proto, sid):
         if proto is not srv.protocols[0]:
             proto._quic.send_stream_data(sid, frame(1, b"\x00\x00" + STATUS_200) + frame(0, b"ok"), end_stream=True)
         elif sid != 0:  # the GOAWAY came: a later stream is rejected too
             proto._quic.reset_stream(sid, 0x10B)
-        elif goaway_first:
+            if goaway == "late":
+                asyncio.get_event_loop().call_later(0.3, send_goaway, proto)
+        elif goaway == "late":
+            proto._quic.reset_stream(sid, 0x10B)
+        elif goaway == "first":
             proto._quic.send_stream_data(3, frame(7, varint(0)))  # GOAWAY, on the control stream
             proto._quic.reset_stream(sid, 0x10B)  # H3_REQUEST_REJECTED
         else:

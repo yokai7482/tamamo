@@ -224,7 +224,7 @@ func (cc *ClientConn) idlePingTick() {
 	p.idleTimer = time.AfterFunc(pol.IdleTimeout, cc.idlePingTick)
 	p.mu.Unlock()
 	// written outside p.mu: a write that blocks does not hold the check back
-	cc.wmu.Lock()
+	cc.lockWrite()
 	if cc.werr == nil {
 		cc.fr.WritePing(false, [8]byte{})
 		cc.bw.Flush()
@@ -235,8 +235,8 @@ func (cc *ClientConn) idlePingTick() {
 // pingFailed closes the connection, with the browser's GOAWAY unless a write
 // holds the connection for 250 ms. The read loop ends, and the requests with no
 // response yet fail with ErrPingFailed (cleanup, RoundTripOpt). It waits for no
-// lock but the PING's: a request can hold cc.mu while it waits for a write
-// stuck on a server that stopped reading, which only the close ends.
+// lock but the PING's: a write stuck on a server that stopped reading holds
+// cc.wmu, and only the close ends it.
 func (cc *ClientConn) pingFailed(code ErrCode, debug []byte) {
 	cc.ping.lost.Store(true)
 	cc.goAwayBeforeClose(code, debug)
@@ -255,7 +255,7 @@ func (cc *ClientConn) goAwayBeforeClose(code ErrCode, debug []byte) {
 	wrote := make(chan struct{})
 	go func() {
 		defer close(wrote)
-		cc.wmu.Lock()
+		cc.lockWrite()
 		defer cc.wmu.Unlock()
 		if cc.werr == nil {
 			cc.fr.WriteGoAway(0, code, debug)

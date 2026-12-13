@@ -300,7 +300,13 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry in
 		// opened a new connection
 		var unusable *errConnUnusable
 		var unprocessed *errUnprocessed
-		if errors.As(err, &unusable) || errors.As(err, &unprocessed) || cl.conn.Context().Err() != nil {
+		// tamamo: a request rejected again on its connection (H3_REQUEST_REJECTED: not
+		// processed, RFC 9114 4.1.1) leaves it too. The server is likely shutting it
+		// down, and its GOAWAY, which would have said so, may come later than the
+		// second rejection (a lost packet)
+		var reset *Error
+		rejectedAgain := retry == 1 && errors.As(err, &reset) && reset.ErrorCode == ErrCodeRequestRejected
+		if errors.As(err, &unusable) || errors.As(err, &unprocessed) || rejectedAgain || cl.conn.Context().Err() != nil {
 			t.retireClient(hostname, cl)
 		}
 		// tamamo: a rejected request is sent again on its connection. If the server is
@@ -310,8 +316,8 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry in
 		// failed to open twice (errConnUnusable): nothing was sent either time. And so
 		// does a request that the server's GOAWAY says it did not process
 		// (errUnprocessed): the resend may have gone out before the client read the
-		// GOAWAY, which came with the rejection
-		if retry == 2 || retry == 1 && unusable == nil && unprocessed == nil {
+		// GOAWAY, which came with the rejection; and a request rejected twice
+		if retry == 2 || retry == 1 && unusable == nil && unprocessed == nil && !rejectedAgain {
 			return nil, err
 		}
 

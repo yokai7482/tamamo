@@ -584,3 +584,72 @@ def test_plain_http_goes_through_socks_proxies(native, scheme, first):
     finally:
         ls.close()
     assert seen and seen[0][0] == first, seen
+
+
+class _StopsReading:
+    """A TLS server that takes a request's first bytes and reads no more: the client's
+    writes fill the socket buffers and block. Over "h2" it first sends SETTINGS with a
+    2 GB stream window and a 1 GB connection window, so that flow control holds no body."""
+
+    def __init__(self, alpn: str):
+        fd, self._pem = tempfile.mkstemp(suffix=".pem")
+        with os.fdopen(fd, "w") as fh:
+            fh.write(_PEM)
+        self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ctx.load_cert_chain(self._pem)
+        self.ctx.set_alpn_protocols([alpn])
+        self.alpn = alpn
+        self.conns: list[ssl.SSLSocket] = []
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+
+    def _serve(self, c):
+        try:
+            s = self.ctx.wrap_socket(c, server_side=True)
+            self.conns.append(s)  # held open, as the server takes no more
+            if self.alpn == "h2":
+                def frame(kind, payload):
+                    return struct.pack(">I", len(payload))[1:] + bytes([kind, 0]) + bytes(4) + payload
+                s.sendall(frame(4, struct.pack(">HI", 4, (1 << 31) - 1)) + frame(8, struct.pack(">I", 1 << 30)))
+            s.recv(100)
+        except OSError:
+            pass
+
+    def close(self):
+        self.sock.close()
+        for c in self.conns:
+            c.close()
+        os.unlink(self._pem)
+
+
+@pytest.mark.parametrize("alpn", ["http/1.1", "h2"])
+def test_an_upload_to_a_server_that_stops_reading_ends_at_the_timeout(native, alpn):
+    # the write of the body blocks for good, and the request ends at its timeout all the
+    # same. Over HTTP/2 the connection stays, its writes stuck: the next request, whose
+    # HEADERS wait behind the body's frame, ends at its timeout too
+    srv = _StopsReading(alpn)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with Session(verify=False, timeout=1.5) as s:
+                url = f"https://127.0.0.1:{srv.port}/"
+                for send in (lambda: s.post(url, data=b"x" * (32 << 20)), lambda: s.get(url)):
+                    t0 = time.monotonic()
+                    with pytest.raises(tamamo.Timeout):
+                        send()
+                    assert time.monotonic() - t0 < 3
+        assert len(srv.conns) == (2 if alpn == "http/1.1" else 1)
+    finally:
+        srv.close()

@@ -374,7 +374,7 @@ diff --git a/http3/state_tracking_stream_test.go b/http3/state_tracking_stream_t
 diff --git a/http3/transport_test.go b/http3/transport_test.go
 --- a/http3/transport_test.go
 +++ b/http3/transport_test.go
-@@ -305,15 +305,51 @@
+@@ -305,15 +305,64 @@
  		)
  	})
  
@@ -410,16 +410,29 @@ diff --git a/http3/transport_test.go b/http3/transport_test.go
 +		require.Equal(t, []string{"conn1: error", "conn1: error", "conn2: foobaz"}, calls)
 +	})
 +
-+	// tamamo: the tries are bounded: a resend rejected again fails the request...
++	// tamamo: a resend rejected again leaves its connection, which the server is likely
++	// shutting down, and the request gets a third try, on a new connection...
 +	t.Run("retryable request rejected twice", func(t *testing.T) {
 +		calls, dialCount, err := testTransportRequestRejected(t, retryableReq,
 +			[]error{&Error{ErrorCode: ErrCodeRequestRejected}, &Error{ErrorCode: ErrCodeRequestRejected}},
++			[]error{nil},
++		)
++		require.NoError(t, err)
++		require.Equal(t, 2, dialCount)
++		require.Equal(t, []string{"conn1: error", "conn1: error", "conn2: foobaz"}, calls)
++	})
++
++	// tamamo: ... the tries are bounded: a third try rejected too fails the request...
++	t.Run("retryable request rejected three times", func(t *testing.T) {
++		calls, dialCount, err := testTransportRequestRejected(t, retryableReq,
++			[]error{&Error{ErrorCode: ErrCodeRequestRejected}, &Error{ErrorCode: ErrCodeRequestRejected}},
++			[]error{&Error{ErrorCode: ErrCodeRequestRejected}},
 +		)
 +		var h3Err *Error
 +		require.ErrorAs(t, err, &h3Err)
 +		require.Equal(t, ErrCodeRequestRejected, h3Err.ErrorCode)
-+		require.Equal(t, 1, dialCount)
-+		require.Equal(t, []string{"conn1: error", "conn1: error"}, calls)
++		require.Equal(t, 2, dialCount)
++		require.Equal(t, []string{"conn1: error", "conn1: error", "conn2: error"}, calls)
 +	})
 +
 +	// tamamo: ... and so does a third try that fails too
@@ -434,7 +447,7 @@ diff --git a/http3/transport_test.go b/http3/transport_test.go
  	})
  
  	t.Run("retryable request where GetBody returns an error", func(t *testing.T) {
-@@ -362,6 +398,51 @@
+@@ -362,6 +411,51 @@
  		assert.Equal(t, expectedBody, body)
  	}
  	return err
