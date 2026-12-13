@@ -114,9 +114,10 @@ func (d *captureDialer) DialContext(ctx context.Context, network, addr string) (
 			c.proxyDial(true)
 			defer c.proxyDial(false)
 		}
-		// the proxy's CONNECT reports nothing to the request's trace: its events
-		// are not the request's, and the dial can outlast the hop's wait for a
-		// connection (the hop took an idle one)
+		// the proxy leg reports nothing to the request's trace (upstream's
+		// CONNECT dialer would send its request with this context): its events
+		// are not the request's, and the dial can outlast the hop, which may
+		// have taken an idle connection that another request freed
 		inner = httptrace.WithoutClientTrace(ctx)
 	}
 	conn, err := dialWithContext(inner, func(ctx context.Context) (net.Conn, error) { return d.inner.DialContext(ctx, network, addr) })

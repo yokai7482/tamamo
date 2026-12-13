@@ -571,6 +571,57 @@ def test_an_upload_after_a_1xx_is_under_the_write_timeout(protocol, status, expe
     assert time.monotonic() - started < 5
 
 
+@pytest.mark.parametrize("protocol, first", [
+    pytest.param("1.1", b"HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n", id="1.1-103"),
+    pytest.param("1.1", b"HTTP/1.1 2", id="1.1-first-bytes"),
+    pytest.param("2", b"", id="2-103"),
+])
+def test_the_final_headers_are_under_the_read_timeout(protocol, first):
+    # a 103 Early Hints, or the first bytes of the headers, and then nothing: the
+    # read timeout ends the wait for the rest
+    from test_protocol import H2Server
+
+    class EarlyHints(H2Server):
+        def _respond(self, s, stream):
+            s.sendall(self._frame(1, 4, stream, b"\x08\x03103"))  # :status 103, END_HEADERS
+
+    done = threading.Event()
+
+    def serve(c: socket.socket) -> None:
+        with c:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += c.recv(65536)
+            c.sendall(first)
+            done.wait(10)
+
+    if protocol == "2":
+        h2 = EarlyHints()
+        url, close = f"https://127.0.0.1:{h2.port}/", h2.close
+    else:
+        listener = socket.create_server(("127.0.0.1", 0))
+
+        def accept() -> None:
+            while True:
+                try:
+                    c, _ = listener.accept()
+                except OSError:
+                    return
+                threading.Thread(target=serve, args=(c,), daemon=True).start()
+        threading.Thread(target=accept, daemon=True).start()
+        url, close = f"http://127.0.0.1:{listener.getsockname()[1]}/", listener.close
+    started = time.monotonic()
+    try:
+        with Session(verify=False, timeout=TimeoutConfig(total=8, read=1), http_version=protocol) as session:
+            with pytest.raises(ReadTimeout) as caught:
+                session.get(url)
+    finally:
+        done.set()
+        close()
+    assert caught.value.stage == "read"
+    assert time.monotonic() - started < 5
+
+
 # -- proxy isolation -------------------------------------------------------------------
 
 def test_per_request_proxy_is_not_ignored_by_an_existing_session(server, raw):

@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
+	http "github.com/bogdanfinn/fhttp"
 	"github.com/bogdanfinn/fhttp/httptrace"
+	tls_client "github.com/bogdanfinn/tls-client"
 )
 
 // WroteRequest moves a request whose write ended to the read stage - a write
@@ -194,4 +198,107 @@ type dialerFunc func(ctx context.Context, network, addr string) (net.Conn, error
 
 func (f dialerFunc) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	return f(ctx, network, addr)
+}
+
+// After the first byte of the response, the rest of the headers is under the
+// read limit, and so are the final headers after a 1xx that came once the
+// request was written: a 103 and then nothing is a read timeout.
+func TestTheHeadersAreUnderTheReadLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events func(tr *httptrace.ClientTrace)
+	}{
+		{"the first byte", func(tr *httptrace.ClientTrace) {
+			tr.GotFirstResponseByte()
+		}},
+		{"a 1xx after the write", func(tr *httptrace.ClientTrace) {
+			tr.GotFirstResponseByte()
+			_ = tr.Got1xxResponse(103, nil)
+		}},
+	} {
+		c := newReqControl("t", requestOptions{ReadMs: 100}, false)
+		tr := c.trace(c.hopBegin())
+		tr.GotConn(httptrace.GotConnInfo{})
+		tr.WroteRequest(httptrace.WroteRequestInfo{})
+		tc.events(tr)
+		select {
+		case <-c.ctx.Done():
+			if kind, stage := classifyError(context.Cause(c.ctx), c); kind != "read_timeout" || stage != "read" {
+				t.Errorf("%s: %s at %s, want read_timeout at read", tc.name, kind, stage)
+			}
+		case <-time.After(time.Second):
+			t.Errorf("%s: no read limit", tc.name)
+		}
+		c.finish()
+	}
+}
+
+// A 1xx after the write starts the wait for the final headers over (a server
+// can send 102 Processing to show a long request is alive).
+func TestA1xxStartsTheReadWaitOver(t *testing.T) {
+	c := newReqControl("t", requestOptions{ReadMs: 500}, false)
+	defer c.finish()
+	tr := c.trace(c.hopBegin())
+	tr.GotConn(httptrace.GotConnInfo{})
+	tr.WroteRequest(httptrace.WroteRequestInfo{})
+	tr.GotFirstResponseByte()
+	time.Sleep(250 * time.Millisecond)
+	_ = tr.Got1xxResponse(102, nil)
+	select {
+	case <-c.ctx.Done():
+		t.Fatalf("the read limit counted from the first byte: %v", context.Cause(c.ctx))
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// Upstream's CONNECT dialer (used when tls-client keeps the proxy URL) sends
+// its CONNECT without the request's trace.
+func TestUpstreamConnectLeavesTheTraceAlone(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				_, _ = http.ReadRequest(bufio.NewReader(conn))
+				_, _ = conn.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"))
+			}()
+		}
+	}()
+	client, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(),
+		tls_client.WithProxyUrl("http://"+ln.Addr().String()), tls_client.WithTimeoutSeconds(5))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []string
+	var mu sync.Mutex
+	note := func(event string) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, event)
+	}
+	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
+		WroteHeaderField: func(key string, _ []string) { note("header " + key) },
+		WroteHeaders:     func() { note("headers") },
+		WroteRequest:     func(httptrace.WroteRequestInfo) { note("request") },
+	})
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://example.test/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Do(req); err == nil {
+		t.Fatal("the proxy refused the tunnel, but the request went through")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) > 0 {
+		t.Errorf("the CONNECT reported to the request's trace: %v", events)
+	}
 }

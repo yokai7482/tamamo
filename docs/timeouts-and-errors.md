@@ -25,7 +25,7 @@ with Session(timeout=10) as s:
 
 ## Set connect and read timeouts
 
-To limit stages separately, pass a `(connect, read)` tuple or a `TimeoutConfig` with any combination of `total`, `connect`, `read`, and `write`. The `read` limit applies to the wait for the response headers and to each pause between body chunks, so a slow but live response is not cut off.
+To limit stages separately, pass a `(connect, read)` tuple or a `TimeoutConfig` with any combination of `total`, `connect`, `read`, and `write`. The `read` limit applies to the wait for the response headers and to each pause between body chunks, so a slow but live response is not cut off. An informational response, such as `103 Early Hints`, starts the wait for the final headers over.
 
 ```python
 from tamamo import Session, TimeoutConfig

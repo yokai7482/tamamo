@@ -268,6 +268,9 @@ func (c *reqControl) armLocked(stage string, d time.Duration) {
 		return
 	}
 	gen, limit, name := c.gen, d, stage
+	if name == "headers" {
+		name = "read" // the rest of the headers: under the read limit
+	}
 	c.timer = time.AfterFunc(d, func() {
 		c.mu.Lock()
 		live := gen == c.gen && !c.finished
@@ -415,15 +418,22 @@ func (c *reqControl) trace(hop uint64) *httptrace.ClientTrace {
 				return nil
 			}
 			c.got1xx = true
-			if c.stage == "headers" && c.wrote.IsZero() {
+			if c.stage != "headers" {
+				return nil
+			}
+			if c.wrote.IsZero() {
 				// the request is still going out (its body after a 100 Continue, or
 				// as a 103 came): back to the write stage, with what is left of
 				// the write timeout, which covers the head and the body
 				left := c.write
-				if left > 0 {
+				if left > 0 && !c.gotConn.IsZero() {
 					left = max(c.write-time.Since(c.gotConn), time.Nanosecond)
 				}
 				c.armLocked("write", left)
+			} else {
+				// the 1xx ends one wait: the final headers are the next, under the
+				// read limit
+				c.armLocked("headers", c.read)
 			}
 			return nil
 		},
@@ -434,7 +444,8 @@ func (c *reqControl) trace(hop uint64) *httptrace.ClientTrace {
 				return
 			}
 			c.firstByte = time.Now()
-			c.armLocked("headers", 0)
+			// the rest of the headers (or of a 1xx) under the read limit
+			c.armLocked("headers", c.read)
 		},
 	}
 }
