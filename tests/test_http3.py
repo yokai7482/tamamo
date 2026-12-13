@@ -815,6 +815,44 @@ def test_graceful_close_does_not_break_http3(native, close):
         srv.close()
 
 
+@pytest.mark.parametrize("close", ["alert", "alert_and_reason", "reason"])
+def test_a_close_after_the_request_is_told_by_its_code(native, close):
+    # a server that closes the connection once the request has gone out. With a TLS
+    # alert (CRYPTO_ERROR 0x100 + the alert, as TLS 1.3 refuses a client certificate
+    # after the handshake): TLSError of that stage, not retried (the same refusal
+    # again). Its reason phrase is the server's words: "connection reset" makes it no
+    # ConnectionClosed. A POST, which does not fall back to TCP
+    from h3raw import RawH3Server
+
+    code, reason = {"alert": (0x174, ""), "alert_and_reason": (0x174, "tls: certificate required"),
+                    "reason": (0x10C, "connection reset")}[close]  # 0x10C: H3_REQUEST_CANCELLED
+    requests = []
+
+    def respond(proto, sid):
+        requests.append(sid)
+        if close == "reason":
+            proto._quic.close(error_code=code, reason_phrase=reason)
+        else:
+            proto._quic.close(error_code=code, frame_type=6, reason_phrase=reason)
+
+    srv = RawH3Server(respond)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with Session(verify=False, timeout=10, http_version="3", retries=tamamo.Retry(total=2, backoff=0)) as s:
+                with pytest.raises(tamamo.RequestError) as info:
+                    s.post(f"https://127.0.0.1:{srv.port}/", data=b"pay=1")
+    finally:
+        srv.close()
+    error = info.value
+    assert not error.retryable and error.attempts == 1 and len(requests) == 1
+    if close == "reason":
+        assert type(error) is tamamo.RequestError and "connection reset" in str(error), repr(error)
+    else:
+        assert isinstance(error, tamamo.TLSError) and "certificate required" in str(error), repr(error)
+        assert error.stage in ("write", "read")
+
+
 def test_aborted_response_cancels_its_qpack_stream(native):
     # a response abandoned before its end (a timeout while reading the body) must not keep
     # the encoder's dynamic table entries pinned: it sends a Stream Cancellation (RFC 9204 4.4.2)

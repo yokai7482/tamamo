@@ -207,9 +207,9 @@ For a runnable script, see [proxies.py](../examples/proxies.py). For more inform
 
 ## Handle proxy errors
 
-When the proxy cannot be reached, refuses the connection, or does not open the tunnel, the request raises `ProxyError`. Its `kind` is `proxy` and its `stage` is `connect`. The original error text is in `str(exc)`, with credentials hidden, and in `exc.__cause__`.
+When the proxy cannot be reached, refuses the connection, or does not open the tunnel, the request raises `ProxyError`. Its `kind` is `proxy` and its `stage` is `connect`, because the request has not gone out. A proxy that refuses a client certificate over TLS 1.3 can fail a request at a later stage; see [Present a client certificate to an HTTPS proxy](#present-a-client-certificate-to-an-https-proxy). The original error text is in `str(exc)`, with credentials hidden, and in `exc.__cause__`.
 
-An `http://` request goes through an HTTP or `https://` proxy without a tunnel. When the TLS connection to an `https://` proxy breaks after the request has gone out, the proxy may have forwarded it, so the request raises `ConnectionClosed` of that stage, as for a connection that closed. `retries=` repeats it only for the methods that it may repeat.
+Unless the proxy uses NTLM, an `http://` request goes through an HTTP or `https://` proxy without a tunnel. When the TLS connection to an `https://` proxy breaks after the request has gone out, the proxy may have forwarded it, so the request raises `ConnectionClosed` of that stage, as for a connection that closed. `retries=` repeats it only for the methods that it may repeat.
 
 A connection failure has `retryable` set to `True`, and `retries=` repeats the request. A failure that another attempt cannot fix has `retryable` set to `False` and is not retried, because repeated wrong credentials can lock an account:
 

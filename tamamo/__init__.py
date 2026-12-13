@@ -99,12 +99,15 @@ class InvalidRequestError(RequestError, ValueError):
 class RequestCancelled(RequestError):
     """The native request was cancelled (task cancellation, session close)."""
 class ConnectError(RequestError, ConnectionError):
-    """DNS resolution, TCP connect, proxy negotiation or the TLS handshake failed."""
+    """DNS resolution, TCP connect, proxy negotiation or the TLS handshake failed. Over TLS 1.3
+    a server or proxy refuses a client certificate after the handshake: then a TLSError or
+    ProxyError has ``stage`` ``write`` or ``read``, and the request may have gone out."""
 class ProxyError(ConnectError):
-    """The proxy leg failed: connecting to the proxy, the https:// proxy's certificate,
-    CONNECT / SOCKS negotiation, proxy auth."""
+    """The proxy leg failed: connecting to the proxy, the https:// proxy's certificate or its
+    refusal of ``proxy_cert``, CONNECT / SOCKS negotiation, proxy auth."""
 class TLSError(ConnectError):
-    """TLS handshake with the server or verification of its certificate failed."""
+    """TLS handshake with the server or verification of its certificate failed, or the server
+    refused the client certificate (``cert``), also after the handshake (TLS 1.3)."""
 class ProtocolError(ConnectError):
     """The server negotiated an HTTP version the session does not allow (``http_version='2'``
     got HTTP/1.1 or does not speak h2c on http://; ``keep_alpn=True`` got h2). The connection

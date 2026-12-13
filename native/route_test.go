@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"os"
@@ -15,6 +16,8 @@ import (
 	http "github.com/bogdanfinn/fhttp"
 	"github.com/bogdanfinn/fhttp/http2"
 	"github.com/bogdanfinn/fhttp/httptrace"
+	quic "github.com/bogdanfinn/quic-go-utls"
+	"github.com/bogdanfinn/quic-go-utls/http3"
 )
 
 // the cases of tamamo/_proxies.py NoProxy.matches, with its rules as Python sends them
@@ -237,13 +240,67 @@ func TestQuotedWordsNameNoFailure(t *testing.T) {
 
 // A TLS alert after the handshake (TLS 1.3 refuses a client certificate so), or a
 // record that fails, is told by its type: a TLS failure of the stage it came in.
+// Over HTTP/3 the alert closes the QUIC connection with CRYPTO_ERROR (0x100 + the
+// alert), which unwraps to net.ErrClosed: it was a retryable connection_closed.
 func TestATLSAlertKeepsItsStage(t *testing.T) {
-	for _, op := range []string{"remote error", "local error"} {
-		err := &url.Error{Op: "Get", URL: "https://example.com/",
-			Err: &net.OpError{Op: op, Err: errors.New("tls: certificate required")}}
+	for name, inner := range map[string]error{
+		"remote error": &net.OpError{Op: "remote error", Err: errors.New("tls: certificate required")},
+		"local error":  &net.OpError{Op: "local error", Err: errors.New("tls: bad record MAC")},
+		// behind an error that wraps two, where errors.Unwrap stops
+		"joined": fmt.Errorf("%w; %w", errors.New("read failed"),
+			&net.OpError{Op: "remote error", Err: errors.New("tls: alert")}),
+		"quic":        fmt.Errorf("HTTP/3 request failed: %w", &quic.TransportError{Remote: true, ErrorCode: 0x174}),
+		"quic reason": &quic.TransportError{Remote: true, ErrorCode: 0x12a, FrameType: 6, ErrorMessage: "bye"},
+	} {
+		err := &url.Error{Op: "Get", URL: "https://example.com/", Err: inner}
 		if kind, stage := classifyError(err, readingControl(t)); kind != "tls" || stage != "read" {
-			t.Errorf("%s: %s at %s, want tls at read", op, kind, stage)
+			t.Errorf("%s: %v: %s at %s, want tls at read", name, err, kind, stage)
 		}
+	}
+}
+
+// The reason phrase of an HTTP/3 or QUIC close is the peer's words: they name no
+// failure. "connection reset" made the close of a request a retryable
+// connection_closed, so a GET was sent again; "certificate" made the close of a
+// connection a TLS failure.
+func TestAPeersReasonNamesNoFailure(t *testing.T) {
+	for _, c := range []struct {
+		err         error
+		kind, stage string
+	}{
+		{&http3.Error{Remote: true, ErrorCode: 0x10c, ErrorMessage: "connection reset"}, "request", "read"},
+		{&http3.Error{Remote: true, ErrorCode: 0x101, ErrorMessage: "goaway: server closed", Connection: true},
+			"request", "read"},
+		{&quic.ApplicationError{Remote: true, ErrorCode: 0x100, ErrorMessage: "tls: x509: certificate"},
+			"connection_closed", "read"},
+		{&quic.TransportError{Remote: true, ErrorCode: 0x1, ErrorMessage: "tls: x509: certificate"},
+			"connection_closed", "read"},
+	} {
+		err := &url.Error{Op: "Get", URL: "https://example.com/", Err: fmt.Errorf("HTTP/3 request failed: %w", c.err)}
+		if kind, stage := classifyError(err, readingControl(t)); kind != c.kind || stage != c.stage {
+			t.Errorf("%v: %s at %s, want %s at %s", err, kind, stage, c.kind, c.stage)
+		}
+	}
+	// while the hop connects, the text of a TLS stack still counts, the peer's does not
+	c := newReqControl("t", requestOptions{}, false)
+	defer c.finish()
+	c.hopBegin()
+	for _, err := range []error{
+		&quic.TransportError{Remote: true, ErrorCode: 0x1, ErrorMessage: "tls: x509: certificate"},
+		&quic.ApplicationError{Remote: true, ErrorCode: 0x100, ErrorMessage: "tls: x509: certificate"},
+	} {
+		if kind, stage := classifyError(err, c); kind != "connect" || stage != "connect" {
+			t.Errorf("%v: %s at %s, want connect at connect", err, kind, stage)
+		}
+	}
+	// a local close keeps its words: quic-go's own
+	local := &quic.TransportError{ErrorCode: 0x1, ErrorMessage: "tls: handshake failed"}
+	if kind, stage := classifyError(local, c); kind != "tls" || stage != "connect" {
+		t.Errorf("%v: %s at %s, want tls at connect", local, kind, stage)
+	}
+	localH3 := &http3.Error{ErrorCode: 0x101, ErrorMessage: "connection reset"}
+	if kind, stage := classifyError(localH3, readingControl(t)); kind != "connection_closed" || stage != "read" {
+		t.Errorf("%v: %s at %s, want connection_closed at read", localH3, kind, stage)
 	}
 }
 

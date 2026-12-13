@@ -313,6 +313,8 @@ The `kind` attribute of a `RequestError` names the failure. Each kind maps to on
 | `StreamClosed` | `stream_closed`, `stream_not_read` | You read a stream that is already closed, or read `r.content` of an async stream before `await r.aread()`. |
 | `HTTPStatusError` | `http_status` | `r.raise_for_status()` found a status code outside 200-399. |
 
+A `ConnectError` usually means that the request did not go out. The exception is a `TLSError` or `ProxyError` whose `stage` is `write` or `read`: over TLS 1.3, a server or an `https://` proxy refuses a client certificate after the handshake, when the request may already be going out. The `stage` tells you how far the request got.
+
 ## RequestError attributes
 
 Every `RequestError` carries these attributes.

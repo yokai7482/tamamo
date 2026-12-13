@@ -41,6 +41,8 @@ import (
 	http "github.com/bogdanfinn/fhttp"
 	"github.com/bogdanfinn/fhttp/http2"
 	"github.com/bogdanfinn/fhttp/httptrace"
+	quic "github.com/bogdanfinn/quic-go-utls"
+	"github.com/bogdanfinn/quic-go-utls/http3"
 	tls_client "github.com/bogdanfinn/tls-client"
 	tls "github.com/bogdanfinn/utls"
 
@@ -1491,9 +1493,9 @@ func isTimeout(err error) bool {
 }
 
 // isTLSError: a failure of TLS by its type (an alert, sent or received, is a
-// net.OpError of "remote error" or "local error"), or while the hop connects
-// (dialing) also by its text, as some TLS stacks give text alone. Later the text
-// can be the response's.
+// net.OpError of "remote error" or "local error"; over QUIC, a CRYPTO_ERROR
+// close), or while the hop connects (dialing) also by its text, as some TLS
+// stacks give text alone. Later the text can be the response's.
 func isTLSError(err error, dialing bool) bool {
 	var unknownAuthority x509.UnknownAuthorityError
 	var hostname x509.HostnameError
@@ -1505,10 +1507,17 @@ func isTLSError(err error, dialing bool) bool {
 		errors.As(err, &alert) || errors.As(err, &record) || errors.As(err, &verify) {
 		return true
 	}
-	for e := err; e != nil; e = errors.Unwrap(e) {
-		if op, ok := e.(*net.OpError); ok && (op.Op == "remote error" || op.Op == "local error") {
-			return true
-		}
+	// a QUIC connection closed with a TLS alert (0x100 + the alert): it names no
+	// type of crypto/tls, and its text can be the peer's reason phrase
+	var transport *quic.TransportError
+	if errors.As(err, &transport) && transport.ErrorCode.IsCryptoError() {
+		return true
+	}
+	if inChain(err, func(e error) bool {
+		op, ok := e.(*net.OpError)
+		return ok && (op.Op == "remote error" || op.Op == "local error")
+	}) {
+		return true
 	}
 	if !dialing {
 		return false
@@ -1517,10 +1526,36 @@ func isTLSError(err error, dialing bool) bool {
 	return strings.Contains(text, "tls:") || strings.Contains(text, "x509:") || strings.Contains(text, "certificate")
 }
 
+// inChain: whether match holds for err or for an error that it wraps, also
+// through errors that wrap several (Unwrap() []error, as quic-go's TransportError
+// and fmt.Errorf with more than one %w do), where errors.Unwrap stops.
+func inChain(err error, match func(error) bool) bool {
+	for err != nil {
+		if match(err) {
+			return true
+		}
+		switch e := err.(type) {
+		case interface{ Unwrap() error }:
+			err = e.Unwrap()
+		case interface{ Unwrap() []error }:
+			for _, inner := range e.Unwrap() {
+				if inChain(inner, match) {
+					return true
+				}
+			}
+			return false
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // errorText: the words of err that name its failure. Without the `Get "URL": `
-// that http.Client puts before it, and without what the message quotes: the
-// status line or header line of a malformed response, a GOAWAY's debug data, a
-// URL. The server or the caller chose those words.
+// that http.Client puts before it, without the reason phrase of an HTTP/3 or QUIC
+// close that the peer sent, and without what the message quotes: the status line
+// or header line of a malformed response, a GOAWAY's debug data, a URL. The
+// server or the caller chose those words.
 func errorText(err error) string {
 	for {
 		ue, ok := err.(*url.Error)
@@ -1529,7 +1564,26 @@ func errorText(err error) string {
 		}
 		err = ue.Err
 	}
-	return quotedText.ReplaceAllString(err.Error(), `""`)
+	text := err.Error()
+	var h3 *http3.Error
+	if errors.As(err, &h3) && h3.Remote && h3.ErrorMessage != "" {
+		text = withoutReason(text, h3.Error(), h3.ErrorMessage)
+	}
+	var app *quic.ApplicationError
+	if errors.As(err, &app) && app.Remote && app.ErrorMessage != "" {
+		text = withoutReason(text, app.Error(), app.ErrorMessage)
+	}
+	var transport *quic.TransportError
+	if errors.As(err, &transport) && transport.Remote && transport.ErrorMessage != "" {
+		text = withoutReason(text, transport.Error(), transport.ErrorMessage)
+	}
+	return quotedText.ReplaceAllString(text, `""`)
+}
+
+// withoutReason: text with the error message full, which ends in ": " + reason,
+// ending before it.
+func withoutReason(text, full, reason string) string {
+	return strings.Replace(text, full, strings.TrimSuffix(full, ": "+reason), 1)
 }
 
 // quotedText: a string as Go's %q writes it.
