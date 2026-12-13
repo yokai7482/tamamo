@@ -82,6 +82,10 @@ If a connection disappears without a reset, for example after a NAT timeout or a
 
 A server can ask for a client certificate after a TLS 1.3 handshake, for example only for some paths, such as Apache with `SSLVerifyClient` inside a `<Location>` block. This is post-handshake authentication. tamamo does not support it, and neither does Chrome: such a server gets no certificate and refuses the request. Support would add an extension to the ClientHello that browsers do not send. requests supports it.
 
+### TLS 1.2 renegotiates once per connection
+
+A TLS 1.2 server can renegotiate the connection after it has read the request, for example to ask for a client certificate only for some paths, as IIS does, and Apache with `SSLVerifyClient` inside a `<Location>` block. tamamo takes part in the first renegotiation of a connection and sends the `cert=` certificate in it. It declines a second one, every one under a JA3 string without extension 65281 (`renegotiation_info`), and every one under the profiles `cloudscraper`, `confirmed_android`, `okhttp4_android_7` to `okhttp4_android_13`, and `urlconnection_android_7` to `urlconnection_android_9`. The request then raises `TLSError` with `stage="read"`, which is not retried.
+
 ### h2c works only with prior knowledge
 
 HTTP/2 over plain HTTP works only with prior knowledge (`http_version="2"` on an `http://` URL). Upgrading through an `Upgrade: h2c` header is not supported. Without `http_version="2"`, `http://` requests always use HTTP/1.1, as in browsers.

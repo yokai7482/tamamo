@@ -1429,6 +1429,8 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 		switch {
 		case dialing:
 			return "tls", "connect"
+		case tlsBreak(err) && stage == "connect":
+			return "connect", stage // a new HTTP/2 connection, before the request went out
 		case tlsBreak(err):
 			return "connection_closed", stage
 		}
@@ -1530,23 +1532,49 @@ func isTLSError(err error, dialing bool) bool {
 	return strings.Contains(text, "tls:") || strings.Contains(text, "x509:") || strings.Contains(text, "certificate")
 }
 
-// tlsBreak: a TLS failure after the handshake that refuses nothing - a record
-// that fails (a "local error" such as bad_record_mac, a malformed record header),
-// an alert of the peer that is no refusal (internal_error of a loaded server), a
-// QUIC close with such an alert. The connection broke, as by a reset, and the
-// request may have gone out. A refusal (TLS 1.3 refuses a client certificate after
-// the handshake) or a certificate that fails the check (a handshake that a 0-RTT
-// request went ahead of) stays a TLS failure: another attempt repeats it.
+// tlsBreak: a TLS failure after the handshake that another attempt may not meet:
+// a record damaged on the way (bad_record_mac, either side's; bytes that are no
+// TLS record) or the peer's internal_error (a loaded server), also as the close of
+// a QUIC connection. The connection broke, as by a reset, and the request may have
+// gone out. Any other failure repeats: a refusal (TLS 1.3 refuses a client
+// certificate after the handshake), a certificate that fails the check (a handshake
+// that a 0-RTT request went ahead of), a renegotiation (TLS 1.2: unexpected_message
+// or no_renegotiation), a message that the peer cannot decode.
 func tlsBreak(err error) bool {
-	if isCertificateError(err) || isRefusalAlert(err) {
+	if isCertificateError(err) {
 		return false
+	}
+	if alert, remote, ok := tlsAlert(err); ok {
+		return alert == 20 || remote && alert == 80 // bad_record_mac, internal_error
+	}
+	var record tls.RecordHeaderError
+	return errors.As(err, &record)
+}
+
+// tlsAlert: the TLS alert that ended the connection, sent (remote = false) or
+// received: crypto/tls and utls give it as a "local error" or "remote error" with
+// their unexported "type alert uint8", QUIC closes with CRYPTO_ERROR 0x100 + it.
+func tlsAlert(err error) (alert uint64, remote, ok bool) {
+	inChain(err, func(e error) bool {
+		op, isOp := e.(*net.OpError)
+		if !isOp || op.Op != "remote error" && op.Op != "local error" {
+			return false
+		}
+		v := reflect.ValueOf(op.Err)
+		if !v.IsValid() || v.Kind() != reflect.Uint8 {
+			return false
+		}
+		alert, remote, ok = v.Uint(), op.Op == "remote error", true
+		return true
+	})
+	if ok {
+		return alert, remote, true
 	}
 	var transport *quic.TransportError
 	if errors.As(err, &transport) && transport.ErrorCode.IsCryptoError() {
-		// either side's refusal: quic-go closes so on its own refusal too
-		return !refusalAlert(uint64(transport.ErrorCode - 0x100))
+		return uint64(transport.ErrorCode - 0x100), transport.Remote, true
 	}
-	return true
+	return 0, false, false
 }
 
 // inChain: whether match holds for err or for an error that it wraps, also

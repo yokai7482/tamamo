@@ -738,13 +738,11 @@ func (f *forwardProxyTransport) send(req *http.Request) (*http.Response, error) 
 		}
 		return nil, &proxyDialError{err: op.Err}
 	}
-	if f.proxy.https() {
-		switch {
-		case isRefusalAlert(err):
-			return nil, &proxyStreamError{err: &errProxyTLS{err}}
-		case isTLSError(err, false):
+	if f.proxy.https() && isTLSError(err, false) {
+		if tlsBreak(err) {
 			return nil, &proxyStreamError{err: err}
 		}
+		return nil, &proxyStreamError{err: &errProxyTLS{err}}
 	}
 	return nil, err
 }

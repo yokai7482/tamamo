@@ -84,8 +84,9 @@ func TestProxyTLSRefusalsThatAreFinal(t *testing.T) {
 
 // forwardProxyTransport.send (http:// requests through an https:// proxy): the
 // failures of the connection to the proxy are its dial's; a TLS failure after it
-// is a broken connection of the stage it came in, or the proxy's late alert for
-// proxy_cert, final.
+// is a broken connection of the stage it came in when another attempt may not
+// meet it (a damaged record, a loaded proxy), else final: the proxy's late alert
+// for proxy_cert, its renegotiation.
 func TestForwardProxyFailures(t *testing.T) {
 	sp, err := newSessionProxy("https://127.0.0.1:1", proxyOptions{})
 	if err != nil {
@@ -104,6 +105,7 @@ func TestForwardProxyFailures(t *testing.T) {
 		{"handshake alert", &net.OpError{Op: "proxyconnect", Net: "tcp", Err: &net.OpError{Op: "remote error", Err: alertTest(40)}},
 			"proxy", "connect", true},
 		{"late alert", &net.OpError{Op: "remote error", Err: alertTest(116)}, "proxy", "read", true},
+		{"renegotiation", &net.OpError{Op: "local error", Err: alertTest(10)}, "proxy", "read", true},
 		{"damaged record", &net.OpError{Op: "local error", Err: alertTest(20)}, "connection_closed", "read", false},
 		{"loaded proxy", &net.OpError{Op: "remote error", Err: alertTest(80)}, "connection_closed", "read", false},
 		{"malformed answer", errTest(`malformed HTTP status code "certificate"`), "request", "read", false},

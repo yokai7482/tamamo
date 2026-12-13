@@ -133,7 +133,7 @@ tamamo reads the variable when it loads the library on the first request. If the
 
 ## Install test dependencies
 
-To run the test suite, install the package with the `test` extra, which adds pytest, pytest-asyncio, and aioquic:
+To run the test suite, install the package with the `test` extra, which adds pytest, pytest-asyncio, aioquic, h2, and pyOpenSSL:
 
 ```shell
 python -m pip install -e ".[test]"

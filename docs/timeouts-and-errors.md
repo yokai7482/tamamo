@@ -299,9 +299,9 @@ The `kind` attribute of a `RequestError` names the failure. Each kind maps to on
 | --- | --- | --- |
 | `ConnectError` | `connect`, `dns` | The connection was refused, the host was not found, or the network is unreachable. |
 | `ProxyError` | `proxy` | The proxy is unreachable, the TLS handshake with an `https://` proxy failed, for example because its certificate failed the check or it wants a client certificate (`proxy_cert`), or the proxy refused the CONNECT request or SOCKS handshake, rejected the credentials, or asks for a scheme that `proxy_auth` does not answer. |
-| `TLSError` | `tls` | The handshake failed, the server's certificate failed verification, the server rejected the ClientHello, or the server wants a client certificate (`cert`) that it did not get or does not accept. When the server closes the connection before its alert is read, the request raises `ConnectionClosed` or `ConnectError` instead. |
+| `TLSError` | `tls` | The handshake failed, the server's certificate failed verification, the server rejected the ClientHello, or the server wants a client certificate (`cert`) that it did not get or does not accept. Also a TLS failure after the handshake that another attempt would meet again, such as a TLS 1.2 renegotiation that tamamo declines. When the server closes the connection before its alert is read, the request raises `ConnectionClosed` or `ConnectError` instead. |
 | `ProtocolError` | `protocol` | The server picked a protocol the session does not allow: HTTP/1.1 with `http_version="2"`, `h2` with `keep_alpn`, or no h2c support. The request was not sent. |
-| `ConnectionClosed` | `connection_closed` | The connection was closed or reset after it was established, its TLS failed after the handshake without a refusal (a damaged record, or an alert such as `internal_error`), or the server cut off the response. |
+| `ConnectionClosed` | `connection_closed` | The connection was closed or reset after it was established, its TLS broke after the handshake (a damaged record, or the server's `internal_error` alert), or the server cut off the response. |
 | `Timeout` | `timeout` | The `total` limit expired. |
 | `ConnectTimeout` | `connect_timeout` | The `connect` limit expired. |
 | `ReadTimeout` | `read_timeout` | The `read` limit expired. |
@@ -313,7 +313,7 @@ The `kind` attribute of a `RequestError` names the failure. Each kind maps to on
 | `StreamClosed` | `stream_closed`, `stream_not_read` | You read a stream that is already closed, or read `r.content` of an async stream before `await r.aread()`. |
 | `HTTPStatusError` | `http_status` | `r.raise_for_status()` found a status code outside 200-399. |
 
-A `ConnectError` usually means that the request did not go out. The exception is a `TLSError` or `ProxyError` whose `stage` is `write` or `read`: over TLS 1.3, a server or an `https://` proxy refuses a client certificate after the handshake, when the request may already be going out. The `stage` tells you how far the request got.
+A `ConnectError` usually means that the request did not go out. The exception is a `TLSError` or `ProxyError` whose `stage` is `write` or `read`: its TLS failed after the handshake, when the request may already be going out. For example, over TLS 1.3 a server or an `https://` proxy refuses a client certificate after the handshake, over TLS 1.2 a server renegotiates after it has read the request, and over HTTP/3 with 0-RTT the server's certificate can fail the check after the request has gone out. The `stage` tells you how far the request got.
 
 ## RequestError attributes
 

@@ -46,7 +46,7 @@ You need these tools:
 To set up the repository:
 
 1. Build the native library. For more information, see [Build the native library](#build-the-native-library).
-1. Install the package in editable mode with the test dependencies (pytest, pytest-asyncio, and aioquic):
+1. Install the package in editable mode with the test dependencies (pytest, pytest-asyncio, aioquic, h2, and pyOpenSSL):
 
    ```shell
    pip install -e ".[test]"
