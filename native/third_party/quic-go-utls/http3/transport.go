@@ -299,15 +299,19 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry in
 		// open, out of reach of Close, until the server closed it; the next request
 		// opened a new connection
 		var unusable *errConnUnusable
-		if errors.As(err, &unusable) || cl.conn.Context().Err() != nil {
+		var unprocessed *errUnprocessed
+		if errors.As(err, &unusable) || errors.As(err, &unprocessed) || cl.conn.Context().Err() != nil {
 			t.retireClient(hostname, cl)
 		}
 		// tamamo: a rejected request is sent again on its connection. If the server is
 		// shutting that connection down (a GOAWAY came with the rejection), opening the
 		// stream fails, nothing is sent, the connection has just left the pool, and the
 		// request gets a third try, on a new connection. So does a request whose stream
-		// failed to open twice (errConnUnusable): nothing was sent either time
-		if retry == 2 || retry == 1 && unusable == nil {
+		// failed to open twice (errConnUnusable): nothing was sent either time. And so
+		// does a request that the server's GOAWAY says it did not process
+		// (errUnprocessed): the resend may have gone out before the client read the
+		// GOAWAY, which came with the rejection
+		if retry == 2 || retry == 1 && unusable == nil && unprocessed == nil {
 			return nil, err
 		}
 
@@ -321,6 +325,11 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry in
 }
 
 func canRetryRequest(err error, req *http.Request) (*http.Request, error) {
+	// tamamo: not processed, but the body may have gone out
+	var unprocessed *errUnprocessed
+	if errors.As(err, &unprocessed) {
+		return rewindRequest(err, req)
+	}
 	// error occurred while opening the stream, we can be sure that the request wasn't sent out
 	var connErr *errConnUnusable
 	if errors.As(err, &connErr) {

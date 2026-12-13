@@ -142,13 +142,18 @@ func (c *Conn) clearStream(str *stateTrackingStream) {
 	if c.idleTimeout > 0 && len(c.streams) == 0 {
 		c.idleTimer.Reset(c.idleTimeout)
 	}
-	// The server is performing a graceful shutdown.
-	// If no more streams are remaining, close the connection.
-	if c.maxStreamID != invalidStreamID {
-		if len(c.streams) == 0 {
-			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
-		}
-	}
+	// tamamo: as in Chrome, a connection that the server is shutting down (GOAWAY)
+	// stays open after its last stream, until the server closes it or it times out.
+	// Upstream closed it with H3_NO_ERROR, which no browser sends.
+}
+
+// unprocessed tells whether a GOAWAY of the server says that it did not process the
+// request on the stream: the stream is at or above the GOAWAY's ID (RFC 9114 5.2;
+// tamamo).
+func (c *Conn) unprocessed(id quic.StreamID) bool {
+	c.streamMx.Lock()
+	defer c.streamMx.Unlock()
+	return c.maxStreamID != invalidStreamID && id >= c.maxStreamID
 }
 
 // forgetEarlyStreams drops the request streams of 0-RTT data the server rejected:
@@ -169,16 +174,10 @@ func (c *Conn) openRequestStream(
 ) (*RequestStream, error) {
 	c.streamMx.Lock()
 	maxStreamID := c.maxStreamID
-	var nextStreamID quic.StreamID
-	if c.lastStreamID == invalidStreamID {
-		nextStreamID = 0
-	} else {
-		nextStreamID = c.lastStreamID + 4
-	}
 	c.streamMx.Unlock()
-	// Streams with stream ID equal to or greater than the stream ID carried in the GOAWAY frame
-	// will be rejected, see section 5.2 of RFC 9114.
-	if maxStreamID != invalidStreamID && nextStreamID >= maxStreamID {
+	// tamamo: as in Chrome, a connection takes no new request after a GOAWAY, even
+	// on a stream below its ID (upstream took those)
+	if maxStreamID != invalidStreamID {
 		return nil, errGoAway
 	}
 
@@ -190,7 +189,15 @@ func (c *Conn) openRequestStream(
 	c.streamMx.Lock()
 	c.streams[str.StreamID()] = hstr
 	c.lastStreamID = str.StreamID()
+	goneAway := c.maxStreamID != invalidStreamID && str.StreamID() >= c.maxStreamID
 	c.streamMx.Unlock()
+	if goneAway {
+		// tamamo: a GOAWAY came while the stream opened, and the server will not
+		// process it. Nothing was sent on it yet.
+		hstr.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		hstr.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		return nil, errGoAway
+	}
 	rsp := &http.Response{}
 	trace := httptrace.ContextClientTrace(ctx)
 	return newRequestStream(
@@ -429,13 +436,20 @@ func (c *Conn) handleControlStream(str *quic.ReceiveStream) {
 			return
 		}
 		c.maxStreamID = goaway.StreamID
-		hasActiveStreams := len(c.streams) > 0
+		var unprocessed []*stateTrackingStream
+		for id, s := range c.streams {
+			if id >= goaway.StreamID {
+				unprocessed = append(unprocessed, s)
+			}
+		}
 		c.streamMx.Unlock()
-
-		// immediately close the connection if there are currently no active requests
-		if !hasActiveStreams {
-			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
-			return
+		// tamamo: the requests that the server will not process fail at once, and the
+		// transport sends them again on a new connection, as Chrome does
+		// (ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED). Upstream left them to the server.
+		for _, s := range unprocessed {
+			s.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+			s.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+			c.decoder.CancelStream(int64(s.StreamID()))
 		}
 	}
 }

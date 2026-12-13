@@ -669,7 +669,21 @@ diff --git a/http3/client.go b/http3/client.go
  	"time"
  
  	http "github.com/bogdanfinn/fhttp"
-@@ -73,8 +74,12 @@
+@@ -39,6 +40,13 @@
+ func (e *errConnUnusable) Unwrap() error { return e.e }
+ func (e *errConnUnusable) Error() string { return fmt.Sprintf("http3: conn unusable: %s", e.e.Error()) }
+ 
++// errUnprocessed (tamamo): the server did not process the request, but its body
++// may have gone out. The transport sends it again on a new connection.
++type errUnprocessed struct{ e error }
++
++func (e *errUnprocessed) Unwrap() error { return e.e }
++func (e *errUnprocessed) Error() string { return e.e.Error() }
++
+ const max1xxResponses = 5 // arbitrary bound on number of informational responses
+ 
+ var defaultQuicConfig = &quic.Config{
+@@ -73,8 +81,12 @@
  	priorityParam uint32
  
  	// maxResponseHeaderBytes specifies a limit on how many response bytes are
@@ -683,7 +697,7 @@ diff --git a/http3/client.go b/http3/client.go
  
  	// disableCompression, if true, prevents the Transport from requesting compression with an
  	// "Accept-Encoding: gzip" request header when the Request contains no existing Accept-Encoding value.
-@@ -87,9 +92,90 @@
+@@ -87,9 +99,90 @@
  
  	requestWriter *requestWriter
  	decoder       *qpack.Decoder
@@ -774,7 +788,7 @@ diff --git a/http3/client.go b/http3/client.go
  
  func newClientConn(
  	conn *quic.Conn,
-@@ -104,6 +190,8 @@
+@@ -104,6 +197,8 @@
  	maxResponseHeaderBytes int,
  	disableCompression bool,
  	logger *slog.Logger,
@@ -783,7 +797,7 @@ diff --git a/http3/client.go b/http3/client.go
  ) *ClientConn {
  	c := &ClientConn{
  		enableDatagrams:         enableDatagrams,
-@@ -114,19 +202,47 @@
+@@ -114,19 +209,47 @@
  		priorityParam:           priorityParam,
  		disableCompression:      disableCompression,
  		logger:                  logger,
@@ -834,7 +848,7 @@ diff --git a/http3/client.go b/http3/client.go
  	c.conn = newConnection(
  		conn.Context(),
  		conn,
-@@ -135,9 +251,37 @@
+@@ -135,9 +258,37 @@
  		c.logger,
  		0,
  	)
@@ -873,7 +887,7 @@ diff --git a/http3/client.go b/http3/client.go
  			if c.logger != nil {
  				c.logger.Debug("Setting up connection failed", "error", err)
  			}
-@@ -157,10 +301,23 @@
+@@ -157,10 +308,23 @@
  }
  
  func (c *ClientConn) setupConn() error {
@@ -897,7 +911,7 @@ diff --git a/http3/client.go b/http3/client.go
  	}
  	b := make([]byte, 0, 64)
  	b = quicvarint.Append(b, streamTypeControlStream)
-@@ -169,11 +326,17 @@
+@@ -169,11 +333,17 @@
  		Datagram:            c.enableDatagrams,
  		Other:               c.additionalSettings,
  		OtherOrder:          c.additionalSettingsOrder,
@@ -917,7 +931,7 @@ diff --git a/http3/client.go b/http3/client.go
  			Other:               maps.Clone(c.additionalSettings),
  		}
  		if c.enableDatagrams {
-@@ -201,6 +364,9 @@
+@@ -201,6 +371,9 @@
  	// Send GREASE frames if enabled (Chrome behavior)
  	if c.sendGreaseFrames {
  		b = appendGreaseFrame(b)
@@ -927,7 +941,7 @@ diff --git a/http3/client.go b/http3/client.go
  	}
  
  	_, err = str.Write(b)
-@@ -304,6 +470,30 @@
+@@ -304,6 +477,35 @@
  }
  
  func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
@@ -940,7 +954,12 @@ diff --git a/http3/client.go b/http3/client.go
 +		if req, err = rewindRequest(err, req); err != nil {
 +			return nil, err
 +		}
-+		return c.roundTripEarly(req, &early)
++		rsp, err = c.roundTripEarly(req, &early)
++		var unusable *errConnUnusable
++		if errors.As(err, &unusable) {
++			// the body went out with the 0-RTT data: the transport reads it again
++			err = &errUnprocessed{e: err}
++		}
 +	}
 +	return rsp, err
 +}
@@ -958,7 +977,7 @@ diff --git a/http3/client.go b/http3/client.go
  	// Immediately send out this request, if this is a 0-RTT request.
  	switch req.Method {
  	case MethodGet0RTT:
-@@ -317,9 +507,40 @@
+@@ -317,9 +519,40 @@
  		req = &reqCopy
  		req.Method = http.MethodHead
  	default:
@@ -999,7 +1018,7 @@ diff --git a/http3/client.go b/http3/client.go
  		case <-req.Context().Done():
  			return nil, req.Context().Err()
  		}
-@@ -362,9 +583,22 @@
+@@ -362,15 +595,32 @@
  		case <-req.Context().Done():
  			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
  			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
@@ -1022,7 +1041,18 @@ diff --git a/http3/client.go b/http3/client.go
  
  	rsp, err := c.doRequest(req, str)
  	if err != nil { // if any error occurred
-@@ -439,11 +673,23 @@
+ 		close(reqDone)
+ 		<-done
+-		return nil, maybeReplaceError(err)
++		err = maybeReplaceError(err)
++		if c.conn.unprocessed(str.StreamID()) {
++			err = &errUnprocessed{e: err} // tamamo
++		}
++		return nil, err
+ 	}
+ 	return rsp, maybeReplaceError(err)
+ }
+@@ -439,11 +689,23 @@
  
  func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Response, error) {
  	trace := httptrace.ContextClientTrace(req.Context())
@@ -1185,7 +1215,7 @@ diff --git a/http3/conn.go b/http3/conn.go
  }
  
  func newConnection(
-@@ -126,11 +130,15 @@
+@@ -126,21 +130,39 @@
  	c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "idle timeout")
  }
  
@@ -1203,10 +1233,25 @@ diff --git a/http3/conn.go b/http3/conn.go
  	if c.idleTimeout > 0 && len(c.streams) == 0 {
  		c.idleTimer.Reset(c.idleTimeout)
  	}
-@@ -141,6 +149,15 @@
- 			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
- 		}
- 	}
+-	// The server is performing a graceful shutdown.
+-	// If no more streams are remaining, close the connection.
+-	if c.maxStreamID != invalidStreamID {
+-		if len(c.streams) == 0 {
+-			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+-		}
+-	}
++	// tamamo: as in Chrome, a connection that the server is shutting down (GOAWAY)
++	// stays open after its last stream, until the server closes it or it times out.
++	// Upstream closed it with H3_NO_ERROR, which no browser sends.
++}
++
++// unprocessed tells whether a GOAWAY of the server says that it did not process the
++// request on the stream: the stream is at or above the GOAWAY's ID (RFC 9114 5.2;
++// tamamo).
++func (c *Conn) unprocessed(id quic.StreamID) bool {
++	c.streamMx.Lock()
++	defer c.streamMx.Unlock()
++	return c.maxStreamID != invalidStreamID && id >= c.maxStreamID
 +}
 +
 +// forgetEarlyStreams drops the request streams of 0-RTT data the server rejected:
@@ -1219,7 +1264,40 @@ diff --git a/http3/conn.go b/http3/conn.go
  }
  
  func (c *Conn) openRequestStream(
-@@ -178,7 +195,7 @@
+@@ -152,16 +174,10 @@
+ ) (*RequestStream, error) {
+ 	c.streamMx.Lock()
+ 	maxStreamID := c.maxStreamID
+-	var nextStreamID quic.StreamID
+-	if c.lastStreamID == invalidStreamID {
+-		nextStreamID = 0
+-	} else {
+-		nextStreamID = c.lastStreamID + 4
+-	}
+ 	c.streamMx.Unlock()
+-	// Streams with stream ID equal to or greater than the stream ID carried in the GOAWAY frame
+-	// will be rejected, see section 5.2 of RFC 9114.
+-	if maxStreamID != invalidStreamID && nextStreamID >= maxStreamID {
++	// tamamo: as in Chrome, a connection takes no new request after a GOAWAY, even
++	// on a stream below its ID (upstream took those)
++	if maxStreamID != invalidStreamID {
+ 		return nil, errGoAway
+ 	}
+ 
+@@ -173,12 +189,20 @@
+ 	c.streamMx.Lock()
+ 	c.streams[str.StreamID()] = hstr
+ 	c.lastStreamID = str.StreamID()
++	goneAway := c.maxStreamID != invalidStreamID && str.StreamID() >= c.maxStreamID
+ 	c.streamMx.Unlock()
++	if goneAway {
++		// tamamo: a GOAWAY came while the stream opened, and the server will not
++		// process it. Nothing was sent on it yet.
++		hstr.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
++		hstr.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
++		return nil, errGoAway
++	}
+ 	rsp := &http.Response{}
  	trace := httptrace.ContextClientTrace(ctx)
  	return newRequestStream(
  		newStream(hstr, c, trace, func(r io.Reader, hf *headersFrame) error {
@@ -1228,7 +1306,7 @@ diff --git a/http3/conn.go b/http3/conn.go
  			if err != nil {
  				return err
  			}
-@@ -194,24 +211,32 @@
+@@ -194,24 +218,32 @@
  	), nil
  }
  
@@ -1264,7 +1342,7 @@ diff --git a/http3/conn.go b/http3/conn.go
  		maybeQlogInvalidHeadersFrame(c.qlogger, streamID, hf.Length)
  		return nil, err
  	}
-@@ -281,8 +306,11 @@
+@@ -281,8 +313,11 @@
  			case streamTypeQPACKEncoderStream:
  				if isFirst := rcvdQPACKEncoderStr.CompareAndSwap(false, true); !isFirst {
  					c.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "duplicate QPACK encoder stream")
@@ -1278,7 +1356,7 @@ diff --git a/http3/conn.go b/http3/conn.go
  				return
  			case streamTypeQPACKDecoderStream:
  				if isFirst := rcvdQPACKDecoderStr.CompareAndSwap(false, true); !isFirst {
-@@ -294,6 +322,9 @@
+@@ -294,6 +329,9 @@
  				if c.isServer {
  					// only the server can push
  					c.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "")
@@ -1288,6 +1366,33 @@ diff --git a/http3/conn.go b/http3/conn.go
  				} else {
  					// we never increased the Push ID, so we don't expect any push streams
  					c.CloseWithError(quic.ApplicationErrorCode(ErrCodeIDError), "")
+@@ -398,13 +436,20 @@
+ 			return
+ 		}
+ 		c.maxStreamID = goaway.StreamID
+-		hasActiveStreams := len(c.streams) > 0
++		var unprocessed []*stateTrackingStream
++		for id, s := range c.streams {
++			if id >= goaway.StreamID {
++				unprocessed = append(unprocessed, s)
++			}
++		}
+ 		c.streamMx.Unlock()
+-
+-		// immediately close the connection if there are currently no active requests
+-		if !hasActiveStreams {
+-			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+-			return
++		// tamamo: the requests that the server will not process fail at once, and the
++		// transport sends them again on a new connection, as Chrome does
++		// (ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED). Upstream left them to the server.
++		for _, s := range unprocessed {
++			s.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
++			s.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
++			c.decoder.CancelStream(int64(s.StreamID()))
+ 		}
+ 	}
+ }
 diff --git a/http3/error.go b/http3/error.go
 --- a/http3/error.go
 +++ b/http3/error.go
@@ -2068,7 +2173,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  		return nil, cl.dialErr
  	}
  	defer cl.useCount.Add(-1)
-@@ -275,16 +294,28 @@
+@@ -275,21 +294,42 @@
  			return nil, err
  		default:
  		}
@@ -2078,15 +2183,19 @@ diff --git a/http3/transport.go b/http3/transport.go
 +		// open, out of reach of Close, until the server closed it; the next request
 +		// opened a new connection
 +		var unusable *errConnUnusable
-+		if errors.As(err, &unusable) || cl.conn.Context().Err() != nil {
++		var unprocessed *errUnprocessed
++		if errors.As(err, &unusable) || errors.As(err, &unprocessed) || cl.conn.Context().Err() != nil {
 +			t.retireClient(hostname, cl)
 +		}
 +		// tamamo: a rejected request is sent again on its connection. If the server is
 +		// shutting that connection down (a GOAWAY came with the rejection), opening the
 +		// stream fails, nothing is sent, the connection has just left the pool, and the
 +		// request gets a third try, on a new connection. So does a request whose stream
-+		// failed to open twice (errConnUnusable): nothing was sent either time
-+		if retry == 2 || retry == 1 && unusable == nil {
++		// failed to open twice (errConnUnusable): nothing was sent either time. And so
++		// does a request that the server's GOAWAY says it did not process
++		// (errUnprocessed): the resend may have gone out before the client read the
++		// GOAWAY, which came with the rejection
++		if retry == 2 || retry == 1 && unusable == nil && unprocessed == nil {
  			return nil, err
  		}
  
@@ -2100,7 +2209,17 @@ diff --git a/http3/transport.go b/http3/transport.go
  	}
  	return rsp, nil
  }
-@@ -302,6 +333,11 @@
+ 
+ func canRetryRequest(err error, req *http.Request) (*http.Request, error) {
++	// tamamo: not processed, but the body may have gone out
++	var unprocessed *errUnprocessed
++	if errors.As(err, &unprocessed) {
++		return rewindRequest(err, req)
++	}
+ 	// error occurred while opening the stream, we can be sure that the request wasn't sent out
+ 	var connErr *errConnUnusable
+ 	if errors.As(err, &connErr) {
+@@ -302,6 +342,11 @@
  	if !errors.As(err, &e) || e.ErrorCode != ErrCodeRequestRejected {
  		return nil, err
  	}
@@ -2112,7 +2231,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	// if the body is nil (or http.NoBody), it's safe to reuse this request and its body
  	if req.Body == nil || req.Body == http.NoBody {
  		return req, nil
-@@ -393,6 +429,16 @@
+@@ -393,6 +438,16 @@
  	}
  	// Replace existing ALPNs by H3
  	tlsConf.NextProtos = []string{NextProtoH3}
@@ -2129,7 +2248,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  
  	dial := t.Dial
  	if dial == nil {
-@@ -446,13 +492,39 @@
+@@ -446,13 +501,39 @@
  	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
  }
  
@@ -2172,7 +2291,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  }
  
  // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.
-@@ -475,6 +547,8 @@
+@@ -475,6 +556,8 @@
  		t.MaxResponseHeaderBytes,
  		t.DisableCompression,
  		t.Logger,
@@ -2181,7 +2300,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	)
  }
  
-@@ -489,6 +563,10 @@
+@@ -489,6 +572,10 @@
  		}
  	}
  	t.clients = nil
@@ -2192,7 +2311,7 @@ diff --git a/http3/transport.go b/http3/transport.go
  	if t.transport != nil {
  		if err := t.transport.Close(); err != nil {
  			return err
-@@ -544,4 +622,10 @@
+@@ -544,4 +631,10 @@
  			delete(t.clients, hostname)
  		}
  	}

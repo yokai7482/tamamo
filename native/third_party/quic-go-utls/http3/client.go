@@ -40,6 +40,13 @@ type errConnUnusable struct{ e error }
 func (e *errConnUnusable) Unwrap() error { return e.e }
 func (e *errConnUnusable) Error() string { return fmt.Sprintf("http3: conn unusable: %s", e.e.Error()) }
 
+// errUnprocessed (tamamo): the server did not process the request, but its body
+// may have gone out. The transport sends it again on a new connection.
+type errUnprocessed struct{ e error }
+
+func (e *errUnprocessed) Unwrap() error { return e.e }
+func (e *errUnprocessed) Error() string { return e.e.Error() }
+
 const max1xxResponses = 5 // arbitrary bound on number of informational responses
 
 var defaultQuicConfig = &quic.Config{
@@ -479,7 +486,12 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 		if req, err = rewindRequest(err, req); err != nil {
 			return nil, err
 		}
-		return c.roundTripEarly(req, &early)
+		rsp, err = c.roundTripEarly(req, &early)
+		var unusable *errConnUnusable
+		if errors.As(err, &unusable) {
+			// the body went out with the 0-RTT data: the transport reads it again
+			err = &errUnprocessed{e: err}
+		}
 	}
 	return rsp, err
 }
@@ -604,7 +616,11 @@ func (c *ClientConn) roundTripEarly(req *http.Request, earlyOut *bool) (*http.Re
 	if err != nil { // if any error occurred
 		close(reqDone)
 		<-done
-		return nil, maybeReplaceError(err)
+		err = maybeReplaceError(err)
+		if c.conn.unprocessed(str.StreamID()) {
+			err = &errUnprocessed{e: err} // tamamo
+		}
+		return nil, err
 	}
 	return rsp, maybeReplaceError(err)
 }

@@ -1026,6 +1026,86 @@ def test_a_request_rejected_by_a_server_that_shuts_down_goes_on_a_new_connection
     assert len(requests) == 4 and len(set(requests[:3])) == 1 and requests[3] != requests[0], requests
 
 
+@pytest.mark.parametrize("goaway_first", [True, False])
+def test_a_request_rejected_together_with_a_goaway_goes_on_a_new_connection(native, goaway_first):
+    # a server shutting down sends GOAWAY and rejects the request in the same flush.
+    # The client reads the two on different goroutines, so the rejection could win:
+    # the request went again on the dying connection, was rejected again and failed,
+    # about 1 time in 5. A request that the GOAWAY says the server did not process
+    # goes on a new connection, whichever comes first
+    from h3raw import STATUS_200, RawH3Server, frame, varint
+
+    def respond(proto, sid):
+        if proto is not srv.protocols[0]:
+            proto._quic.send_stream_data(sid, frame(1, b"\x00\x00" + STATUS_200) + frame(0, b"ok"), end_stream=True)
+        elif sid != 0:  # the GOAWAY came: a later stream is rejected too
+            proto._quic.reset_stream(sid, 0x10B)
+        elif goaway_first:
+            proto._quic.send_stream_data(3, frame(7, varint(0)))  # GOAWAY, on the control stream
+            proto._quic.reset_stream(sid, 0x10B)  # H3_REQUEST_REJECTED
+        else:
+            proto._quic.reset_stream(sid, 0x10B)
+            proto._quic.send_stream_data(3, frame(7, varint(0)))
+
+    failures = []
+    for i in range(20):
+        srv = RawH3Server(respond)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                with Session(verify=False, timeout=10, http_version="3", retries=tamamo.Retry(total=0)) as s:
+                    try:
+                        r = s.post(f"https://127.0.0.1:{srv.port}/", data=b"once")
+                        assert (r.status_code, r.text, r.used_protocol) == (200, "ok", "HTTP/3.0")
+                    except tamamo.TLSClientError as e:
+                        failures.append(f"{i}: {e!r}")
+        finally:
+            srv.close()
+    assert not failures, failures
+
+
+def test_a_request_that_a_goaway_left_unprocessed_goes_on_a_new_connection_at_once(native):
+    # a GOAWAY with the id of a request in flight says the server will not process it
+    # (RFC 9114 5.2). As in Chrome, the client cancels it (H3_REQUEST_CANCELLED) and
+    # sends it again on a new connection at once. It waited for the server: here until
+    # its timeout, as the server never resets it. The connection stays open, as in
+    # Chrome: the client sent CONNECTION_CLOSE H3_NO_ERROR once it had no stream
+    from aioquic.quic.events import ConnectionTerminated, StopSendingReceived, StreamReset
+    from h3raw import STATUS_200, RawH3Server, frame, varint
+
+    cancelled, closed = [], []
+
+    def respond(proto, sid):
+        if proto is srv.protocols[0]:
+            proto._quic.send_stream_data(3, frame(7, varint(sid)))  # GOAWAY, on the control stream
+            return
+        proto._quic.send_stream_data(sid, frame(1, b"\x00\x00" + STATUS_200) + frame(0, b"ok"), end_stream=True)
+
+    def on_event(proto, ev):
+        if isinstance(ev, (StreamReset, StopSendingReceived)) and proto is srv.protocols[0]:
+            cancelled.append((type(ev).__name__, ev.stream_id, ev.error_code))
+        if isinstance(ev, ConnectionTerminated):
+            closed.append(ev.error_code)
+
+    srv = RawH3Server(respond, on_event=on_event)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with Session(verify=False, timeout=10, http_version="3", retries=tamamo.Retry(total=0)) as s:
+                start = time.monotonic()
+                r = s.post(f"https://127.0.0.1:{srv.port}/", data=b"once")
+                took = time.monotonic() - start
+                assert (r.status_code, r.text, r.used_protocol) == (200, "ok", "HTTP/3.0")
+                assert took < 3, took
+                time.sleep(0.2)
+                assert closed == []
+    finally:
+        srv.close()
+    assert srv.connections == 2
+    # STOP_SENDING; no RESET_STREAM, as the request had gone out whole
+    assert cancelled == [("StopSendingReceived", 0, 0x10C)], cancelled
+
+
 @pytest.mark.parametrize("field", ["upper", "eof", "pseudo", "content_length", "trailer"])
 def test_a_malformed_response_names_no_failure(native, field):
     # the names and values of a malformed HTTP/3 response are the server's words: a
