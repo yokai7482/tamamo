@@ -313,6 +313,7 @@ def test_a_proxy_that_refuses_raises_a_final_proxy_error(native, files, https_pr
     # for a GET; a POST raises it, as the request may have gone out. Never the
     # write to the connection that the alert closed ("use of closed network connection")
     proxy = https_proxy(version=version)
+    refused = 0
     with Session(verify=False, timeout=10, retries=3, proxy=proxy.url(), proxy_verify=False,
                  cert=files["ec.pem"]) as s:
         for _ in range(10):
@@ -324,9 +325,11 @@ def test_a_proxy_that_refuses_raises_a_final_proxy_error(native, files, https_pr
                     assert isinstance(error, tamamo.ProxyError), repr(error)
                     assert f"proxy: remote error: tls: {alert} [{method} " in str(error)
                     assert not error.retryable
+                    refused += 1
                 else:
                     assert error.retryable and "use of closed" not in str(error), repr(error)
-    assert 20 <= proxy.conns <= 25 and proxy.log == []
+    # the reset is rare (1 in 25 to 100 POSTs): most get the alert
+    assert refused >= 14 and 20 <= proxy.conns <= 25 and proxy.log == []
 
 
 def test_a_redirect_hop_through_the_proxy_presents_proxy_cert(native, files, https_proxy, targets):

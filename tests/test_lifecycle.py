@@ -470,6 +470,56 @@ def test_connection_info_reports_reuse_and_timings(server):
     assert first.request_id and first.request_id != second.request_id
 
 
+@pytest.mark.parametrize("protocol", ["1.1", "2"])
+def test_an_upload_answered_early_has_its_write_in_the_timings(protocol):
+    # a server that answers before the body has gone out (413): the write counts up
+    # to the response, so the phases still add up to total
+    from test_protocol import H2Server
+
+    class Early(H2Server):
+        def _respond(self, s, stream):
+            s.sendall(self._frame(1, 5, stream, b"\x8c"))  # :status 400, END_STREAM|END_HEADERS
+
+    def serve(c: socket.socket) -> None:
+        with c:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                buf += c.recv(65536)
+            c.sendall(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n")
+            time.sleep(0.3)
+            try:
+                while c.recv(65536):
+                    time.sleep(0.01)
+            except OSError:
+                pass
+
+    if protocol == "2":
+        h2 = Early()
+        url, close = f"https://127.0.0.1:{h2.port}/", h2.close
+    else:
+        listener = socket.create_server(("127.0.0.1", 0))
+
+        def accept() -> None:
+            while True:
+                try:
+                    c, _ = listener.accept()
+                except OSError:
+                    return
+                threading.Thread(target=serve, args=(c,), daemon=True).start()
+        threading.Thread(target=accept, daemon=True).start()
+        url, close = f"http://127.0.0.1:{listener.getsockname()[1]}/", listener.close
+    try:
+        with Session(verify=False, timeout=10, http_version=protocol) as session:
+            response = session.post(url, data=b"x" * (4 << 20))
+    finally:
+        close()
+    assert response.status_code == (400 if protocol == "2" else 413)
+    timings = response.connection_info["timings"]
+    assert timings["write"] is not None and timings["wait"] is not None
+    phases = sum(timings[k] or 0 for k in ("redirects", "connect", "write", "wait", "body"))
+    assert abs(phases - timings["total"]) < 0.01
+
+
 # -- proxy isolation -------------------------------------------------------------------
 
 def test_per_request_proxy_is_not_ignored_by_an_existing_session(server, raw):

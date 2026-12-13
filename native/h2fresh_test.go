@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	stdtls "crypto/tls"
 	"errors"
@@ -182,13 +183,15 @@ func TestFreshConnResetFails(t *testing.T) {
 }
 
 // failingConn: one end of a pipe whose writes fail with writeErr once fail is
-// set; its reads then end with readErr, or (readErr nil) wait for the close and
-// end with net.ErrClosed, as a socket's.
+// set; its reads then end with readErr (or give frames, then io.EOF: what the
+// server sent before it closed), or (neither) wait for the close and end with
+// net.ErrClosed, as a socket's.
 type failingConn struct {
 	net.Conn
 	fail     atomic.Bool
 	writeErr error
 	readErr  error
+	frames   *bytes.Reader
 	failed   chan struct{}
 	closed   chan struct{}
 	once     sync.Once
@@ -211,14 +214,20 @@ func (c *failingConn) Write(p []byte) (int, error) {
 }
 
 func (c *failingConn) Read(p []byte) (int, error) {
-	if c.readErr != nil {
+	if c.readErr != nil || c.frames != nil {
 		select {
 		case <-c.failed:
 		case <-c.closed:
 		}
 		select {
-		case <-c.failed: // the alert came before the close
-			return 0, c.readErr
+		case <-c.failed: // the alert (the frames) came before the close
+			if c.frames == nil {
+				return 0, c.readErr
+			}
+			if c.frames.Len() > 0 {
+				return c.frames.Read(p)
+			}
+			return 0, io.EOF
 		default:
 			return 0, net.ErrClosed
 		}
@@ -236,13 +245,14 @@ func (c *failingConn) Close() error {
 }
 
 // failedHeadersPost: a POST over conn, a new connection whose writes fail from
-// GotConn on, so at the request's HEADERS; dials counts the connections.
-func failedHeadersPost(t *testing.T, conn *failingConn) (dials int32, err error) {
+// GotConn on, so at the request's HEADERS; dials counts the connections, and a
+// second one fails with errSecondConn.
+func failedHeadersPost(t *testing.T, conn *failingConn, body io.Reader) (dials int32, err error) {
 	var n atomic.Int32
 	tr := &http2.Transport{
 		DialTLSContext: func(context.Context, string, string, *tls.Config) (net.Conn, error) {
 			if n.Add(1) > 1 {
-				return nil, errors.New("a second connection")
+				return nil, errSecondConn
 			}
 			return conn, nil
 		},
@@ -253,7 +263,7 @@ func failedHeadersPost(t *testing.T, conn *failingConn) (dials int32, err error)
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GotConn: func(httptrace.GotConnInfo) { conn.fail.Store(true) },
 	})
-	req, err := http.NewRequestWithContext(ctx, "POST", "https://example.test/", nil)
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://example.test/", body)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -264,11 +274,13 @@ func failedHeadersPost(t *testing.T, conn *failingConn) (dials int32, err error)
 	return n.Load(), err
 }
 
+var errSecondConn = errors.New("a second connection")
+
 // The HEADERS of the first request on a new connection fail to go out, as the
 // server reset it: not sent, with the write's error (the read loop saw only the close).
 func TestFreshConnHeadersResetIsNotSent(t *testing.T) {
 	reset := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.ECONNRESET)}
-	dials, err := failedHeadersPost(t, newFailingConn(reset, nil))
+	dials, err := failedHeadersPost(t, newFailingConn(reset, nil), nil)
 	var notSent *http2.NotSentError
 	if !errors.As(err, &notSent) || !errors.Is(err, syscall.ECONNRESET) {
 		t.Fatalf("%T: %v", err, err)
@@ -287,7 +299,7 @@ func TestFreshConnHeadersResetIsNotSent(t *testing.T) {
 func TestFreshConnHeadersAfterAlertIsNotSent(t *testing.T) {
 	alert := errors.New("remote error: tls: certificate required")
 	closed := &net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed}
-	dials, err := failedHeadersPost(t, newFailingConn(closed, alert))
+	dials, err := failedHeadersPost(t, newFailingConn(closed, alert), nil)
 	var notSent *http2.NotSentError
 	if !errors.As(err, &notSent) || !errors.Is(err, alert) {
 		t.Fatalf("%T: %v", err, err)
@@ -298,4 +310,90 @@ func TestFreshConnHeadersAfterAlertIsNotSent(t *testing.T) {
 	if dials != 1 {
 		t.Errorf("%d connections, want 1", dials)
 	}
+}
+
+// ... or as the server drained it (GOAWAY): tried once more on a new connection,
+// a body by GetBody - and without GetBody (roundTrip closed the body), not sent.
+func TestFreshConnHeadersAfterGoAway(t *testing.T) {
+	var frames bytes.Buffer
+	if err := http2.NewFramer(&frames, nil).WriteGoAway(0, http2.ErrCodeNo, nil); err != nil {
+		t.Fatal(err)
+	}
+	closed := &net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed}
+	goAwayConn := func() *failingConn {
+		conn := newFailingConn(closed, nil)
+		conn.frames = bytes.NewReader(frames.Bytes())
+		return conn
+	}
+	dials, err := failedHeadersPost(t, goAwayConn(), bytes.NewReader([]byte("body")))
+	if !errors.Is(err, errSecondConn) || dials != 2 {
+		t.Errorf("GetBody: %d connections, %T: %v", dials, err, err)
+	}
+	dials, err = failedHeadersPost(t, goAwayConn(), io.MultiReader(bytes.NewReader([]byte("body"))))
+	var notSent *http2.NotSentError
+	var goAway http2.GoAwayError
+	if !errors.As(err, &notSent) || !errors.As(err, &goAway) || dials != 1 {
+		t.Errorf("no GetBody: %d connections, %T: %v", dials, err, err)
+	}
+}
+
+// A reused connection keeps its behaviour: a failed HEADERS write is its error,
+// not "not sent" (the server may have taken the requests before).
+func TestReusedConnHeadersResetIsItsError(t *testing.T) {
+	addr, _ := freshConnServer(t, "goaway", 0)
+	var dials atomic.Int32
+	var fail atomic.Bool
+	reset := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.ECONNRESET)}
+	tr := &http2.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		DialTLSContext: func(ctx context.Context, network, address string, cfg *tls.Config) (net.Conn, error) {
+			dials.Add(1)
+			raw, err := (&net.Dialer{}).DialContext(ctx, network, address)
+			if err != nil {
+				return nil, err
+			}
+			conn := tls.Client(raw, cfg)
+			if err := conn.HandshakeContext(ctx); err != nil {
+				_ = raw.Close()
+				return nil, err
+			}
+			return &resetConn{Conn: conn, fail: &fail, err: reset}, nil
+		},
+	}
+	defer tr.CloseIdleConnections()
+	post := func() error {
+		req, err := http.NewRequest("POST", "https://"+addr+"/", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := tr.RoundTrip(req)
+		if err == nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+	if err := post(); err != nil {
+		t.Fatal(err)
+	}
+	fail.Store(true)
+	err := post()
+	var notSent *http2.NotSentError
+	if errors.As(err, &notSent) || !errors.Is(err, syscall.ECONNRESET) || dials.Load() != 1 {
+		t.Fatalf("%d connections, %T: %v", dials.Load(), err, err)
+	}
+}
+
+// resetConn: a connection whose writes fail with err once fail is set
+type resetConn struct {
+	net.Conn
+	fail *atomic.Bool
+	err  error
+}
+
+func (c *resetConn) Write(p []byte) (int, error) {
+	if c.fail.Load() {
+		return 0, c.err
+	}
+	return c.Conn.Write(p)
 }

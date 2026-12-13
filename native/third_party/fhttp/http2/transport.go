@@ -698,7 +698,7 @@ func shouldRetryRequest(req *http.Request, err error, afterBodyWrite bool) (*htt
 		return req, nil
 	}
 
-	return nil, fmt.Errorf("http2: Transport: cannot retry err [%v] after Request.Body was written; define Request.GetBody to avoid this error", err)
+	return nil, fmt.Errorf("http2: Transport: cannot retry err [%w] after Request.Body was written; define Request.GetBody to avoid this error", err)
 }
 
 func canRetryError(err error) bool {

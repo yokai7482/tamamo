@@ -10,7 +10,8 @@ import (
 
 // WroteRequest moves a request whose write ended to the read stage - a write
 // that failed keeps its own stage, and an answer that came during the write keeps
-// the response's stage, with the write counted up to that answer.
+// the response's stage, with the write counted up to that answer. A 100 Continue
+// puts the body under the write stage.
 func TestWroteRequestStages(t *testing.T) {
 	step := func(c *reqControl) { time.Sleep(2 * time.Millisecond) }
 	for _, tc := range []struct {
@@ -28,9 +29,25 @@ func TestWroteRequestStages(t *testing.T) {
 		}, "write", false, ""},
 		{"after 100 Continue", func(c *reqControl, tr *httptrace.ClientTrace) {
 			tr.GotFirstResponseByte()
+			tr.Got100Continue()
+			if stage := c.currentStage(); stage != "write" {
+				t.Errorf("after 100 Continue: stage %s, want write", stage)
+			}
 			step(c)
 			tr.WroteRequest(httptrace.WroteRequestInfo{})
 		}, "read", true, ""},
+		{"the body failed after 100 Continue", func(c *reqControl, tr *httptrace.ClientTrace) {
+			tr.GotFirstResponseByte()
+			tr.Got100Continue()
+			step(c)
+			tr.WroteRequest(httptrace.WroteRequestInfo{Err: errors.New("reset")})
+		}, "write", false, ""},
+		{"a 1xx after the write", func(c *reqControl, tr *httptrace.ClientTrace) {
+			tr.WroteRequest(httptrace.WroteRequestInfo{})
+			step(c)
+			tr.GotFirstResponseByte()
+			tr.Got100Continue()
+		}, "headers", true, ""},
 		{"answered early", func(c *reqControl, tr *httptrace.ClientTrace) {
 			tr.GotFirstResponseByte()
 			step(c)
@@ -45,10 +62,29 @@ func TestWroteRequestStages(t *testing.T) {
 			step(c)
 			tr.WroteRequest(httptrace.WroteRequestInfo{Err: errors.New("http2: aborting request body write")})
 		}, "body", true, "first byte"},
+		// HTTP/2 stops the body and waits for it before it returns the response
+		{"answered early, the body stopped first", func(c *reqControl, tr *httptrace.ClientTrace) {
+			tr.GotFirstResponseByte()
+			step(c)
+			tr.WroteRequest(httptrace.WroteRequestInfo{Err: errors.New("http2: aborting request body write")})
+			step(c)
+			c.headersDone(false)
+		}, "body", true, "first byte"},
+		// HTTP/1 can return the response before WroteRequest comes
+		{"answered early, written later", func(c *reqControl, tr *httptrace.ClientTrace) {
+			tr.GotFirstResponseByte()
+			step(c)
+			c.headersDone(false)
+		}, "body", true, "first byte"},
+		{"a write of the hop before", func(c *reqControl, tr *httptrace.ClientTrace) {
+			next := c.trace(c.hopBegin())
+			next.GotConn(httptrace.GotConnInfo{})
+			tr.WroteRequest(httptrace.WroteRequestInfo{})
+			tr.GotFirstResponseByte()
+		}, "write", false, ""},
 	} {
 		c := newReqControl("t", requestOptions{ReadMs: 60000, WriteMs: 60000}, false)
-		tr := c.trace()
-		c.hopBegin()
+		tr := c.trace(c.hopBegin())
 		step(c)
 		tr.GotConn(httptrace.GotConnInfo{})
 		step(c)

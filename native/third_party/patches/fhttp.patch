@@ -968,6 +968,15 @@ diff --git a/http2/transport.go b/http2/transport.go
  		if err != nil && retry <= 6 {
  			if req, err = shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); err == nil {
  				// After the first retry, do exponential backoff with 10% jitter.
+@@ -663,7 +698,7 @@
+ 		return req, nil
+ 	}
+ 
+-	return nil, fmt.Errorf("http2: Transport: cannot retry err [%v] after Request.Body was written; define Request.GetBody to avoid this error", err)
++	return nil, fmt.Errorf("http2: Transport: cannot retry err [%w] after Request.Body was written; define Request.GetBody to avoid this error", err)
+ }
+ 
+ func canRetryError(err error) bool {
 @@ -677,12 +712,17 @@
  	return false
  }
@@ -1363,6 +1372,15 @@ diff --git a/transport.go b/transport.go
  	"compress/zlib"
  	"container/list"
  	"context"
+@@ -2038,7 +2037,7 @@
+ 		if pc.nwrite == startBytesWritten {
+ 			return nothingWrittenError{err}
+ 		}
+-		return fmt.Errorf("net/http: HTTP/1.x transport connection broken: %v", err)
++		return fmt.Errorf("net/http: HTTP/1.x transport connection broken: %w", err)
+ 	}
+ 	return err
+ }
 @@ -2188,11 +2187,10 @@
  		resp.Body = body
  

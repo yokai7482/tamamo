@@ -209,8 +209,8 @@ func runCall(rawInput []byte) map[string]any {
 		ctl.jar.override(req.URL, pairs)
 	}
 	trace := &connTrace{}
+	// the stage events: per hop (hopTransport.roundTrip)
 	ctx := httptrace.WithClientTrace(ctl.ctx, trace.clientTrace())
-	ctx = httptrace.WithClientTrace(ctx, ctl.trace())
 	if len(opts.H2Headers) > 0 {
 		ctx = http2.WithExtraHeaders(ctx, opts.H2Headers)
 	}

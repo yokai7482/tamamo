@@ -225,6 +225,7 @@ type reqControl struct {
 	timer      *time.Timer
 	gen        uint64
 	stage      string
+	hop        uint64 // the current hop's number: its trace drops an earlier hop's events
 	totalTimer *time.Timer
 	finished   bool
 
@@ -293,6 +294,15 @@ func (c *reqControl) headersDone(stream bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.hopEnd = time.Now()
+	if c.wrote.IsZero() && !c.gotConn.IsZero() {
+		// the response came while the request went out (an early answer to an
+		// upload; WroteRequest comes after it or with HTTP/2's stopped body): the
+		// write counts up to the response, so the timings add up
+		c.wrote = c.firstByte
+		if c.wrote.IsZero() {
+			c.wrote = c.hopEnd
+		}
+	}
 	c.armLocked("body", 0)
 	if stream && c.totalTimer != nil {
 		c.totalTimer.Stop()
@@ -340,10 +350,11 @@ func (c *reqControl) addRelease(fn func()) {
 	c.mu.Unlock()
 }
 
-func (c *reqControl) trace() *httptrace.ClientTrace {
+// trace: the stage events of one hop (hopBegin's number)
+func (c *reqControl) trace(hop uint64) *httptrace.ClientTrace {
 	return &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
-			if c.dialing.Load() > 0 {
+			if c.dialing.Load() > 0 || c.oldHop(hop) {
 				return
 			}
 			// plain http:// connections carry no ALPN and stay HTTP/1.1 (no h2c)
@@ -366,6 +377,9 @@ func (c *reqControl) trace() *httptrace.ClientTrace {
 			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
+			if c.hop != hop {
+				return
+			}
 			c.gotConn = time.Now()
 			if info.Reused {
 				// a dial this hop started may have lost the race to a freed idle
@@ -388,23 +402,26 @@ func (c *reqControl) trace() *httptrace.ClientTrace {
 			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			switch c.stage {
-			case "write", "headers": // "headers": a 100 Continue came before the body
-				if info.Err != nil {
-					return // a write that failed: its error belongs to the write stage
-				}
+			if c.hop != hop {
+				return
+			}
+			// "headers": the response's first byte came before the end of the
+			// write (a 1xx); "body": the response came during an upload
+			// (headersDone set wrote), its stage stays
+			if (c.stage == "write" || c.stage == "headers") && info.Err == nil {
 				c.wrote = time.Now()
 				c.armLocked("read", c.read)
-			case "body":
-				// the response came while the body went out (an early answer to an
-				// upload; HTTP/2 then stops the body): the response's stage stays, and
-				// the write counts up to the response, so the timings add up
-				if c.wrote.IsZero() {
-					c.wrote = c.firstByte
-					if c.wrote.IsZero() {
-						c.wrote = c.hopEnd
-					}
-				}
+			} // a write that failed: its error belongs to the write stage
+		},
+		Got100Continue: func() {
+			if c.dialing.Load() > 0 {
+				return
+			}
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.hop == hop && c.stage == "headers" && c.wrote.IsZero() {
+				// the body goes out now: under the write timeout, as the head did
+				c.armLocked("write", c.write)
 			}
 		},
 		GotFirstResponseByte: func() {
@@ -413,20 +430,32 @@ func (c *reqControl) trace() *httptrace.ClientTrace {
 			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
+			if c.hop != hop {
+				return
+			}
 			c.firstByte = time.Now()
 			c.armLocked("headers", 0)
 		},
 	}
 }
 
-func (c *reqControl) hopBegin() {
+func (c *reqControl) oldHop(hop uint64) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.hop != hop
+}
+
+// hopBegin starts a hop and returns its number, for its trace
+func (c *reqControl) hopBegin() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.hop++
 	c.hopStart = time.Now()
 	c.gotConn, c.wrote, c.firstByte = time.Time{}, time.Time{}, time.Time{}
 	c.proxyStart, c.proxyDone = time.Time{}, time.Time{}
 	c.remote, c.local = "", ""
 	c.armLocked("connect", c.connect)
+	return c.hop
 }
 
 // proxyDial brackets the proxy leg of a dial (TCP to the proxy + CONNECT/SOCKS).
@@ -764,7 +793,8 @@ func (h *hopTransport) roundTrip(req *http.Request) (*http.Response, error) {
 	c := controlFrom(req.Context())
 	cloned := false
 	if c != nil {
-		c.hopBegin()
+		// this hop's stage events, not a late one of the hop before
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), c.trace(c.hopBegin())))
 		// cookie handling happens here, not in http.Client.Jar (which is nil): same
 		// AddCookie / SetCookies steps the client performs, but on the per-request jar
 		if c.jar != nil {
@@ -1385,8 +1415,8 @@ const (
 	wsaETIMEDOUT    = 10060 // not a Timeout() on Windows, unlike ETIMEDOUT elsewhere
 	wsaECONNREFUSED = 10061
 	wsaEHOSTUNREACH = 10065
-	// ERROR_NETNAME_DELETED: a reset seen by an overlapped read (Go's
-	// internal/poll/fd_windows.go); 64 is another error on other systems
+	// ERROR_NETNAME_DELETED: a connection reset, as Windows reports it for an
+	// overlapped read or write (I/O completion); 64 is another error on other systems
 	errorNetnameDeleted = 64
 )
 
