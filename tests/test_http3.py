@@ -63,6 +63,8 @@ class H3Server:
         self.uni: dict[int, bytes] = {}  # client unidirectional streams by ID
         self.reset = False  # reset every request stream (H3_INTERNAL_ERROR) instead
         self.fail = False  # close the connection with H3_GENERAL_PROTOCOL_ERROR on a request
+        self.ask_cert = False  # ask new connections for a client certificate
+        self.peers: list[str | None] = []  # the common name of the client certificate of each request
         # (paths starting with /reset are always reset)
         # Windows' default proactor loop stops reading a UDP socket after its first
         # ConnectionResetError (ICMP port unreachable from a client that closed its
@@ -82,6 +84,14 @@ class H3Server:
             def __init__(self, *a, **kw):
                 super().__init__(*a, **kw)
                 self.h3, self.control = None, b""
+                if server.ask_cert:  # aioquic has no option for it, only this test flag of its TLS context
+                    quic, initialize = self._quic, self._quic._initialize
+
+                    def ask(peer_cid):
+                        initialize(peer_cid)
+                        quic.tls._request_client_certificate = True
+
+                    quic._initialize = ask
 
             def quic_event_received(self, event):
                 if isinstance(event, ProtocolNegotiated):
@@ -98,6 +108,8 @@ class H3Server:
                     for ev in self.h3.handle_event(event):
                         if isinstance(ev, HeadersReceived):
                             server.requests.append([(k.decode(), v.decode()) for k, v in ev.headers])
+                            peer = self._quic.tls._peer_certificate
+                            server.peers.append(peer.subject.rfc4514_string().removeprefix("CN=") if peer else None)
                             if server.fail:
                                 self._quic.close(error_code=0x101, reason_phrase="broken")
                                 self.transmit()
@@ -164,6 +176,17 @@ def test_chromium_profiles_send_chrome_http3_settings(h3, identifier):
     assert settings == real["settings"]
     assert headers.get("priority") == real["priority_header"] == "u=0, i"
     assert [k for k, _ in ordered if k.startswith(":")] == [k for k in real["header_order"] if k.startswith(":")]
+
+
+def test_http3_sends_the_client_certificate(h3, tmp_path):
+    # cert= over QUIC: aioquic does not check the certificate, the server records its name
+    from clientcerts import EC_CLIENT
+    path = tmp_path / "client.pem"
+    path.write_text(EC_CLIENT)
+    h3.ask_cert = True
+    _get(h3, cert=str(path))
+    _get(h3)
+    assert h3.peers == ["tamamo-ec-client", None]
 
 
 def test_http3_sends_the_host_name_in_one_form(h3):

@@ -102,7 +102,8 @@ func (p *plainRoutes) transport(h2c bool) (http.RoundTripper, error) {
 			// proxy behave alike; the URL keeps its credentials for Basic only
 			u := p.proxy.forwardURL()
 			t.Proxy = func(*http.Request) (*url.URL, error) { return u, nil }
-			t.TLSClientConfig = &tls.Config{InsecureSkipVerify: !p.proxy.verify, RootCAs: p.proxy.roots}
+			t.TLSClientConfig = &tls.Config{InsecureSkipVerify: !p.proxy.verify, RootCAs: p.proxy.roots,
+				Certificates: utlsCerts(p.proxy.cert)}
 		}
 		d := &net.Dialer{Timeout: p.dialTimeout, KeepAlive: 30 * time.Second}
 		if p.localAddr != nil {

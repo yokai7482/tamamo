@@ -630,7 +630,8 @@ type strictH1Config struct {
 	shuffle      bool
 	disableHttp3 bool
 	insecure     bool
-	roots        *x509.CertPool // verify='ca.pem'; nil = the system roots
+	roots        *x509.CertPool   // verify='ca.pem'; nil = the system roots
+	cert         *tls.Certificate // cert=; nil = none
 	serverName   string
 	noTickets    bool
 	cachePolicy  tls_client.SessionCachePolicy
@@ -660,6 +661,7 @@ func newStrictH1Transport(cfg *strictH1Config, opts *tls_client.TransportOptions
 			ServerName:         host,
 			InsecureSkipVerify: cfg.insecure,
 			RootCAs:            cfg.roots,
+			Certificates:       utlsCerts(cfg.cert),
 			ClientSessionCache: tls_client.ScopedSessionCache(cache, "tcp", addr),
 			OmitEmptyPsk:       true,
 			// BoringSSL (Conscrypt) fills records up to 16 KiB; Go's adaptive

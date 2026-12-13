@@ -74,6 +74,29 @@ func tamamo_ca_add(pem *C.char, length C.int) *C.char {
 	return jsonOut(out)
 }
 
+// tamamo_cert_add reads the client certificate of cert= or proxy_cert= when the
+// session is created: the certificate chain and its private key (key is the same
+// file again for a single PEM file). {"id"} names them in the payloads ("certId",
+// "proxyCertId"), {"error", "file"} says why the certificate file ("cert") or the
+// key file ("key") cannot be used.
+//
+//export tamamo_cert_add
+func tamamo_cert_add(cert *C.char, certLength C.int, key *C.char, keyLength C.int) *C.char {
+	certPEM := C.GoBytes(unsafe.Pointer(cert), certLength)
+	keyPEM := C.GoBytes(unsafe.Pointer(key), keyLength)
+	out := safeCall(func() map[string]any {
+		id, err := addClientCert(certPEM, keyPEM)
+		var fileErr *certFileError
+		if errors.As(err, &fileErr) {
+			return map[string]any{"error": fileErr.msg, "file": fileErr.file}
+		} else if err != nil {
+			return map[string]any{"error": err.Error()}
+		}
+		return map[string]any{"id": id}
+	})
+	return jsonOut(out)
+}
+
 // tamamo_host: noProxyHost for tamamo/_proxies.py no_proxy_host, so that the first hop
 // (matched in Python) and the redirect hops (matched here) compare one form of a name.
 // The input is a JSON string, read as the request payloads are; {"host"} is the result.

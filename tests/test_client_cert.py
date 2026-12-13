@@ -1,0 +1,282 @@
+"""cert= and proxy_cert=: a client certificate (mutual TLS) for the servers that ask for
+one, and for an https:// proxy that asks for one."""
+import asyncio
+import json
+import ssl
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+import tamamo
+from clientcerts import CLIENT_CA, EC_CLIENT, ENCRYPTED_KEY, OTHER_KEY, RSA_CERT, RSA_KEY
+from tamamo import AsyncSession, Session, SessionConfigurationError
+from test_proxies import AuthProxy
+from test_protocol import H2Server
+from test_wire import _PEM
+
+_JA3 = ("771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,"
+        "0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17513,29-23-24,0")
+
+
+@pytest.fixture(scope="module")
+def native():
+    try:
+        Session(timeout=5).close()
+    except tamamo.TLSClientError as exc:
+        pytest.skip(f"native library unavailable: {exc}")
+
+
+@pytest.fixture(scope="module")
+def files(tmp_path_factory):
+    root = tmp_path_factory.mktemp("certs")
+    made = {}
+    for name, text in [("server.pem", _PEM), ("ec.pem", EC_CLIENT), ("rsa.crt", RSA_CERT), ("rsa.key", RSA_KEY),
+                       ("encrypted.key", ENCRYPTED_KEY), ("other.key", OTHER_KEY)]:
+        (root / name).write_text(text)
+        made[name] = str(root / name)
+    made["dir"] = str(root)
+    return made
+
+
+def _asking(files, version: ssl.TLSVersion | None = None) -> ssl.SSLContext:
+    """A server context that asks for a client certificate signed by the test CA."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(files["server.pem"])
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.load_verify_locations(cadata=CLIENT_CA)
+    if version is not None:
+        ctx.minimum_version = ctx.maximum_version = version
+    return ctx
+
+
+class Names(BaseHTTPRequestHandler):
+    """Answers with the common name of the client certificate ("none" without one);
+    /go redirects to ?to=."""
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        if self.path.startswith("/go?to="):
+            self.send_response(302)
+            self.send_header("Location", self.path.split("=", 1)[1])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        peer = self.connection.getpeercert() if isinstance(self.connection, ssl.SSLSocket) else None
+        body = (dict(item[0] for item in peer["subject"])["commonName"] if peer else "none").encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class _Quiet(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):  # the handshakes that the tests make fail
+        pass
+
+
+def _serve(ctx: ssl.SSLContext | None):
+    httpd = _Quiet(("127.0.0.1", 0), Names)
+    if ctx is not None:
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
+@pytest.fixture(scope="module", params=[ssl.TLSVersion.TLSv1_3, ssl.TLSVersion.TLSv1_2], ids=["tls13", "tls12"])
+def asking(request, files):
+    httpd = _serve(_asking(files, request.param))
+    yield f"https://127.0.0.1:{httpd.server_address[1]}"
+    httpd.shutdown()
+
+
+_CLIENTS = {
+    "chrome": {},
+    "okhttp": {"client_identifier": "okhttp4_android_13"},
+    "urlconnection": {"client_identifier": "urlconnection_android_14"},
+    "keep_alpn": {"client_identifier": "okhttp4_android_13", "keep_alpn": True, "http_version": "1.1"},
+    "ja3": {"ja3_string": _JA3},
+}
+
+
+@pytest.mark.parametrize("client", list(_CLIENTS))
+@pytest.mark.parametrize("kind", ["one_file", "pair"])
+def test_the_server_gets_the_certificate(native, files, asking, client, kind):
+    # one PEM file with the ECDSA certificate and its key, or an RSA certificate and
+    # its PKCS #1 key in two files, as in requests; over TLS 1.3 and TLS 1.2, with
+    # every TLS stack of the profiles
+    cert = files["ec.pem"] if kind == "one_file" else (files["rsa.crt"], files["rsa.key"])
+    with Session(verify=False, timeout=10, cert=cert, **_CLIENTS[client]) as s:
+        r = s.get(f"{asking}/")
+    assert r.status_code == 200
+    assert r.text == ("tamamo-ec-client" if kind == "one_file" else "tamamo-rsa-client")
+
+
+@pytest.mark.parametrize("client", ["chrome", "ja3"])
+def test_without_a_certificate_the_server_refuses(native, files, asking, client):
+    with Session(verify=False, timeout=10, **_CLIENTS[client]) as s:
+        with pytest.raises((tamamo.TLSError, tamamo.ConnectionClosed)):
+            s.get(f"{asking}/")
+
+
+def test_a_server_that_does_not_ask_gets_no_certificate(native, files):
+    httpd = _serve(_plainTls(files))
+    try:
+        with Session(verify=False, timeout=10, cert=files["ec.pem"]) as s:
+            assert s.get(f"https://127.0.0.1:{httpd.server_address[1]}/").text == "none"
+    finally:
+        httpd.shutdown()
+
+
+def _plainTls(files) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(files["server.pem"])
+    return ctx
+
+
+def test_http2(native, files):
+    server = H2Server()
+    server.ctx.verify_mode = ssl.CERT_REQUIRED
+    server.ctx.load_verify_locations(cadata=CLIENT_CA)
+    url = f"https://127.0.0.1:{server.port}/"
+    with Session(verify=False, timeout=10, http_version="2", cert=files["ec.pem"]) as s:
+        r = s.get(url)
+        assert (r.status_code, r.http_version, r.text) == (200, "2", "ok")
+    with Session(verify=False, timeout=10, http_version="2") as s:
+        with pytest.raises((tamamo.TLSError, tamamo.ConnectionClosed)):
+            s.get(url)
+
+
+def test_redirect_hops_on_another_route_get_it(native, files, asking):
+    # the first request goes through a proxy and its redirect, by no_proxy, goes
+    # direct: the session of that route presents the certificate too
+    proxy = AuthProxy(None)
+    try:
+        port = asking.rsplit(":", 1)[1]
+        with Session(verify=False, timeout=10, cert=files["ec.pem"], proxy=proxy.url(), no_proxy="localhost") as s:
+            r = s.get(f"{asking}/go?to=https://localhost:{port}/")
+        assert r.text == "tamamo-ec-client" and r.url.startswith("https://localhost:")
+        assert [entry[0] for entry in proxy.log] == ["CONNECT"]
+    finally:
+        proxy.close()
+
+
+def test_the_files_are_read_once(native, files, asking, tmp_path):
+    path = tmp_path / "client.pem"
+    path.write_text(EC_CLIENT)
+    with Session(verify=False, timeout=10, cert=str(path)) as s:
+        path.unlink()
+        assert s.get(f"{asking}/").text == "tamamo-ec-client"
+
+
+def test_async_session_and_module_functions(native, files, asking):
+    async def main():
+        async with AsyncSession(verify=False, timeout=10, cert=files["ec.pem"]) as s:
+            return (await s.get(f"{asking}/")).text
+
+    assert asyncio.run(main()) == "tamamo-ec-client"
+    assert tamamo.get(f"{asking}/", verify=False, timeout=10, cert=files["ec.pem"]).text == "tamamo-ec-client"
+
+
+@pytest.fixture
+def https_proxy(files):
+    made = []
+
+    def make(asks: bool = True):
+        proxy = AuthProxy(None, ctx=_asking(files) if asks else _plainTls(files))
+        made.append(proxy)
+        return proxy
+
+    yield make
+    for proxy in made:
+        proxy.close()
+
+
+@pytest.fixture(scope="module")
+def targets():
+    plain = ThreadingHTTPServer(("127.0.0.1", 0), Names)
+    threading.Thread(target=plain.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{plain.server_address[1]}"
+    plain.shutdown()
+
+
+@pytest.mark.parametrize("per_request", [False, True])
+def test_proxy_cert_goes_to_an_https_proxy(native, files, https_proxy, targets, per_request):
+    # through the proxy's TLS leg: http:// requests forwarded to it and https://
+    # requests in a CONNECT tunnel; the server behind the tunnel gets no certificate
+    proxy = https_proxy()
+    tls_target = _serve(_plainTls(files))
+    try:
+        session = {} if per_request else {"proxy": proxy.url()}
+        request = {"proxy": proxy.url()} if per_request else {}
+        with Session(verify=False, timeout=10, proxy_verify=False, proxy_cert=files["ec.pem"], **session) as s:
+            assert s.get(f"{targets}/", **request).text == "none"
+            assert s.get(f"https://127.0.0.1:{tls_target.server_address[1]}/", **request).text == "none"
+        assert [entry[0] for entry in proxy.log] == ["GET", "CONNECT"]
+    finally:
+        tls_target.shutdown()
+
+
+@pytest.mark.parametrize("client", ["chrome", "okhttp", "ja3"])
+def test_cert_does_not_go_to_the_proxy(native, files, https_proxy, targets, client):
+    # cert= is for the servers: a proxy that asks gets only proxy_cert=, and its
+    # refusal is a ProxyError for http:// and https:// targets alike
+    proxy = https_proxy()
+    with Session(verify=False, timeout=10, proxy=proxy.url(), proxy_verify=False, cert=files["ec.pem"],
+                 **_CLIENTS[client]) as s:
+        for url in [f"{targets}/", "https://127.0.0.1:9/"]:
+            with pytest.raises(tamamo.ProxyError, match="proxy: remote error: tls: certificate required"):
+                s.get(url)
+    assert proxy.log == []
+
+
+def test_proxy_cert_does_not_go_to_the_server(native, files, https_proxy, asking):
+    # proxy_cert= is for the proxy: a server behind it that asks gets only cert=
+    proxy = https_proxy(asks=False)
+    with Session(verify=False, timeout=10, proxy=proxy.url(), proxy_verify=False, proxy_cert=files["ec.pem"]) as s:
+        with pytest.raises((tamamo.TLSError, tamamo.ConnectionClosed)):
+            s.get(f"{asking}/")
+    with Session(verify=False, timeout=10, proxy=proxy.url(), proxy_verify=False, cert=(files["rsa.crt"], files["rsa.key"]),
+                 proxy_cert=files["ec.pem"]) as s:
+        assert s.get(f"{asking}/").text == "tamamo-rsa-client"
+
+
+@pytest.mark.parametrize("option", ["cert", "proxy_cert"])
+@pytest.mark.parametrize("value, message", [
+    (lambda f: (f["ec.pem"], f["other.key"]),
+     lambda f: f"{f['other.key']!r} holds a private key that does not match the certificate"),
+    (lambda f: (f["rsa.crt"], f["encrypted.key"]),
+     lambda f: f"{f['encrypted.key']!r} holds an encrypted private key; give the key without a password"),
+    (lambda f: f["rsa.crt"], lambda f: f"{f['rsa.crt']!r} holds no PEM private key"),
+    (lambda f: (f["rsa.key"], f["rsa.key"]), lambda f: f"{f['rsa.key']!r} holds no PEM certificate"),
+    (lambda f: f["dir"], lambda f: f"{f['dir']!r} is a directory, not a PEM file"),
+    (lambda f: "", lambda f: "the path is empty"),
+])
+def test_bad_files_are_reported_when_the_session_is_created(native, files, option, value, message):
+    with pytest.raises(SessionConfigurationError) as info:
+        Session(**{option: value(files)})
+    assert str(info.value) == f"{option}: {message(files)}"
+
+
+def test_a_missing_file_is_reported(native, files):
+    missing = files["ec.pem"] + ".missing"
+    with pytest.raises(SessionConfigurationError, match=r"^cert: cannot read .*\.missing'?: \[Errno 2\]"):
+        Session(cert=missing)
+
+
+@pytest.mark.parametrize("value", [5, ("a",), ("a", "b", "c"), b"client.pem"])
+def test_cert_takes_a_path_or_a_pair(value):
+    with pytest.raises(SessionConfigurationError, match=r"^cert must be the path of a PEM file with the certificate "
+                                                        r"and its key, or a \(certificate file, key file\) pair, got "):
+        Session(cert=value)
+
+
+def test_cert_is_fixed_and_not_in_the_profile(native, files):
+    with Session(cert=files["ec.pem"], proxy_cert=files["ec.pem"]) as s:
+        with pytest.raises(AttributeError, match="'cert' is fixed for the lifetime of a session"):
+            s.cert = None
+        exported = json.dumps(s.export_profile())
+    assert "cert" not in exported and "ec.pem" not in exported

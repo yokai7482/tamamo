@@ -1159,7 +1159,8 @@ def test_typed_options_match_the_signatures():
     (lambda: Session(allow_redirects=False), r"'allow_redirects': allow_redirects is a request option: pass it to request\(\)"),
     (lambda: Session(bogus=1), r"^Session\(\) got an unexpected keyword argument 'bogus'$"),
     (lambda: tamamo.get("http://127.0.0.1:9/", auth=("u", "p")), r"^tamamo.request\(\) got .* 'auth': set the Authorization header"),
-    (lambda: tamamo.get("http://127.0.0.1:9/", cert="client.pem"), r"'cert': client certificates are not supported"),
+    (lambda: Session().get("http://127.0.0.1:9/", cert="client.pem"),
+     r"'cert': cert is a session option, fixed for the lifetime of a session: pass it to Session\(\)$"),
     # curl_cffi and httpx names
     (lambda: Session(impersonate="chrome"), r"'impersonate': choose the client with client_identifier=, for example"),
     (lambda: Session(http2=True), r"'http2': choose the protocol with http_version='2'"),
@@ -1203,7 +1204,7 @@ def test_requests_session_attributes_are_refused():
     with Session() as s:
         for name, hint in (("proxies", "pass proxy='http://host:port' to the session or to a request"),
                            ("auth", r"session.headers\['Authorization'\]"), ("params", "pass params= to each request"),
-                           ("stream", "pass stream=True to each request"), ("cert", "client certificates are not supported")):
+                           ("stream", "pass stream=True to each request")):
             with pytest.raises(AttributeError, match=f"^Session has no '{name}' setting: .*{hint}"):
                 setattr(s, name, None)
             with pytest.raises(AttributeError, match=f"^Session has no '{name}' setting: .*{hint}"):

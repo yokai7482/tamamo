@@ -1031,6 +1031,9 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
  roots, rootsErr := serverRootsFrom(rawPayload, in.InsecureSkipVerify)
  if rootsErr != nil { return nil, sessionId, false, src.NewTLSClientError(rootsErr) }
  transportOpts = withRoots(transportOpts, roots)
+ cert, certErr := serverCertFrom(rawPayload)
+ if certErr != nil { return nil, sessionId, false, src.NewTLSClientError(certErr) }
+ transportOpts = withClientCert(transportOpts, cert)
  if transportOpts != nil { options = append(options, tls_client.WithTransportOptions(transportOpts)) }
  // explicit tls_extension_order wins over shuffle: CFNetwork/iOS sends a fixed
  // extension order, and ShuffleChromeTLSExtensions would randomize it
@@ -1088,7 +1091,7 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
  if keepAlpn {
   if sessionDialer == nil { return nil, sessionId, false, src.NewTLSClientError(fmt.Errorf("keep_alpn: no dialer for this proxy configuration")) }
   strict = &strictH1Config{dialer: sessionDialer, helloID: profile.GetClientHelloId(), shuffle: shuffle, disableHttp3: in.DisableHttp3,
-   insecure: in.InsecureSkipVerify, roots: roots, noTickets: wantsNoSessionTickets(rawPayload),
+   insecure: in.InsecureSkipVerify, roots: roots, cert: cert, noTickets: wantsNoSessionTickets(rawPayload),
    cachePolicy: sessionCachePolicyFor("")}
   if in.ServerNameOverwrite != nil { strict.serverName = *in.ServerNameOverwrite }
   if adv != nil { strict.ech = adv.echConfigList }
@@ -1197,10 +1200,14 @@ var upstreamLayerMu sync.Mutex
 // and dialer for http://, the profile on http->https hops); without them its
 // http:// requests would go through a bare client of their own.
 func upstreamClient(in src.RequestInput, rawPayload []byte, proxyUrl string) (tls_client.HttpClient, string, bool, *src.TLSClientError) {
- // upstream CreateClient has no way to take the CAs: refuse rather than check
- // against the system roots
+ // upstream CreateClient has no way to take the CAs or a client certificate: refuse
+ // rather than check against the system roots or connect without the certificate
  if roots, err := serverRootsFrom(rawPayload, in.InsecureSkipVerify); err != nil || roots != nil {
   if err == nil { err = fmt.Errorf("verify: a CA file needs tls_client_identifier or ja3_string") }
+  return nil, "", false, src.NewTLSClientError(err)
+ }
+ if cert, err := serverCertFrom(rawPayload); err != nil || cert != nil {
+  if err == nil { err = fmt.Errorf("cert: a client certificate needs tls_client_identifier or ja3_string") }
   return nil, "", false, src.NewTLSClientError(err)
  }
  sp, spErr := sessionProxyFrom(rawPayload, proxyUrl)
@@ -1283,6 +1290,9 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  roots, rootsErr := serverRootsFrom(rawPayload, in.InsecureSkipVerify)
  if rootsErr != nil { return nil, sessionId, false, src.NewTLSClientError(rootsErr) }
  transportOpts = withRoots(transportOpts, roots)
+ cert, certErr := serverCertFrom(rawPayload)
+ if certErr != nil { return nil, sessionId, false, src.NewTLSClientError(certErr) }
+ transportOpts = withClientCert(transportOpts, cert)
  if transportOpts != nil { options = append(options, tls_client.WithTransportOptions(transportOpts)) }
  var localAddr *net.TCPAddr
  if in.LocalAddress != nil {
@@ -1322,7 +1332,7 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  if keepAlpn {
   if sessionDialer == nil { return nil, sessionId, false, src.NewTLSClientError(fmt.Errorf("keep_alpn: no dialer for this proxy configuration")) }
   strict = &strictH1Config{dialer: sessionDialer, helloID: profile.GetClientHelloId(), shuffle: shuffle, disableHttp3: in.DisableHttp3,
-   insecure: in.InsecureSkipVerify, roots: roots, noTickets: wantsNoSessionTickets(rawPayload),
+   insecure: in.InsecureSkipVerify, roots: roots, cert: cert, noTickets: wantsNoSessionTickets(rawPayload),
    cachePolicy: sessionCachePolicyFor(in.TLSClientIdentifier)}
   if in.ServerNameOverwrite != nil { strict.serverName = *in.ServerNameOverwrite }
  }

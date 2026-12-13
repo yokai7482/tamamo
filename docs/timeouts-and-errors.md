@@ -298,8 +298,8 @@ The `kind` attribute of a `RequestError` names the failure. Each kind maps to on
 | Class | `kind` | Raised when |
 | --- | --- | --- |
 | `ConnectError` | `connect`, `dns` | The connection was refused, the host was not found, or the network is unreachable. |
-| `ProxyError` | `proxy` | The proxy is unreachable, the certificate of an `https://` proxy failed the check, or the proxy refused the CONNECT request or SOCKS handshake, rejected the credentials, or asks for a scheme that `proxy_auth` does not answer. |
-| `TLSError` | `tls` | The handshake failed, the server's certificate failed verification, or the server rejected the ClientHello. |
+| `ProxyError` | `proxy` | The proxy is unreachable, the TLS handshake with an `https://` proxy failed, for example because its certificate failed the check or it wants a client certificate (`proxy_cert`), or the proxy refused the CONNECT request or SOCKS handshake, rejected the credentials, or asks for a scheme that `proxy_auth` does not answer. |
+| `TLSError` | `tls` | The handshake failed, the server's certificate failed verification, the server rejected the ClientHello, or the server wants a client certificate (`cert`) that it did not get or does not accept. Some servers close the connection instead, which raises `ConnectionClosed`. |
 | `ProtocolError` | `protocol` | The server picked a protocol the session does not allow: HTTP/1.1 with `http_version="2"`, `h2` with `keep_alpn`, or no h2c support. The request was not sent. |
 | `ConnectionClosed` | `connection_closed` | The connection was closed or reset after it was established, or the server cut off the response. |
 | `Timeout` | `timeout` | The `total` limit expired. |
@@ -335,7 +335,7 @@ Usernames, passwords, and `Basic`, `Bearer`, `NTLM`, and `Negotiate` tokens are 
 
 ## Configuration errors
 
-`SessionConfigurationError` is a subclass of `ValueError`. The session constructor raises it, before any network access, for an unknown profile or OS, conflicting protocol settings, a malformed `ja3_string`, invalid TLS parameter values, an invalid proxy environment variable, or a `verify` file that cannot be read. A request raises it when its route conflicts with the session, for example an `https://` request of an `http_version="3"` session through an HTTP proxy from `HTTPS_PROXY`, and so does a redirect to such a URL, with the message `redirect to URL: ...`. The message names the parameter and suggests a fix:
+`SessionConfigurationError` is a subclass of `ValueError`. The session constructor raises it, before any network access, for an unknown profile or OS, conflicting protocol settings, a malformed `ja3_string`, invalid TLS parameter values, an invalid proxy environment variable, a `verify` file that cannot be read, or a `cert` or `proxy_cert` file that cannot be used. A request raises it when its route conflicts with the session, for example an `https://` request of an `http_version="3"` session through an HTTP proxy from `HTTPS_PROXY`, and so does a redirect to such a URL, with the message `redirect to URL: ...`. The message names the parameter and suggests a fix:
 
 * Unknown profile: `unknown client_identifier 'chrome_999'; did you mean: chrome_109, chrome_160, chrome_152`
 * Conflicting protocol settings: `force_http1=True conflicts with http_version='2'`

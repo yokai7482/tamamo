@@ -132,6 +132,21 @@ with Session(proxy="https://PROXY-HOST:443", proxy_verify="corp-ca.pem") as s:
 
 A certificate that fails the check raises `ProxyError`, and the message contains `the proxy's certificate: ... (proxy_verify=False skips this check, proxy_verify='ca.pem' trusts a private CA)`. The request is not retried.
 
+## Present a client certificate to an HTTPS proxy
+
+An `https://` proxy can ask for a client certificate in the TLS handshake with it. Pass the certificate and its key as `proxy_cert=`, in the same forms as `cert=`: the path of one PEM file with both, or a `(certificate file, key file)` pair:
+
+```python
+from tamamo import Session
+
+with Session(proxy="https://PROXY-HOST:443", proxy_cert="proxy-client.pem") as s:
+    s.get("https://example.com/")
+```
+
+The proxy gets only `proxy_cert`, and the servers behind it get only `cert`: `proxy_cert` does not follow `cert`, because the two usually identify you to different parties. A request's own `proxy=` of an `https://` proxy uses `proxy_cert` too. An `http://` or SOCKS proxy has no TLS connection, so `proxy_cert` has no effect with it. For more information about the files and their errors, see [Authenticate with a client certificate](sessions.md#authenticate-with-a-client-certificate).
+
+A proxy that requires a certificate and gets none or rejects it fails the handshake, and the request raises `ProxyError`.
+
 ## Route HTTP/3 through a SOCKS5 proxy
 
 QUIC runs over UDP, and only SOCKS5 can carry UDP, through its UDP ASSOCIATE command. To send HTTP/3 through a proxy, use a `socks5://` or `socks5h://` proxy. TCP connections and QUIC then both go through it.
@@ -240,6 +255,7 @@ These session parameters control proxies and the local address. Each is fixed fo
 | `proxy` | `str` or `None` | `None` | Proxy URL for every request of the session. `None` means the proxy from the environment, if any; `""` means direct connections |
 | `proxy_auth` | `str` | `"basic"` | Authentication with an HTTP or HTTPS proxy: `"basic"`, `"digest"`, `"ntlm"`, or `"auto"` |
 | `proxy_verify` | `bool`, `str`, path, or `None` | `None` | Check of an HTTPS proxy's certificate: `True`, `False`, or a PEM file of CA certificates. `None` follows `verify` |
+| `proxy_cert` | `str`, path, pair, or `None` | `None` | Client certificate for an HTTPS proxy that asks for one: a PEM file with the certificate and its unencrypted key, or a `(certificate file, key file)` pair |
 | `trust_env` | `bool` | `True` | Read `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` when the session has no `proxy` |
 | `no_proxy` | `str`, list, or `None` | `None` | Hosts that bypass the session's proxy, from `proxy` or the environment. Replaces `NO_PROXY`. A request's own `proxy=` ignores it |
 | `udp_proxy` | `str` or `None` | `None` | SOCKS5 proxy for QUIC (HTTP/3) only. Accepts only `socks5://` and `socks5h://`, and cannot be combined with `keep_alpn` |

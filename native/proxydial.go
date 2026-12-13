@@ -35,6 +35,7 @@ type proxyOptions struct {
 	auth   string         // basic, digest, ntlm, auto
 	verify bool           // check the https:// proxy's certificate
 	roots  *x509.CertPool // the CAs proxy_verify='ca.pem' trusts; nil = the system's
+	cert   *tls.Certificate // proxy_cert=: presented when the proxy asks; nil = none
 	// userAgent: the User-Agent of CONNECT requests, the one of the request that
 	// built the session ("" = none), as browsers send theirs
 	userAgent string
@@ -46,6 +47,7 @@ func proxyOptionsFrom(rawPayload []byte) (proxyOptions, error) {
 		ProxyAuth   string `json:"proxyAuth"`
 		ProxyVerify *bool  `json:"proxyVerify"`
 		ProxyCaId   string `json:"proxyCaId"`
+		ProxyCertId string `json:"proxyCertId"`
 		UserAgent   string `json:"proxyUserAgent"`
 	}
 	if err := json.Unmarshal(rawPayload, &env); err != nil {
@@ -67,6 +69,11 @@ func proxyOptionsFrom(rawPayload []byte) (proxyOptions, error) {
 		}
 		opts.roots, opts.verify = pool, true
 	}
+	cert, err := clientCert(env.ProxyCertId, "proxy_cert")
+	if err != nil {
+		return opts, err
+	}
+	opts.cert = cert
 	return opts, nil
 }
 
@@ -178,7 +185,8 @@ type sessionProxy struct {
 	auth      *proxyAuth
 	verify    bool
 	roots     *x509.CertPool
-	userAgent string // of CONNECT requests; "" = none
+	cert      *tls.Certificate // proxy_cert=; nil = none
+	userAgent string           // of CONNECT requests; "" = none
 }
 
 // newSessionProxy: nil for no proxy and for SOCKS proxies.
@@ -202,7 +210,7 @@ func newSessionProxy(proxyUrl string, opts proxyOptions) (*sessionProxy, error) 
 		parsed.Host = net.JoinHostPort(parsed.Hostname(), port)
 	}
 	return &sessionProxy{url: parsed, auth: newProxyAuth(opts.auth, parsed), verify: opts.verify, roots: opts.roots,
-		userAgent: opts.userAgent}, nil
+		cert: opts.cert, userAgent: opts.userAgent}, nil
 }
 
 // sessionProxyFrom: the session's http:// or https:// proxy with the payload's
@@ -328,6 +336,7 @@ func (d *proxyConnectDialer) open(ctx context.Context) (*proxyLeg, error) {
 			ServerName:         d.proxy.url.Hostname(),
 			InsecureSkipVerify: !d.proxy.verify,
 			RootCAs:            d.proxy.roots,
+			Certificates:       stdCerts(d.proxy.cert),
 		})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			leg.close()
@@ -625,11 +634,17 @@ func (f *forwardProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 	}
 }
 
-// send: a certificate failure here is the proxy's (http:// targets have no TLS).
+// send: a TLS failure here is the proxy's (http:// targets have no TLS), such as
+// its certificate or its alert for a client certificate (proxy_cert) it lacks.
 func (f *forwardProxyTransport) send(req *http.Request) (*http.Response, error) {
 	resp, err := f.forward.RoundTrip(req)
-	if err != nil && f.proxy.https() && isCertificateError(err) {
-		return nil, &proxyDialError{err: &errProxyCertificate{err}}
+	if err != nil && f.proxy.https() {
+		if isCertificateError(err) {
+			return nil, &proxyDialError{err: &errProxyCertificate{err}}
+		}
+		if isTLSError(err) {
+			return nil, &proxyDialError{err: err}
+		}
 	}
 	return resp, err
 }

@@ -227,6 +227,38 @@ def _caFile(value: str | os.PathLike[str], option: str) -> str:
     return str(result["id"])
 
 
+def _certFile(value: Any, option: str) -> str | None:
+    """The client certificate of cert= or proxy_cert=: a PEM file with the certificate
+    chain and its private key, or (certificate file, key file), as in requests. Read once,
+    now: the native layer keeps them under the id returned. None for no certificate."""
+    if value is None: return None
+    if isinstance(value, (str, os.PathLike)): paths = (value, value)
+    elif isinstance(value, (tuple, list)) and len(value) == 2 and all(isinstance(v, (str, os.PathLike)) for v in value):
+        paths = (value[0], value[1])
+    else:
+        raise SessionConfigurationError(f"{option} must be the path of a PEM file with the certificate and its key, "
+                                        f"or a (certificate file, key file) pair, got {type(value).__name__}")
+    files: list[tuple[str, bytes]] = []
+    for item in paths:
+        path = os.fspath(item)
+        if not isinstance(path, str):
+            raise SessionConfigurationError(f"{option}: the path must be a str, got {type(path).__name__}")
+        if not path: raise SessionConfigurationError(f"{option}: the path is empty")
+        if os.path.isdir(path): raise SessionConfigurationError(f"{option}: {path!r} is a directory, not a PEM file")
+        try: files.append((path, Path(path).read_bytes()))
+        except OSError as exc: raise SessionConfigurationError(f"{option}: cannot read {path!r}: {exc}") from None
+    (certPath, certPem), (keyPath, keyPem) = files
+    lib = _native()
+    if not hasattr(lib, "tamamo_cert_add"):
+        raise SessionConfigurationError(f"{option}: the native library {_libraryPath()} is older than this package "
+                                        "(it has no tamamo_cert_add); rebuild native/")
+    result = _decodeNative(lib, lib.tamamo_cert_add(certPem, len(certPem), keyPem, len(keyPem)))
+    if "id" not in result:
+        path = keyPath if result.get("file") == "key" else certPath
+        raise SessionConfigurationError(f"{option}: {path!r} {result.get('error') or 'cannot be read'}")
+    return str(result["id"])
+
+
 def _verify(value: Any) -> str | None:
     """verify: the id of the CAs of verify='ca.pem'; None for True and False."""
     if isinstance(value, bool): return None
@@ -379,6 +411,9 @@ _CookiesArg: TypeAlias = (Mapping[str, str] | CookieJar | http.cookiejar.CookieJ
                           | Iterable[Mapping[str, Any] | JarCookie | http.cookiejar.Cookie] | None)
 _HttpVersionArg: TypeAlias = Literal["auto", "1", "1.1", "h1", "2", "h2", "3", "h3", "quic", 1, 2, 3] | str | int | None
 _ProxyAuthArg: TypeAlias = Literal["basic", "digest", "ntlm", "auto"] | str
+_PathArg: TypeAlias = str | os.PathLike[str]
+# cert= and proxy_cert=: a PEM file with the certificate and its key, or (certificate file, key file)
+_CertArg: TypeAlias = _PathArg | tuple[_PathArg, _PathArg] | None
 
 
 class _FormItems(Protocol):
@@ -570,6 +605,9 @@ def _native() -> ctypes.CDLL:
             lib.tamamo_stream_read.restype = ctypes.c_void_p
             lib.tamamo_stream_close.argtypes = [ctypes.c_char_p]; lib.tamamo_stream_close.restype = None
             lib.tamamo_ca_add.argtypes = [ctypes.c_char_p, ctypes.c_int]; lib.tamamo_ca_add.restype = ctypes.c_void_p
+            if hasattr(lib, "tamamo_cert_add"):  # a library older than the package has not: cert= says so
+                lib.tamamo_cert_add.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+                lib.tamamo_cert_add.restype = ctypes.c_void_p
             if hasattr(lib, "tamamo_host"):  # a library older than the package has not: _nativeHost tells
                 lib.tamamo_host.argtypes = [ctypes.c_char_p]; lib.tamamo_host.restype = ctypes.c_void_p
             _library = lib
@@ -1474,7 +1512,7 @@ class _Core:
                  proxy: str | None = None, timeout: _TimeoutArg = 30,
                  header_order: Sequence[str] | None = None, headers: _HeadersArg = None,
                  cookies: _CookiesArg = None,
-                 verify: bool | str | os.PathLike[str] = True,
+                 verify: bool | str | os.PathLike[str] = True, cert: _CertArg = None,
                  force_http1: bool = False, disable_http3: bool = False, disable_session_tickets: bool = False,
                  tls_resumption: bool | None = None, server_name_overwrite: str | None = None, local_address: str | None = None,
                  ja3_string: str | None = None, supported_signature_algorithms: Sequence[str | int] | None = None,
@@ -1492,6 +1530,7 @@ class _Core:
                  psk_mode: Literal["psk", "no_psk"] | None = None,
                  udp_proxy: str | None = None,
                  proxy_auth: _ProxyAuthArg = "basic", proxy_verify: bool | str | os.PathLike[str] | None = None,
+                 proxy_cert: _CertArg = None,
                  trust_env: bool = True, no_proxy: str | Sequence[str] | None = None,
                  key_share_data: Mapping[int, bytes] | None = None,
                  header_style: HeaderStyle | str | None = None,
@@ -1526,9 +1565,11 @@ class _Core:
         self._caId = _verify(verify)
         # not bool(verify): a path object may be false and must not turn the check off
         self._verifyOn = verify if isinstance(verify, bool) else True
+        self.cert, self._certId = cert, _certFile(cert, "cert")
         self.proxy_auth = _proxyAuth(proxy_auth)
         self.proxy_verify = proxy_verify
         self._proxyVerify, self._proxyCaId = _proxyVerify(proxy_verify)
+        self.proxy_cert, self._proxyCertId = proxy_cert, _certFile(proxy_cert, "proxy_cert")
         self.trust_env = bool(trust_env)
         self.no_proxy = no_proxy
         # the environment as it is now: http_proxy / https_proxy / all_proxy and NO_PROXY,
@@ -1656,7 +1697,7 @@ class _Core:
                 self.server_name_overwrite, self.local_address, self.grease, self.psk_mode,
                 tuple(self.tls_extension_order or ()), self.ech_config_list, self.udp_proxy,
                 self.header_style, self.keep_alpn, json.dumps(self.custom, sort_keys=True),
-                self.proxy_auth, self._proxyVerify, self._proxyCaId)
+                self.proxy_auth, self._proxyVerify, self._proxyCaId, self._certId, self._proxyCertId)
 
     def _markIfChanged(self) -> str | None:
         mark = self._transportMark()
@@ -1858,6 +1899,7 @@ class _Core:
                                 custom=self.custom, request_header_order=requestOrder,
                                 udp_proxy=self.udp_proxy, want_fingerprint=True,
                                 header_style=self.header_style, keep_alpn=self.keep_alpn)
+        if self._certId is not None: payload["certId"] = self._certId
         routes = self._redirectRoutes(proxy) if allow_redirects else None
         if routes is not None: payload["redirectRoutes"] = routes
         if any(route.lower().startswith(("http://", "https://"))
@@ -1868,6 +1910,8 @@ class _Core:
             payload["proxyVerify"] = self._verifyOn if self._proxyVerify is None else self._proxyVerify
             proxyCaId = self._caId if self._proxyVerify is None else self._proxyCaId
             if proxyCaId is not None: payload["proxyCaId"] = proxyCaId
+            # proxy_cert does not follow cert: the servers' certificate is not the proxy's
+            if self._proxyCertId is not None: payload["proxyCertId"] = self._proxyCertId
             # CONNECT carries the request's User-Agent, as a browser's does
             if isinstance(agent := merged.get("user-agent"), str): payload["proxyUserAgent"] = agent
         payload["requestId"] = handle.id
@@ -2081,6 +2125,7 @@ class SessionOptions(_SharedOptions, total=False):
     random_tls_extension_order: bool
     http_version: _HttpVersionArg
     verify: bool | str | os.PathLike[str]
+    cert: _CertArg
     force_http1: bool
     disable_http3: bool
     disable_session_tickets: bool
@@ -2109,6 +2154,7 @@ class SessionOptions(_SharedOptions, total=False):
     udp_proxy: str | None
     proxy_auth: _ProxyAuthArg
     proxy_verify: bool | str | os.PathLike[str] | None
+    proxy_cert: _CertArg
     trust_env: bool
     no_proxy: str | Sequence[str] | None
     key_share_data: Mapping[int, bytes] | None
@@ -2142,7 +2188,6 @@ _REQUEST_OPTIONS = _optionNames(RequestOptions)
 _FOREIGN_OPTIONS = {
     "proxies": "tamamo takes one proxy URL for every scheme: proxy='http://host:port'",
     "auth": "set the Authorization header instead: headers={'Authorization': ...}",
-    "cert": "client certificates are not supported",
     "hooks": "hooks are not supported",
     "max_redirects": "the redirect limit cannot be changed; allow_redirects=False turns redirects off",
     # curl_cffi and httpx

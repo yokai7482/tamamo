@@ -97,7 +97,7 @@ s.proxy = "socks5://127.0.0.1:1080"
 # AttributeError: 'proxy' is fixed for the lifetime of a session
 ```
 
-The settings of `requests.Session` that tamamo does not have raise `AttributeError` too, instead of being stored without effect: `proxies` (pass `proxy=` instead), `auth` (set the `Authorization` header), `params` and `stream` (pass them to each request), `cert`, `hooks`, and `max_redirects`, and so do the names of curl_cffi and httpx: `impersonate` (choose `client_identifier=`), `ja3` (pass `ja3_string=`), `http2` (choose `http_version=`), and `follow_redirects` (pass `allow_redirects=` to a request). A subclass of `Session` can use these names for its own attributes.
+The settings of `requests.Session` that tamamo does not have raise `AttributeError` too, instead of being stored without effect: `proxies` (pass `proxy=` instead), `auth` (set the `Authorization` header), `params` and `stream` (pass them to each request), `hooks`, and `max_redirects`, and so do the names of curl_cffi and httpx: `impersonate` (choose `client_identifier=`), `ja3` (pass `ja3_string=`), `http2` (choose `http_version=`), and `follow_redirects` (pass `allow_redirects=` to a request). A subclass of `Session` can use these names for its own attributes.
 
 You can change the session headers and the contents of the cookie jar at any time:
 
@@ -194,6 +194,28 @@ The CAs of the file apply to an `https://` proxy too, unless you pass `proxy_ver
 
 tamamo reads the file once, when you create the session, so changing or removing it later does not affect the session. A file that cannot be read or holds no certificate raises `SessionConfigurationError`, for example `verify: 'ca.pem' holds no PEM certificate`. A directory of CA certificates, which requests accepts, raises `SessionConfigurationError`: give a single PEM file. `verify` takes `True`, `False`, or a path: other values, such as `None`, raise `SessionConfigurationError`.
 
+## Authenticate with a client certificate
+
+Some servers ask the client for a certificate during the TLS handshake (mutual TLS), such as an API that identifies clients by certificate or a corporate service. Pass the client certificate and its private key as `cert=`, as in requests: either the path of one PEM file with both, or a `(certificate file, key file)` pair:
+
+```python
+from tamamo import Session
+
+with Session(cert="client.pem") as s:
+    s.get("https://api.example/")
+
+with Session(cert=("client.crt", "client.key")) as s:
+    s.get("https://api.example/")
+```
+
+The certificate goes to every server that asks for one, the hosts of redirects included, as in requests, over HTTP/1.1, HTTP/2, and HTTP/3. A server that does not ask gets nothing, so the TLS handshake and the fingerprint do not change. The key can be RSA, ECDSA, or Ed25519, in PKCS #8, PKCS #1, or SEC 1 form. After the client certificate, the file can hold intermediate CA certificates, which are sent with it.
+
+The key must not be encrypted. To remove the password, run `openssl pkey -in client.key -out client-plain.key`. A PKCS #12 file (`.p12` or `.pfx`) must be converted to PEM first, for example with `openssl pkcs12 -in client.p12 -out client.pem -nodes`.
+
+tamamo reads the files once, when you create the session, so changing or removing them later does not affect the session. A file that cannot be used raises `SessionConfigurationError` with the reason, for example `cert: 'client.key' holds a private key that does not match the certificate` or `cert: 'client.key' holds an encrypted private key; give the key without a password`. A server that requires a certificate and gets none or rejects it fails the handshake: the request raises `TLSError`, or `ConnectionClosed` when the server closes the connection after it.
+
+`cert` is not sent to a proxy. For an `https://` proxy that asks for a certificate, pass `proxy_cert=`. For more information, see [Present a client certificate to an HTTPS proxy](proxies.md#present-a-client-certificate-to-an-https-proxy).
+
 ## Change the size of the AsyncSession thread pool
 
 `AsyncSession` runs native calls in a shared pool of 64 threads. Up to 64 requests from all `AsyncSession` objects in the process can be in flight at once, and the rest wait in a queue. To change the size, call `configure_executor()` before the first request.
@@ -219,6 +241,7 @@ The constructor validates every parameter before any network activity. These pro
 * Custom TLS fingerprint parameters without `ja3_string`, or a malformed `ja3_string`
 * An invalid proxy environment variable, such as `HTTPS_PROXY` or `NO_PROXY`; `proxy=` or `trust_env=False` skips the environment
 * A `verify` or `proxy_verify` file that cannot be read or holds no PEM certificate
+* A `cert` or `proxy_cert` file that cannot be read, holds no PEM certificate or key, holds an encrypted key, or holds a key that does not match the certificate
 * Invalid values
 
 An unknown keyword argument raises `TypeError`, as with any Python function, before any network activity. The message names a close match for a typo, tells a request option passed to the constructor from a session option passed to a request, and names the tamamo way for a `requests` argument such as `proxies` or `auth`:
@@ -284,11 +307,13 @@ These parameters control proxies, timeouts, certificates, and limits.
 | `proxy` | `str` or `None` | `None` | Proxy URL: `http://`, `https://`, `socks5://`, `socks5h://`, `socks4://`, or `socks4a://`, optionally with `user:pass@`. `None` uses the proxy from the environment, `""` connects directly. See [Using proxies](proxies.md). |
 | `proxy_auth` | `str` | `"basic"` | Authentication with an HTTP or HTTPS proxy: `"basic"`, `"digest"`, `"ntlm"`, or `"auto"`. See [Authenticate with Digest or NTLM](proxies.md#authenticate-with-digest-or-ntlm). |
 | `proxy_verify` | `bool`, `str`, path, or `None` | `None` | Check of an HTTPS proxy's certificate: `True`, `False`, or a PEM file of CA certificates. `None` follows `verify`. |
+| `proxy_cert` | `str`, path, pair, or `None` | `None` | Client certificate for an HTTPS proxy that asks for one, as for `cert`. See [Present a client certificate to an HTTPS proxy](proxies.md#present-a-client-certificate-to-an-https-proxy). |
 | `trust_env` | `bool` | `True` | Use the proxy from `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` when `proxy` is not given. Lowercase names are read too. The variables are read when the session is created, and an invalid value raises `SessionConfigurationError`. |
 | `no_proxy` | `str`, list, or `None` | `None` | Hosts that bypass the session's proxy, from `proxy` or the environment, such as `"localhost,10.0.0.0/8"`. Replaces `NO_PROXY`. A request's own `proxy=` ignores it. |
 | `udp_proxy` | `str` or `None` | `None` | A separate proxy for QUIC: `socks5://` or `socks5h://`. Cannot be combined with `keep_alpn`. |
 | `timeout` | `float`, `tuple` or list of two, `TimeoutConfig`, or `None` | `30` | A number limits the whole exchange. A `(connect, read)` tuple or a `TimeoutConfig` sets limits per stage. `None` sets no limits. |
 | `verify` | `bool`, `str`, or path | `True` | Verify the server certificate: `True`, `False`, or a PEM file of CA certificates to trust instead of the system roots. See [Trust a private CA](#trust-a-private-ca). |
+| `cert` | `str`, path, pair, or `None` | `None` | Client certificate for the servers that ask for one: a PEM file with the certificate and its unencrypted key, or a `(certificate file, key file)` pair. See [Authenticate with a client certificate](#authenticate-with-a-client-certificate). |
 | `server_name_overwrite` | `str` | `None` | Name to send in the Server Name Indication (SNI) instead of the host from the URL. The certificate is verified for this name. |
 | `local_address` | `str` | `None` | Local address for outgoing TCP connections, `"IP:port"`. Port `0` means any port. QUIC is not bound. |
 | `max_content_size` | `int` | `None` | Maximum size of the decompressed response body in bytes. A larger body raises `ResponseTooLarge`. |

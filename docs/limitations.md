@@ -22,10 +22,6 @@ tamamo sends exactly the requests you make. It does not run JavaScript, load sub
 
 `chrome_69_android` sends the Channel ID extension, as Chrome 69 did, but tamamo cannot complete a Channel ID handshake. Almost no server enables Channel ID; one that does answers with the extension and waits for a Channel ID message that tamamo never sends, so the handshake fails. Use a newer Chrome profile for such a server.
 
-### Client certificates are not supported
-
-You cannot authenticate with a client certificate (mutual TLS). There is no workaround in tamamo.
-
 ## HTTP/3 and QUIC
 
 These limitations apply with `http_version="3"`. For more information about HTTP/3, see [HTTP/1.1, HTTP/2, and HTTP/3](protocols.md).
