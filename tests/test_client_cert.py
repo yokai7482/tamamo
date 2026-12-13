@@ -9,9 +9,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 import tamamo
-from clientcerts import CLIENT_CA, EC_CLIENT, ENCRYPTED_KEY, OTHER_KEY, RSA_CERT, RSA_KEY
+from clientcerts import (CHAIN_ROOT, CLIENT_CA, EC_CERT, EC_CLIENT, EC_SEC1_KEY, ED25519_CHAIN, ENCRYPTED_KEY,
+                         OTHER_KEY, RSA_CERT, RSA_KEY)
 from tamamo import AsyncSession, Session, SessionConfigurationError
 from test_proxies import AuthProxy
+from socks5udp import Socks5
 from test_protocol import H2Server
 from test_wire import _PEM
 
@@ -32,7 +34,8 @@ def files(tmp_path_factory):
     root = tmp_path_factory.mktemp("certs")
     made = {}
     for name, text in [("server.pem", _PEM), ("ec.pem", EC_CLIENT), ("rsa.crt", RSA_CERT), ("rsa.key", RSA_KEY),
-                       ("encrypted.key", ENCRYPTED_KEY), ("other.key", OTHER_KEY)]:
+                       ("encrypted.key", ENCRYPTED_KEY), ("other.key", OTHER_KEY), ("chain.pem", ED25519_CHAIN),
+                       ("ec.crt", EC_CERT), ("ec-sec1.key", EC_SEC1_KEY)]:
         (root / name).write_text(text)
         made[name] = str(root / name)
     made["dir"] = str(root)
@@ -40,11 +43,12 @@ def files(tmp_path_factory):
 
 
 def _asking(files, version: ssl.TLSVersion | None = None) -> ssl.SSLContext:
-    """A server context that asks for a client certificate signed by the test CA."""
+    """A server context that asks for a client certificate of the test CA or of the
+    chain root (whose intermediate CA it does not know)."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(files["server.pem"])
     ctx.verify_mode = ssl.CERT_REQUIRED
-    ctx.load_verify_locations(cadata=CLIENT_CA)
+    ctx.load_verify_locations(cadata=CLIENT_CA + CHAIN_ROOT)
     if version is not None:
         ctx.minimum_version = ctx.maximum_version = version
     return ctx
@@ -52,7 +56,8 @@ def _asking(files, version: ssl.TLSVersion | None = None) -> ssl.SSLContext:
 
 class Names(BaseHTTPRequestHandler):
     """Answers with the common name of the client certificate ("none" without one);
-    /go redirects to ?to=."""
+    /go redirects to ?to=; /session adds whether the TLS session is new or resumed, and
+    closes the connection."""
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
@@ -63,8 +68,14 @@ class Names(BaseHTTPRequestHandler):
             self.end_headers()
             return
         peer = self.connection.getpeercert() if isinstance(self.connection, ssl.SSLSocket) else None
-        body = (dict(item[0] for item in peer["subject"])["commonName"] if peer else "none").encode()
+        name = dict(item[0] for item in peer["subject"])["commonName"] if peer else "none"
+        if self.path == "/session":
+            name += " resumed" if self.connection.session_reused else " new"
+            self.close_connection = True
+        body = name.encode()
         self.send_response(200)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -115,11 +126,62 @@ def test_the_server_gets_the_certificate(native, files, asking, client, kind):
     assert r.text == ("tamamo-ec-client" if kind == "one_file" else "tamamo-rsa-client")
 
 
+@pytest.mark.parametrize("client", ["chrome", "okhttp", "ja3"])
+@pytest.mark.parametrize("kind", ["ed25519_chain", "sec1"])
+def test_key_forms_and_an_intermediate_ca(native, files, asking, client, kind):
+    # an Ed25519 key, with a certificate of an intermediate CA that the server does not
+    # know: the intermediate after it in the file goes with it. An ECDSA key in SEC 1
+    # form after its EC PARAMETERS block, as `openssl ecparam -genkey` writes it.
+    cert = files["chain.pem"] if kind == "ed25519_chain" else (files["ec.crt"], files["ec-sec1.key"])
+    with Session(verify=False, timeout=10, cert=cert, **_CLIENTS[client]) as s:
+        assert s.get(f"{asking}/").text == ("tamamo-ed25519-client" if kind == "ed25519_chain" else "tamamo-ec-client")
+
+
+def test_without_the_intermediate_the_server_refuses(native, files, asking, tmp_path):
+    # the premise of the test above: the server needs the intermediate from the client
+    leaf, intermediate, key = ED25519_CHAIN.split("-----END CERTIFICATE-----\n")
+    path = tmp_path / "leaf.pem"
+    path.write_text(leaf + "-----END CERTIFICATE-----\n" + key)
+    with Session(verify=False, timeout=10, cert=str(path)) as s:
+        with pytest.raises((tamamo.TLSError, tamamo.ConnectionClosed, tamamo.ConnectError)):
+            s.get(f"{asking}/")
+
+
 @pytest.mark.parametrize("client", ["chrome", "ja3"])
 def test_without_a_certificate_the_server_refuses(native, files, asking, client):
     with Session(verify=False, timeout=10, **_CLIENTS[client]) as s:
-        with pytest.raises((tamamo.TLSError, tamamo.ConnectionClosed)):
+        with pytest.raises((tamamo.TLSError, tamamo.ConnectionClosed, tamamo.ConnectError)):
             s.get(f"{asking}/")
+
+
+def test_a_resumed_session_keeps_the_identity(native, files, asking):
+    # each request closes its connection; the next one resumes the TLS session, and the
+    # server knows the client from it
+    with Session(verify=False, timeout=10, cert=files["ec.pem"]) as s:
+        seen = [s.get(f"{asking}/session").text for _ in range(3)]
+    assert seen[0] == "tamamo-ec-client new"
+    assert "tamamo-ec-client resumed" in seen[1:] and set(seen[1:]) <= {"tamamo-ec-client new", "tamamo-ec-client resumed"}
+
+
+@pytest.mark.parametrize("per_request", [False, True])
+def test_through_a_socks5_proxy(native, files, asking, per_request):
+    socks = Socks5()
+    try:
+        session = {} if per_request else {"proxy": socks.url}
+        request = {"proxy": socks.url} if per_request else {}
+        with Session(verify=False, timeout=10, cert=files["ec.pem"], **session) as s:
+            assert s.get(f"{asking}/", **request).text == "tamamo-ec-client"
+        assert [entry[0] for entry in socks.log] == ["connect"]
+    finally:
+        socks.close()
+
+
+@pytest.mark.parametrize("profile", ["chrome_152", "okhttp4_android_13"])
+def test_the_fingerprint_does_not_change(native, files, profile):
+    # a server that does not ask gets the same ClientHello and HTTP/2 preface
+    plain, with_cert = tamamo.describe(profile), tamamo.describe(profile, cert=files["ec.pem"])
+    for key in ["ja4", "akamai_fingerprint"] + (["ja3"] if profile.startswith("okhttp") else []):
+        assert with_cert[key] == plain[key], key
 
 
 def test_a_server_that_does_not_ask_gets_no_certificate(native, files):
@@ -250,6 +312,18 @@ def test_a_proxy_that_refuses_raises_a_final_proxy_error(native, files, https_pr
     assert proxy.conns == 2 and proxy.log == []
 
 
+def test_a_redirect_hop_through_the_proxy_presents_proxy_cert(native, files, https_proxy, targets):
+    # the first request goes direct (no_proxy), its redirect through the https:// proxy:
+    # the route of that hop presents proxy_cert to the proxy
+    proxy = https_proxy()
+    port = targets.rsplit(":", 1)[1]
+    with Session(verify=False, timeout=10, proxy=proxy.url(), proxy_verify=False, no_proxy="127.0.0.1",
+                 proxy_cert=files["ec.pem"]) as s:
+        r = s.get(f"{targets}/go?to=http://localhost:{port}/")
+    assert r.text == "none" and r.url == f"http://localhost:{port}/"
+    assert [entry[0] for entry in proxy.log] == ["GET"] and proxy.peers == ["tamamo-ec-client"]
+
+
 def test_proxy_cert_does_not_go_to_the_server(native, files, https_proxy, asking):
     # proxy_cert= is for the proxy: a server behind it that asks gets only cert=
     proxy = https_proxy(asks=False)
@@ -299,6 +373,16 @@ def test_a_pair_names_the_item_that_is_no_path(value, message):
     with pytest.raises(SessionConfigurationError) as info:
         Session(cert=value)
     assert str(info.value) == f"cert: {message}"
+
+
+def test_an_old_library_says_so(files, monkeypatch):
+    class Old:  # a library without tamamo_cert_add
+        pass
+
+    monkeypatch.setattr(tamamo, "_native", lambda: Old())
+    with pytest.raises(SessionConfigurationError, match=r"^cert: the native library .+ is older than this package "
+                                                        r"\(it has no tamamo_cert_add\); rebuild native/$"):
+        Session(cert=files["ec.pem"])
 
 
 def test_cert_is_fixed_and_not_in_the_profile(native, files):

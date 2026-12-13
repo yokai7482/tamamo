@@ -179,14 +179,22 @@ def test_chromium_profiles_send_chrome_http3_settings(h3, identifier):
 
 
 def test_http3_sends_the_client_certificate(h3, tmp_path):
-    # cert= over QUIC: aioquic does not check the certificate, the server records its name
+    # cert= over QUIC, direct and through a SOCKS5 proxy (UDP ASSOCIATE): aioquic does
+    # not check the certificate, the server records its name
     from clientcerts import EC_CLIENT
+    from socks5udp import Socks5
     path = tmp_path / "client.pem"
     path.write_text(EC_CLIENT)
     h3.ask_cert = True
     _get(h3, cert=str(path))
     _get(h3)
-    assert h3.peers == ["tamamo-ec-client", None]
+    socks = Socks5()
+    try:
+        _get(h3, cert=str(path), proxy=socks.url)
+    finally:
+        socks.close()
+    assert h3.peers == ["tamamo-ec-client", None, "tamamo-ec-client"]
+    assert [entry[0] for entry in socks.log] == ["udp_associate", "udp"]
 
 
 def test_http3_sends_the_host_name_in_one_form(h3):

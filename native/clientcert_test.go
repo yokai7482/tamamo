@@ -162,6 +162,10 @@ func TestStdClientCertIgnoresTheCAList(t *testing.T) {
 	}
 }
 
+// a Chrome-like JA3, with ALPN (HTTP/2), for the ja3_string client
+const chromeLikeJa3 = "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53," +
+	"0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17613-65037-21,4588-29-23-24,0"
+
 // A server that names CAs in its CertificateRequest and none of them issued the
 // certificate (often the root above an intermediate the file lacks) still gets it,
 // as from requests and curl (OpenSSL); utls and crypto/tls alone send nothing.
@@ -179,8 +183,6 @@ func TestClientCertDespiteTheCAList(t *testing.T) {
 	}
 	cas := x509.NewCertPool()
 	cas.AddCert(unrelated)
-	ja3 := "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53," +
-		"0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17613-65037-21,4588-29-23-24,0"
 	for _, version := range []uint16{stdtls.VersionTLS12, stdtls.VersionTLS13} {
 		srv := httptest.NewUnstartedServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 			peer := "none"
@@ -204,7 +206,7 @@ func TestClientCertDespiteTheCAList(t *testing.T) {
 		}{
 			{"chrome_152", nil, "HTTP/2.0 tamamo-client"},
 			{"okhttp4_android_13", nil, "HTTP/2.0 tamamo-client"},
-			{"", map[string]any{"ja3String": ja3, "chromeDefaultsProfile": "chrome_152"}, "HTTP/2.0 tamamo-client"},
+			{"", map[string]any{"ja3String": chromeLikeJa3, "chromeDefaultsProfile": "chrome_152"}, "HTTP/2.0 tamamo-client"},
 		} {
 			session := fmt.Sprintf("cert-ca-list-%d-%d", version, i)
 			fields := map[string]any{
@@ -244,6 +246,11 @@ func TestCallsWithACertificateFailClosed(t *testing.T) {
 		{"chrome_152", map[string]any{"proxyUrl": "http://127.0.0.1:9", "proxyCertId": "0123"},
 			`proxy_cert: unknown certificate "0123"`},
 		{"", map[string]any{"certId": id}, "cert: a client certificate needs tls_client_identifier or ja3_string"},
+		// the client of a ja3_string, and the strict HTTP/1.1 transport of keep_alpn
+		{"", map[string]any{"certId": "0123", "customTlsClient": map[string]any{"ja3String": chromeLikeJa3}},
+			`cert: unknown certificate "0123"`},
+		{"okhttp4_android_13", map[string]any{"certId": "0123", "forceHttp1": true, "keepAlpn": true},
+			`cert: unknown certificate "0123"`},
 	} {
 		session := fmt.Sprintf("cert-fail-closed-%d", i)
 		fields := map[string]any{

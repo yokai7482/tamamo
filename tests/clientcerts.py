@@ -1,7 +1,8 @@
 """Client certificates for the cert= and proxy_cert= tests: a CA that the test servers
-trust, an ECDSA client (certificate and PKCS #8 key in one file), an RSA client
-(certificate, PKCS #1 key), an encrypted key, and a key of no certificate. Valid
-until 2125; made with the cryptography package."""
+trust, an ECDSA client (certificate and PKCS #8 key in one file; its key in SEC 1
+form too), an RSA client (certificate, PKCS #1 key), an encrypted key, a key of no
+certificate, and an Ed25519 client of an intermediate CA of a second root, in one
+file with the intermediate. Valid until 2125; made with the cryptography package."""
 
 CLIENT_CA = """-----BEGIN CERTIFICATE-----
 MIIBVDCB+qADAgECAgEBMAoGCCqGSM49BAMCMCAxHjAcBgNVBAMMFXRhbWFtbyB0
@@ -93,3 +94,51 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgh4ygqiRKEdo1tttW
 JBCclM/jIrdB3jyeMK1d4cnUmQCCv0QUIc4xV4agNQXnyVjcwXQrOQHK
 -----END PRIVATE KEY-----
 """  # matches no certificate
+
+CHAIN_ROOT = """-----BEGIN CERTIFICATE-----
+MIIBVDCB/KADAgECAgFlMAoGCCqGSM49BAMCMCExHzAdBgNVBAMMFnRhbWFtbyB0
+ZXN0IGNoYWluIHJvb3QwIBcNMjUxMjAxMDAwMDAwWhgPMjEyNTEyMDgwMDAwMDBa
+MCExHzAdBgNVBAMMFnRhbWFtbyB0ZXN0IGNoYWluIHJvb3QwWTATBgcqhkjOPQIB
+BggqhkjOPQMBBwNCAAR7p2lji0IpQYRvay/YlEJZH/pussO5JLReJHlZ3HnDTYpN
+dO3FVKDhCRzO+v27ggoY5hUWUfyd7APEWydcV1QHoyMwITAPBgNVHRMBAf8EBTAD
+AQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNHADBEAiAIrMAruBh5sHrF
+melBrex5WqGfREVse9dXV9UZCzHhrAIgQOgix/5MF6++k/wkbIBJCv5KECSh/ilL
+6nM2/ReZmy0=
+-----END CERTIFICATE-----
+"""
+
+ED25519_CHAIN = """-----BEGIN CERTIFICATE-----
+MIIBLTCB06ADAgECAgFnMAoGCCqGSM49BAMCMCYxJDAiBgNVBAMMG3RhbWFtbyB0
+ZXN0IGludGVybWVkaWF0ZSBDQTAgFw0yNTEyMDEwMDAwMDBaGA8yMTI1MTIwODAw
+MDAwMFowIDEeMBwGA1UEAwwVdGFtYW1vLWVkMjU1MTktY2xpZW50MCowBQYDK2Vw
+AyEAY7QeNnnsZMtHrr5mnIXijAe2BXyHhZ1oRy4VkoX26GijJTAjMAwGA1UdEwEB
+/wQCMAAwEwYDVR0lBAwwCgYIKwYBBQUHAwIwCgYIKoZIzj0EAwIDSQAwRgIhALN8
+J3I59t7wHylsID95XcmmNs00Y/ndXuv3ru3WUw9GAiEAr4FxRH7XadjHGSpQoXel
+VpnplwFzLPKow8A8BeFE1n4=
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIIBWzCCAQGgAwIBAgIBZjAKBggqhkjOPQQDAjAhMR8wHQYDVQQDDBZ0YW1hbW8g
+dGVzdCBjaGFpbiByb290MCAXDTI1MTIwMTAwMDAwMFoYDzIxMjUxMjA4MDAwMDAw
+WjAmMSQwIgYDVQQDDBt0YW1hbW8gdGVzdCBpbnRlcm1lZGlhdGUgQ0EwWTATBgcq
+hkjOPQIBBggqhkjOPQMBBwNCAAR7wbZpyZjs3fO4JpnzmFzDE7TGSruo7P+dLbV9
+LAr0ZeL+4Q3jmyy3CCdjDrVr4xo2qVtIiE8jV1K0RocqbSzNoyMwITAPBgNVHRMB
+Af8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAKBggqhkjOPQQDAgNIADBFAiBmwr0J
+lEus92VqVne5pxVenVBkJSZTp19wa5ZEmOeDgwIhAPTItVZUKyETIQLMIaR1n79Z
+dRM3Wwg/4EZHjx3GMajn
+-----END CERTIFICATE-----
+-----BEGIN PRIVATE KEY-----
+MC4CAQAwBQYDK2VwBCIEIB0W7/fMMtMqDhylb5Q5HZA3cy1xsXvFnCEHloBUGGzP
+-----END PRIVATE KEY-----
+"""
+
+EC_CERT = EC_CLIENT[:EC_CLIENT.index("-----BEGIN PRIVATE KEY")]
+
+EC_SEC1_KEY = """-----BEGIN EC PARAMETERS-----
+BggqhkjOPQMBBw==
+-----END EC PARAMETERS-----
+-----BEGIN EC PRIVATE KEY-----
+MHcCAQEEIClcxDYfy9WuzPhOy1D7U5qETo0MOOJma2TYBAQ6q5zqoAoGCCqGSM49
+AwEHoUQDQgAEt7CHTQLKp5duYhVVwiV7508JhSDAYB87PJ51v2kMQ62mJRfpGr6p
+xP4VRia13Y9AvZeeXse5Y3bhq3QoYC+3Sw==
+-----END EC PRIVATE KEY-----
+"""
