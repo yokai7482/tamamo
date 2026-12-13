@@ -2245,8 +2245,34 @@ func (pc *persistConn) readLoopPeekFailLocked(peekErr error) {
 		// common case.
 		pc.closeLocked(errServerClosedIdle)
 	} else {
-		pc.closeLocked(fmt.Errorf("readLoopPeekFailLocked: %v", peekErr))
+		pc.closeLocked(&peekFailure{peekErr})
 	}
+}
+
+// peekFailure (tamamo): the read loop's error that closed an idle connection, such
+// as the TLS alert of an https:// proxy that refuses the client certificate.
+type peekFailure struct{ err error }
+
+func (e *peekFailure) Error() string { return e.err.Error() }
+func (e *peekFailure) Unwrap() error { return e.err }
+
+// withPeekFailure (tamamo): a write that failed as the read loop had closed the
+// connection (net.ErrClosed) as the read loop's error, which says why.
+func (pc *persistConn) withPeekFailure(err error) error {
+	if !errors.Is(err, net.ErrClosed) {
+		return err
+	}
+	pc.mu.Lock()
+	closed := pc.closed
+	pc.mu.Unlock()
+	var peek *peekFailure
+	if !errors.As(closed, &peek) {
+		return err
+	}
+	if _, ok := err.(nothingWrittenError); ok {
+		return nothingWrittenError{peek}
+	}
+	return peek
 }
 
 // is408Message reports whether buf has the prefix of an
@@ -2377,6 +2403,10 @@ func (b *readWriteCloserBody) Read(p []byte) (n int, err error) {
 // nothingWrittenError wraps a write errors which ended up writing zero bytes.
 type nothingWrittenError struct {
 	error
+}
+
+func (nwe nothingWrittenError) Unwrap() error {
+	return nwe.error
 }
 
 func (pc *persistConn) writeLoop() {
@@ -2625,7 +2655,8 @@ func (pc *persistConn) roundTrip(req *transportRequest) (resp *Response, err err
 				req.logf("writeErrCh resv: %T/%#v", err, err)
 			}
 			if err != nil {
-				pc.close(fmt.Errorf("write error: %v", err))
+				err = pc.withPeekFailure(err)
+				pc.close(fmt.Errorf("write error: %w", err))
 				return nil, pc.mapRoundTripError(req, startBytesWritten, err)
 			}
 			if d := pc.t.ResponseHeaderTimeout; d > 0 {

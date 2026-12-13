@@ -382,9 +382,9 @@ func (c *reqControl) trace() *httptrace.ClientTrace {
 			}
 			c.armLocked("write", c.write)
 		},
-		WroteRequest: func(httptrace.WroteRequestInfo) {
-			if c.dialing.Load() > 0 {
-				return
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if c.dialing.Load() > 0 || info.Err != nil {
+				return // a write that failed: its error belongs to the write stage
 			}
 			c.mu.Lock()
 			defer c.mu.Unlock()
@@ -1276,6 +1276,11 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	if errors.As(err, &big) {
 		return "body_too_large", "body"
 	}
+	var notSent *http2.NotSentError
+	if errors.As(err, &notSent) {
+		// the server ended the new HTTP/2 connection before the request went out
+		stage = "connect"
+	}
 	var headerErr *http2.RequestHeaderError
 	if errors.As(err, &headerErr) {
 		return "invalid_request", "request"
@@ -1324,7 +1329,9 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	if strings.Contains(text, "proxy") || strings.Contains(text, "socks") {
 		return "proxy", "connect"
 	}
-	if errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(text, "connection refused") ||
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.Errno(wsaECONNREFUSED)) ||
+		errors.Is(err, syscall.Errno(wsaENETUNREACH)) || errors.Is(err, syscall.Errno(wsaEHOSTUNREACH)) ||
+		strings.Contains(text, "connection refused") ||
 		strings.Contains(text, "no route to host") || strings.Contains(text, "network is unreachable") ||
 		strings.Contains(text, "actively refused") {
 		return "connect", "connect"
@@ -1332,7 +1339,8 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	// "connection abort": Linux's ECONNABORTED, "connection was aborted": Windows'
 	// WSAECONNABORTED (a write after the peer's reset)
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, net.ErrClosed) || strings.Contains(text, "connection reset") ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.Errno(wsaECONNRESET)) ||
+		errors.Is(err, syscall.Errno(wsaECONNABORTED)) || errors.Is(err, net.ErrClosed) || strings.Contains(text, "connection reset") ||
 		strings.Contains(text, "broken pipe") || strings.Contains(text, "server closed") ||
 		strings.Contains(text, "forcibly closed") || strings.Contains(text, "connection abort") ||
 		strings.Contains(text, "connection was aborted") || strings.Contains(text, "goaway") ||
@@ -1347,6 +1355,17 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	}
 	return "request", stage
 }
+
+// Windows Sockets error numbers (winerror.h), matched by number: they are not
+// syscall.ECONNRESET and the like on Windows, and their text follows the language
+// of the system
+const (
+	wsaENETUNREACH  = 10051
+	wsaECONNABORTED = 10053
+	wsaECONNRESET   = 10054
+	wsaECONNREFUSED = 10061
+	wsaEHOSTUNREACH = 10065
+)
 
 func isTimeout(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) {

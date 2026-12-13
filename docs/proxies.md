@@ -145,7 +145,7 @@ with Session(proxy="https://PROXY-HOST:443", proxy_cert="proxy-client.pem") as s
 
 The proxy gets only `proxy_cert`, and the servers behind it get only `cert`: `proxy_cert` does not follow `cert`, because the two usually identify you to different parties. A request's own `proxy=` of an `https://` proxy uses `proxy_cert` too. An `http://` or SOCKS proxy has no TLS connection, so `proxy_cert` has no effect with it. For more information about the files and their errors, see [Authenticate with a client certificate](sessions.md#authenticate-with-a-client-certificate).
 
-A proxy that requires a certificate and gets none, or rejects it, ends the TLS connection. The request raises `ProxyError`, which is not retried. Over TLS 1.3, the proxy can close the connection before tamamo reads its alert. Then the request raises a retryable error: `ProxyError`, or `ConnectionClosed` for an `http://` URL.
+A proxy that requires a certificate and gets none, or rejects it, ends the TLS connection. The request raises `ProxyError`, which is not retried. Over TLS 1.3, the proxy can reset the connection after its alert, and the reset can discard the alert before tamamo reads it. Then the request raises a retryable error: `ProxyError`, or `ConnectionClosed` for an `http://` URL.
 
 ## Route HTTP/3 through a SOCKS5 proxy
 

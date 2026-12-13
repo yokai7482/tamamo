@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	crandtls "crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -105,8 +106,9 @@ func parseClientCert(certPEM, keyPEM []byte) (*tls.Certificate, error) {
 	return &cert, nil
 }
 
-// keyCertFirst: the chain with the certificate of the key moved to the front, for a
-// file that lists the CA first; the others keep their order.
+// keyCertFirst: for a file that lists the CAs first, the chain from the certificate
+// of the key: then its issuer, that one's issuer and so on, then the rest in the
+// order of the file.
 func keyCertFirst(certPEM, keyPEM []byte) (tls.Certificate, bool) {
 	var blocks []*pem.Block
 	for rest := certPEM; ; {
@@ -118,19 +120,45 @@ func keyCertFirst(certPEM, keyPEM []byte) (tls.Certificate, bool) {
 			blocks = append(blocks, block)
 		}
 	}
+	certs := make([]*x509.Certificate, len(blocks)) // nil: one x509 cannot read
+	for i, block := range blocks {
+		certs[i], _ = x509.ParseCertificate(block.Bytes)
+	}
 	for i := 1; i < len(blocks); i++ {
 		var chain bytes.Buffer
-		_ = pem.Encode(&chain, blocks[i])
-		for j, block := range blocks {
-			if j != i {
-				_ = pem.Encode(&chain, block)
-			}
+		for _, j := range chainOrder(certs, i) {
+			_ = pem.Encode(&chain, blocks[j])
 		}
 		if cert, err := tls.X509KeyPair(chain.Bytes(), keyPEM); err == nil {
 			return cert, true
 		}
 	}
 	return tls.Certificate{}, false
+}
+
+// chainOrder: the indexes of certs from leaf, each followed by its issuer while
+// one is left, then the rest in their order.
+func chainOrder(certs []*x509.Certificate, leaf int) []int {
+	order, used := []int{leaf}, map[int]bool{leaf: true}
+	for cur := certs[leaf]; cur != nil; {
+		next := -1
+		for j, c := range certs {
+			if !used[j] && c != nil && bytes.Equal(cur.RawIssuer, c.RawSubject) {
+				next = j
+				break
+			}
+		}
+		if next < 0 {
+			break
+		}
+		order, used[next], cur = append(order, next), true, certs[next]
+	}
+	for j := range certs {
+		if !used[j] {
+			order = append(order, j)
+		}
+	}
+	return order
 }
 
 // trimPEM: a block must start the input or a line: after Notepad's UTF-8 BOM or a

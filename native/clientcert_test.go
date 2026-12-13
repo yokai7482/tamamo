@@ -48,6 +48,71 @@ func testClientKey(t *testing.T, name string) (certPEM, keyPEM []byte, key *ecds
 		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}), key
 }
 
+// testChain: a root CA, an intermediate CA it issued and a leaf the intermediate
+// issued, in PEM, and the leaf's PKCS #8 key.
+func testChain(t *testing.T) (root, intermediate, leaf, leafKey []byte) {
+	t.Helper()
+	var parent *x509.Certificate
+	var parentKey *ecdsa.PrivateKey
+	var pems [3][]byte
+	for i, name := range []string{"root", "intermediate", "leaf"} {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(int64(i + 1)), Subject: pkix.Name{CommonName: name},
+			NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+			IsCA: name != "leaf", BasicConstraintsValid: true}
+		if parent == nil {
+			parent, parentKey = tmpl, key
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, parentKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pems[i] = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+		if parent, err = x509.ParseCertificate(der); err != nil {
+			t.Fatal(err)
+		}
+		parentKey = key
+		if name == "leaf" {
+			pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			leafKey = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+		}
+	}
+	return pems[0], pems[1], pems[2], leafKey
+}
+
+// A file that lists the CAs first, in any order: the leaf goes first, then its
+// issuer, then the root.
+func TestClientCertChainOrder(t *testing.T) {
+	root, intermediate, leaf, key := testChain(t)
+	want := []string{"leaf", "intermediate", "root"}
+	for _, order := range [][][]byte{
+		{root, intermediate, leaf}, {root, leaf, intermediate}, {intermediate, root, leaf},
+		{leaf, intermediate, root}, {intermediate, leaf, root},
+	} {
+		cert, err := parseClientCert(bytes.Join(order, nil), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, der := range cert.Certificate {
+			c, err := x509.ParseCertificate(der)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, c.Subject.CommonName)
+		}
+		if strings.Join(got, " ") != strings.Join(want, " ") {
+			t.Errorf("%v, want %v", got, want)
+		}
+	}
+}
+
 func TestParseClientCert(t *testing.T) {
 	cert, key, ecKey := testClientKey(t, "a")
 	other, _ := testClientPair(t, "b")

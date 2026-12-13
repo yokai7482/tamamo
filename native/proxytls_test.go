@@ -1,0 +1,78 @@
+package main
+
+import (
+	"context"
+	crandtls "crypto/tls"
+	"net"
+	"testing"
+	"time"
+)
+
+// handshakeWith: the error of a crypto/tls handshake with a peer that answers the
+// ClientHello with these bytes.
+func handshakeWith(t *testing.T, answer []byte) error {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_, _ = c.Read(make([]byte, 4096))
+		_, _ = c.Write(answer)
+		time.Sleep(200 * time.Millisecond)
+	}()
+	raw, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = crandtls.Client(raw, &crandtls.Config{InsecureSkipVerify: true}).HandshakeContext(ctx)
+	if err == nil {
+		t.Fatal("handshake passed")
+	}
+	return err
+}
+
+// A proxy's TLS refusal is final when a retry would repeat it: an alert about the
+// certificates or versions, or a proxy that does not speak TLS. Other alerts may
+// pass on a retry.
+func TestProxyTLSRefusalsThatAreFinal(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		answer []byte
+		final  bool
+	}{
+		{"certificate_required", []byte{21, 3, 3, 0, 2, 2, 116}, true},
+		{"handshake_failure", []byte{21, 3, 3, 0, 2, 2, 40}, true},
+		{"unknown_ca", []byte{21, 3, 3, 0, 2, 2, 48}, true},
+		{"protocol_version", []byte{21, 3, 3, 0, 2, 2, 70}, true},
+		{"not TLS", []byte("HTTP/1.1 400 Bad Request\r\n\r\n"), true},
+		{"internal_error", []byte{21, 3, 3, 0, 2, 2, 80}, false},
+		{"decode_error", []byte{21, 3, 3, 0, 2, 2, 50}, false},
+	} {
+		err := handshakeWith(t, c.answer)
+		failure, ok := proxyTLSFailure(err)
+		if !ok {
+			t.Errorf("%s: %v is no TLS failure", c.name, err)
+			continue
+		}
+		if final := finalProxyError(failure); final != c.final {
+			t.Errorf("%s: %v final %v, want %v", c.name, err, final, c.final)
+		}
+	}
+	// a malformed answer to CONNECT that names a certificate stays retryable
+	if failure, _ := proxyTLSFailure(&net.OpError{Op: "read", Err: errTest("malformed HTTP response \"certificate\"")}); finalProxyError(failure) {
+		t.Errorf("%v is final", failure)
+	}
+}
+
+type errTest string
+
+func (e errTest) Error() string { return string(e) }

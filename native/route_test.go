@@ -2,13 +2,17 @@ package main
 
 import (
 	"errors"
+	"net"
 	"net/url"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 
 	http "github.com/bogdanfinn/fhttp"
+	"github.com/bogdanfinn/fhttp/http2"
 )
 
 // the cases of tamamo/_proxies.py NoProxy.matches, with its rules as Python sends them
@@ -114,6 +118,42 @@ func TestClosedConnectionsAreConnectionClosed(t *testing.T) {
 	} {
 		if kind, _ := classifyError(errors.New(text), nil); kind != "connection_closed" {
 			t.Errorf("%q: %s", text, kind)
+		}
+	}
+	// Windows' errors by number, in the words of a German system
+	for errno, want := range map[syscall.Errno]string{
+		wsaECONNABORTED: "connection_closed",
+		wsaECONNRESET:   "connection_closed",
+		wsaECONNREFUSED: "connect",
+		wsaENETUNREACH:  "connect",
+		wsaEHOSTUNREACH: "connect",
+	} {
+		err := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("wsasend", localizedErrno{errno})}
+		if kind, _ := classifyError(err, nil); kind != want {
+			t.Errorf("%d: %s, want %s", errno, kind, want)
+		}
+	}
+}
+
+type localizedErrno struct{ errno syscall.Errno }
+
+func (e localizedErrno) Error() string { return "Die Verbindung wurde vom Host beendet." }
+func (e localizedErrno) Unwrap() error { return e.errno }
+
+// A new HTTP/2 connection the server ended before the request went out: stage
+// connect, so retries= repeats it for every method.
+func TestNotSentIsConnect(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		kind string
+	}{
+		{http2.GoAwayError{ErrCode: http2.ErrCodeNo, DebugData: "draining"}, "connect"},
+		{&net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("wsarecv", syscall.Errno(wsaECONNRESET))}, "connect"},
+		{&net.OpError{Op: "remote error", Err: errors.New("tls: certificate required")}, "tls"},
+	} {
+		kind, stage := classifyError(&http2.NotSentError{Err: c.err}, nil)
+		if kind != c.kind || stage != "connect" {
+			t.Errorf("%v: %s at %s, want %s at connect", c.err, kind, stage, c.kind)
 		}
 	}
 }

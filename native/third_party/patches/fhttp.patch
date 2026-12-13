@@ -924,24 +924,29 @@ diff --git a/http2/transport.go b/http2/transport.go
  	// DisableCompression, if true, prevents the Transport from
  	// requesting compression with an "Accept-Encoding: gzip"
  	// request header when the Request contains no existing
-@@ -584,6 +589,16 @@
+@@ -584,6 +589,21 @@
  		reused := !atomic.CompareAndSwapUint32(&cc.reused, 0, 1)
  		traceGotConn(req, cc, reused)
  		res, gotErrAfterReqBodyWrite, err := cc.roundTrip(req)
 +		if err == errClientConnUnusable && !reused {
-+			// tamamo: a connection dialed for this request that the server ended
-+			// before it was sent (a TLS alert, as for a missing client certificate,
-+			// or a reset): its failure, not a retry on new connections with backoff
-+			// until the timeout, as for a pooled connection the server closed (or
-+			// one this client closed: net.ErrClosed, as by CloseIdleConnections)
-+			if readErr := cc.deadReason(req.Context()); readErr != nil && !errors.Is(readErr, net.ErrClosed) {
-+				return nil, readErr
++			// tamamo: the first request to take a new connection, which the server
++			// ended before the request went out: a TLS alert (a client certificate
++			// it lacks or refuses) or a reset fails at once, as in Go's http2 and
++			// Chrome, rather than on new connections with backoff (1, 2, 4... s)
++			// until the timeout; a GOAWAY (a server that drains) is tried once more,
++			// on a new connection. net.ErrClosed: this client closed it
++			// (CloseIdleConnections), tried again as before.
++			if dead := cc.deadReason(req.Context()); dead != nil && !errors.Is(dead, net.ErrClosed) {
++				var goAway GoAwayError
++				if !errors.As(dead, &goAway) || retry > 0 {
++					return nil, &NotSentError{Err: dead}
++				}
 +			}
 +		}
  		if err != nil && retry <= 6 {
  			if req, err = shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); err == nil {
  				// After the first retry, do exponential backoff with 10% jitter.
-@@ -677,12 +692,17 @@
+@@ -677,12 +697,17 @@
  	return false
  }
  
@@ -961,7 +966,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	if err != nil {
  		return nil, err
  	}
-@@ -1163,18 +1183,28 @@
+@@ -1163,18 +1188,28 @@
  	return 0
  }
  
@@ -993,7 +998,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	}
  
  	return nil
-@@ -1468,7 +1498,10 @@
+@@ -1468,7 +1503,10 @@
  
  func (cc *ClientConn) requestGzip(req *http.Request) bool {
  	// TODO(bradfitz): this is a copy of the logic in net/http. Unify somewhere?
@@ -1004,7 +1009,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		req.Header.Get("Accept-Encoding") == "" &&
  		req.Header.Get("Range") == "" &&
  		req.Method != "HEAD" {
-@@ -1707,6 +1740,46 @@
+@@ -1707,6 +1745,46 @@
  }
  
  // requires cc.mu be held.
@@ -1051,7 +1056,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64) ([]byte, error) {
  	cc.hbuf.Reset()
  
-@@ -1746,11 +1819,11 @@
+@@ -1746,11 +1824,11 @@
  				continue
  			}
  
@@ -1065,7 +1070,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  			}
  		}
  	}
-@@ -1823,6 +1896,13 @@
+@@ -1823,6 +1901,13 @@
  			hdrs["accept-encoding"] = []string{"gzip, deflate, br"}
  		}
  
@@ -1079,7 +1084,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		// Formats and writes headers with f function
  		var didUA bool
  		var kvs []http.HeaderKeyValues
-@@ -1843,6 +1923,11 @@
+@@ -1843,6 +1928,11 @@
  				// for skip auto headers
  				// header["User-Agent"] = make([]string, 0)
  				// header["User-Agent"] = []string{}
@@ -1091,7 +1096,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  				continue
  			} else if strings.EqualFold(kv.Key, "host") {
  				// Host is :authority, already sent.
-@@ -1899,6 +1984,23 @@
+@@ -1899,6 +1989,23 @@
  			}
  		}
  
@@ -1115,14 +1120,22 @@ diff --git a/http2/transport.go b/http2/transport.go
  		if !didUA {
  			f("user-agent", defaultUserAgent)
  		}
-@@ -2055,6 +2157,26 @@
+@@ -2055,6 +2162,44 @@
  	_             incomparable
  	cc            *ClientConn
  	closeWhenIdle bool
 +}
 +
-+// deadReason: why the read loop of a closed connection ended (io.ErrUnexpectedEOF
-+// for a plain EOF); nil for a connection that is not closed.
++// NotSentError (tamamo): the request did not go out, as the server ended the
++// new connection first; Err says how (a TLS alert, a reset, a GoAwayError).
++type NotSentError struct{ Err error }
++
++func (e *NotSentError) Error() string { return e.Err.Error() }
++func (e *NotSentError) Unwrap() error { return e.Err }
++
++// deadReason: why the read loop of a closed connection ended, as the read loop's
++// cleanup tells its streams (a GoAwayError, io.ErrUnexpectedEOF for a plain EOF);
++// nil for a connection that is not closed, or when ctx ends first.
 +func (cc *ClientConn) deadReason(ctx context.Context) error {
 +	cc.mu.Lock()
 +	closed := cc.closed
@@ -1132,13 +1145,23 @@ diff --git a/http2/transport.go b/http2/transport.go
 +	}
 +	select {
 +	case <-cc.readerDone: // its connection is closed: the loop ends now if not yet
-+		if cc.readerErr == io.EOF {
-+			return io.ErrUnexpectedEOF
-+		}
-+		return cc.readerErr
 +	case <-ctx.Done():
 +		return nil
 +	}
++	err := cc.readerErr
++	cc.mu.Lock()
++	defer cc.mu.Unlock()
++	if cc.goAway != nil && isEOFOrNetReadError(err) {
++		return GoAwayError{
++			LastStreamID: cc.goAway.LastStreamID,
++			ErrCode:      cc.goAway.ErrCode,
++			DebugData:    cc.goAwayDebug,
++		}
++	}
++	if err == io.EOF {
++		return io.ErrUnexpectedEOF
++	}
++	return err
  }
  
  // readLoop runs in its own goroutine and reads and dispatches frames.
@@ -1257,7 +1280,55 @@ diff --git a/transport.go b/transport.go
  		}
  
  		select {
-@@ -2547,7 +2545,10 @@
+@@ -2247,8 +2245,34 @@
+ 		// common case.
+ 		pc.closeLocked(errServerClosedIdle)
+ 	} else {
+-		pc.closeLocked(fmt.Errorf("readLoopPeekFailLocked: %v", peekErr))
+-	}
++		pc.closeLocked(&peekFailure{peekErr})
++	}
++}
++
++// peekFailure (tamamo): the read loop's error that closed an idle connection, such
++// as the TLS alert of an https:// proxy that refuses the client certificate.
++type peekFailure struct{ err error }
++
++func (e *peekFailure) Error() string { return e.err.Error() }
++func (e *peekFailure) Unwrap() error { return e.err }
++
++// withPeekFailure (tamamo): a write that failed as the read loop had closed the
++// connection (net.ErrClosed) as the read loop's error, which says why.
++func (pc *persistConn) withPeekFailure(err error) error {
++	if !errors.Is(err, net.ErrClosed) {
++		return err
++	}
++	pc.mu.Lock()
++	closed := pc.closed
++	pc.mu.Unlock()
++	var peek *peekFailure
++	if !errors.As(closed, &peek) {
++		return err
++	}
++	if _, ok := err.(nothingWrittenError); ok {
++		return nothingWrittenError{peek}
++	}
++	return peek
+ }
+ 
+ // is408Message reports whether buf has the prefix of an
+@@ -2379,6 +2403,10 @@
+ // nothingWrittenError wraps a write errors which ended up writing zero bytes.
+ type nothingWrittenError struct {
+ 	error
++}
++
++func (nwe nothingWrittenError) Unwrap() error {
++	return nwe.error
+ }
+ 
+ func (pc *persistConn) writeLoop() {
+@@ -2547,7 +2575,10 @@
  	// requested it.
  
  	requestedGzip := false
@@ -1268,7 +1339,17 @@ diff --git a/transport.go b/transport.go
  		req.Header.Get("Accept-Encoding") == "" &&
  		req.Header.get("accept-encoding") == "" &&
  		req.Header.Get("Range") == "" &&
-@@ -2880,6 +2881,36 @@
+@@ -2624,7 +2655,8 @@
+ 				req.logf("writeErrCh resv: %T/%#v", err, err)
+ 			}
+ 			if err != nil {
+-				pc.close(fmt.Errorf("write error: %v", err))
++				err = pc.withPeekFailure(err)
++				pc.close(fmt.Errorf("write error: %w", err))
+ 				return nil, pc.mapRoundTripError(req, startBytesWritten, err)
+ 			}
+ 			if d := pc.t.ResponseHeaderTimeout; d > 0 {
+@@ -2880,6 +2912,36 @@
  	return DecompressBodyByType(res.Body, ce)
  }
  
@@ -1305,7 +1386,7 @@ diff --git a/transport.go b/transport.go
  func DecompressBodyByType(body io.ReadCloser, contentType string) io.ReadCloser {
  	switch contentType {
  	case "gzip":
-@@ -2891,7 +2922,7 @@
+@@ -2891,7 +2953,7 @@
  			body: body,
  		}
  	case "deflate":
@@ -1314,7 +1395,7 @@ diff --git a/transport.go b/transport.go
  	case "zstd":
  		return &zstdReader{
  			body: body,
-@@ -2999,50 +3030,60 @@
+@@ -2999,50 +3061,60 @@
  	return br.body.Close()
  }
  
@@ -1405,7 +1486,7 @@ diff --git a/transport.go b/transport.go
  }
  
  // zstdReader wraps a response body so it can lazily
-@@ -3068,47 +3109,12 @@
+@@ -3068,47 +3140,12 @@
  }
  
  func (zs *zstdReader) Close() error {

@@ -20,6 +20,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -256,29 +257,64 @@ type errProxyDenied struct{ err error }
 func (e *errProxyDenied) Error() string { return e.err.Error() }
 func (e *errProxyDenied) Unwrap() error { return e.err }
 
-// errProxyTLS: the TLS handshake with an https:// proxy failed otherwise, such as
-// its alert for a client certificate (proxy_cert) it lacks or refuses.
+// errProxyTLS: the https:// proxy refused the TLS handshake in a way a retry would
+// repeat, such as its alert for a client certificate (proxy_cert) it lacks or
+// refuses, or it does not speak TLS (isTLSRefusal).
 type errProxyTLS struct{ err error }
 
 func (e *errProxyTLS) Error() string { return e.err.Error() }
 func (e *errProxyTLS) Unwrap() error { return e.err }
 
-// proxyTLSFailure: err as the failure of the TLS leg to an https:// proxy; ok =
-// false when it is no TLS failure (a timeout, a reset). Without the "proxyconnect
-// tcp: " of fhttp's forwarding transport, so http:// and https:// targets read alike.
+// proxyTLSFailure: err as the failure of the TLS leg to an https:// proxy, final
+// (errProxyCertificate, errProxyTLS) when a retry would repeat it; ok = false when
+// it is no TLS failure (a timeout, a reset). Without the "proxyconnect tcp: " of
+// fhttp's forwarding transport, so http:// and https:// targets read alike.
 func proxyTLSFailure(err error) (failure error, ok bool) {
 	var op *net.OpError
 	inner := err
 	if errors.As(err, &op) && op.Op == "proxyconnect" && op.Err != nil {
 		inner = op.Err
 	}
-	if isCertificateError(inner) {
+	switch {
+	case isCertificateError(inner):
 		return &errProxyCertificate{inner}, true
-	}
-	if isTLSError(inner) {
+	case isTLSRefusal(inner):
 		return &errProxyTLS{inner}, true
+	case isTLSError(inner):
+		return inner, true
 	}
 	return err, false
+}
+
+// isTLSRefusal: a TLS failure that a retry would repeat - the peer does not speak
+// TLS, or its alert is about the certificates or the versions and ciphers both
+// sides support. Not alerts such as internal_error (a loaded proxy) or a local
+// bad_record_mac (a damaged record): those may pass.
+func isTLSRefusal(err error) bool {
+	var record tls.RecordHeaderError
+	var stdRecord crandtls.RecordHeaderError
+	if errors.As(err, &record) || errors.As(err, &stdRecord) {
+		return true
+	}
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		op, ok := e.(*net.OpError)
+		if !ok || op.Op != "remote error" {
+			continue
+		}
+		// crypto/tls and utls: the alert as their unexported "type alert uint8"
+		if v := reflect.ValueOf(op.Err); v.IsValid() && v.Kind() == reflect.Uint8 {
+			switch v.Uint() {
+			case 40, // handshake_failure
+				42, 43, 44, 45, 46, // bad, unsupported, revoked, expired, unknown certificate
+				48, 49, // unknown_ca, access_denied
+				70, 71, // protocol_version, insufficient_security
+				116: // certificate_required
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }
 
 // finalProxyError: a proxy failure that a retry would only repeat - a certificate

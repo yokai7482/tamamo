@@ -299,17 +299,25 @@ def test_cert_does_not_go_to_the_proxy(native, files, https_proxy, targets, aski
     assert len(proxy.peers) >= 2 and set(proxy.peers) == {None}
 
 
-def test_a_proxy_that_refuses_raises_a_final_proxy_error(native, files, https_proxy, targets):
-    # TLS 1.2: the proxy refuses during the handshake. The same for http:// and
-    # https:// targets, and not retried: the same certificate, or none, again
-    proxy = https_proxy(version=ssl.TLSVersion.TLSv1_2)
+@pytest.mark.parametrize("version, alert", [
+    (ssl.TLSVersion.TLSv1_2, "handshake failure"),
+    (ssl.TLSVersion.TLSv1_3, "certificate required"),
+])
+def test_a_proxy_that_refuses_raises_a_final_proxy_error(native, files, https_proxy, targets, version, alert):
+    # TLS 1.2: the proxy refuses during the handshake; TLS 1.3: after it, and its
+    # alert can come before or after the request goes out. The same for http:// and
+    # https:// targets, and not retried: the same certificate, or none, again. A
+    # reset can discard the alert (Windows does, for data the proxy did not read):
+    # that one is retried, as any reset
+    proxy = https_proxy(version=version)
     with Session(verify=False, timeout=10, retries=3, proxy=proxy.url(), proxy_verify=False,
                  cert=files["ec.pem"]) as s:
-        for url in [f"{targets}/", "https://127.0.0.1:9/"]:
-            with pytest.raises(tamamo.ProxyError, match=r"proxy: remote error: tls: handshake failure \[GET ") as info:
-                s.get(url)
-            assert not info.value.retryable
-    assert proxy.conns == 2 and proxy.log == []
+        for _ in range(10):
+            for url in [f"{targets}/", "https://127.0.0.1:9/"]:
+                with pytest.raises(tamamo.ProxyError, match=rf"proxy: remote error: tls: {alert} \[GET ") as info:
+                    s.get(url)
+                assert not info.value.retryable
+    assert 20 <= proxy.conns <= 25 and proxy.log == []
 
 
 def test_a_redirect_hop_through_the_proxy_presents_proxy_cert(native, files, https_proxy, targets):
@@ -328,7 +336,7 @@ def test_proxy_cert_does_not_go_to_the_server(native, files, https_proxy, asking
     # proxy_cert= is for the proxy: a server behind it that asks gets only cert=
     proxy = https_proxy(asks=False)
     with Session(verify=False, timeout=10, proxy=proxy.url(), proxy_verify=False, proxy_cert=files["ec.pem"]) as s:
-        with pytest.raises((tamamo.TLSError, tamamo.ConnectionClosed)):
+        with pytest.raises((tamamo.TLSError, tamamo.ConnectionClosed, tamamo.ConnectError)):
             s.get(f"{asking}/")
     with Session(verify=False, timeout=10, proxy=proxy.url(), proxy_verify=False, cert=(files["rsa.crt"], files["rsa.key"]),
                  proxy_cert=files["ec.pem"]) as s:

@@ -590,13 +590,18 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		traceGotConn(req, cc, reused)
 		res, gotErrAfterReqBodyWrite, err := cc.roundTrip(req)
 		if err == errClientConnUnusable && !reused {
-			// tamamo: a connection dialed for this request that the server ended
-			// before it was sent (a TLS alert, as for a missing client certificate,
-			// or a reset): its failure, not a retry on new connections with backoff
-			// until the timeout, as for a pooled connection the server closed (or
-			// one this client closed: net.ErrClosed, as by CloseIdleConnections)
-			if readErr := cc.deadReason(req.Context()); readErr != nil && !errors.Is(readErr, net.ErrClosed) {
-				return nil, readErr
+			// tamamo: the first request to take a new connection, which the server
+			// ended before the request went out: a TLS alert (a client certificate
+			// it lacks or refuses) or a reset fails at once, as in Go's http2 and
+			// Chrome, rather than on new connections with backoff (1, 2, 4... s)
+			// until the timeout; a GOAWAY (a server that drains) is tried once more,
+			// on a new connection. net.ErrClosed: this client closed it
+			// (CloseIdleConnections), tried again as before.
+			if dead := cc.deadReason(req.Context()); dead != nil && !errors.Is(dead, net.ErrClosed) {
+				var goAway GoAwayError
+				if !errors.As(dead, &goAway) || retry > 0 {
+					return nil, &NotSentError{Err: dead}
+				}
 			}
 		}
 		if err != nil && retry <= 6 {
@@ -2159,8 +2164,16 @@ type clientConnReadLoop struct {
 	closeWhenIdle bool
 }
 
-// deadReason: why the read loop of a closed connection ended (io.ErrUnexpectedEOF
-// for a plain EOF); nil for a connection that is not closed.
+// NotSentError (tamamo): the request did not go out, as the server ended the
+// new connection first; Err says how (a TLS alert, a reset, a GoAwayError).
+type NotSentError struct{ Err error }
+
+func (e *NotSentError) Error() string { return e.Err.Error() }
+func (e *NotSentError) Unwrap() error { return e.Err }
+
+// deadReason: why the read loop of a closed connection ended, as the read loop's
+// cleanup tells its streams (a GoAwayError, io.ErrUnexpectedEOF for a plain EOF);
+// nil for a connection that is not closed, or when ctx ends first.
 func (cc *ClientConn) deadReason(ctx context.Context) error {
 	cc.mu.Lock()
 	closed := cc.closed
@@ -2170,13 +2183,23 @@ func (cc *ClientConn) deadReason(ctx context.Context) error {
 	}
 	select {
 	case <-cc.readerDone: // its connection is closed: the loop ends now if not yet
-		if cc.readerErr == io.EOF {
-			return io.ErrUnexpectedEOF
-		}
-		return cc.readerErr
 	case <-ctx.Done():
 		return nil
 	}
+	err := cc.readerErr
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if cc.goAway != nil && isEOFOrNetReadError(err) {
+		return GoAwayError{
+			LastStreamID: cc.goAway.LastStreamID,
+			ErrCode:      cc.goAway.ErrCode,
+			DebugData:    cc.goAwayDebug,
+		}
+	}
+	if err == io.EOF {
+		return io.ErrUnexpectedEOF
+	}
+	return err
 }
 
 // readLoop runs in its own goroutine and reads and dispatches frames.
