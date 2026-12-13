@@ -110,6 +110,9 @@ func (p *plainRoutes) transport(h2c bool) (http.RoundTripper, error) {
 			t.TLSClientConfig = &tls.Config{InsecureSkipVerify: !p.proxy.verify, RootCAs: p.proxy.roots,
 				Certificates: utlsCerts(p.proxy.cert), NextProtos: []string{"http/1.1"},
 				Renegotiation: tls.RenegotiateOnceAsClient}
+			if p.proxy.https() {
+				t.DialTLSContext = proxyTLSDialer(t)
+			}
 		}
 		d := &net.Dialer{Timeout: p.dialTimeout, KeepAlive: 30 * time.Second}
 		if p.localAddr != nil {
@@ -138,7 +141,7 @@ func (p *plainRoutes) tunnel() http.RoundTripper {
 	defer p.mu.Unlock()
 	if p.t2 == nil {
 		t := p.t1.Clone()
-		t.Proxy = nil
+		t.Proxy, t.DialTLSContext = nil, nil
 		if p.dial != nil {
 			t.DialContext = p.dial
 		} else {

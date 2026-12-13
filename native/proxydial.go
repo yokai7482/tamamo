@@ -288,15 +288,101 @@ func proxyTLSFailure(err error) (failure error, ok bool) {
 
 // proxyLegFailure: err as a failure of the connection to an https:// proxy after
 // its handshake (the answer to CONNECT, the tunnel, a request that the proxy
-// forwards), final (errProxyTLS: a refusal, a renegotiation that we decline, the
-// proxy's certificate that a renegotiation checks again) unless it is no TLS
-// failure or the connection broke (tlsBreak), when another attempt may pass. As a
-// TLS failure after the handshake with the server.
+// forwards), final (errProxyTLS: a refusal, a renegotiation that we decline or that
+// the proxy gets wrong) unless it is no TLS failure or the connection broke
+// (tlsBreak), when another attempt may pass. As a TLS failure after the handshake
+// with the server.
 func proxyLegFailure(err error) error {
 	if isTLSError(err, false) && !tlsBreak(err) {
 		return &errProxyTLS{err}
 	}
 	return err
+}
+
+// errLegTLS: a failure of the TLS connection to an https:// proxy after its
+// handshake that crypto/tls and utls give without a type, such as of a
+// renegotiation that the proxy gets wrong ("tls: server's identity changed during
+// renegotiation", "tls: incorrect renegotiation extension contents"). The
+// connection words it itself, so legTLSConn tells it by where it comes from, not
+// by its text.
+type errLegTLS struct{ err error }
+
+func (e *errLegTLS) Error() string { return e.err.Error() }
+func (e *errLegTLS) Unwrap() error { return e.err }
+
+// legTLSConn: the TLS connection to an https:// proxy once its handshake is done.
+type legTLSConn struct{ net.Conn }
+
+func (c *legTLSConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	return n, legTLSFailure(err)
+}
+
+func (c *legTLSConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	return n, legTLSFailure(err)
+}
+
+// legTLSFailure: err of the TLS connection to the proxy, an errLegTLS unless it has
+// a type: the end of the connection, a failure of the network under it (a reset, a
+// deadline), a TLS alert or a damaged record.
+func legTLSFailure(err error) error {
+	var network net.Error
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) || errors.As(err, &network) || isTLSError(err, false) {
+		return err
+	}
+	return &errLegTLS{err}
+}
+
+// forwardLegConn: the legTLSConn of the transport that forwards http:// requests to
+// an https:// proxy. connection_info reports its TLS fields, as remote_address is
+// the proxy's.
+type forwardLegConn struct {
+	*legTLSConn
+	tls *tls.Conn
+}
+
+func (c *forwardLegConn) ConnectionState() tls.ConnectionState { return c.tls.ConnectionState() }
+
+// errProxyHandshakeTimeout: the TLS handshake with an https:// proxy that fhttp's
+// forwarding transport bounds (TLSHandshakeTimeout), as fhttp words it.
+type errProxyHandshakeTimeout struct{}
+
+func (errProxyHandshakeTimeout) Error() string   { return "net/http: TLS handshake timeout" }
+func (errProxyHandshakeTimeout) Timeout() bool   { return true }
+func (errProxyHandshakeTimeout) Temporary() bool { return true }
+
+// proxyTLSDialer: the DialTLSContext of the transport that forwards http://
+// requests to an https:// proxy. It does what fhttp would do (the transport's
+// dialer, its TLS config with the proxy's name, its handshake timeout) and gives
+// a forwardLegConn.
+func proxyTLSDialer(t *http.Transport) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		raw, err := t.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		config := t.TLSClientConfig.Clone()
+		if config.ServerName == "" {
+			config.ServerName, _, _ = net.SplitHostPort(addr)
+		}
+		conn := tls.Client(raw, config)
+		handshake := ctx
+		if t.TLSHandshakeTimeout > 0 {
+			var cancel context.CancelFunc
+			handshake, cancel = context.WithTimeout(ctx, t.TLSHandshakeTimeout)
+			defer cancel()
+		}
+		if err := conn.HandshakeContext(handshake); err != nil {
+			_ = raw.Close()
+			if ctx.Err() == nil && handshake.Err() != nil {
+				return nil, errProxyHandshakeTimeout{}
+			}
+			return nil, err
+		}
+		return &forwardLegConn{legTLSConn: &legTLSConn{Conn: conn}, tls: conn}, nil
+	}
 }
 
 // isTLSRefusal: a TLS failure that a retry would repeat - the peer does not speak
@@ -457,7 +543,7 @@ func (d *proxyConnectDialer) open(ctx context.Context) (*proxyLeg, error) {
 			failure, _ := proxyTLSFailure(err)
 			return nil, failure
 		}
-		leg.conn = tlsConn
+		leg.conn = &legTLSConn{Conn: tlsConn}
 	}
 	leg.reader = bufio.NewReader(leg.conn)
 	return leg, nil

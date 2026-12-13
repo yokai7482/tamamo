@@ -116,8 +116,8 @@ class ProtocolError(ConnectError):
     """The server negotiated an HTTP version the session does not allow (``http_version='2'``
     got HTTP/1.1 or does not speak h2c on http://; ``keep_alpn=True`` got h2). The connection
     is closed before the request is written. Also a request that the server refused over
-    HTTP/2 or HTTP/3 with HTTP_1_1_REQUIRED or H3_VERSION_FALLBACK, after it went out: the
-    message says ``http_version='1.1'``."""
+    HTTP/2 or HTTP/3 with HTTP_1_1_REQUIRED or H3_VERSION_FALLBACK: the message says
+    ``http_version='1.1'``, and the stage tells whether the request went out."""
 class ConnectionClosed(RequestError, ConnectionError):
     """The connection was closed or reset after it had been established, or its TLS broke after
     the handshake (a damaged record, the server's internal_error alert, which usually means a

@@ -392,6 +392,25 @@ func TestTheServerAsksForHTTP11(t *testing.T) {
 			t.Errorf("%v: message %q", err, msg)
 		}
 	}
+	// a response that has begun: the GOAWAY or QUIC close that refused another
+	// request of the connection ends it too, and it was served
+	for _, c := range []struct {
+		err  error
+		kind string
+	}{
+		{http2.GoAwayError{LastStreamID: 3, ErrCode: http2.ErrCodeHTTP11Required}, "connection_closed"},
+		{&http3.Error{Remote: true, ErrorCode: http3.ErrCodeVersionFallback, Connection: true}, "request"},
+	} {
+		ctl := readingControl(t)
+		ctl.arm("body", 0)
+		err := &url.Error{Op: "Get", URL: "https://example.com/", Err: c.err}
+		if kind, stage := classifyError(err, ctl); kind != c.kind || stage != "body" {
+			t.Errorf("body %v: %s at %s, want %s at body", err, kind, stage, c.kind)
+		}
+		if msg := errorPayload(err, ctl)["body"].(string); strings.Contains(msg, "http_version") {
+			t.Errorf("body %v: message %q", err, msg)
+		}
+	}
 }
 
 // A new HTTP/2 connection the server ended before the request went out: stage

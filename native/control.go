@@ -1396,8 +1396,11 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	if errors.As(err, &refused) || errors.As(err, &h2cRefused) {
 		return "protocol", "connect"
 	}
-	if http11Required(err) {
-		return "protocol", stage // the same request over HTTP/2 or HTTP/3 meets it again
+	if stage != "body" && http11Required(err) {
+		// the same request over HTTP/2 or HTTP/3 meets it again. Not once its response
+		// has begun: a GOAWAY or QUIC close for another request fails every stream of
+		// the connection, and this one was served
+		return "protocol", stage
 	}
 	var pe *proxyDialError
 	if errors.As(err, &pe) {
@@ -1519,9 +1522,10 @@ func isTLSError(err error, dialing bool) bool {
 	// crypto/tls's: the connection to an https:// proxy that carries a CONNECT tunnel
 	var stdRecord crandtls.RecordHeaderError
 	var stdVerify *crandtls.CertificateVerificationError
+	var leg *errLegTLS
 	if errors.As(err, &unknownAuthority) || errors.As(err, &hostname) || errors.As(err, &invalid) ||
 		errors.As(err, &alert) || errors.As(err, &record) || errors.As(err, &verify) ||
-		errors.As(err, &stdRecord) || errors.As(err, &stdVerify) {
+		errors.As(err, &stdRecord) || errors.As(err, &stdVerify) || errors.As(err, &leg) {
 		return true
 	}
 	// a QUIC connection closed with a TLS alert (0x100 + the alert): it names no
@@ -1549,9 +1553,9 @@ func isTLSError(err error, dialing bool) bool {
 // server), also as the close of a QUIC connection. The connection broke, as by a
 // reset, and the request may have gone out. Any other failure repeats: a refusal
 // (TLS 1.3 refuses a client certificate after the handshake), a certificate that
-// fails the check (a handshake that a 0-RTT request went ahead of, a
-// renegotiation), a renegotiation that we decline (TLS 1.2: unexpected_message or
-// no_renegotiation), a message that the peer cannot decode. A record of ours whose
+// fails the check (a handshake that a 0-RTT request went ahead of), a renegotiation
+// that we decline (TLS 1.2: unexpected_message or no_renegotiation) or that the
+// peer gets wrong, a message that the peer cannot decode. A record of ours whose
 // header is damaged on the way gets the peer's unexpected_message, record_overflow
 // or protocol_version instead of bad_record_mac: failures that repeat give those
 // alerts too, so they count as such.

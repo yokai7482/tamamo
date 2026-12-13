@@ -6,6 +6,8 @@ import (
 	crandtls "crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"syscall"
@@ -112,7 +114,8 @@ func TestForwardProxyFailures(t *testing.T) {
 		{"late alert", &net.OpError{Op: "remote error", Err: alertTest(116)}, "proxy", "read", true},
 		{"renegotiation", &net.OpError{Op: "local error", Err: alertTest(10)}, "proxy", "read", true},
 		{"second renegotiation", &net.OpError{Op: "local error", Err: alertTest(100)}, "proxy", "read", true},
-		{"certificate in a renegotiation", x509.UnknownAuthorityError{}, "proxy", "read", true},
+		{"certificate", x509.UnknownAuthorityError{}, "proxy", "read", true},
+		{"renegotiation gone wrong", legTest, "proxy", "read", true},
 		{"damaged record", &net.OpError{Op: "local error", Err: alertTest(20)}, "connection_closed", "read", false},
 		{"loaded proxy", &net.OpError{Op: "remote error", Err: alertTest(80)}, "connection_closed", "read", false},
 		{"malformed answer", errTest(`malformed HTTP status code "certificate"`), "request", "read", false},
@@ -144,8 +147,9 @@ func TestATunnelFailureIsTheProxys(t *testing.T) {
 	}{
 		{"second renegotiation", &net.OpError{Op: "local error", Err: alertTest(100)}, true, "proxy", "read", true},
 		{"refusal", &net.OpError{Op: "remote error", Err: alertTest(40)}, true, "proxy", "read", true},
-		{"certificate in a renegotiation", &crandtls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}},
+		{"certificate", &crandtls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}},
 			true, "proxy", "read", true},
+		{"renegotiation gone wrong", legTest, true, "proxy", "read", true},
 		{"damaged record", &net.OpError{Op: "local error", Err: alertTest(20)}, true, "connection_closed", "read", false},
 		{"garbage", crandtls.RecordHeaderError{Msg: "bad record"}, true, "connection_closed", "read", false},
 		{"loaded proxy", &net.OpError{Op: "remote error", Err: alertTest(80)}, true, "connection_closed", "read", false},
@@ -181,7 +185,8 @@ func TestProxyLegFailure(t *testing.T) {
 		{"late alert", &net.OpError{Op: "remote error", Err: alertTest(116)}, true},
 		{"second renegotiation", &net.OpError{Op: "local error", Err: alertTest(100)}, true},
 		{"undecodable", &net.OpError{Op: "remote error", Err: alertTest(50)}, true},
-		{"certificate in a renegotiation", &crandtls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, true},
+		{"certificate", &crandtls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, true},
+		{"renegotiation gone wrong", legTest, true},
 		{"damaged record", &net.OpError{Op: "local error", Err: alertTest(20)}, false},
 		{"garbage", crandtls.RecordHeaderError{Msg: "bad record"}, false},
 		{"loaded proxy", &net.OpError{Op: "remote error", Err: alertTest(80)}, false},
@@ -192,6 +197,41 @@ func TestProxyLegFailure(t *testing.T) {
 		}
 	}
 }
+
+// A failure of the TLS connection to an https:// proxy after its handshake that
+// crypto/tls and utls give without a type (a renegotiation that the proxy gets
+// wrong): the proxy's TLS failure, final. It was a RequestError when forwarded, a
+// retryable ProxyError while the tunnel opened. The end of the connection, a
+// failure of the network and typed TLS failures stay as they are.
+func TestALegFailureWithoutAType(t *testing.T) {
+	identity := errors.New("tls: server's identity changed during renegotiation")
+	for _, c := range []struct {
+		name    string
+		err     error
+		wrapped bool
+	}{
+		{"identity", identity, true},
+		{"extension", errors.New("tls: incorrect renegotiation extension contents"), true},
+		{"end", io.EOF, false},
+		{"cut", io.ErrUnexpectedEOF, false},
+		{"closed", fmt.Errorf("read: %w", net.ErrClosed), false},
+		{"reset", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, false},
+		{"alert", &net.OpError{Op: "remote error", Err: alertTest(40)}, false},
+		{"garbage", crandtls.RecordHeaderError{Msg: "bad record"}, false},
+	} {
+		conn := &legTLSConn{Conn: brokenConn{err: c.err}}
+		for op, call := range map[string]func([]byte) (int, error){"read": conn.Read, "write": conn.Write} {
+			_, err := call(make([]byte, 1))
+			var leg *errLegTLS
+			if errors.As(err, &leg) != c.wrapped || !errors.Is(err, c.err) && c.name != "garbage" {
+				t.Errorf("%s %s: %#v", c.name, op, err)
+			}
+		}
+	}
+}
+
+// legTest: a renegotiation that the proxy got wrong, as legTLSConn gives it
+var legTest = &errLegTLS{errTest("tls: server's identity changed during renegotiation")}
 
 type brokenConn struct {
 	net.Conn

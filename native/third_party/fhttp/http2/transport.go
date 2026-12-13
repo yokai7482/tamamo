@@ -970,10 +970,17 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 		cc.goAway.ErrCode = old.ErrCode
 	}
 	last := f.LastStreamID
+	// tamamo: a server that requires HTTP/1.1 on the connection refuses the streams
+	// that it did not process on every other HTTP/2 connection too; they fail with
+	// its GOAWAY instead of being sent again until the request times out
+	unprocessed := error(errClientConnGotGoAway)
+	if f.ErrCode == ErrCodeHTTP11Required {
+		unprocessed = GoAwayError{LastStreamID: last, ErrCode: f.ErrCode, DebugData: cc.goAwayDebug}
+	}
 	for streamID, cs := range cc.streams {
 		if streamID > last {
 			select {
-			case cs.resc <- resAndError{err: errClientConnGotGoAway}:
+			case cs.resc <- resAndError{err: unprocessed}:
 			default:
 			}
 		}

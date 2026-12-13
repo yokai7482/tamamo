@@ -43,10 +43,13 @@ class _Renegotiating:
     client certificate if `ask`, then answers with the number of renegotiations and
     whether the client sent a certificate. As an https:// proxy, it answers a request
     for an http:// URL itself, and a CONNECT with a tunnel to a TLS server of its own,
-    which answers so, after one more renegotiation if `again`."""
+    which answers so, after one more renegotiation if `again`. With `identity`, a
+    certificate file, the renegotiation presents that certificate instead."""
 
-    def __init__(self, files, times: int = 1, ask: bool = False, again: bool = False):
+    def __init__(self, files, times: int = 1, ask: bool = False, again: bool = False,
+                 identity: str | None = None):
         self.server, self.times, self.ask, self.again = files["server"], times, ask, again
+        self.identity = identity
         self.requests = 0
         self.listener = socket.create_server(("127.0.0.1", 0))
         threading.Thread(target=self._accept, daemon=True).start()
@@ -84,6 +87,11 @@ class _Renegotiating:
             self.requests += 1
             if self.ask:
                 conn.set_verify(SSL.VERIFY_PEER | SSL.VERIFY_FAIL_IF_NO_PEER_CERT, lambda *_: True)
+            if self.identity:
+                other = SSL.Context(SSL.TLS_SERVER_METHOD)
+                other.use_certificate_file(self.identity)
+                other.use_privatekey_file(self.identity)
+                conn.set_context(other)
             for _ in range(self.times):
                 conn.renegotiate()
                 conn.do_handshake()  # the HelloRequest
@@ -202,18 +210,21 @@ def test_an_https_proxy_that_asks_for_a_client_certificate_by_renegotiation(nati
 
 
 @pytest.mark.parametrize("path", ["forward", "tunnel"])
-@pytest.mark.parametrize("case", ["no certificate", "second", "in the tunnel"])
+@pytest.mark.parametrize("case", ["no certificate", "second", "in the tunnel", "another certificate"])
 def test_a_proxy_renegotiation_that_fails_is_not_retried(native, files, path, case):
     # the proxy's handshake_failure for the missing proxy_cert, tamamo's no_renegotiation
     # for a second renegotiation, also one in the tunnel once it is open (unless the
-    # tunnel tells its failures, that one is a TLSError, as if the server's): a
-    # ProxyError, which repeats on another connection.
+    # tunnel tells its failures, that one is a TLSError, as if the server's), a
+    # renegotiation in which the proxy changes its certificate (an error of crypto/tls
+    # without a type; it was a RequestError when forwarded, a retried ProxyError while
+    # the tunnel opened): a ProxyError, which repeats on another connection.
     # Of the stage that the request was in: read when the proxy forwards it, connect
     # while the tunnel opens and while the server's handshake runs inside it
     if case == "in the tunnel" and path == "forward":
         pytest.skip("a tunnel only")
     proxy = _Renegotiating(files, times=2 if case == "second" else 1, ask=case == "no certificate",
-                           again=case == "in the tunnel")
+                           again=case == "in the tunnel",
+                           identity=files["client"] if case == "another certificate" else None)
     try:
         with Session(verify=False, timeout=10, proxy=proxy.proxy(), proxy_verify=False,
                      retries=Retry(total=2, backoff=0)) as s:
@@ -224,5 +235,6 @@ def test_a_proxy_renegotiation_that_fails_is_not_retried(native, files, path, ca
     error = info.value
     stage = "read" if path == "forward" else "connect"
     assert (error.stage, error.retryable, error.attempts, proxy.requests) == (stage, False, 1, 1), error
-    wanted = "handshake failure" if case == "no certificate" else "no renegotiation"
+    wanted = {"no certificate": "handshake failure",
+              "another certificate": "identity changed"}.get(case, "no renegotiation")
     assert wanted in str(error)

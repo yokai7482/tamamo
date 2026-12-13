@@ -14,7 +14,7 @@ import warnings
 import pytest
 
 import tamamo
-from tamamo import ProtocolError, Session, SessionConfigurationError
+from tamamo import ConnectionClosed, ProtocolError, Session, SessionConfigurationError
 
 from test_okhttp import H1Server
 from test_wire import _PEM
@@ -203,20 +203,22 @@ def test_auto_follows_the_server(h1):
     assert r.connection_info["alpn_negotiated"] == "http/1.1"
 
 
-@pytest.mark.parametrize("close", ["stream", "connection"])
+@pytest.mark.parametrize("close", ["stream", "connection", "unprocessed"])
 def test_a_request_that_the_server_wants_over_http1_is_not_sent_again(native, close):
     # HTTP/2 forbids TLS renegotiation, so IIS and Apache refuse a request for which
     # they would renegotiate (a client certificate for some paths only), as IIS does
     # under Windows authentication: RST_STREAM or GOAWAY with HTTP_1_1_REQUIRED. A
     # ProtocolError of the read stage that says what to do, sent once: the same
     # request over HTTP/2 meets it again (a GOAWAY was a ConnectionClosed, so a GET
-    # was sent three times)
+    # was sent three times; one that did not process the stream had it sent again on
+    # new connections until the request timed out)
     class Refusing(H2Server):
         def _respond(self, s, stream: int) -> None:
             if close == "stream":
                 s.sendall(self._frame(3, 0, stream, struct.pack(">I", 0xD)))
             else:  # and closes the connection once the client has read it
-                s.sendall(self._frame(7, 0, 0, struct.pack(">II", stream, 0xD)))
+                last = stream if close == "connection" else 0
+                s.sendall(self._frame(7, 0, 0, struct.pack(">II", last, 0xD)))
                 time.sleep(0.3)
                 raise ConnectionError
 
@@ -228,7 +230,36 @@ def test_a_request_that_the_server_wants_over_http1_is_not_sent_again(native, cl
     finally:
         srv.close()
     error = info.value
-    assert (error.stage, error.retryable, error.attempts, srv.streams) == ("read", False, 1, 1), error
+    assert (error.stage, error.retryable, error.attempts, srv.streams, srv.connections) == \
+        ("read", False, 1, 1, 1), error
+
+
+def test_a_response_under_way_is_not_blamed_for_another_request_that_the_server_wants_over_http1(native):
+    # the GOAWAY that refuses one request ends every stream of the connection: a
+    # response that had begun was served, so its body ends as a broken connection,
+    # not as a request to send over HTTP/1.1
+    class Refusing(H2Server):
+        def _respond(self, s, stream: int) -> None:
+            if stream == 1:  # the headers and part of the body
+                s.sendall(self._frame(1, 4, stream, b"\x88") + self._frame(0, 0, stream, b"x" * 100))
+            else:
+                s.sendall(self._frame(7, 0, 0, struct.pack(">II", stream, 0xD)))
+                time.sleep(0.3)
+                raise ConnectionError
+
+    srv = Refusing()
+    try:
+        with Session(verify=False, timeout=5, retries=tamamo.Retry(total=2, backoff=0)) as s:
+            r = s.get(f"https://127.0.0.1:{srv.port}/slow", stream=True)
+            with pytest.raises(ProtocolError, match="HTTP_1_1_REQUIRED"):
+                s.get(f"https://127.0.0.1:{srv.port}/cert")
+            with pytest.raises(ConnectionClosed) as info:
+                r.read()
+    finally:
+        srv.close()
+    error = info.value
+    assert (error.stage, error.retryable) == ("body", True), error
+    assert "http_version" not in str(error)
 
 
 def test_http2_works_and_is_reported_consistently(h2):
