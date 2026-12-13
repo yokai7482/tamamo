@@ -1329,10 +1329,13 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 		strings.Contains(text, "actively refused") {
 		return "connect", "connect"
 	}
+	// "connection abort": Linux's ECONNABORTED, "connection was aborted": Windows'
+	// WSAECONNABORTED (a write after the peer's reset)
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, net.ErrClosed) || strings.Contains(text, "connection reset") ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, net.ErrClosed) || strings.Contains(text, "connection reset") ||
 		strings.Contains(text, "broken pipe") || strings.Contains(text, "server closed") ||
-		strings.Contains(text, "forcibly closed") || strings.Contains(text, "goaway") ||
+		strings.Contains(text, "forcibly closed") || strings.Contains(text, "connection abort") ||
+		strings.Contains(text, "connection was aborted") || strings.Contains(text, "goaway") ||
 		strings.Contains(text, "unexpected eof") || strings.HasSuffix(text, ": eof") || text == "eof" {
 		if stage == "connect" {
 			return "connect", stage

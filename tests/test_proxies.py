@@ -176,13 +176,15 @@ def _relay(a: socket.socket, b: socket.socket) -> None:
 
 class AuthProxy:
     """scheme: "basic", "digest", "ntlm", "ntlm+basic" or None (no authentication).
-    log: (method, target, scheme of Proxy-Authorization, connection number)."""
+    log: (method, target, scheme of Proxy-Authorization, connection number).
+    peers: the common name of each connection's client certificate (None for none)."""
 
     def __init__(self, scheme: str | None = "basic", user: str = "user", password: str = "Password",
                  ctx: ssl.SSLContext | None = None):
         self.scheme, self.user, self.password, self.ctx = scheme, user, password, ctx
         self.log: list[tuple[str, str, str, int]] = []
         self.agents: list[str | None] = []  # the User-Agent of each request
+        self.peers: list[str | None] = []
         self.conns = 0
         self.listener = socket.socket()
         self.listener.bind(("127.0.0.1", 0))
@@ -249,6 +251,8 @@ class AuthProxy:
         try:
             if self.ctx is not None:
                 conn = self.ctx.wrap_socket(conn, server_side=True)
+                peer = conn.getpeercert()
+                self.peers.append(dict(item[0] for item in peer["subject"])["commonName"] if peer else None)
             reader = conn.makefile("rb")
             server_challenge = os.urandom(8)
             while True:

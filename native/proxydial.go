@@ -32,9 +32,9 @@ import (
 
 // proxyOptions: proxy_auth and proxy_verify of the session.
 type proxyOptions struct {
-	auth   string         // basic, digest, ntlm, auto
-	verify bool           // check the https:// proxy's certificate
-	roots  *x509.CertPool // the CAs proxy_verify='ca.pem' trusts; nil = the system's
+	auth   string           // basic, digest, ntlm, auto
+	verify bool             // check the https:// proxy's certificate
+	roots  *x509.CertPool   // the CAs proxy_verify='ca.pem' trusts; nil = the system's
 	cert   *tls.Certificate // proxy_cert=: presented when the proxy asks; nil = none
 	// userAgent: the User-Agent of CONNECT requests, the one of the request that
 	// built the session ("" = none), as browsers send theirs
@@ -256,13 +256,40 @@ type errProxyDenied struct{ err error }
 func (e *errProxyDenied) Error() string { return e.err.Error() }
 func (e *errProxyDenied) Unwrap() error { return e.err }
 
+// errProxyTLS: the TLS handshake with an https:// proxy failed otherwise, such as
+// its alert for a client certificate (proxy_cert) it lacks or refuses.
+type errProxyTLS struct{ err error }
+
+func (e *errProxyTLS) Error() string { return e.err.Error() }
+func (e *errProxyTLS) Unwrap() error { return e.err }
+
+// proxyTLSFailure: err as the failure of the TLS leg to an https:// proxy; ok =
+// false when it is no TLS failure (a timeout, a reset). Without the "proxyconnect
+// tcp: " of fhttp's forwarding transport, so http:// and https:// targets read alike.
+func proxyTLSFailure(err error) (failure error, ok bool) {
+	var op *net.OpError
+	inner := err
+	if errors.As(err, &op) && op.Op == "proxyconnect" && op.Err != nil {
+		inner = op.Err
+	}
+	if isCertificateError(inner) {
+		return &errProxyCertificate{inner}, true
+	}
+	if isTLSError(inner) {
+		return &errProxyTLS{inner}, true
+	}
+	return err, false
+}
+
 // finalProxyError: a proxy failure that a retry would only repeat - a certificate
-// that fails the check, or a 407 (the same credentials again, and repeated failed
-// logins can lock an account on the proxy).
+// that fails the check, a TLS handshake the proxy refuses (the same proxy_cert, or
+// none, again), or a 407 (the same credentials again, and repeated failed logins can
+// lock an account on the proxy).
 func finalProxyError(err error) bool {
 	var cert *errProxyCertificate
+	var tlsErr *errProxyTLS
 	var denied *errProxyDenied
-	return errors.As(err, &cert) || errors.As(err, &denied)
+	return errors.As(err, &cert) || errors.As(err, &tlsErr) || errors.As(err, &denied)
 }
 
 func isCertificateError(err error) bool {
@@ -332,18 +359,16 @@ func (d *proxyConnectDialer) open(ctx context.Context) (*proxyLeg, error) {
 	leg.stop = context.AfterFunc(ctx, func() { _ = raw.SetDeadline(time.Now()) })
 	if d.proxy.https() {
 		tlsConn := crandtls.Client(raw, &crandtls.Config{
-			NextProtos:         []string{"http/1.1"},
-			ServerName:         d.proxy.url.Hostname(),
-			InsecureSkipVerify: !d.proxy.verify,
-			RootCAs:            d.proxy.roots,
-			Certificates:       stdCerts(d.proxy.cert),
+			NextProtos:           []string{"http/1.1"},
+			ServerName:           d.proxy.url.Hostname(),
+			InsecureSkipVerify:   !d.proxy.verify,
+			RootCAs:              d.proxy.roots,
+			GetClientCertificate: stdClientCert(d.proxy.cert),
 		})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			leg.close()
-			if isCertificateError(err) {
-				return nil, &errProxyCertificate{err}
-			}
-			return nil, err
+			failure, _ := proxyTLSFailure(err)
+			return nil, failure
 		}
 		leg.conn = tlsConn
 	}
@@ -401,6 +426,11 @@ func (d *proxyConnectDialer) connect(ctx context.Context, address string) (net.C
 		}
 		if err != nil {
 			leg.close()
+			if d.proxy.https() {
+				// TLS 1.3: the proxy checks proxy_cert after the handshake, and its
+				// alert arrives with the answer to CONNECT
+				err, _ = proxyTLSFailure(err)
+			}
 			return nil, err
 		}
 		if resp.StatusCode == http.StatusOK {
@@ -639,11 +669,8 @@ func (f *forwardProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 func (f *forwardProxyTransport) send(req *http.Request) (*http.Response, error) {
 	resp, err := f.forward.RoundTrip(req)
 	if err != nil && f.proxy.https() {
-		if isCertificateError(err) {
-			return nil, &proxyDialError{err: &errProxyCertificate{err}}
-		}
-		if isTLSError(err) {
-			return nil, &proxyDialError{err: err}
+		if failure, ok := proxyTLSFailure(err); ok {
+			return nil, &proxyDialError{err: failure}
 		}
 	}
 	return resp, err

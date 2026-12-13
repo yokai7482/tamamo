@@ -1,15 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
+	stdtls "crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	stdhttp "net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +69,7 @@ func TestParseClientCert(t *testing.T) {
 		{"bom and blank lines", append([]byte("\xef\xbb\xbf\r\n  "), both...), both, "", ""},
 		{"sec1 key", cert, sec1, "", ""},
 		{"chain", append(append([]byte{}, cert...), other...), key, "", ""}, // the leaf, then an intermediate
+		{"ca first", append(append([]byte{}, other...), cert...), key, "", ""},
 		{"no certificate", key, key, "cert", "holds no PEM certificate"},
 		{"not pem", []byte("hello"), key, "cert", "holds no PEM certificate"},
 		{"no key", cert, cert, "key", "holds no PEM private key"},
@@ -78,11 +86,13 @@ func TestParseClientCert(t *testing.T) {
 		got, err := parseClientCert(tc.cert, tc.key)
 		if tc.file == "" {
 			want := 1
-			if tc.name == "chain" {
+			if tc.name == "chain" || tc.name == "ca first" {
 				want = 2
 			}
 			if err != nil || got == nil || len(got.Certificate) != want || got.PrivateKey == nil {
 				t.Errorf("%s: %v %v", tc.name, got, err)
+			} else if leaf, _ := pem.Decode(cert); !bytes.Equal(got.Certificate[0], leaf.Bytes) {
+				t.Errorf("%s: the certificate of the key is not first", tc.name)
 			}
 			continue
 		}
@@ -114,12 +124,106 @@ func TestClientCertIds(t *testing.T) {
 	if _, err := serverCertFrom([]byte(`{"certId":`)); err == nil || !strings.HasPrefix(err.Error(), "cert: ") {
 		t.Fatalf("broken payload: %v", err)
 	}
-	if got := stdCerts(nil); got != nil {
-		t.Fatalf("stdCerts(nil) = %v", got)
+	if id4, _ := addClientCert(cert, key); id4 != id1 {
+		t.Fatalf("the same files, another id: %q %q", id1, id4)
 	}
-	known, _ := clientCert(id1, "cert")
-	if got := stdCerts(known); len(got) != 1 || got[0].PrivateKey != known.PrivateKey {
-		t.Fatalf("stdCerts: %v", got)
+	plain := sha256.Sum256(append(append([]byte{}, cert...), key...))
+	if strings.Contains(id1, hex.EncodeToString(plain[:])[:16]) {
+		t.Fatal("the id is a plain hash of the files")
+	}
+}
+
+// stdClientCert (the TLS leg to an https:// proxy) sends the certificate when the
+// proxy names CAs that did not issue it, as OpenSSL does, but not when the proxy
+// cannot check its signature.
+func TestStdClientCertIgnoresTheCAList(t *testing.T) {
+	if stdClientCert(nil) != nil {
+		t.Fatal("stdClientCert(nil) is not nil")
+	}
+	certPEM, keyPEM := testClientPair(t, "a")
+	cert, err := parseClientCert(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := stdClientCert(cert)
+	for _, tc := range []struct {
+		name    string
+		schemes []stdtls.SignatureScheme
+		want    int
+	}{
+		{"ecdsa", []stdtls.SignatureScheme{stdtls.ECDSAWithP256AndSHA256}, 1},
+		{"rsa only", []stdtls.SignatureScheme{stdtls.PSSWithSHA256}, 0},
+	} {
+		got, err := get(&stdtls.CertificateRequestInfo{AcceptableCAs: [][]byte{[]byte("0\x00")},
+			SignatureSchemes: tc.schemes, Version: stdtls.VersionTLS13})
+		if err != nil || len(got.Certificate) != tc.want {
+			t.Errorf("%s: %d certificates, want %d (%v)", tc.name, len(got.Certificate), tc.want, err)
+		}
+	}
+}
+
+// A server that names CAs in its CertificateRequest and none of them issued the
+// certificate (often the root above an intermediate the file lacks) still gets it,
+// as from requests and curl (OpenSSL); utls and crypto/tls alone send nothing.
+func TestClientCertDespiteTheCAList(t *testing.T) {
+	certPEM, keyPEM := testClientPair(t, "tamamo-client")
+	id, err := addClientCert(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelatedPEM, _ := testClientPair(t, "unrelated CA")
+	block, _ := pem.Decode(unrelatedPEM)
+	unrelated, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cas := x509.NewCertPool()
+	cas.AddCert(unrelated)
+	ja3 := "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53," +
+		"0-23-65281-10-11-35-16-5-13-18-51-45-43-27-17613-65037-21,4588-29-23-24,0"
+	for _, version := range []uint16{stdtls.VersionTLS12, stdtls.VersionTLS13} {
+		srv := httptest.NewUnstartedServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			peer := "none"
+			if len(r.TLS.PeerCertificates) > 0 {
+				peer = r.TLS.PeerCertificates[0].Subject.CommonName
+			}
+			fmt.Fprintf(w, "%s %s", r.Proto, peer)
+		}))
+		srv.EnableHTTP2 = true
+		srv.TLS = &stdtls.Config{
+			MaxVersion:   version,
+			Certificates: []stdtls.Certificate{selfSigned(t, "localhost")},
+			ClientAuth:   stdtls.RequestClientCert,
+			ClientCAs:    cas,
+		}
+		srv.StartTLS()
+		for i, client := range []struct {
+			identifier string
+			custom     map[string]any
+			want       string
+		}{
+			{"chrome_152", nil, "HTTP/2.0 tamamo-client"},
+			{"okhttp4_android_13", nil, "HTTP/2.0 tamamo-client"},
+			{"", map[string]any{"ja3String": ja3, "chromeDefaultsProfile": "chrome_152"}, "HTTP/2.0 tamamo-client"},
+		} {
+			session := fmt.Sprintf("cert-ca-list-%d-%d", version, i)
+			fields := map[string]any{
+				"requestMethod": "GET", "requestUrl": srv.URL + "/", "tlsClientIdentifier": client.identifier,
+				"sessionId": session, "headers": map[string]string{}, "headerOrder": []string{},
+				"insecureSkipVerify": true, "timeoutMilliseconds": 5000, "isByteResponse": true, "certId": id,
+			}
+			if client.custom != nil {
+				fields["customTlsClient"] = client.custom
+			}
+			payload, _ := json.Marshal(fields)
+			out := runCall(payload)
+			body, _ := base64.StdEncoding.DecodeString(fmt.Sprint(out["body"]))
+			if out["status"] != 200 || string(body) != client.want {
+				t.Errorf("TLS %x %q: %v %q", version, client.identifier, out, body)
+			}
+			removePatchedSession(session)
+		}
+		srv.Close()
 	}
 }
 

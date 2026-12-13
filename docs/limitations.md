@@ -78,6 +78,10 @@ These limitations concern connections, DNS, and protocol features.
 
 If a connection disappears without a reset, for example after a NAT timeout or a network change, requests on that HTTP/1.1 or HTTP/2 connection end with a timeout until the OS kernel notices. A timeout does not reset the connection. A periodic PING on idle connections, like `ReadIdleTimeout` in Go, is not enabled, because the server sees it and a browser does not send it. To recover, call `session.reset_connection()`.
 
+### A certificate asked for after the handshake is not sent
+
+A server can ask for a client certificate after a TLS 1.3 handshake, for example only for some paths, such as Apache with `SSLVerifyClient` inside a `<Location>` block. This is post-handshake authentication. tamamo does not support it, and neither does Chrome: such a server gets no certificate and refuses the request. Support would add an extension to the ClientHello that browsers do not send. requests supports it.
+
 ### h2c works only with prior knowledge
 
 HTTP/2 over plain HTTP works only with prior knowledge (`http_version="2"` on an `http://` URL). Upgrading through an `Upgrade: h2c` header is not supported. Without `http_version="2"`, `http://` requests always use HTTP/1.1, as in browsers.

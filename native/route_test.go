@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/url"
 	"reflect"
 	"sort"
@@ -98,6 +99,21 @@ func TestRedirectRoutesProxyFor(t *testing.T) {
 		u, _ := url.Parse(raw)
 		if got := r.proxyFor(u); got != want {
 			t.Errorf("%s: %q, want %q", raw, got, want)
+		}
+	}
+}
+
+// A connection the server reset or aborted is connection_closed (connect while it
+// opens), whatever words the system uses.
+func TestClosedConnectionsAreConnectionClosed(t *testing.T) {
+	for _, text := range []string{
+		"write tcp 127.0.0.1:1->127.0.0.1:2: wsasend: An established connection was aborted by the software in your host machine.",
+		"write tcp 127.0.0.1:1->127.0.0.1:2: wsasend: An existing connection was forcibly closed by the remote host.",
+		"read tcp 127.0.0.1:1->127.0.0.1:2: read: software caused connection abort",
+		"read tcp 127.0.0.1:1->127.0.0.1:2: read: connection reset by peer",
+	} {
+		if kind, _ := classifyError(errors.New(text), nil); kind != "connection_closed" {
+			t.Errorf("%q: %s", text, kind)
 		}
 	}
 }

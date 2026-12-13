@@ -924,7 +924,24 @@ diff --git a/http2/transport.go b/http2/transport.go
  	// DisableCompression, if true, prevents the Transport from
  	// requesting compression with an "Accept-Encoding: gzip"
  	// request header when the Request contains no existing
-@@ -677,12 +682,17 @@
+@@ -584,6 +589,16 @@
+ 		reused := !atomic.CompareAndSwapUint32(&cc.reused, 0, 1)
+ 		traceGotConn(req, cc, reused)
+ 		res, gotErrAfterReqBodyWrite, err := cc.roundTrip(req)
++		if err == errClientConnUnusable && !reused {
++			// tamamo: a connection dialed for this request that the server ended
++			// before it was sent (a TLS alert, as for a missing client certificate,
++			// or a reset): its failure, not a retry on new connections with backoff
++			// until the timeout, as for a pooled connection the server closed (or
++			// one this client closed: net.ErrClosed, as by CloseIdleConnections)
++			if readErr := cc.deadReason(req.Context()); readErr != nil && !errors.Is(readErr, net.ErrClosed) {
++				return nil, readErr
++			}
++		}
+ 		if err != nil && retry <= 6 {
+ 			if req, err = shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); err == nil {
+ 				// After the first retry, do exponential backoff with 10% jitter.
+@@ -677,12 +692,17 @@
  	return false
  }
  
@@ -944,7 +961,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	if err != nil {
  		return nil, err
  	}
-@@ -1163,18 +1173,28 @@
+@@ -1163,18 +1183,28 @@
  	return 0
  }
  
@@ -976,7 +993,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  	}
  
  	return nil
-@@ -1468,7 +1488,10 @@
+@@ -1468,7 +1498,10 @@
  
  func (cc *ClientConn) requestGzip(req *http.Request) bool {
  	// TODO(bradfitz): this is a copy of the logic in net/http. Unify somewhere?
@@ -987,7 +1004,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		req.Header.Get("Accept-Encoding") == "" &&
  		req.Header.Get("Range") == "" &&
  		req.Method != "HEAD" {
-@@ -1707,6 +1730,46 @@
+@@ -1707,6 +1740,46 @@
  }
  
  // requires cc.mu be held.
@@ -1034,7 +1051,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64) ([]byte, error) {
  	cc.hbuf.Reset()
  
-@@ -1746,11 +1809,11 @@
+@@ -1746,11 +1819,11 @@
  				continue
  			}
  
@@ -1048,7 +1065,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  			}
  		}
  	}
-@@ -1823,6 +1886,13 @@
+@@ -1823,6 +1896,13 @@
  			hdrs["accept-encoding"] = []string{"gzip, deflate, br"}
  		}
  
@@ -1062,7 +1079,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  		// Formats and writes headers with f function
  		var didUA bool
  		var kvs []http.HeaderKeyValues
-@@ -1843,6 +1913,11 @@
+@@ -1843,6 +1923,11 @@
  				// for skip auto headers
  				// header["User-Agent"] = make([]string, 0)
  				// header["User-Agent"] = []string{}
@@ -1074,7 +1091,7 @@ diff --git a/http2/transport.go b/http2/transport.go
  				continue
  			} else if strings.EqualFold(kv.Key, "host") {
  				// Host is :authority, already sent.
-@@ -1899,6 +1974,23 @@
+@@ -1899,6 +1984,23 @@
  			}
  		}
  
@@ -1098,6 +1115,33 @@ diff --git a/http2/transport.go b/http2/transport.go
  		if !didUA {
  			f("user-agent", defaultUserAgent)
  		}
+@@ -2055,6 +2157,26 @@
+ 	_             incomparable
+ 	cc            *ClientConn
+ 	closeWhenIdle bool
++}
++
++// deadReason: why the read loop of a closed connection ended (io.ErrUnexpectedEOF
++// for a plain EOF); nil for a connection that is not closed.
++func (cc *ClientConn) deadReason(ctx context.Context) error {
++	cc.mu.Lock()
++	closed := cc.closed
++	cc.mu.Unlock()
++	if !closed {
++		return nil
++	}
++	select {
++	case <-cc.readerDone: // its connection is closed: the loop ends now if not yet
++		if cc.readerErr == io.EOF {
++			return io.ErrUnexpectedEOF
++		}
++		return cc.readerErr
++	case <-ctx.Done():
++		return nil
++	}
+ }
+ 
+ // readLoop runs in its own goroutine and reads and dispatches frames.
 diff --git a/request.go b/request.go
 --- a/request.go
 +++ b/request.go

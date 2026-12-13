@@ -7,6 +7,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	crandtls "crypto/tls"
 	"encoding/hex"
@@ -21,12 +23,22 @@ import (
 )
 
 // clientCerts: the certificates of cert= and proxy_cert=, read once when the session
-// is created, so a file changed or removed later changes nothing. Named by the
-// SHA-256 of the certificate and key files, kept for the life of the process.
+// is created, so a file changed or removed later changes nothing. Named by an HMAC
+// of the certificate and key files under a key of this process (an id says nothing
+// about the files outside it), kept for the life of the process: a closed session
+// can still send, and the same files share one entry.
 var clientCerts = struct {
 	sync.Mutex
 	m map[string]*tls.Certificate
 }{m: map[string]*tls.Certificate{}}
+
+var certIdKey = func() []byte {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		panic(err)
+	}
+	return key
+}()
 
 // certFileError: why the certificate file ("cert") or the key file ("key") cannot
 // be used; the message follows the file's name ("'client.pem' holds no ...").
@@ -44,7 +56,7 @@ func addClientCert(certPEM, keyPEM []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.New()
+	sum := hmac.New(sha256.New, certIdKey)
 	for _, part := range [][]byte{certPEM, keyPEM} {
 		var n [8]byte
 		for i, l := 0, len(part); i < 8; i, l = i+1, l>>8 {
@@ -75,6 +87,11 @@ func parseClientCert(certPEM, keyPEM []byte) (*tls.Certificate, error) {
 		return nil, &certFileError{"key", "holds no PEM private key"}
 	}
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil && strings.Contains(err.Error(), "does not match") {
+		if leafFirst, ok := keyCertFirst(certPEM, keyPEM); ok {
+			cert, err = leafFirst, nil
+		}
+	}
 	if err != nil {
 		msg := strings.TrimPrefix(err.Error(), "tls: ")
 		switch {
@@ -86,6 +103,34 @@ func parseClientCert(certPEM, keyPEM []byte) (*tls.Certificate, error) {
 		return nil, &certFileError{"cert", fmt.Sprintf("holds a certificate that cannot be read (%s)", msg)}
 	}
 	return &cert, nil
+}
+
+// keyCertFirst: the chain with the certificate of the key moved to the front, for a
+// file that lists the CA first; the others keep their order.
+func keyCertFirst(certPEM, keyPEM []byte) (tls.Certificate, bool) {
+	var blocks []*pem.Block
+	for rest := certPEM; ; {
+		var block *pem.Block
+		if block, rest = pem.Decode(rest); block == nil {
+			break
+		}
+		if block.Type == "CERTIFICATE" {
+			blocks = append(blocks, block)
+		}
+	}
+	for i := 1; i < len(blocks); i++ {
+		var chain bytes.Buffer
+		_ = pem.Encode(&chain, blocks[i])
+		for j, block := range blocks {
+			if j != i {
+				_ = pem.Encode(&chain, block)
+			}
+		}
+		if cert, err := tls.X509KeyPair(chain.Bytes(), keyPEM); err == nil {
+			return cert, true
+		}
+	}
+	return tls.Certificate{}, false
 }
 
 // trimPEM: a block must start the input or a line: after Notepad's UTF-8 BOM or a
@@ -146,7 +191,7 @@ func withClientCert(opts *tls_client.TransportOptions, cert *tls.Certificate) *t
 	return opts
 }
 
-// utlsCerts and stdCerts: the certificate list of a TLS config; nil for none.
+// utlsCerts: the certificate list of a utls config; nil for none.
 func utlsCerts(cert *tls.Certificate) []tls.Certificate {
 	if cert == nil {
 		return nil
@@ -154,9 +199,21 @@ func utlsCerts(cert *tls.Certificate) []tls.Certificate {
 	return []tls.Certificate{*cert}
 }
 
-func stdCerts(cert *tls.Certificate) []crandtls.Certificate {
+// stdClientCert: GetClientCertificate of a crypto/tls config (the TLS leg to an
+// https:// proxy); nil for none. Like the utls copy, it sends the certificate even
+// when the proxy names CAs and none of them issued it, as OpenSSL does; crypto/tls
+// alone would send nothing.
+func stdClientCert(cert *tls.Certificate) func(*crandtls.CertificateRequestInfo) (*crandtls.Certificate, error) {
 	if cert == nil {
 		return nil
 	}
-	return []crandtls.Certificate{{Certificate: cert.Certificate, PrivateKey: cert.PrivateKey, Leaf: cert.Leaf}}
+	chain := &crandtls.Certificate{Certificate: cert.Certificate, PrivateKey: cert.PrivateKey, Leaf: cert.Leaf}
+	return func(cri *crandtls.CertificateRequestInfo) (*crandtls.Certificate, error) {
+		anyCA := *cri
+		anyCA.AcceptableCAs = nil
+		if anyCA.SupportsCertificate(chain) != nil {
+			return new(crandtls.Certificate), nil
+		}
+		return chain, nil
+	}
 }

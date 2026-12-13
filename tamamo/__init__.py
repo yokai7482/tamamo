@@ -232,9 +232,13 @@ def _certFile(value: Any, option: str) -> str | None:
     chain and its private key, or (certificate file, key file), as in requests. Read once,
     now: the native layer keeps them under the id returned. None for no certificate."""
     if value is None: return None
-    if isinstance(value, (str, os.PathLike)): paths = (value, value)
-    elif isinstance(value, (tuple, list)) and len(value) == 2 and all(isinstance(v, (str, os.PathLike)) for v in value):
-        paths = (value[0], value[1])
+    paths: list[Any]
+    if isinstance(value, (str, os.PathLike)): paths = [value]
+    elif isinstance(value, (tuple, list)) and len(value) == 2:
+        for name, item in zip(("certificate file", "key file"), value):
+            if not isinstance(item, (str, os.PathLike)):
+                raise SessionConfigurationError(f"{option}: the {name} must be a path, got {type(item).__name__}")
+        paths = list(value)
     else:
         raise SessionConfigurationError(f"{option} must be the path of a PEM file with the certificate and its key, "
                                         f"or a (certificate file, key file) pair, got {type(value).__name__}")
@@ -247,7 +251,7 @@ def _certFile(value: Any, option: str) -> str | None:
         if os.path.isdir(path): raise SessionConfigurationError(f"{option}: {path!r} is a directory, not a PEM file")
         try: files.append((path, Path(path).read_bytes()))
         except OSError as exc: raise SessionConfigurationError(f"{option}: cannot read {path!r}: {exc}") from None
-    (certPath, certPem), (keyPath, keyPem) = files
+    (certPath, certPem), (keyPath, keyPem) = files[0], files[-1]  # one file: read once, both
     lib = _native()
     if not hasattr(lib, "tamamo_cert_add"):
         raise SessionConfigurationError(f"{option}: the native library {_libraryPath()} is older than this package "
@@ -413,7 +417,7 @@ _HttpVersionArg: TypeAlias = Literal["auto", "1", "1.1", "h1", "2", "h2", "3", "
 _ProxyAuthArg: TypeAlias = Literal["basic", "digest", "ntlm", "auto"] | str
 _PathArg: TypeAlias = str | os.PathLike[str]
 # cert= and proxy_cert=: a PEM file with the certificate and its key, or (certificate file, key file)
-_CertArg: TypeAlias = _PathArg | tuple[_PathArg, _PathArg] | None
+_CertArg: TypeAlias = _PathArg | tuple[_PathArg, _PathArg] | list[_PathArg] | None
 
 
 class _FormItems(Protocol):

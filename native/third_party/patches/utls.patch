@@ -140,6 +140,27 @@ diff --git a/handshake_client.go b/handshake_client.go
  }
  
  func (hs *clientHandshakeState) serverResumedSession() bool {
+@@ -1323,6 +1349,20 @@
+ 		return &chain, nil
+ 	}
+ 
++	// tamamo: no chain is issued by a CA the server named (often the list names only
++	// the root above an intermediate that the chain does not include). Send a chain
++	// the server can verify the signature of anyway, as OpenSSL does, and let the
++	// server decide.
++	if len(cri.AcceptableCAs) > 0 {
++		anyCA := *cri
++		anyCA.AcceptableCAs = nil
++		for _, chain := range c.config.Certificates {
++			if anyCA.SupportsCertificate(&chain) == nil {
++				return &chain, nil
++			}
++		}
++	}
++
+ 	// No acceptable certificate found. Don't send a certificate.
+ 	return new(Certificate), nil
+ }
 diff --git a/handshake_client_tls13.go b/handshake_client_tls13.go
 --- a/handshake_client_tls13.go
 +++ b/handshake_client_tls13.go

@@ -145,9 +145,12 @@ def test_http2(native, files):
     with Session(verify=False, timeout=10, http_version="2", cert=files["ec.pem"]) as s:
         r = s.get(url)
         assert (r.status_code, r.http_version, r.text) == (200, "2", "ok")
-    with Session(verify=False, timeout=10, http_version="2") as s:
-        with pytest.raises((tamamo.TLSError, tamamo.ConnectionClosed)):
-            s.get(url)
+    # the server's alert, or a reset before it is read; never a wait for the timeout
+    # (HTTP/2 used to retry a new connection that the server ended, with backoff)
+    for _ in range(20):
+        with Session(verify=False, timeout=5, http_version="2") as s:
+            with pytest.raises((tamamo.TLSError, tamamo.ConnectionClosed, tamamo.ConnectError)):
+                s.get(url)
 
 
 def test_redirect_hops_on_another_route_get_it(native, files, asking):
@@ -185,8 +188,11 @@ def test_async_session_and_module_functions(native, files, asking):
 def https_proxy(files):
     made = []
 
-    def make(asks: bool = True):
-        proxy = AuthProxy(None, ctx=_asking(files) if asks else _plainTls(files))
+    def make(asks: bool = True, version: ssl.TLSVersion | None = None, optional: bool = False):
+        ctx = _asking(files, version) if asks else _plainTls(files)
+        if optional:
+            ctx.verify_mode = ssl.CERT_OPTIONAL
+        proxy = AuthProxy(None, ctx=ctx)
         made.append(proxy)
         return proxy
 
@@ -221,16 +227,27 @@ def test_proxy_cert_goes_to_an_https_proxy(native, files, https_proxy, targets, 
 
 
 @pytest.mark.parametrize("client", ["chrome", "okhttp", "ja3"])
-def test_cert_does_not_go_to_the_proxy(native, files, https_proxy, targets, client):
-    # cert= is for the servers: a proxy that asks gets only proxy_cert=, and its
-    # refusal is a ProxyError for http:// and https:// targets alike
-    proxy = https_proxy()
+def test_cert_does_not_go_to_the_proxy(native, files, https_proxy, targets, asking, client):
+    # cert= is for the servers: a proxy that asks gets only proxy_cert=
+    proxy = https_proxy(optional=True)
     with Session(verify=False, timeout=10, proxy=proxy.url(), proxy_verify=False, cert=files["ec.pem"],
                  **_CLIENTS[client]) as s:
+        assert s.get(f"{targets}/").text == "none"
+        assert s.get(f"{asking}/").text == "tamamo-ec-client"
+    assert len(proxy.peers) >= 2 and set(proxy.peers) == {None}
+
+
+def test_a_proxy_that_refuses_raises_a_final_proxy_error(native, files, https_proxy, targets):
+    # TLS 1.2: the proxy refuses during the handshake. The same for http:// and
+    # https:// targets, and not retried: the same certificate, or none, again
+    proxy = https_proxy(version=ssl.TLSVersion.TLSv1_2)
+    with Session(verify=False, timeout=10, retries=3, proxy=proxy.url(), proxy_verify=False,
+                 cert=files["ec.pem"]) as s:
         for url in [f"{targets}/", "https://127.0.0.1:9/"]:
-            with pytest.raises(tamamo.ProxyError, match="proxy: remote error: tls: certificate required"):
+            with pytest.raises(tamamo.ProxyError, match=r"proxy: remote error: tls: handshake failure \[GET ") as info:
                 s.get(url)
-    assert proxy.log == []
+            assert not info.value.retryable
+    assert proxy.conns == 2 and proxy.log == []
 
 
 def test_proxy_cert_does_not_go_to_the_server(native, files, https_proxy, asking):
@@ -272,6 +289,16 @@ def test_cert_takes_a_path_or_a_pair(value):
     with pytest.raises(SessionConfigurationError, match=r"^cert must be the path of a PEM file with the certificate "
                                                         r"and its key, or a \(certificate file, key file\) pair, got "):
         Session(cert=value)
+
+
+@pytest.mark.parametrize("value, message", [
+    (("a", 1), "the key file must be a path, got int"),
+    ([None, "b"], "the certificate file must be a path, got NoneType"),
+])
+def test_a_pair_names_the_item_that_is_no_path(value, message):
+    with pytest.raises(SessionConfigurationError) as info:
+        Session(cert=value)
+    assert str(info.value) == f"cert: {message}"
 
 
 def test_cert_is_fixed_and_not_in_the_profile(native, files):

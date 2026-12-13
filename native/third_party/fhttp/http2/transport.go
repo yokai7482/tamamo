@@ -589,6 +589,16 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Res
 		reused := !atomic.CompareAndSwapUint32(&cc.reused, 0, 1)
 		traceGotConn(req, cc, reused)
 		res, gotErrAfterReqBodyWrite, err := cc.roundTrip(req)
+		if err == errClientConnUnusable && !reused {
+			// tamamo: a connection dialed for this request that the server ended
+			// before it was sent (a TLS alert, as for a missing client certificate,
+			// or a reset): its failure, not a retry on new connections with backoff
+			// until the timeout, as for a pooled connection the server closed (or
+			// one this client closed: net.ErrClosed, as by CloseIdleConnections)
+			if readErr := cc.deadReason(req.Context()); readErr != nil && !errors.Is(readErr, net.ErrClosed) {
+				return nil, readErr
+			}
+		}
 		if err != nil && retry <= 6 {
 			if req, err = shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); err == nil {
 				// After the first retry, do exponential backoff with 10% jitter.
@@ -2147,6 +2157,26 @@ type clientConnReadLoop struct {
 	_             incomparable
 	cc            *ClientConn
 	closeWhenIdle bool
+}
+
+// deadReason: why the read loop of a closed connection ended (io.ErrUnexpectedEOF
+// for a plain EOF); nil for a connection that is not closed.
+func (cc *ClientConn) deadReason(ctx context.Context) error {
+	cc.mu.Lock()
+	closed := cc.closed
+	cc.mu.Unlock()
+	if !closed {
+		return nil
+	}
+	select {
+	case <-cc.readerDone: // its connection is closed: the loop ends now if not yet
+		if cc.readerErr == io.EOF {
+			return io.ErrUnexpectedEOF
+		}
+		return cc.readerErr
+	case <-ctx.Done():
+		return nil
+	}
 }
 
 // readLoop runs in its own goroutine and reads and dispatches frames.

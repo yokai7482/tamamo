@@ -244,7 +244,7 @@ Invalid values raise `SessionConfigurationError`, for example `retries: total mu
 
 A failed request is repeated in these cases:
 
-* Retryable errors: Errors with `retryable=True` are repeated: timeouts (including the wait for the response headers), dropped connections (`ConnectionClosed`, for example `EOF`), and connection, DNS, and proxy failures. Other errors, such as an invalid request, TLS and protocol errors, too many redirects, and `RequestCancelled`, are raised at once. So are proxy failures that another attempt cannot fix: the proxy rejected the credentials, or the certificate of an `https://` proxy failed the check. Repeated wrong credentials can lock an account.
+* Retryable errors: Errors with `retryable=True` are repeated: timeouts (including the wait for the response headers), dropped connections (`ConnectionClosed`, for example `EOF`), and connection, DNS, and proxy failures. Other errors, such as an invalid request, TLS and protocol errors, too many redirects, and `RequestCancelled`, are raised at once. So are proxy failures that another attempt cannot fix: the proxy rejected the credentials, the certificate of an `https://` proxy failed the check, or an `https://` proxy refused the TLS handshake. Repeated wrong credentials can lock an account.
 * Failures while connecting: A failure with `stage == "connect"` is repeated for every method, because nothing was sent. The exception is a request that already followed a redirect: it reached the first server, so the next rule applies.
 * Other failures: Any other failure, and any status in `statuses`, is repeated only for `methods` or for a request with an `Idempotency-Key` header. A POST that timed out waiting for the headers may already have been processed, so it is not repeated unless you pass `Retry(methods=None)` or an `Idempotency-Key`.
 
@@ -299,7 +299,7 @@ The `kind` attribute of a `RequestError` names the failure. Each kind maps to on
 | --- | --- | --- |
 | `ConnectError` | `connect`, `dns` | The connection was refused, the host was not found, or the network is unreachable. |
 | `ProxyError` | `proxy` | The proxy is unreachable, the TLS handshake with an `https://` proxy failed, for example because its certificate failed the check or it wants a client certificate (`proxy_cert`), or the proxy refused the CONNECT request or SOCKS handshake, rejected the credentials, or asks for a scheme that `proxy_auth` does not answer. |
-| `TLSError` | `tls` | The handshake failed, the server's certificate failed verification, the server rejected the ClientHello, or the server wants a client certificate (`cert`) that it did not get or does not accept. Some servers close the connection instead, which raises `ConnectionClosed`. |
+| `TLSError` | `tls` | The handshake failed, the server's certificate failed verification, the server rejected the ClientHello, or the server wants a client certificate (`cert`) that it did not get or does not accept. When the server closes the connection before its alert is read, the request raises `ConnectionClosed` or `ConnectError` instead. |
 | `ProtocolError` | `protocol` | The server picked a protocol the session does not allow: HTTP/1.1 with `http_version="2"`, `h2` with `keep_alpn`, or no h2c support. The request was not sent. |
 | `ConnectionClosed` | `connection_closed` | The connection was closed or reset after it was established, or the server cut off the response. |
 | `Timeout` | `timeout` | The `total` limit expired. |
@@ -326,7 +326,7 @@ Every `RequestError` carries these attributes.
 | `elapsed` | `float` or `None` | Seconds from the start of the request to the error. |
 | `request_id` | `str` or `None` | Native request ID, the same as `Response.request_id`. |
 | `attempts` | `int` | How many times the request was sent, counting automatic retries. |
-| `retryable` | `bool` | `True` for timeouts and for the `connect`, `dns`, `proxy`, and `connection_closed` kinds, except a proxy that rejected the credentials or whose certificate failed the check. |
+| `retryable` | `bool` | `True` for timeouts and for the `connect`, `dns`, `proxy`, and `connection_closed` kinds, except a proxy that rejected the credentials, whose certificate failed the check, or that refused the TLS handshake. |
 | `detail` | `str` | The error text without the request context. |
 | `response` | `Response` or `None` | The response, only for `HTTPStatusError`. |
 | `__cause__` | Exception | The original error text from the native library. |
