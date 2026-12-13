@@ -176,14 +176,18 @@ func TestTheURLNamesNoFailure(t *testing.T) {
 }
 
 // The text of a response (a malformed status line or header line) names no
-// failure of a dial once the request has gone out; while the hop connects, the
-// text of upstream's proxy dialer and of a refused dial still does.
+// failure of a dial or of TLS once the request has gone out; while the hop
+// connects, the text of upstream's proxy dialer, of a refused dial and of a TLS
+// stack still does.
 func TestAResponseNamesNoDialFailure(t *testing.T) {
 	for _, text := range []string{
 		`malformed HTTP status code "proxy"`,
 		`malformed MIME header line: socks`,
 		`malformed MIME header line: connection refused`,
 		`malformed MIME header line: no route to host`,
+		`malformed MIME header line: certificate`,
+		`malformed MIME header line: tls: x509: oops`,
+		`malformed MIME header line: server gave http response to https client`,
 	} {
 		err := &url.Error{Op: "Post", URL: "http://example.com/", Err: errors.New(text)}
 		if kind, stage := classifyError(err, readingControl(t)); kind != "request" || stage != "read" {
@@ -194,6 +198,7 @@ func TestAResponseNamesNoDialFailure(t *testing.T) {
 		"proxy responded with non 200 code: 407 Proxy Authentication Required": "proxy",
 		"socks connect tcp 127.0.0.1:1080->example.com:443: unknown error":     "proxy",
 		"dial tcp 127.0.0.1:1: connect: connection refused":                    "connect",
+		"tls: first record does not look like a TLS handshake":                 "tls",
 	} {
 		c := newReqControl("t", requestOptions{}, false)
 		c.hopBegin()
@@ -202,6 +207,43 @@ func TestAResponseNamesNoDialFailure(t *testing.T) {
 			t.Errorf("%q: %s at %s, want %s at connect", text, kind, stage, want)
 		}
 		c.finish()
+	}
+}
+
+// Quoted words name no failure: Go quotes the status line and header line of a
+// malformed response, a GOAWAY's debug data and URLs, which the server or the
+// caller chose. A header line "connection reset" made the failure a retryable
+// connection_closed, so a GET was sent again.
+func TestQuotedWordsNameNoFailure(t *testing.T) {
+	for _, text := range []string{
+		`malformed MIME header: missing colon: "connection reset"`,
+		`malformed MIME header line: "broken pipe"`,
+		`malformed HTTP status code "server closed"`,
+		`malformed HTTP version "unexpected EOF"`,
+		`bad Content-Length "connection was aborted\" or \"eof"`,
+		`malformed HTTP response "x509: certificate"`,
+	} {
+		err := &url.Error{Op: "Get", URL: "http://example.com/", Err: errors.New(text)}
+		if kind, stage := classifyError(err, readingControl(t)); kind != "request" || stage != "read" {
+			t.Errorf("%q: %s at %s, want request at read", text, kind, stage)
+		}
+	}
+	// the words outside the quotes still count
+	err := errors.New(`http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=NO_ERROR, debug="ok"`)
+	if kind, stage := classifyError(err, readingControl(t)); kind != "connection_closed" || stage != "read" {
+		t.Errorf("GOAWAY: %s at %s, want connection_closed at read", kind, stage)
+	}
+}
+
+// A TLS alert after the handshake (TLS 1.3 refuses a client certificate so), or a
+// record that fails, is told by its type: a TLS failure of the stage it came in.
+func TestATLSAlertKeepsItsStage(t *testing.T) {
+	for _, op := range []string{"remote error", "local error"} {
+		err := &url.Error{Op: "Get", URL: "https://example.com/",
+			Err: &net.OpError{Op: op, Err: errors.New("tls: certificate required")}}
+		if kind, stage := classifyError(err, readingControl(t)); kind != "tls" || stage != "read" {
+			t.Errorf("%s: %s at %s, want tls at read", op, kind, stage)
+		}
 	}
 }
 

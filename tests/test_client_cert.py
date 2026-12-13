@@ -2,8 +2,10 @@
 one, and for an https:// proxy that asks for one."""
 import asyncio
 import json
+import socket
 import ssl
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -11,7 +13,7 @@ import pytest
 import tamamo
 from clientcerts import (CHAIN_ROOT, CLIENT_CA, EC_CERT, EC_CLIENT, EC_SEC1_KEY, ED25519_CHAIN, ENCRYPTED_KEY,
                          OTHER_KEY, RSA_CERT, RSA_KEY)
-from tamamo import AsyncSession, Session, SessionConfigurationError
+from tamamo import AsyncSession, Retry, Session, SessionConfigurationError
 from test_proxies import AuthProxy
 from socks5udp import Socks5
 from test_protocol import H2Server
@@ -304,7 +306,8 @@ def test_cert_does_not_go_to_the_proxy(native, files, https_proxy, targets, aski
     (ssl.TLSVersion.TLSv1_2, "handshake failure"),
     (ssl.TLSVersion.TLSv1_3, "certificate required"),
 ])
-def test_a_proxy_that_refuses_raises_a_final_proxy_error(native, files, https_proxy, targets, version, alert, method):
+def test_a_proxy_that_refuses_raises_a_final_proxy_error(native, files, https_proxy, targets, version, alert, method,
+                                                         monkeypatch):
     # TLS 1.2: the proxy refuses during the handshake; TLS 1.3: after it, and its
     # alert can come before, after or while the request (and its body) goes out.
     # The same for http:// and https:// targets, and not retried: the same
@@ -312,16 +315,31 @@ def test_a_proxy_that_refuses_raises_a_final_proxy_error(native, files, https_pr
     # data the proxy did not read): that one is retryable, as any reset — retried
     # for a GET; a POST raises it, as the request may have gone out. Never the
     # write to the connection that the alert closed ("use of closed network connection")
+    failures = []  # the failed attempts of a request
+    afterError = tamamo.Retry._afterError
+
+    def spy(self, *args, **kwargs):
+        failures.append(args[1])
+        return afterError(self, *args, **kwargs)
+
+    monkeypatch.setattr(tamamo.Retry, "_afterError", spy)
     proxy = https_proxy(version=version)
-    refused = attempts = 0
+    refused = attempts = stalled = 0
     with Session(verify=False, timeout=10, retries=3, proxy=proxy.url(), proxy_verify=False,
                  cert=files["ec.pem"]) as s:
         for _ in range(10):
             for url in [f"{targets}/", "https://127.0.0.1:9/"]:
+                failures.clear()
                 with pytest.raises(tamamo.RequestError) as info:
                     s.request(method, url, data=b"x" * 65536 if method == "POST" else None)
                 error = info.value
+                assert failures[-1] is error and len(failures) == error.attempts
                 attempts += error.attempts
+                # a connection that a loaded machine stalled until the timeout
+                stalled += sum(isinstance(f, tamamo.Timeout) and f.stage == "connect" for f in failures)
+                if method == "POST":
+                    # sent again only when nothing went out
+                    assert all(f.stage == "connect" for f in failures[:-1]), failures
                 if isinstance(error, tamamo.ProxyError):
                     assert f"proxy: remote error: tls: {alert} [{method} " in str(error)
                     assert not error.retryable
@@ -329,11 +347,124 @@ def test_a_proxy_that_refuses_raises_a_final_proxy_error(native, files, https_pr
                 else:
                     # the reset: a GET is sent again until the retries run out
                     assert error.retryable and "use of closed" not in str(error), repr(error)
-                    assert error.attempts == (4 if method == "GET" else 1)
+                    assert method == "POST" or error.attempts == 4
     # the reset is rare on an idle machine (1 in 25 to 100 POSTs), but under load it
-    # can take half of them: many still get the alert. Each attempt is one
-    # connection to the proxy.
-    assert refused >= 5 and proxy.conns == attempts and proxy.log == []
+    # can take half of them: many still get the alert (test_an_https_proxy_that_refuses_an_http_request
+    # has it without a reset). Each attempt is one connection to the proxy, except one
+    # that stalled and may never have reached it
+    assert refused >= 5 and proxy.log == []
+    assert attempts - stalled <= proxy.conns <= attempts
+
+
+class _ScriptedTlsProxy:
+    """An https:// proxy for http:// requests that fails by a script. "refuse": it asks
+    for a client certificate and gets none, then reads what the client sends until it
+    closes, so that no reset discards the alert. "damage": it reads the request, then
+    sends a TLS record that it did not make. "certificate": it reads the request, then
+    answers with a status line that names a certificate."""
+
+    def __init__(self, files, action: str, version: ssl.TLSVersion):
+        self.ctx = _asking(files, version) if action == "refuse" else _plainTls(files)
+        self.ctx.minimum_version = self.ctx.maximum_version = version
+        self.action, self.conns, self.requests = action, 0, 0
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def url(self) -> str:
+        return f"https://127.0.0.1:{self.listener.getsockname()[1]}"
+
+    def close(self) -> None:
+        self.listener.close()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                raw, _ = self.listener.accept()
+            except OSError:
+                return
+            self.conns += 1
+            threading.Thread(target=self._serve, args=(raw,), daemon=True).start()
+
+    def _serve(self, raw: socket.socket) -> None:
+        plain = raw.dup()  # the TCP connection under the TLS one
+        plain.settimeout(5)
+        try:
+            try:
+                conn = self.ctx.wrap_socket(raw, server_side=True)
+            except (ssl.SSLError, OSError):
+                while plain.recv(65536):  # the request, sent after the client's handshake
+                    pass
+                return
+            with conn:
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    data = conn.recv(65536)
+                    if not data:
+                        return
+                    head += data
+                self.requests += 1
+                if self.action == "damage":
+                    plain.sendall(b"\x17\x03\x03\x00\x30" + bytes(range(0x30)))
+                else:
+                    conn.sendall(b"HTTP/1.1 certificate\r\n\r\n")
+                time.sleep(0.3)
+        except OSError:
+            pass
+        finally:
+            plain.close()
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("version", [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3])
+def test_an_https_proxy_that_refuses_an_http_request(native, files, version, method):
+    # the proxy's alert for a client certificate: during the handshake (TLS 1.2), or,
+    # with TLS 1.3, after it, while the request goes out or after. A final ProxyError
+    # of the stage it came in, once
+    proxy = _ScriptedTlsProxy(files, "refuse", version)
+    try:
+        with Session(timeout=10, retries=Retry(total=2, backoff=0), proxy=proxy.url(), proxy_verify=False) as s:
+            with pytest.raises(tamamo.ProxyError) as info:
+                s.request(method, "http://example.invalid/upload", data=b"pay=1" if method == "POST" else None)
+    finally:
+        proxy.close()
+    error = info.value
+    alert = "handshake failure" if version == ssl.TLSVersion.TLSv1_2 else "certificate required"
+    assert f"proxy: remote error: tls: {alert}" in str(error) and not error.retryable
+    assert error.stage in (("connect",) if version == ssl.TLSVersion.TLSv1_2 else ("write", "read"))
+    assert error.attempts == 1 and proxy.conns == 1
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize("version", [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3])
+def test_an_https_proxy_that_breaks_after_the_request(native, files, version, method):
+    # a TLS record that fails after an http:// request went out through the proxy: the
+    # connection broke (it was a retryable ProxyError of the connect stage, so a POST
+    # went out again). A GET is sent again, a POST is not
+    proxy = _ScriptedTlsProxy(files, "damage", version)
+    try:
+        with Session(timeout=10, retries=Retry(total=2, backoff=0), proxy=proxy.url(), proxy_verify=False) as s:
+            with pytest.raises(tamamo.ConnectionClosed) as info:
+                s.request(method, "http://example.invalid/upload", data=b"pay=1" if method == "POST" else None)
+    finally:
+        proxy.close()
+    error = info.value
+    assert "proxy: local error: tls: bad record MAC" in str(error)
+    assert error.stage == "read" and error.retryable
+    assert error.attempts == proxy.requests == (3 if method == "GET" else 1)
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_an_https_proxy_answer_that_names_a_certificate(native, files, method):
+    # a malformed answer is no TLS failure of the proxy, whatever it says: sent once
+    proxy = _ScriptedTlsProxy(files, "certificate", ssl.TLSVersion.TLSv1_3)
+    try:
+        with Session(timeout=10, retries=Retry(total=2, backoff=0), proxy=proxy.url(), proxy_verify=False) as s:
+            with pytest.raises(tamamo.RequestError) as info:
+                s.request(method, "http://example.invalid/upload", data=b"pay=1" if method == "POST" else None)
+    finally:
+        proxy.close()
+    assert type(info.value) is tamamo.RequestError and info.value.stage == "read"
+    assert not info.value.retryable and proxy.requests == 1
 
 
 def test_a_redirect_hop_through_the_proxy_presents_proxy_cert(native, files, https_proxy, targets):

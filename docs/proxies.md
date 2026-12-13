@@ -145,7 +145,7 @@ with Session(proxy="https://PROXY-HOST:443", proxy_cert="proxy-client.pem") as s
 
 The proxy gets only `proxy_cert`, and the servers behind it get only `cert`: `proxy_cert` does not follow `cert`, because the two usually identify you to different parties. A request's own `proxy=` of an `https://` proxy uses `proxy_cert` too. An `http://` or SOCKS proxy has no TLS connection, so `proxy_cert` has no effect with it. For more information about the files and their errors, see [Authenticate with a client certificate](sessions.md#authenticate-with-a-client-certificate).
 
-A proxy that requires a certificate and gets none, or rejects it, ends the TLS connection. The request raises `ProxyError`, which is not retried. Over TLS 1.3, the proxy can reset the connection after its alert, and the reset can discard the alert before tamamo reads it. Then the request raises a retryable error: `ProxyError`, or `ConnectionClosed` for an `http://` URL.
+A proxy that requires a certificate and gets none, or rejects it, ends the TLS connection. The request raises `ProxyError`, which is not retried. Over TLS 1.3, the proxy sends its alert after the handshake. For an `http://` URL, whose request goes out as soon as the connection is made, the error's `stage` is then `write` or `read`. The proxy can also reset the connection after its alert, and the reset can discard the alert before tamamo reads it. Then the request raises a retryable error: `ProxyError`, or `ConnectionClosed` for an `http://` URL.
 
 ## Route HTTP/3 through a SOCKS5 proxy
 
@@ -208,6 +208,8 @@ For a runnable script, see [proxies.py](../examples/proxies.py). For more inform
 ## Handle proxy errors
 
 When the proxy cannot be reached, refuses the connection, or does not open the tunnel, the request raises `ProxyError`. Its `kind` is `proxy` and its `stage` is `connect`. The original error text is in `str(exc)`, with credentials hidden, and in `exc.__cause__`.
+
+An `http://` request goes through an HTTP or `https://` proxy without a tunnel. When the TLS connection to an `https://` proxy breaks after the request has gone out, the proxy may have forwarded it, so the request raises `ConnectionClosed` of that stage, as for a connection that closed. `retries=` repeats it only for the methods that it may repeat.
 
 A connection failure has `retryable` set to `True`, and `retries=` repeats the request. A failure that another attempt cannot fix has `retryable` set to `False` and is not retried, because repeated wrong credentials can lock an account:
 

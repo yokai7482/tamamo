@@ -280,7 +280,7 @@ func proxyTLSFailure(err error) (failure error, ok bool) {
 		return &errProxyCertificate{inner}, true
 	case isTLSRefusal(inner):
 		return &errProxyTLS{inner}, true
-	case isTLSError(inner):
+	case isTLSError(inner, true): // a dial: its text names no response
 		return inner, true
 	}
 	return err, false
@@ -297,6 +297,13 @@ func isTLSRefusal(err error) bool {
 		strings.Contains(err.Error(), "tls: server selected unsupported protocol version") {
 		return true
 	}
+	return isRefusalAlert(err)
+}
+
+// isRefusalAlert: the peer's alert about the certificates or the versions and
+// ciphers both sides support (isTLSRefusal). TLS 1.3 sends the one about a client
+// certificate after the handshake.
+func isRefusalAlert(err error) bool {
 	for e := err; e != nil; e = errors.Unwrap(e) {
 		op, ok := e.(*net.OpError)
 		if !ok || op.Op != "remote error" {
@@ -706,16 +713,36 @@ func (f *forwardProxyTransport) RoundTrip(req *http.Request) (*http.Response, er
 	}
 }
 
-// send: a TLS failure here is the proxy's (http:// targets have no TLS), such as
-// its certificate or its alert for a client certificate (proxy_cert) it lacks.
+// send: fhttp's "proxyconnect" error is a failure of the connection to the proxy,
+// before anything went out: the proxy's (proxyDialError, without that prefix, so
+// http:// and https:// targets read alike), such as a refused dial, its
+// certificate or its alert for a client certificate (proxy_cert) during the
+// handshake. A TLS failure later is the proxy's too (http:// targets have no TLS),
+// but the request may have reached it (proxyStreamError); told by its type, as the
+// text can be that of a malformed answer.
 func (f *forwardProxyTransport) send(req *http.Request) (*http.Response, error) {
 	resp, err := f.forward.RoundTrip(req)
-	if err != nil && f.proxy.https() {
-		if failure, ok := proxyTLSFailure(err); ok {
-			return nil, &proxyDialError{err: failure}
+	if err == nil {
+		return resp, nil
+	}
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "proxyconnect" && op.Err != nil {
+		if f.proxy.https() {
+			if failure, ok := proxyTLSFailure(op.Err); ok {
+				return nil, &proxyDialError{err: failure}
+			}
+		}
+		return nil, &proxyDialError{err: op.Err}
+	}
+	if f.proxy.https() {
+		switch {
+		case isRefusalAlert(err):
+			return nil, &proxyStreamError{err: &errProxyTLS{err}}
+		case isTLSError(err, false):
+			return nil, &proxyStreamError{err: err}
 		}
 	}
-	return resp, err
+	return nil, err
 }
 
 func discard(resp *http.Response) {

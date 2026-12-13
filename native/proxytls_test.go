@@ -6,6 +6,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	http "github.com/bogdanfinn/fhttp"
 )
 
 // handshakeWith: the error of a crypto/tls handshake with a peer that answers the
@@ -79,6 +81,53 @@ func TestProxyTLSRefusalsThatAreFinal(t *testing.T) {
 		t.Errorf("%v is final", failure)
 	}
 }
+
+// forwardProxyTransport.send (http:// requests through an https:// proxy): the
+// failures of the connection to the proxy are its dial's; a TLS failure after it
+// is a broken connection of the stage it came in, or the proxy's late alert for
+// proxy_cert, final.
+func TestForwardProxyFailures(t *testing.T) {
+	sp, err := newSessionProxy("https://127.0.0.1:1", proxyOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name        string
+		err         error
+		kind, stage string
+		final       bool
+	}{
+		{"dns", &net.OpError{Op: "proxyconnect", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: "proxy.invalid"}},
+			"proxy", "connect", false},
+		{"refused", &net.OpError{Op: "proxyconnect", Net: "tcp", Err: errTest("dial tcp 127.0.0.1:1: connection refused")},
+			"proxy", "connect", false},
+		{"handshake alert", &net.OpError{Op: "proxyconnect", Net: "tcp", Err: &net.OpError{Op: "remote error", Err: alertTest(40)}},
+			"proxy", "connect", true},
+		{"late alert", &net.OpError{Op: "remote error", Err: alertTest(116)}, "proxy", "read", true},
+		{"damaged record", &net.OpError{Op: "local error", Err: alertTest(20)}, "connection_closed", "read", false},
+		{"loaded proxy", &net.OpError{Op: "remote error", Err: alertTest(80)}, "connection_closed", "read", false},
+		{"malformed answer", errTest(`malformed HTTP status code "certificate"`), "request", "read", false},
+		{"malformed header", errTest(`malformed MIME header line: tls: x509: certificate`), "request", "read", false},
+	} {
+		f := &forwardProxyTransport{proxy: sp, forward: failingTransport{c.err}}
+		_, err := f.send(&http.Request{Method: http.MethodPost})
+		if kind, stage := classifyError(err, readingControl(t)); kind != c.kind || stage != c.stage {
+			t.Errorf("%s: %v: %s at %s, want %s at %s", c.name, err, kind, stage, c.kind, c.stage)
+		}
+		if final := finalProxyError(err); final != c.final {
+			t.Errorf("%s: %v final %v, want %v", c.name, err, final, c.final)
+		}
+	}
+}
+
+type failingTransport struct{ err error }
+
+func (f failingTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, f.err }
+
+// alertTest: a TLS alert as crypto/tls and utls keep it, an unexported uint8.
+type alertTest uint8
+
+func (a alertTest) Error() string { return "tls: alert" }
 
 type errTest string
 

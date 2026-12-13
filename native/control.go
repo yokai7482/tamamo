@@ -31,6 +31,7 @@ import (
 	"net/textproto"
 	"net/url"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -184,6 +185,16 @@ type proxyDialError struct{ err error }
 
 func (e *proxyDialError) Error() string { return "proxy: " + e.err.Error() }
 func (e *proxyDialError) Unwrap() error { return e.err }
+
+// proxyStreamError marks a TLS failure of the connection to an https:// proxy
+// after it was made, while an http:// request that the proxy forwards went out or
+// its answer came in: the request may have reached the proxy. A connection that
+// broke (connection_closed), or the proxy's late alert that refuses proxy_cert
+// (TLS 1.3), which is final.
+type proxyStreamError struct{ err error }
+
+func (e *proxyStreamError) Error() string { return "proxy: " + e.err.Error() }
+func (e *proxyStreamError) Unwrap() error { return e.err }
 
 // ---------------------------------------------------------------------------
 // per-request controller
@@ -1385,6 +1396,16 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 		}
 		return "proxy", "connect"
 	}
+	var ps *proxyStreamError
+	if errors.As(err, &ps) {
+		if finalProxyError(ps.err) {
+			return "proxy", stage
+		}
+		if stage == "connect" {
+			return "connect", stage
+		}
+		return "connection_closed", stage
+	}
 	if isTimeout(err) {
 		if stage == "connect" {
 			return "connect_timeout", stage
@@ -1398,21 +1419,25 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	if errors.As(err, &dnsErr) {
 		return "dns", "connect"
 	}
-	// the failure's own text, without the URL that http.Client puts before it: a
-	// path such as /proxy/upload names no failure
+	// the words of the failure itself, not those of the URL or of what the server
+	// sent (errorText): a path such as /proxy/upload names no failure
 	text := strings.ToLower(errorText(err))
-	if isTLSError(err) || strings.Contains(text, "server gave http response to https client") {
-		return "tls", "connect"
+	if isTLSError(err, dialing) || dialing && strings.Contains(text, "server gave http response to https client") {
+		if dialing {
+			return "tls", "connect"
+		}
+		return "tls", stage // an alert after the handshake (TLS 1.3 refuses a client certificate so)
 	}
-	// a proxy that upstream's dialer reached (keepUpstreamProxy) fails with text
+	// a proxy that tls-client's own dialer reached (keepUpstreamProxy: SOCKS5 while
+	// HTTP/3 races) fails with text alone
 	if dialing && (strings.Contains(text, "proxy") || strings.Contains(text, "socks")) {
 		return "proxy", "connect"
 	}
+	// a refused dial by its number: also when a transport dials again on its own (a
+	// request that a closed connection did not send). Its text needs no check: while
+	// the hop connects, any failure that is no other kind is "connect" (below).
 	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.Errno(wsaECONNREFUSED)) ||
-		errors.Is(err, syscall.Errno(wsaENETUNREACH)) || errors.Is(err, syscall.Errno(wsaEHOSTUNREACH)) ||
-		dialing && (strings.Contains(text, "connection refused") ||
-			strings.Contains(text, "no route to host") || strings.Contains(text, "network is unreachable") ||
-			strings.Contains(text, "actively refused")) {
+		errors.Is(err, syscall.Errno(wsaENETUNREACH)) || errors.Is(err, syscall.Errno(wsaEHOSTUNREACH)) {
 		return "connect", "connect"
 	}
 	// "connection abort": Linux's ECONNABORTED, "connection was aborted": Windows'
@@ -1465,7 +1490,11 @@ func isTimeout(err error) bool {
 	return errors.As(err, &t) && t.Timeout()
 }
 
-func isTLSError(err error) bool {
+// isTLSError: a failure of TLS by its type (an alert, sent or received, is a
+// net.OpError of "remote error" or "local error"), or while the hop connects
+// (dialing) also by its text, as some TLS stacks give text alone. Later the text
+// can be the response's.
+func isTLSError(err error, dialing bool) bool {
 	var unknownAuthority x509.UnknownAuthorityError
 	var hostname x509.HostnameError
 	var invalid x509.CertificateInvalidError
@@ -1476,16 +1505,32 @@ func isTLSError(err error) bool {
 		errors.As(err, &alert) || errors.As(err, &record) || errors.As(err, &verify) {
 		return true
 	}
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if op, ok := e.(*net.OpError); ok && (op.Op == "remote error" || op.Op == "local error") {
+			return true
+		}
+	}
+	if !dialing {
+		return false
+	}
 	text := errorText(err)
 	return strings.Contains(text, "tls:") || strings.Contains(text, "x509:") || strings.Contains(text, "certificate")
 }
 
-// errorText: the text of err without the `Get "URL": ` that http.Client puts
-// before a failure, which would let words in the URL name the failure.
+// errorText: the words of err that name its failure. Without the `Get "URL": `
+// that http.Client puts before it, and without what the message quotes: the
+// status line or header line of a malformed response, a GOAWAY's debug data, a
+// URL. The server or the caller chose those words.
 func errorText(err error) string {
-	var ue *url.Error
-	for errors.As(err, &ue) && ue.Err != nil {
+	for {
+		ue, ok := err.(*url.Error)
+		if !ok || ue.Err == nil {
+			break
+		}
 		err = ue.Err
 	}
-	return err.Error()
+	return quotedText.ReplaceAllString(err.Error(), `""`)
 }
+
+// quotedText: a string as Go's %q writes it.
+var quotedText = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
