@@ -224,6 +224,60 @@ diff --git a/http2/push_consume_test.go b/http2/push_consume_test.go
  			if err != nil {
  				t.Fatal(err)
  			}
+diff --git a/http2/tamamo_goaway_test.go b/http2/tamamo_goaway_test.go
+new file mode 100644
+--- /dev/null
++++ b/http2/tamamo_goaway_test.go
+@@ -0,0 +1,49 @@
++package http2
++
++// tamamo: the refusal that a request gets when it took the connection before the
++// server's GOAWAYs and reaches it only after them (awaitOpenSlotForRequest): the
++// connection's state then, without an error only while every GOAWAY was without
++// one, as Chrome's GetErrorForUnavailableSession (received_graceful_goaway_). A
++// request that waited for a stream gets the first GOAWAY's (tested in tamamo's
++// native/h2writes_test.go).
++
++import (
++	"sync"
++	"testing"
++
++	http "github.com/bogdanfinn/fhttp"
++)
++
++func TestTamamoGoAwayRefusalOfALateRequest(t *testing.T) {
++	tests := []struct {
++		name  string
++		codes []ErrCode
++		want  ErrCode
++	}{
++		{"one", []ErrCode{ErrCodeNo}, ErrCodeNo},
++		{"two without an error", []ErrCode{ErrCodeNo, ErrCodeNo}, ErrCodeNo},
++		{"then an error", []ErrCode{ErrCodeNo, ErrCodeInternal}, ErrCodeInternal},
++		{"after an error", []ErrCode{ErrCodeInternal, ErrCodeNo}, ErrCodeInternal},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			cc := &ClientConn{t: &Transport{}, streams: map[uint32]*clientStream{},
++				unsent: map[*clientStream]struct{}{}, maxConcurrentStreams: 100,
++				nextStreamID: 1, firstStreamID: 1}
++			cc.cond = sync.NewCond(&cc.mu)
++			for _, code := range tt.codes {
++				cc.setGoAway(&GoAwayFrame{FrameHeader: FrameHeader{valid: true, Type: FrameGoAway},
++					LastStreamID: 1, ErrCode: code})
++			}
++			req, _ := http.NewRequest("GET", "https://example.com/", nil)
++			cc.mu.Lock()
++			err := cc.awaitOpenSlotForRequest(req)
++			cc.mu.Unlock()
++			hw, ok := err.(headersNotWritten)
++			refusal, isRefusal := hw.err.(goAwayRefusal)
++			if !ok || !isRefusal || !hw.resend || refusal.ErrCode != tt.want {
++				t.Fatalf("got %#v, want a refusal with %v", err, tt.want)
++			}
++		})
++	}
++}
 diff --git a/http2/transport_test.go b/http2/transport_test.go
 --- a/http2/transport_test.go
 +++ b/http2/transport_test.go

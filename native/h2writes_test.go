@@ -975,30 +975,35 @@ func TestH2GoAwayRefusalKeepsItsCode(t *testing.T) {
 // Each GOAWAY refuses the streams above its own last stream ID with its own code:
 // after GOAWAY(5, INTERNAL_ERROR), GOAWAY(1, NO_ERROR) refuses streams 3 and 5
 // without an error, and they go again on a new connection, as Chrome's OnGoAway
-// takes each frame's code (ERR_HTTP2_SERVER_REFUSED_STREAM).
+// takes each frame's code (ERR_HTTP2_SERVER_REFUSED_STREAM); so after
+// GOAWAY(5, HTTP_1_1_REQUIRED), which would send each on a connection of its own.
 func TestH2GoAwayRefusalIsItsFramesOwn(t *testing.T) {
-	addr, send, _ := rawH2Server(t, emptySettings, func(n int32, stream uint32) []byte {
-		if n == 1 {
-			return nil
-		}
-		return answer200(n, stream)
-	})
-	var dials atomic.Int32
-	var first atomic.Pointer[gateConn]
-	tr := gatedTransport(&dials, &first, true)
-	defer tr.CloseIdleConnections()
-	wait := h2Gets(tr, addr, 3)
-	time.Sleep(300 * time.Millisecond) // streams 1, 3 and 5 went out
-	frames := append(goAwayFrame(5, xhttp2.ErrCodeInternal), goAwayFrame(1, xhttp2.ErrCodeNo)...)
-	send(append(frames, responseFrames(1, false, status200)...))
-	errs, _ := wait()
-	for i, err := range errs {
-		if err != nil {
-			t.Errorf("request %d: %T %v", i, err, err)
-		}
-	}
-	if n := dials.Load(); n != 2 {
-		t.Errorf("%d connections, want 2", n)
+	for _, code := range []xhttp2.ErrCode{xhttp2.ErrCodeInternal, xhttp2.ErrCodeHTTP11Required} {
+		t.Run(code.String(), func(t *testing.T) {
+			addr, send, _ := rawH2Server(t, emptySettings, func(n int32, stream uint32) []byte {
+				if n == 1 {
+					return nil
+				}
+				return answer200(n, stream)
+			})
+			var dials atomic.Int32
+			var first atomic.Pointer[gateConn]
+			tr := gatedTransport(&dials, &first, true)
+			defer tr.CloseIdleConnections()
+			wait := h2Gets(tr, addr, 3)
+			time.Sleep(300 * time.Millisecond) // streams 1, 3 and 5 went out
+			frames := append(goAwayFrame(5, code), goAwayFrame(1, xhttp2.ErrCodeNo)...)
+			send(append(frames, responseFrames(1, false, status200)...))
+			errs, _ := wait()
+			for i, err := range errs {
+				if err != nil {
+					t.Errorf("request %d: %T %v", i, err, err)
+				}
+			}
+			if n := dials.Load(); n != 2 {
+				t.Errorf("%d connections, want 2", n)
+			}
+		})
 	}
 }
 
@@ -1085,6 +1090,72 @@ func TestH2LostPingConnReadsNothingMore(t *testing.T) {
 	}
 	if n := dials.Load(); n != 2 {
 		t.Errorf("%d connections, want 2", n)
+	}
+}
+
+// ... and a malformed frame of a stream that comes then is dropped too: the body
+// being read ends with the PING's failure, as Chrome's draining session fails its
+// streams with ERR_HTTP2_PING_FAILED, not with the frame's stream error.
+func TestH2LostPingConnDropsAStreamError(t *testing.T) {
+	pinged := make(chan struct{}, 1)
+	addr, send, _ := rawH2FrameServer(t, emptySettings, func(n int32, f xhttp2.Frame) []byte {
+		switch f := f.(type) {
+		case *xhttp2.HeadersFrame:
+			if n == 1 && f.StreamID > 1 { // a response whose body goes on
+				var block, out bytes.Buffer
+				_ = hpack.NewEncoder(&block).WriteField(status200)
+				fr := xhttp2.NewFramer(&out, nil)
+				_ = fr.WriteHeaders(xhttp2.HeadersFrameParam{StreamID: f.StreamID,
+					BlockFragment: block.Bytes(), EndHeaders: true})
+				_ = fr.WriteData(f.StreamID, false, []byte("abc"))
+				return out.Bytes()
+			}
+			return answer200(n, f.StreamID)
+		case *xhttp2.PingFrame:
+			if n == 1 && !f.IsAck() {
+				select {
+				case pinged <- struct{}{}:
+				default:
+				}
+			}
+		}
+		return nil
+	})
+	var dials atomic.Int32
+	var first atomic.Pointer[gateConn]
+	tr := gatedTransport(&dials, &first, true)
+	tr.Pings = http2.PingPolicy{IdleAfter: 300 * time.Millisecond, IdleTimeout: 300 * time.Millisecond, Resends: 2}
+	defer tr.CloseIdleConnections()
+	if errs, _ := h2Gets(tr, addr, 1)(); errs[0] != nil {
+		t.Fatal(errs[0])
+	}
+	blocked := make(chan struct{}, 1)
+	first.Load().blocked.Store(&blocked)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+addr+"/", nil)
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if b := make([]byte, 3); func() error { _, err := io.ReadFull(resp.Body, b); return err }() != nil {
+		t.Fatal("no body")
+	}
+	select {
+	case <-pinged:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no PING")
+	}
+	first.Load().pass.Store(0) // the GOAWAY after the PING's failure waits at the gate
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no GOAWAY")
+	}
+	send(responseFrames(3, false, badField)) // its trailers, with an invalid field
+	if _, err := io.ReadAll(resp.Body); !errors.Is(err, http2.ErrPingFailed) {
+		t.Errorf("body: %T %v, want the PING's failure", err, err)
 	}
 }
 

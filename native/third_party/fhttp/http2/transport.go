@@ -906,22 +906,32 @@ func refusalOf(err error) error {
 
 // goAwayRefusal (tamamo): the server's GOAWAY refused the request: its stream is
 // above the GOAWAY's last stream ID, or it had not gone out (its HEADERS waited
-// in the queue, or it waited for a stream). It holds that GOAWAY frame's own
-// last stream ID, code and debug data, as Chrome fails such a request at once
-// with the frame's code (SpdySession::OnGoAway, StartGoingAway): what comes after
-// (another GOAWAY, with an error or not, a failed PING, a protocol error that
-// ends the connection) does not change its fate.
+// in the queue, or it waited for a stream). A request in flight, queued or
+// waiting holds that GOAWAY frame's own last stream ID, code and debug data, as
+// Chrome fails such a request at once with the frame's code (SpdySession::OnGoAway,
+// StartGoingAway): what comes after (another GOAWAY, with an error or not, a
+// failed PING, a protocol error that ends the connection) does not change its
+// fate. One that meets the GOAWAY only later gets the connection's state then
+// (goAwayRefusalLocked).
 type goAwayRefusal struct{ GoAwayError }
 
 func (e goAwayRefusal) Error() string { return errClientConnGotGoAway.Error() }
 
 // goAwayRefusalLocked (tamamo): the refusal of a request that took the
-// connection before its GOAWAY and meets it later (when its HEADERS would go
-// out, or while it waits for a stream): that of the connection's first GOAWAY,
-// which came after the request took it (the pool hands out no connection with
-// one). cc.mu is held, and cc.goAway is set.
-func (cc *ClientConn) goAwayRefusalLocked() goAwayRefusal {
-	return cc.firstRefusal
+// connection before its GOAWAY (the pool hands out no connection with one) and
+// meets it later. One that waited for a stream gets that of the connection's
+// first GOAWAY, as Chrome fails its pending stream requests with the first
+// frame's code (SpdySession::StartGoingAwayInternal). One that comes only after
+// the GOAWAYs gets the connection's state: without an error only while every
+// GOAWAY was without one (upstream's merge in setGoAway keeps the first error
+// code), as Chrome's GetErrorForUnavailableSession refuses it for a resend only
+// while received_graceful_goaway_ holds. cc.mu is held, and cc.goAway is set.
+func (cc *ClientConn) goAwayRefusalLocked(waited bool) goAwayRefusal {
+	if waited {
+		return cc.firstRefusal
+	}
+	return goAwayRefusal{GoAwayError{LastStreamID: cc.goAway.LastStreamID, ErrCode: cc.goAway.ErrCode,
+		DebugData: cc.goAwayDebug}}
 }
 
 // goAwayRefused (tamamo): err is the server's GOAWAY refusing the request
@@ -1489,7 +1499,7 @@ func (cs *clientStream) openStream(trailers string, contentLen int64, endStream 
 	var err error
 	switch {
 	case cc.goAway != nil:
-		err = headersNotWritten{err: cc.goAwayRefusalLocked(), resend: true}
+		err = headersNotWritten{err: cc.goAwayRefusalLocked(false), resend: true}
 	case cc.closed || cc.ping.lost.Load():
 		err = headersNotWritten{err: errClientConnUnusable, resend: true}
 	case cc.drainErr.Load() != nil:
@@ -2040,8 +2050,9 @@ func (cc *ClientConn) awaitOpenSlotForRequest(req *http.Request) error {
 			if cc.goAway != nil {
 				// tamamo: the server's GOAWAY came after the request took the connection:
 				// a refusal (RoundTripOpt), as Chrome fails the requests that wait for a
-				// stream with the GOAWAY's error (StartGoingAway)
-				return headersNotWritten{err: cc.goAwayRefusalLocked(), resend: true}
+				// stream with the GOAWAY's error (StartGoingAway), and one that comes
+				// after it with the session's state (goAwayRefusalLocked)
+				return headersNotWritten{err: cc.goAwayRefusalLocked(waitingForConn != nil), resend: true}
 			}
 
 			return errClientConnUnusable
