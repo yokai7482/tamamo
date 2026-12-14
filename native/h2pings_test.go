@@ -583,7 +583,7 @@ func TestProfilePings(t *testing.T) {
 		{"edge_latest", "", "", "PING:0000000000000001"},
 		{"firefox_147", "", "", "PING:0000000000000000"},
 		{"firefox_147", "", "on", "PING:0000000000000000"},
-		{"tor_15", "", "", "PING:0000000000000000"},
+		{"tor_145", "", "", "PING:0000000000000000"},
 		{"safari_ios_18_0", "", "", ""},
 		{"chrome_ios_141", "", "", ""},
 		{"okhttp4_android_13", "", "", ""},
@@ -670,7 +670,7 @@ func TestProfileDataFrames(t *testing.T) {
 			2852, 2852, 1528}},
 		{"chrome_160", true, []int{16375, 16375, 7250}},
 		{"firefox_147", false, []int{16000, 16000, 8000}},
-		{"tor_15", false, []int{16000, 16000, 8000}},
+		{"tor_145", false, []int{16000, 16000, 8000}},
 		{"safari_ios_18_0", false, nil},
 		{"okhttp4_android_13", false, nil},
 	} {

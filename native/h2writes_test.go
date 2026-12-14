@@ -504,6 +504,97 @@ func TestH2QueuedHeadersOfAnEndedConnGoOnANewOne(t *testing.T) {
 	<-posted
 }
 
+// slowWriteConn: a socket whose writes wait d each once slow is set.
+type slowWriteConn struct {
+	net.Conn
+	slow atomic.Bool
+	d    time.Duration
+}
+
+func (c *slowWriteConn) Write(p []byte) (int, error) {
+	if c.slow.Load() {
+		time.Sleep(c.d)
+	}
+	return c.Conn.Write(p)
+}
+
+// Requests that share a new connection which the server ends before it sends a
+// frame were not sent and fail at once, as in Chrome, which resends a request
+// only on a connection that has shown it works (SpdySession::IsReused): they do
+// not go round new connections with backoff.
+func TestH2NewConnEndedBeforeAFrameFailsItsQueuedRequests(t *testing.T) {
+	cert := httptest.NewTLSServer(nil)
+	cert.Close()
+	ln, err := stdtls.Listen("tcp", "127.0.0.1:0",
+		&stdtls.Config{Certificates: cert.TLS.Certificates, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				if c.(*stdtls.Conn).Handshake() != nil {
+					return
+				}
+				go func() { _, _ = io.Copy(io.Discard, c) }()
+				time.Sleep(500 * time.Millisecond) // no SETTINGS, then the end
+			}()
+		}
+	}()
+	tr := pingTransport(http2.PingPolicy{})
+	var dials atomic.Int32
+	tr.DialTLSContext = func(ctx context.Context, network, address string, cfg *tls.Config) (net.Conn, error) {
+		dials.Add(1)
+		raw, err := (&net.Dialer{}).DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		slow := &slowWriteConn{Conn: raw, d: 300 * time.Millisecond}
+		conn := tls.Client(slow, cfg)
+		if err := conn.HandshakeContext(ctx); err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		slow.slow.Store(true) // the HEADERS wait in the queue
+		return conn, nil
+	}
+	defer tr.CloseIdleConnections()
+	start := time.Now()
+	var wg sync.WaitGroup
+	took := make([]time.Duration, 4)
+	errs := make([]error, 4)
+	for i := range took {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+ln.Addr().String()+"/", nil)
+			resp, err := tr.RoundTrip(req)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			took[i], errs[i] = time.Since(start), err
+		}()
+		time.Sleep(20 * time.Millisecond)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err == nil || took[i] > 2*time.Second {
+			t.Errorf("request %d: %v after %v, want an error within 2 s", i, err, took[i])
+		}
+	}
+	if n := dials.Load(); n != 1 {
+		t.Errorf("%d connections, want 1", n)
+	}
+}
+
 // A slow uplink that moves a large DATA frame on is not a stuck connection: a
 // request that ends meanwhile leaves the connection to the next ones.
 func TestH2SlowUplinkIsNotStuck(t *testing.T) {
@@ -710,7 +801,7 @@ func TestTLSRecordsFilled(t *testing.T) {
 			}()
 			payload := map[string]any{
 				"requestMethod": "POST", "requestUrl": "https://" + ln.Addr().String() + "/",
-				"requestBody": base64.StdEncoding.EncodeToString(make([]byte, 100000)), "isByteRequest": true,
+				"requestBody": base64.StdEncoding.EncodeToString(make([]byte, 60000)), "isByteRequest": true,
 				"tlsClientIdentifier": "chrome_160", "sessionId": fmt.Sprintf("records-%v", h1),
 				"headers": map[string]string{}, "headerOrder": []string{}, "timeoutMilliseconds": 5000,
 				"insecureSkipVerify": true, "forceHttp1": h1}
@@ -729,10 +820,12 @@ func TestTLSRecordsFilled(t *testing.T) {
 					full++
 				}
 			}
-			// 100000 bytes: 6 full records and the rest, over HTTP/2 a record per
-			// 16375-byte DATA frame with its header
-			if full != 6 {
-				t.Fatalf("records %v: %d full ones, want 6", lens, full)
+			// 60000 bytes: 3 full records and the rest, over HTTP/2 a record per
+			// 16375-byte DATA frame with its header. Less than the first send window
+			// (65535), which no frame then waits for: the server's WINDOW_UPDATE would
+			// cut one when it comes late
+			if full != 3 {
+				t.Fatalf("records %v: %d full ones, want 3", lens, full)
 			}
 		})
 	}

@@ -170,9 +170,11 @@ type failedWriter struct {
 	cc *ClientConn
 }
 
-// progressChunk: the largest TLS record's data (a TLS connection cuts a write
-// into records of up to this many bytes from its start, so the records are
-// those of the whole write once their size has grown to it).
+// progressChunk: the largest TLS record's data, so that the pieces go out in
+// the records of the whole write (full ones from the start, without Go's
+// dynamic record sizing, as tamamo's connections). An uplink slower than
+// progressChunk per stuckWriteAfter (16 KiB/s) looks like a server that stopped
+// reading: smaller pieces would cut the records short.
 const progressChunk = 16 << 10
 
 func (w failedWriter) Write(p []byte) (n int, err error) {

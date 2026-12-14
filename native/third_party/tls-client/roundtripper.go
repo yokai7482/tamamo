@@ -483,7 +483,7 @@ func (rt *roundTripper) dialTLS(ctx context.Context, network, addr string) (net.
 	}
 
 	// tamamo: records filled up to 16 KiB, as BoringSSL and NSS fill them; Go's
-	// adaptive sizing cuts the first 128 KB into records of ~1.4 KB and up
+	// adaptive sizing cuts the first 128 KB into records of ~1.2 KB and up
 	tlsConfig := &tls.Config{ClientSessionCache: ScopedSessionCache(rt.clientSessionCache, "tcp", addr), ServerName: host, InsecureSkipVerify: rt.insecureSkipVerify, OmitEmptyPsk: true,
 		DynamicRecordSizingDisabled: true}
 	if rt.transportOptions != nil {

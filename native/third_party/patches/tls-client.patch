@@ -1841,7 +1841,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  
 -	tlsConfig := &tls.Config{ClientSessionCache: rt.clientSessionCache, ServerName: host, InsecureSkipVerify: rt.insecureSkipVerify, OmitEmptyPsk: true}
 +	// tamamo: records filled up to 16 KiB, as BoringSSL and NSS fill them; Go's
-+	// adaptive sizing cuts the first 128 KB into records of ~1.4 KB and up
++	// adaptive sizing cuts the first 128 KB into records of ~1.2 KB and up
 +	tlsConfig := &tls.Config{ClientSessionCache: ScopedSessionCache(rt.clientSessionCache, "tcp", addr), ServerName: host, InsecureSkipVerify: rt.insecureSkipVerify, OmitEmptyPsk: true,
 +		DynamicRecordSizingDisabled: true}
  	if rt.transportOptions != nil {
