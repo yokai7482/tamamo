@@ -272,6 +272,10 @@ type Framer struct {
 	// unfinished HEADERS/PUSH_PROMISE/CONTINUATION.
 	lastHeaderStream uint32
 
+	// headerBlock (tamamo): the last frame read is a HEADERS or PUSH_PROMISE, or a
+	// CONTINUATION of one, also when it is refused (an error)
+	headerBlock bool
+
 	maxReadSize uint32
 	headerBuf   [frameHeaderLen]byte
 
@@ -494,6 +498,9 @@ func (fr *Framer) ReadFrame() (Frame, error) {
 	fh, err := readFrameHeader(fr.headerBuf[:], fr.r)
 	if err != nil {
 		return nil, err
+	}
+	if fh.Type != FrameContinuation {
+		fr.headerBlock = fh.Type == FrameHeaders || fh.Type == FramePushPromise
 	}
 	if fh.Length > fr.maxReadSize {
 		return nil, ErrFrameTooLarge

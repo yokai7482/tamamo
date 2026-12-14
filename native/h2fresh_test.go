@@ -21,11 +21,14 @@ import (
 	"github.com/bogdanfinn/fhttp/httptrace"
 	tls "github.com/bogdanfinn/utls"
 	xhttp2 "golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
 )
 
 // freshConnServer: an HTTP/2 server that ends its first `bad` connections right
-// after the TLS handshake, as `end` says (a GOAWAY, a reset; "late-goaway": the
-// first after the request), and serves the rest; conns counts the connections.
+// after the TLS handshake, as `end` says (a GOAWAY without an error, "calm": with
+// ENHANCE_YOUR_CALM, "http11": with HTTP_1_1_REQUIRED, a reset; "late-goaway":
+// the first after the request), and
+// serves the rest; conns counts the connections.
 func freshConnServer(t *testing.T, end string, bad int32) (addr string, conns *atomic.Int32) {
 	cert := httptest.NewTLSServer(nil)
 	cert.Close()
@@ -57,14 +60,21 @@ func freshConnServer(t *testing.T, end string, bad int32) (addr string, conns *a
 				goAway := func() {
 					fr := xhttp2.NewFramer(tc, tc)
 					_ = fr.WriteSettings()
-					_ = fr.WriteGoAway(0, xhttp2.ErrCodeNo, []byte("draining"))
+					code := xhttp2.ErrCodeNo
+					switch end {
+					case "calm":
+						code = xhttp2.ErrCodeEnhanceYourCalm
+					case "http11":
+						code = xhttp2.ErrCodeHTTP11Required
+					}
+					_ = fr.WriteGoAway(0, code, []byte("draining"))
 					_ = tc.CloseWrite()
 					_ = tc.SetReadDeadline(time.Now().Add(time.Second))
 					_, _ = io.Copy(io.Discard, tc)
 					_ = tc.Close()
 				}
 				switch end {
-				case "goaway":
+				case "goaway", "calm", "http11":
 					goAway()
 				case "late-goaway": // the first one after the request's HEADERS
 					if i == 1 {
@@ -92,7 +102,13 @@ func freshConnServer(t *testing.T, end string, bad int32) (addr string, conns *a
 // read loop see the server's end before the request goes out. got: GotConn came
 // (else the connection failed to set up, in tamamo's connect stage).
 func freshConnPost(t *testing.T, addr string) (took time.Duration, got bool, err error) {
+	return freshConnPostWith(t, addr, http2.PingPolicy{})
+}
+
+// freshConnPostWith: freshConnPost under the PingPolicy p (its Resends).
+func freshConnPostWith(t *testing.T, addr string, p http2.PingPolicy) (took time.Duration, got bool, err error) {
 	tr := &http2.Transport{
+		Pings:           p,
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 		DialTLSContext: func(ctx context.Context, network, address string, cfg *tls.Config) (net.Conn, error) {
 			raw, err := (&net.Dialer{}).DialContext(ctx, network, address)
@@ -125,8 +141,9 @@ func freshConnPost(t *testing.T, addr string) (took time.Duration, got bool, err
 	return time.Since(start), got, err
 }
 
-// A server that drains (GOAWAY) a new connection gets the request on the next one.
-func TestFreshConnGoAwayIsTriedOnceMore(t *testing.T) {
+// A server that drains (GOAWAY without an error) a new connection gets the
+// request on the next one, whatever its method.
+func TestFreshConnGoAwayIsTriedAgain(t *testing.T) {
 	addr, conns := freshConnServer(t, "goaway", 1)
 	if took, _, err := freshConnPost(t, addr); err != nil {
 		t.Fatalf("after %v: %v", took, err)
@@ -136,10 +153,10 @@ func TestFreshConnGoAwayIsTriedOnceMore(t *testing.T) {
 	}
 }
 
-// The once more does not depend on retries for other reasons: the request that a
-// GOAWAY refused after it went out (retried at once) still gets it on the next
-// new connection, which the server drains before the request.
-func TestFreshConnGoAwayTriedOnceMoreAfterARetry(t *testing.T) {
+// A GOAWAY that refused the request after it went out (its stream above the last
+// stream ID) and one of a new connection before it count together, as Chrome's
+// ERR_HTTP2_SERVER_REFUSED_STREAM (kMaxRetryAttempts): two resends, at once.
+func TestFreshConnGoAwayRefusalsCountTogether(t *testing.T) {
 	addr, conns := freshConnServer(t, "late-goaway", 2)
 	if took, _, err := freshConnPost(t, addr); err != nil || took > 900*time.Millisecond {
 		t.Fatalf("after %v: %v", took, err)
@@ -147,21 +164,149 @@ func TestFreshConnGoAwayTriedOnceMoreAfterARetry(t *testing.T) {
 	if n := conns.Load(); n != 3 {
 		t.Errorf("%d connections, want 3", n)
 	}
+	addr, conns = freshConnServer(t, "late-goaway", 3)
+	took, _, err := freshConnPost(t, addr)
+	var goAway http2.GoAwayError
+	if !isNotSent(err) || !errors.As(err, &goAway) || took > 900*time.Millisecond {
+		t.Fatalf("after %v: %T %v", took, err, err)
+	}
+	if n := conns.Load(); n != 3 {
+		t.Errorf("%d connections, want 3", n)
+	}
 }
 
-// A server that drains every new connection: its GOAWAY after the second, at once
-// (no backoff of 1, 2, 4... s), as not sent.
-func TestFreshConnGoAwayTwiceFails(t *testing.T) {
-	addr, conns := freshConnServer(t, "goaway", 1000)
+// A server that drains every new connection: its GOAWAY after the second resend,
+// at once (no backoff of 1, 2, 4... s), as not sent; up to 9 resends with
+// Firefox's PingPolicy.Resends.
+func TestFreshConnGoAwayFailsAfterTheResends(t *testing.T) {
+	for _, tc := range []struct {
+		resends int
+		conns   int32
+	}{{0, 3}, {2, 3}, {9, 10}} {
+		addr, conns := freshConnServer(t, "goaway", 1000)
+		took, _, err := freshConnPostWith(t, addr, http2.PingPolicy{Resends: tc.resends})
+		var goAway http2.GoAwayError
+		if !isNotSent(err) || !errors.As(err, &goAway) || goAway.DebugData != "draining" {
+			t.Fatalf("Resends %d: %T: %v", tc.resends, err, err)
+		}
+		if n := conns.Load(); n != tc.conns || took > 3*time.Second {
+			t.Errorf("Resends %d: %d connections in %v, want %d at once", tc.resends, n, took, tc.conns)
+		}
+	}
+}
+
+// A GOAWAY with an error fails the request that it refused at once, as Chrome's
+// ERR_HTTP2_PROTOCOL_ERROR, which it does not resend.
+func TestFreshConnGoAwayWithAnErrorFails(t *testing.T) {
+	addr, conns := freshConnServer(t, "calm", 1000)
 	took, _, err := freshConnPost(t, addr)
-	var notSent *http2.NotSentError
 	var goAway http2.GoAwayError
-	if !errors.As(err, &notSent) || !errors.As(err, &goAway) || goAway.DebugData != "draining" {
+	if !isNotSent(err) || !errors.As(err, &goAway) || goAway.ErrCode != http2.ErrCodeEnhanceYourCalm {
+		t.Fatalf("%T: %v", err, err)
+	}
+	if n := conns.Load(); n != 1 || took > 900*time.Millisecond {
+		t.Errorf("%d connections in %v, want 1 at once", n, took)
+	}
+}
+
+// A GOAWAY that asks for HTTP/1.1 before the request went out: the request goes
+// once more, on a connection of its own, and then fails as not processed.
+func TestFreshConnGoAwayHTTP11RequiredIsTriedOnce(t *testing.T) {
+	addr, conns := freshConnServer(t, "http11", 1000)
+	took, _, err := freshConnPost(t, addr)
+	var goAway http2.GoAwayError
+	if !isNotSent(err) || !errors.As(err, &goAway) || goAway.ErrCode != http2.ErrCodeHTTP11Required {
 		t.Fatalf("%T: %v", err, err)
 	}
 	if n := conns.Load(); n != 2 || took > 900*time.Millisecond {
 		t.Errorf("%d connections in %v, want 2 at once", n, took)
 	}
+}
+
+// A request that the server refuses with REFUSED_STREAM goes again at once,
+// whatever its method, on the same connection, which can take it: twice, as
+// Chrome (ERR_HTTP2_SERVER_REFUSED_STREAM, kMaxRetryAttempts), up to 9 times
+// with Firefox's PingPolicy.Resends; then the refusal is its error. Before, Go's
+// retries waited 1, 2, 4... s between them.
+func TestRefusedStreamIsResentAtOnce(t *testing.T) {
+	for _, tc := range []struct {
+		refuse, resends int32
+		ok              bool
+	}{{2, 0, true}, {3, 0, false}, {9, 9, true}, {10, 9, false}} {
+		addr, refused, conns := refusingServer(t, tc.refuse)
+		start := time.Now()
+		_, _, err := freshConnPostWith(t, addr, http2.PingPolicy{Resends: int(tc.resends)})
+		took := time.Since(start)
+		var se http2.StreamError
+		if tc.ok && err != nil || !tc.ok && (!isNotSent(err) || !errors.As(err, &se) || se.Code != http2.ErrCodeRefusedStream) {
+			t.Errorf("refused %d, Resends %d: %T %v", tc.refuse, tc.resends, err, err)
+		}
+		want := tc.refuse
+		if !tc.ok {
+			want = tc.resends + 1
+			if tc.resends == 0 {
+				want = 3
+			}
+		}
+		if n := refused.Load(); n != want || conns.Load() != 1 || took > 2*time.Second {
+			t.Errorf("refused %d, Resends %d: %d refusals, %d connections in %v, want %d, 1 at once",
+				tc.refuse, tc.resends, n, conns.Load(), took, want)
+		}
+	}
+}
+
+// refusingServer: an HTTP/2 server that resets the first `refuse` streams with
+// REFUSED_STREAM and answers the rest with 200; refused counts the resets.
+func refusingServer(t *testing.T, refuse int32) (addr string, refused, conns *atomic.Int32) {
+	cert := httptest.NewTLSServer(nil)
+	cert.Close()
+	ln, err := stdtls.Listen("tcp", "127.0.0.1:0", &stdtls.Config{
+		Certificates: cert.TLS.Certificates, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	refused, conns = new(atomic.Int32), new(atomic.Int32)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			go func() {
+				defer c.Close()
+				if c.(*stdtls.Conn).Handshake() != nil {
+					return
+				}
+				if _, err := io.ReadFull(c, make([]byte, len(xhttp2.ClientPreface))); err != nil {
+					return
+				}
+				fr := xhttp2.NewFramer(c, c)
+				_ = fr.WriteSettings()
+				for {
+					f, err := fr.ReadFrame()
+					if err != nil {
+						return
+					}
+					h, ok := f.(*xhttp2.HeadersFrame)
+					if !ok {
+						continue
+					}
+					if refused.Load() < refuse {
+						refused.Add(1)
+						_ = fr.WriteRSTStream(h.StreamID, xhttp2.ErrCodeRefusedStream)
+						continue
+					}
+					var block bytes.Buffer
+					_ = hpack.NewEncoder(&block).WriteField(hpack.HeaderField{Name: ":status", Value: "200"})
+					_ = fr.WriteHeaders(xhttp2.HeadersFrameParam{StreamID: h.StreamID, BlockFragment: block.Bytes(),
+						EndStream: true, EndHeaders: true})
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String(), refused, conns
 }
 
 // A reset of a new connection (as by a TLS 1.3 server that refuses the client

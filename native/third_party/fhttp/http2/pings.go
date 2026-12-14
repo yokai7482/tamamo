@@ -25,12 +25,16 @@ type PingPolicy struct {
 	// without, a PING with a payload of zeros. The connection is lost when
 	// nothing is read within IdleTimeout of it.
 	IdleAfter, IdleTimeout time.Duration
-	// Resends: a request that a failed PING ended before its response goes out
-	// again at once, on another connection, at most Resends times, as the browsers
-	// do: Chrome twice (HttpNetworkTransaction::HandleIOError, kMaxRetryAttempts),
-	// Firefox up to 9 times (nsHttpTransaction::Close, Restart and
+	// Resends: a request that a failed PING ended before its response, or that
+	// the server refused (a REFUSED_STREAM reset, a GOAWAY without an error that
+	// left it unprocessed), goes out again at once, on another connection, at
+	// most Resends times for all of these together, as the browsers do: Chrome
+	// twice (HttpNetworkTransaction::HandleIOError, kMaxRetryAttempts), Firefox up
+	// to 9 times (nsHttpTransaction::Close, Restart and
 	// network.http.request.max-attempts 10), whatever its method. A body that
 	// cannot be read again (no GetBody) once it started to go out is not resent.
+	// Without it (0), a refused request goes out again twice, and one that a
+	// failed PING ended, never.
 	Resends int
 }
 

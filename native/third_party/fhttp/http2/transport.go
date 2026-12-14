@@ -661,7 +661,10 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 	addr := authorityAddr(req.URL.Scheme, req.URL.Host)
 	goAwayRetried := false // tamamo: see below
 	http11Retried := false
-	pingResends, lostResends := 0, 0 // tamamo: at once on another connection, see below
+	// tamamo: resends at once on another connection, see below: after a failed PING
+	// or a refusal (Chrome's retry_attempts_), and of requests that a connection
+	// which worked lost before their HEADERS went out
+	attempts, lostResends := 0, 0
 	for retry := 0; ; retry++ {
 		var cc *ClientConn
 		var err error
@@ -703,11 +706,41 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 			err = hw.err
 			if drainErr != nil {
 				// tamamo: this client closes the connection for the server's protocol
-				// error (goAwayBeforeClose): the requests whose HEADERS did not go out
-				// fail with that error, whatever ended their write, and do not go out
-				// again, as Chrome's DoDrainSession fails them (it resends none for an
-				// HTTP/2 protocol error)
+				// error or a failed PING (goAwayBeforeClose): the requests whose HEADERS
+				// did not go out fail with that error, whatever ended their write, as
+				// Chrome's DoDrainSession fails them. One that a protocol error ended does
+				// not go out again (Chrome resends none for an HTTP/2 protocol error); one
+				// that a failed PING ended, under PingPolicy.Resends (below).
 				err, hw.resend = *drainErr, false
+			}
+		}
+		if refusal := cc.refusal(err); refusal != nil {
+			// tamamo: the server refused the request: by its GOAWAY (the request's
+			// HEADERS waited in the queue, or its stream is above the GOAWAY's last
+			// stream ID) or by a REFUSED_STREAM reset. As Chrome (SpdySession::OnGoAway,
+			// StartGoingAway): after a GOAWAY without an error
+			// (ERR_HTTP2_SERVER_REFUSED_STREAM) or a REFUSED_STREAM, the request goes
+			// again at once, whatever its method and whether the connection had worked,
+			// within the count that the failed PING's resends share (kMaxRetryAttempts,
+			// maxAttempts); after a GOAWAY with an error (ERR_HTTP2_PROTOCOL_ERROR) it
+			// fails, as one whose body cannot go out again: as not sent (NotSentError),
+			// as the server did not process it (RFC 9113, 8.7). One that asks for
+			// HTTP/1.1 is as a stream that it did not process (below).
+			var goAway GoAwayError
+			isGoAway := errors.As(refusal, &goAway)
+			if isGoAway && goAway.ErrCode == ErrCodeHTTP11Required {
+				err, headersFailed = http11Unprocessed{goAway}, false
+			} else {
+				if (!isGoAway || goAway.ErrCode == ErrCodeNo) && attempts < t.maxAttempts() {
+					if again, rerr := shouldRetryRequest(req, errClientConnUnusable, gotErrAfterReqBodyWrite); rerr == nil {
+						attempts++
+						retryWith(again)
+						retry--
+						continue
+					}
+				}
+				// the server did not process it, whether it went out or not
+				return nil, &NotSentError{Err: refusal}
 			}
 		}
 		if !reused && err == errClientConnUnusable || headersFailed && !proven && drainErr == nil {
@@ -717,19 +750,35 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 			// written): a TLS alert (a client certificate it lacks or refuses) or a
 			// reset fails at once, as in Go's http2 and Chrome (which resends only on a
 			// connection that worked), rather than on new connections with backoff (1,
-			// 2, 4... s) until the timeout; a GOAWAY (a server that drains) is tried
-			// once more at once, on a new connection. net.ErrClosed: this client closed
-			// it (CloseIdleConnections), as before. Not when this client closed it for
-			// the server's protocol error (drainErr): that error is the request's, as
-			// in Chrome (ERR_HTTP2_PROTOCOL_ERROR and the like).
+			// 2, 4... s) until the timeout. A GOAWAY (a server that drains) is a
+			// refusal (above): without an error, the request goes again at once on a
+			// new connection, within maxAttempts; one that asks for HTTP/1.1, once.
+			// net.ErrClosed: this client closed it (CloseIdleConnections), as before.
+			// Not when this client closed it for the server's protocol error
+			// (drainErr): that error is the request's, as in Chrome
+			// (ERR_HTTP2_PROTOCOL_ERROR and the like).
 			dead := cc.deadReason(req.Context())
+			if d := cc.drainErr.Load(); d != nil && headersFailed {
+				// the read loop has ended for the server's protocol error since
+				err, hw.resend, dead = *d, false, nil
+			}
 			if headersFailed && errors.Is(dead, net.ErrClosed) {
 				dead = err // the read loop saw only the close: the write's error tells
 			}
 			if dead != nil && !errors.Is(dead, net.ErrClosed) {
 				var goAway GoAwayError
-				if errors.As(dead, &goAway) && !goAwayRetried {
-					goAwayRetried = true
+				resend := false
+				if errors.As(dead, &goAway) {
+					switch {
+					case goAway.ErrCode == ErrCodeNo && attempts < t.maxAttempts():
+						attempts++
+						resend = true
+					case goAway.ErrCode == ErrCodeHTTP11Required && !goAwayRetried:
+						goAwayRetried = true
+						resend = true
+					}
+				}
+				if resend {
 					if again, rerr := shouldRetryRequest(req, errClientConnUnusable, gotErrAfterReqBodyWrite); rerr == nil {
 						retryWith(again)
 						retry-- // at once, and not counted for the backoff of later retries
@@ -752,11 +801,11 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 			}
 			return nil, unprocessed.notProcessed()
 		}
-		if errors.Is(err, ErrPingFailed) && pingResends < t.Pings.Resends {
+		if errors.Is(err, ErrPingFailed) && attempts < t.Pings.Resends {
 			// tamamo: a request that a failed PING ended before its response goes out
 			// again at once, on another connection (PingPolicy.Resends)
 			if again, rerr := shouldRetryRequest(req, errClientConnUnusable, gotErrAfterReqBodyWrite); rerr == nil {
-				pingResends++
+				attempts++
 				retryWith(again)
 				retry--
 				continue
@@ -764,7 +813,7 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 		}
 		if headersFailed && hw.resend && proven && lostResends < maxLostResends {
 			// tamamo: HEADERS that waited in the queue of a connection that worked and
-			// was lost (its end, a GOAWAY, a write that failed) did not go out: the
+			// was lost (its end, a write that failed) did not go out: the
 			// request goes again at once on another connection, as Chrome resends a
 			// request that such a connection lost before its response
 			// (ShouldResendRequest)
@@ -809,11 +858,38 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 // maxLostResends (tamamo): how many times a request goes out again at once when
 // a connection that worked is lost before the request's HEADERS went out:
 // Chrome's kMaxRetryAttemptsOnConnectionErrors, a count apart from that of the
-// failed PING's resends (kMaxRetryAttempts, PingPolicy.Resends). Firefox counts
-// all its restarts together, 9 at most, which tamamo does not do. A request comes
-// back only from another connection that had worked when it took it, so the
-// count seldom passes 1.
+// failed PING's resends and the refusals (kMaxRetryAttempts, maxAttempts).
+// Firefox counts all its restarts together, 9 at most, which tamamo does not do.
+// A request comes back only from another connection that had worked when it took
+// it, so the count seldom passes 1.
 const maxLostResends = 50
+
+// maxAttempts (tamamo): how many times a request goes out again at once after a
+// failed PING or the server's refusal (a GOAWAY without an error, a REFUSED_STREAM
+// reset), all counted together: the browser's PingPolicy.Resends, Chrome 2
+// (kMaxRetryAttempts), Firefox 9 (network.http.request.max-attempts); 2 for other
+// clients.
+func (t *Transport) maxAttempts() int {
+	if t.Pings.Resends > 0 {
+		return t.Pings.Resends
+	}
+	return 2
+}
+
+// refusal (tamamo) is err as the server's refusal of the request, nil when it is
+// none: the connection's GOAWAY (GoAwayError) for an errClientConnGotGoAway, a
+// REFUSED_STREAM reset (StreamError).
+func (cc *ClientConn) refusal(err error) error {
+	if se, ok := err.(StreamError); ok && se.Code == ErrCodeRefusedStream {
+		return se
+	}
+	if err != errClientConnGotGoAway {
+		return nil
+	}
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	return GoAwayError{LastStreamID: cc.goAway.LastStreamID, ErrCode: cc.goAway.ErrCode, DebugData: cc.goAwayDebug}
+}
 
 // CloseIdleConnections closes any connections which were previously
 // connected from previous requests but are now sitting idle.
@@ -1887,6 +1963,12 @@ func (cc *ClientConn) awaitOpenSlotForRequest(req *http.Request) error {
 			if waitingForConn != nil {
 				close(waitingForConn)
 			}
+			if cc.goAway != nil {
+				// tamamo: the server's GOAWAY came after the request took the connection:
+				// a refusal (RoundTripOpt), as Chrome fails the requests that wait for a
+				// stream with the GOAWAY's error (StartGoingAway)
+				return headersNotWritten{err: errClientConnGotGoAway, resend: true}
+			}
 
 			return errClientConnUnusable
 		}
@@ -2675,8 +2757,9 @@ type clientConnReadLoop struct {
 }
 
 // NotSentError (tamamo): the request did not go out, as the server ended the
-// new connection first, or the server did not process it (a GOAWAY that asks for
-// HTTP/1.1); Err says how (a TLS alert, a reset, a GoAwayError).
+// new connection first, or the server did not process it (its GOAWAY or
+// REFUSED_STREAM); Err says how (a TLS alert, a reset, a GoAwayError, a
+// StreamError).
 type NotSentError struct{ Err error }
 
 // http11Unprocessed (tamamo): a stream above the LastStreamID of a GOAWAY that
@@ -2837,10 +2920,18 @@ func (rl *clientConnReadLoop) run() error {
 		if t != nil {
 			t.Reset(readIdleTimeout)
 		}
-		if err == nil && !cc.answered.Load() {
+		if !cc.answered.Load() {
+			// tamamo: a HEADERS, DATA or PUSH_PROMISE frame, also a header block that is
+			// refused as a stream error (an invalid field), as Chrome counts it before it
+			// decodes it (BufferedSpdyFramer::OnHeaders)
+			_, refused := err.(StreamError)
 			switch f.(type) {
 			case *MetaHeadersFrame, *DataFrame, *MetaPushPromiseFrame:
-				cc.answered.Store(true) // tamamo
+				cc.answered.Store(true)
+			default:
+				if refused && cc.fr.headerBlock {
+					cc.answered.Store(true)
+				}
 			}
 		}
 		if err != nil {

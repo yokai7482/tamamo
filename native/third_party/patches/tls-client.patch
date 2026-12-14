@@ -1116,7 +1116,7 @@ diff --git a/racer.go b/racer.go
  
  	proxyURL string
  }
-@@ -85,40 +104,202 @@
+@@ -85,40 +104,205 @@
  	}
  }
  
@@ -1171,11 +1171,14 @@ diff --git a/racer.go b/racer.go
 +
 +// refusedOnly: err refuses this request only, and the protocol still serves the
 +// host's other requests: HTTP/2 refused to send it (nothing wrong with the
-+// connection), or the server asks for HTTP/1.1 and would refuse it again (fhttp
-+// has sent it once more if the server did not process it).
++// connection), the server refused its stream (REFUSED_STREAM, after fhttp's
++// resends; Chrome keeps the session), or the server asks for HTTP/1.1 and would
++// refuse it again (fhttp has sent it once more if the server did not process it).
 +func refusedOnly(err error) bool {
 +	var headerErr *http2.RequestHeaderError
-+	return errors.As(err, &headerErr) || http11Refusal(err)
++	var stream http2.StreamError
++	return errors.As(err, &headerErr) || http11Refusal(err) ||
++		errors.As(err, &stream) && stream.Code == http2.ErrCodeRefusedStream
 +}
 +
 +// http11Refusal (tamamo): err is the refusal of a server that serves the request
@@ -1334,7 +1337,7 @@ diff --git a/racer.go b/racer.go
  }
  
  func (pr *protocolRacer) getOrCreateTransport(protocol, addr string, req *http.Request, getTransportFunc func(*http.Request, string) error) (http.RoundTripper, error) {
-@@ -127,6 +308,9 @@
+@@ -127,6 +311,9 @@
  	pr.cachedTransportsLck.Lock()
  	defer pr.cachedTransportsLck.Unlock()
  
@@ -1344,7 +1347,7 @@ diff --git a/racer.go b/racer.go
  	if transport, exists := pr.cachedTransports[transportKey]; exists {
  		return transport, nil
  	}
-@@ -142,7 +326,9 @@
+@@ -142,7 +329,9 @@
  
  func (pr *protocolRacer) createTransportForProtocol(protocol, addr string, req *http.Request, getTransportFunc func(*http.Request, string) error) (http.RoundTripper, error) {
  	if protocol == "h3" {
@@ -1355,7 +1358,7 @@ diff --git a/racer.go b/racer.go
  	}
  
  	// For HTTP/2, use the standard transport creation
-@@ -155,76 +341,145 @@
+@@ -155,76 +344,145 @@
  }
  
  func (pr *protocolRacer) startRace(req *http.Request, addr string, getTransportFunc func(*http.Request, string) error) (*http.Response, error) {
@@ -1552,7 +1555,7 @@ diff --git a/racer.go b/racer.go
  }
  
  // roundTrip sends the request over transport and, when the dial underneath
-@@ -239,12 +494,30 @@
+@@ -239,12 +497,30 @@
  // the transport stored under that key dials through the round tripper. The
  // HTTP/3 transport brings its own dialer and never reports this.
  func (pr *protocolRacer) roundTrip(transport http.RoundTripper, req *http.Request, addr string) (*http.Response, error) {
@@ -1586,7 +1589,7 @@ diff --git a/racer.go b/racer.go
  }
  
  func (pr *protocolRacer) getTransportKey(protocol, addr string) string {
-@@ -260,22 +533,70 @@
+@@ -260,22 +536,70 @@
  	pr.protocolCacheMu.Unlock()
  }
  
@@ -1666,7 +1669,7 @@ diff --git a/racer.go b/racer.go
  }
  
  func (pr *protocolRacer) handleCachedProtocolError(err error, addr string, req *http.Request) {
-@@ -296,12 +617,14 @@
+@@ -296,12 +620,14 @@
  		http3PriorityParam:     pr.http3PriorityParam,
  		http3PseudoHeaderOrder: pr.http3PseudoHeaderOrder,
  		http3SendGreaseFrames:  pr.http3SendGreaseFrames,

@@ -504,18 +504,186 @@ func TestH2QueuedHeadersOfAnEndedConnGoOnANewOne(t *testing.T) {
 	<-posted
 }
 
-// slowWriteConn: a socket whose writes wait d each once slow is set.
-type slowWriteConn struct {
+// gateConn: a client's socket whose writes past the first pass ones wait until
+// open, or until it is closed (as the transport does when it gives the
+// connection up), and then go on, to the closed socket in that case.
+type gateConn struct {
 	net.Conn
-	slow atomic.Bool
-	d    time.Duration
+	pass atomic.Int32
+	gate chan struct{}
+	once sync.Once
 }
 
-func (c *slowWriteConn) Write(p []byte) (int, error) {
-	if c.slow.Load() {
-		time.Sleep(c.d)
+func newGateConn(c net.Conn) *gateConn {
+	g := &gateConn{Conn: c, gate: make(chan struct{})}
+	g.pass.Store(1 << 30)
+	return g
+}
+
+func (c *gateConn) open() { c.once.Do(func() { close(c.gate) }) }
+
+func (c *gateConn) Write(p []byte) (int, error) {
+	if c.pass.Add(-1) < 0 {
+		<-c.gate
 	}
 	return c.Conn.Write(p)
+}
+
+func (c *gateConn) Close() error { c.open(); return c.Conn.Close() }
+
+// gatedTransport: a transport whose connections are gateConns: the first one in
+// *first; dials counts them. After the handshake a connection writes one more
+// time (the preface) before its writes wait, unless more is set.
+func gatedTransport(dials *atomic.Int32, first *atomic.Pointer[gateConn], more bool) *http2.Transport {
+	tr := pingTransport(http2.PingPolicy{})
+	tr.DialTLSContext = func(ctx context.Context, network, address string, cfg *tls.Config) (net.Conn, error) {
+		n := dials.Add(1)
+		raw, err := (&net.Dialer{}).DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		g := newGateConn(raw)
+		conn := tls.Client(g, cfg)
+		if err := conn.HandshakeContext(ctx); err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		if !more {
+			g.pass.Store(1)
+		}
+		if n == 1 {
+			first.Store(g)
+		}
+		return conn, nil
+	}
+	return tr
+}
+
+// rawH2Server: an HTTP/2 server that sends hello after the TLS handshake (its
+// SETTINGS, or nothing) and answers each request on its nth connection with the
+// fields of answer(n), unless answer or they are nil. send writes bytes on its
+// latest connection; end closes it.
+func rawH2Server(t *testing.T, hello []byte, answer func(n int32) []hpack.HeaderField) (addr string,
+	send func([]byte), end func()) {
+	cert := httptest.NewTLSServer(nil)
+	cert.Close()
+	ln, err := stdtls.Listen("tcp", "127.0.0.1:0",
+		&stdtls.Config{Certificates: cert.TLS.Certificates, NextProtos: []string{"h2"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var mu sync.Mutex
+	var last net.Conn
+	var lastW *sync.Mutex
+	var conns atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n := conns.Add(1)
+			go func() {
+				defer c.Close()
+				if c.(*stdtls.Conn).Handshake() != nil {
+					return
+				}
+				wmu := new(sync.Mutex)
+				if len(hello) > 0 {
+					_, _ = c.Write(hello)
+				}
+				mu.Lock()
+				last, lastW = c, wmu
+				mu.Unlock()
+				if _, err := io.ReadFull(c, make([]byte, len(xhttp2.ClientPreface))); err != nil {
+					return
+				}
+				fr := xhttp2.NewFramer(nil, c)
+				for {
+					f, err := fr.ReadFrame()
+					if err != nil {
+						return
+					}
+					h, ok := f.(*xhttp2.HeadersFrame)
+					if !ok || answer == nil || answer(n) == nil {
+						continue
+					}
+					var block, out bytes.Buffer
+					enc := hpack.NewEncoder(&block)
+					for _, field := range answer(n) {
+						_ = enc.WriteField(field)
+					}
+					_ = xhttp2.NewFramer(&out, nil).WriteHeaders(xhttp2.HeadersFrameParam{StreamID: h.StreamID,
+						BlockFragment: block.Bytes(), EndStream: true, EndHeaders: true})
+					wmu.Lock()
+					_, _ = c.Write(out.Bytes())
+					wmu.Unlock()
+				}
+			}()
+		}
+	}()
+	return ln.Addr().String(), func(b []byte) {
+			mu.Lock()
+			c, w := last, lastW
+			mu.Unlock()
+			w.Lock()
+			_, _ = c.Write(b)
+			w.Unlock()
+		}, func() {
+			mu.Lock()
+			c := last
+			mu.Unlock()
+			_ = c.Close()
+		}
+}
+
+// h2Gets: n GETs to addr, 20 ms apart, each in its own goroutine; wait gives
+// their errors and when each ended.
+func h2Gets(tr *http2.Transport, addr string, n int) (wait func() ([]error, []time.Time)) {
+	errs, ended := make([]error, n), make([]time.Time, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		if i > 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+addr+"/", nil)
+			resp, err := tr.RoundTrip(req)
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			errs[i], ended[i] = err, time.Now()
+		}()
+	}
+	return func() ([]error, []time.Time) { wg.Wait(); return errs, ended }
+}
+
+// answer200: a response of status 200 on every connection (rawH2Server).
+func answer200(int32) []hpack.HeaderField {
+	return []hpack.HeaderField{{Name: ":status", Value: "200"}}
+}
+
+var (
+	// an empty SETTINGS frame, and one with SETTINGS_INITIAL_WINDOW_SIZE 2^31
+	emptySettings = []byte{0, 0, 0, 4, 0, 0, 0, 0, 0}
+	badSettings   = []byte{0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0x80, 0, 0, 0}
+)
+
+func isNotSent(err error) bool {
+	var ns *http2.NotSentError
+	return errors.As(err, &ns)
+}
+
+// isFlowControlError: the FLOW_CONTROL_ERROR of badSettings, as a request that
+// went out or one that did not, but not as a connection that failed to set up.
+func isFlowControlError(err error) bool {
+	var ce http2.ConnectionError
+	return errors.As(err, &ce) && http2.ErrCode(ce) == http2.ErrCodeFlowControl && !isNotSent(err)
 }
 
 // Requests that share a new connection which the server ends before it answers
@@ -523,97 +691,51 @@ func (c *slowWriteConn) Write(p []byte) (int, error) {
 // request only on a connection that has shown it works (SpdySession::IsReused:
 // a HEADERS, DATA or PUSH_PROMISE frame, not the SETTINGS that every server
 // sends): they do not go round new connections with backoff. A connection that
-// this client ends for the server's protocol error gives that error to them.
+// this client ends for the server's protocol error gives that error to them:
+// while the HEADERS of the first request are being written (stuck past the
+// GOAWAY's 250 ms, the connection is closed under it), or once they have gone out
+// and the queued ones meet the error.
 func TestH2NewConnEndedBeforeAFrameFailsItsQueuedRequests(t *testing.T) {
-	// an empty SETTINGS frame, and one with SETTINGS_INITIAL_WINDOW_SIZE 2^31
-	settings := []byte{0, 0, 0, 4, 0, 0, 0, 0, 0}
-	badSettings := []byte{0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0x80, 0, 0, 0}
 	for _, tc := range []struct {
 		name  string
-		send  func(c net.Conn)
+		hello []byte
+		bad   bool          // the server sends badSettings, else it closes the connection
+		open  time.Duration // the write goes on this long after the server's end
 		check func(err error) bool
 		want  string
 	}{
-		{"nothing", func(c net.Conn) { time.Sleep(500 * time.Millisecond) }, isNotSent, "NotSentError"},
-		{"settings", func(c net.Conn) {
-			_, _ = c.Write(settings)
-			time.Sleep(500 * time.Millisecond)
-		}, isNotSent, "NotSentError"},
-		{"bad settings", func(c net.Conn) {
-			time.Sleep(900 * time.Millisecond) // every request has taken the connection
-			_, _ = c.Write(badSettings)
-			time.Sleep(time.Second)
-		}, func(err error) bool {
-			var ce http2.ConnectionError
-			return errors.As(err, &ce) && http2.ErrCode(ce) == http2.ErrCodeFlowControl && !isNotSent(err)
-		}, "the FLOW_CONTROL_ERROR"},
+		{"nothing", nil, false, 0, isNotSent, "NotSentError"},
+		{"settings", emptySettings, false, 0, isNotSent, "NotSentError"},
+		{"bad settings, stuck write", emptySettings, true, 0, isFlowControlError, "the FLOW_CONTROL_ERROR"},
+		{"bad settings, write goes on", emptySettings, true, 50 * time.Millisecond, isFlowControlError,
+			"the FLOW_CONTROL_ERROR"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cert := httptest.NewTLSServer(nil)
-			cert.Close()
-			ln, err := stdtls.Listen("tcp", "127.0.0.1:0",
-				&stdtls.Config{Certificates: cert.TLS.Certificates, NextProtos: []string{"h2"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = ln.Close() })
-			go func() {
-				for {
-					c, err := ln.Accept()
-					if err != nil {
-						return
-					}
-					go func() {
-						defer c.Close()
-						if c.(*stdtls.Conn).Handshake() != nil {
-							return
-						}
-						go func() { _, _ = io.Copy(io.Discard, c) }()
-						tc.send(c) // then the end
-					}()
-				}
-			}()
-			tr := pingTransport(http2.PingPolicy{})
+			addr, send, end := rawH2Server(t, tc.hello, nil)
 			var dials atomic.Int32
-			tr.DialTLSContext = func(ctx context.Context, network, address string, cfg *tls.Config) (net.Conn, error) {
-				dials.Add(1)
-				raw, err := (&net.Dialer{}).DialContext(ctx, network, address)
-				if err != nil {
-					return nil, err
-				}
-				slow := &slowWriteConn{Conn: raw, d: 300 * time.Millisecond}
-				conn := tls.Client(slow, cfg)
-				if err := conn.HandshakeContext(ctx); err != nil {
-					_ = raw.Close()
-					return nil, err
-				}
-				slow.slow.Store(true) // the HEADERS wait in the queue
-				return conn, nil
-			}
+			var first atomic.Pointer[gateConn]
+			tr := gatedTransport(&dials, &first, false)
 			defer tr.CloseIdleConnections()
-			start := time.Now()
-			var wg sync.WaitGroup
-			took := make([]time.Duration, 4)
-			errs := make([]error, 4)
-			for i := range took {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-					defer cancel()
-					req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+ln.Addr().String()+"/", nil)
-					resp, err := tr.RoundTrip(req)
-					if err == nil {
-						_ = resp.Body.Close()
-					}
-					took[i], errs[i] = time.Since(start), err
-				}()
-				time.Sleep(20 * time.Millisecond)
+			wait0 := h2Gets(tr, addr, 1)
+			time.Sleep(300 * time.Millisecond) // connected, its HEADERS wait at the gate, SETTINGS came
+			waitN := h2Gets(tr, addr, 3)
+			time.Sleep(200 * time.Millisecond) // their HEADERS wait in the queue
+			ended := time.Now()
+			if tc.bad {
+				send(badSettings)
+			} else {
+				end()
 			}
-			wg.Wait()
+			if tc.open > 0 {
+				time.Sleep(tc.open)
+				first.Load().open()
+			}
+			errs, at := wait0()
+			errsN, atN := waitN()
+			errs, at = append(errs, errsN...), append(at, atN...)
 			for i, err := range errs {
-				if !tc.check(err) || took[i] > 2*time.Second {
-					t.Errorf("request %d: %T %v after %v, want %s within 2 s", i, err, err, took[i], tc.want)
+				if !tc.check(err) || at[i].Sub(ended) > 2*time.Second {
+					t.Errorf("request %d: %T %v after %v, want %s within 2 s", i, err, err, at[i].Sub(ended), tc.want)
 				}
 			}
 			if n := dials.Load(); n != 1 {
@@ -623,9 +745,78 @@ func TestH2NewConnEndedBeforeAFrameFailsItsQueuedRequests(t *testing.T) {
 	}
 }
 
-func isNotSent(err error) bool {
-	var ns *http2.NotSentError
-	return errors.As(err, &ns)
+// On a connection that has worked, the requests whose HEADERS are being written
+// or wait in the queue when this client ends it for the server's protocol error
+// fail with that error and do not go out again, as Chrome's DoDrainSession fails
+// them (it resends none for an HTTP/2 protocol error).
+func TestH2ProvenConnProtocolErrorFailsItsQueuedRequests(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open time.Duration
+	}{{"stuck write", 0}, {"write goes on", 50 * time.Millisecond}} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, send, _ := rawH2Server(t, emptySettings, answer200)
+			var dials atomic.Int32
+			var first atomic.Pointer[gateConn]
+			tr := gatedTransport(&dials, &first, true)
+			defer tr.CloseIdleConnections()
+			if errs, _ := h2Gets(tr, addr, 1)(); errs[0] != nil {
+				t.Fatal(errs[0])
+			}
+			first.Load().pass.Store(0)
+			wait := h2Gets(tr, addr, 3)
+			time.Sleep(300 * time.Millisecond) // the first HEADERS wait at the gate, the rest in the queue
+			ended := time.Now()
+			send(badSettings)
+			if tc.open > 0 {
+				time.Sleep(tc.open)
+				first.Load().open()
+			}
+			errs, at := wait()
+			for i, err := range errs {
+				if !isFlowControlError(err) || at[i].Sub(ended) > 2*time.Second {
+					t.Errorf("request %d: %T %v after %v, want the FLOW_CONTROL_ERROR within 2 s", i, err, err,
+						at[i].Sub(ended))
+				}
+			}
+			if n := dials.Load(); n != 1 {
+				t.Errorf("%d connections, want 1", n)
+			}
+		})
+	}
+}
+
+// A response whose header block is refused (an invalid field: a stream error)
+// shows that the server answers on the connection, as Chrome counts the HEADERS
+// before it decodes them: a request whose HEADERS waited in its queue when it was
+// lost goes again on a new connection.
+func TestH2InvalidResponseHeadersShowTheConnWorks(t *testing.T) {
+	addr, _, end := rawH2Server(t, emptySettings, func(n int32) []hpack.HeaderField {
+		if n == 1 {
+			return []hpack.HeaderField{{Name: ":status", Value: "200"}, {Name: "Bad Name", Value: "x"}}
+		}
+		return answer200(n)
+	})
+	var dials atomic.Int32
+	var first atomic.Pointer[gateConn]
+	tr := gatedTransport(&dials, &first, true)
+	defer tr.CloseIdleConnections()
+	errs, _ := h2Gets(tr, addr, 1)()
+	var se http2.StreamError
+	if !errors.As(errs[0], &se) || se.Code != http2.ErrCodeProtocol {
+		t.Fatalf("the invalid response: %T %v", errs[0], errs[0])
+	}
+	first.Load().pass.Store(0)
+	wait := h2Gets(tr, addr, 2)
+	time.Sleep(300 * time.Millisecond) // the first HEADERS wait at the gate, the second in the queue
+	end()
+	errs, _ = wait()
+	if errs[1] != nil {
+		t.Errorf("the queued request: %T %v", errs[1], errs[1])
+	}
+	if n := dials.Load(); n != 2 {
+		t.Errorf("%d connections, want 2", n)
+	}
 }
 
 // A slow uplink that moves a large DATA frame on is not a stuck connection: a

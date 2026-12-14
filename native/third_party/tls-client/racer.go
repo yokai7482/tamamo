@@ -147,11 +147,14 @@ func retryRequest(req *http.Request, err error) *http.Request {
 
 // refusedOnly: err refuses this request only, and the protocol still serves the
 // host's other requests: HTTP/2 refused to send it (nothing wrong with the
-// connection), or the server asks for HTTP/1.1 and would refuse it again (fhttp
-// has sent it once more if the server did not process it).
+// connection), the server refused its stream (REFUSED_STREAM, after fhttp's
+// resends; Chrome keeps the session), or the server asks for HTTP/1.1 and would
+// refuse it again (fhttp has sent it once more if the server did not process it).
 func refusedOnly(err error) bool {
 	var headerErr *http2.RequestHeaderError
-	return errors.As(err, &headerErr) || http11Refusal(err)
+	var stream http2.StreamError
+	return errors.As(err, &headerErr) || http11Refusal(err) ||
+		errors.As(err, &stream) && stream.Code == http2.ErrCodeRefusedStream
 }
 
 // http11Refusal (tamamo): err is the refusal of a server that serves the request

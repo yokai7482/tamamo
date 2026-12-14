@@ -389,6 +389,109 @@ def test_a_response_under_way_is_not_blamed_for_another_request_that_the_server_
     assert "http_version" not in str(error)
 
 
+@pytest.mark.parametrize("profile, resends", [(None, 2), ("firefox_117", 9)])
+@pytest.mark.parametrize("refused", ["resends", "always"])
+def test_a_refused_stream_is_sent_again_at_once(native, profile, resends, refused):
+    # RST_STREAM REFUSED_STREAM: the server did not process the request, which goes
+    # again at once on the same connection, whatever its method, as in the browsers:
+    # up to 2 times under the Chromium profiles and 9 under the Firefox ones. Then
+    # the refusal raises ConnectError of the connect stage, which retries= repeats
+    # for every method. Before, Go's retries waited 1, 2, 4... s between the sends,
+    # and the refusal raised RequestError, which retries= did not repeat
+    refusals = resends if refused == "resends" else 1000
+
+    class Refusing(H2Server):
+        def _respond(self, s, stream: int) -> None:
+            if self.conn.request <= refusals:
+                s.sendall(self._frame(3, 0, stream, struct.pack(">I", 0x7)))
+            else:
+                super()._respond(s, stream)
+
+    srv = Refusing()
+    kwargs = {"client_identifier": profile} if profile else {}
+    try:
+        with Session(verify=False, timeout=5, **kwargs) as s:
+            start = time.monotonic()
+            if refused == "resends":
+                r = s.post(f"https://127.0.0.1:{srv.port}/", data=b"x")
+                assert (r.status_code, r.text) == (200, "ok")
+            else:
+                with pytest.raises(tamamo.ConnectError, match="REFUSED_STREAM") as info:
+                    s.post(f"https://127.0.0.1:{srv.port}/", data=b"x")
+                error = info.value
+                assert (error.kind, error.stage, error.retryable) == ("connect", "connect", True), error
+            took = time.monotonic() - start
+    finally:
+        srv.close()
+    assert (srv.connections, srv.streams) == (1, resends + 1)
+    assert took < 1, took
+
+
+@pytest.mark.parametrize("code", [0, 0xB], ids=["no_error", "enhance_your_calm"])
+@pytest.mark.parametrize("drains", ["2", "all"])
+def test_a_request_that_a_goaway_did_not_process_is_sent_again(native, code, drains):
+    # a server that drains its connections: a GOAWAY without an error, below the
+    # stream of the request, which it did not process. The request goes again at
+    # once on a new connection, whatever its method, up to 2 times as in Chrome;
+    # then ConnectError of the connect stage, which retries= repeats for every method.
+    # A GOAWAY with an error (ENHANCE_YOUR_CALM) fails the request at once, as in
+    # Chrome, and so does it with retries=. Before, the request went again on new
+    # connections, 1, 2, 4... s apart, and raised ConnectionClosed, which retries=
+    # did not repeat for a POST
+    class Draining(H2Server):
+        def _respond(self, s, stream: int) -> None:
+            if drains == "2" and self.conn.number > 2:
+                super()._respond(s, stream)
+                return
+            s.sendall(self._frame(7, 0, 0, struct.pack(">II", 0, code)))
+            time.sleep(0.3)
+            raise ConnectionError
+
+    srv = Draining()
+    try:
+        with Session(verify=False, timeout=5, retries=tamamo.Retry(total=1, backoff=0)) as s:
+            start = time.monotonic()
+            if drains == "2" and code == 0:
+                r = s.post(f"https://127.0.0.1:{srv.port}/", data=b"x")
+                assert (r.status_code, r.text, r.attempts) == (200, "ok", 1)
+            else:
+                with pytest.raises(tamamo.ConnectError, match="GOAWAY") as info:
+                    s.post(f"https://127.0.0.1:{srv.port}/", data=b"x")
+                error = info.value
+                assert (error.kind, error.stage, error.retryable) == ("connect", "connect", True), error
+            took = time.monotonic() - start
+    finally:
+        srv.close()
+    if drains == "2" and code == 0:
+        assert (srv.connections, srv.streams) == (3, 3)
+    elif code == 0:  # 3 sends for each of the 2 attempts
+        assert (srv.connections, srv.streams, error.attempts) == (6, 6, 2)
+    else:  # each attempt failed at once, the second on the second connection
+        assert (srv.connections, srv.streams, error.attempts) == (2, 2, 2)
+    assert took < 1.5, took
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_a_server_that_breaks_the_protocol_on_a_new_connection_gets_no_resend(native, method):
+    # SETTINGS_INITIAL_WINDOW_SIZE above 2^31-1 before the server answered anything:
+    # the request raises RequestError with the FLOW_CONTROL_ERROR, at once, and is not
+    # sent again, as in Chrome (ERR_HTTP2_FLOW_CONTROL_ERROR). Before, a request that
+    # had not gone out raised a ConnectError, which retries= repeated
+    class Breaking(H2Server):
+        settings = struct.pack(">HI", 4, 2**31)
+
+    srv = Breaking()
+    try:
+        with Session(verify=False, timeout=5, retries=tamamo.Retry(total=2, backoff=0)) as s:
+            with pytest.raises(tamamo.RequestError, match="FLOW_CONTROL_ERROR") as info:
+                s.request(method, f"https://127.0.0.1:{srv.port}/", data=b"x" if method == "POST" else None)
+    finally:
+        srv.close()
+    error = info.value
+    assert (type(error), error.kind, error.retryable, error.attempts) == (tamamo.RequestError, "request", False, 1)
+    assert srv.connections == 1 and srv.streams <= 1
+
+
 def test_http2_works_and_is_reported_consistently(h2):
     with Session(verify=False, timeout=5, http_version="2") as s:
         first = s.get(f"https://127.0.0.1:{h2.port}/a")

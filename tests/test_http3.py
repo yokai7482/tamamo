@@ -654,6 +654,35 @@ def test_header_http2_refuses_keeps_the_connection(native, headers):
         srv.close()
 
 
+def test_a_refused_stream_keeps_the_connection(native):
+    # a server that refuses the streams of a request (REFUSED_STREAM) after its
+    # resends refuses that request only: the remembered protocol keeps its
+    # connection for the next request, as Chrome keeps the session
+    import struct
+
+    class Refusing(H2Server):
+        def _respond(self, s, stream: int) -> None:
+            if 2 <= self.conn.request <= 4:
+                s.sendall(self._frame(3, 0, stream, struct.pack(">I", 0x7)))
+            else:
+                super()._respond(s, stream)
+
+    srv = Refusing()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            with Session(verify=False, timeout=5, http_version="3") as s:
+                url = f"https://localhost:{srv.port}/"
+                assert s.get(url).used_protocol == "HTTP/2.0"
+                with pytest.raises(tamamo.ConnectError, match="REFUSED_STREAM"):
+                    s.get(url)
+                r = s.get(url)
+        assert r.used_protocol == "HTTP/2.0" and r.connection_info["connection_reused"]
+        assert srv.connections == 1 and srv.streams == 5
+    finally:
+        srv.close()
+
+
 # --- adversarial servers (raw HTTP/3) -------------------------------------------------
 
 def _raw_get(respond, on_conn=None, **options):
