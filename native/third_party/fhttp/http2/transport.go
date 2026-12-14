@@ -701,18 +701,19 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 		traceGotConn(req, cc, reused)
 		res, gotErrAfterReqBodyWrite, err := cc.roundTrip(req)
 		bodyKept = !gotErrAfterReqBodyWrite
-		if err != nil && cc.ping.lost.Load() && req.Context().Err() == nil {
+		if err != nil && cc.ping.lost.Load() && req.Context().Err() == nil && !goAwayRefused(err) {
 			// tamamo: a failed PING ends each request of the connection that has no
 			// response yet with ErrPingFailed, as Chrome's DoDrainSession does, whatever
 			// it saw of the close: a write into the closed socket, the read loop's end,
-			// the close of a request whose write failed (ClientConn.Close)
+			// the close of a request whose write failed (ClientConn.Close). Not one that
+			// the server's GOAWAY refused before (goAwayRefusal), which Chrome failed then
 			err = ErrPingFailed
 		}
 		hw, headersFailed := err.(headersNotWritten)
 		drainErr := cc.drainErr.Load()
 		if headersFailed {
 			err = hw.err
-			if drainErr != nil && hw.err != errClientConnGotGoAway {
+			if drainErr != nil && !goAwayRefused(hw.err) {
 				// tamamo: this client closes the connection for the server's protocol
 				// error or a failed PING (goAwayBeforeClose): the requests whose HEADERS
 				// did not go out fail with that error, whatever ended their write, as
@@ -724,7 +725,7 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 				err, hw.resend = *drainErr, false
 			}
 		}
-		if refusal := cc.refusal(err); refusal != nil {
+		if refusal := refusalOf(err); refusal != nil {
 			// tamamo: the server refused the request: by its GOAWAY (the request's
 			// HEADERS waited in the queue, or its stream is above the GOAWAY's last
 			// stream ID) or by a REFUSED_STREAM reset. As Chrome (SpdySession::OnGoAway,
@@ -886,19 +887,49 @@ func (t *Transport) maxAttempts() int {
 	return 2
 }
 
-// refusal (tamamo) is err as the server's refusal of the request, nil when it is
-// none: the connection's GOAWAY (GoAwayError) for an errClientConnGotGoAway, a
+// refusalOf (tamamo) is err as the server's refusal of the request, nil when it
+// is none: the GOAWAY that refused it (GoAwayError, from a goAwayRefusal), a
 // REFUSED_STREAM reset (StreamError).
-func (cc *ClientConn) refusal(err error) error {
-	if se, ok := err.(StreamError); ok && se.Code == ErrCodeRefusedStream {
-		return se
+func refusalOf(err error) error {
+	switch e := err.(type) {
+	case StreamError:
+		if e.Code == ErrCodeRefusedStream {
+			return e
+		}
+	case goAwayRefusal:
+		return e.GoAwayError
 	}
-	if err != errClientConnGotGoAway {
-		return nil
+	return nil
+}
+
+// goAwayRefusal (tamamo): the server's GOAWAY refused the request: its stream is
+// above the GOAWAY's last stream ID, or it had not gone out (its HEADERS waited
+// in the queue, or it waited for a stream). It holds the GOAWAY as it was then,
+// as Chrome fails such a request at once (SpdySession::StartGoingAway): what
+// comes after (another GOAWAY with an error, a failed PING, a protocol error that
+// ends the connection) does not change its fate.
+type goAwayRefusal struct{ GoAwayError }
+
+func (e goAwayRefusal) Error() string { return errClientConnGotGoAway.Error() }
+
+// goAwayRefusalLocked (tamamo): a refusal by the connection's GOAWAY, as it is
+// now; cc.mu is held.
+func (cc *ClientConn) goAwayRefusalLocked() goAwayRefusal {
+	return goAwayRefusal{GoAwayError{LastStreamID: cc.goAway.LastStreamID, ErrCode: cc.goAway.ErrCode,
+		DebugData: cc.goAwayDebug}}
+}
+
+// goAwayRefused (tamamo): err is the server's GOAWAY refusing the request
+// (goAwayRefusal, http11Unprocessed), also as HEADERS that did not go out.
+func goAwayRefused(err error) bool {
+	if hw, ok := err.(headersNotWritten); ok {
+		err = hw.err
 	}
-	cc.mu.Lock()
-	defer cc.mu.Unlock()
-	return GoAwayError{LastStreamID: cc.goAway.LastStreamID, ErrCode: cc.goAway.ErrCode, DebugData: cc.goAwayDebug}
+	switch err.(type) {
+	case goAwayRefusal, http11Unprocessed:
+		return true
+	}
+	return false
 }
 
 // CloseIdleConnections closes any connections which were previously
@@ -1236,10 +1267,10 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 	// connection of its own (RoundTripOpt): another request goes through, and the
 	// refused one meets the refusal again and fails, rather than being sent until
 	// it times out
-	unprocessed := error(errClientConnGotGoAway)
+	refused := cc.goAwayRefusalLocked()
+	unprocessed := error(refused)
 	if cc.goAway.ErrCode == ErrCodeHTTP11Required {
-		unprocessed = http11Unprocessed{GoAwayError{LastStreamID: last, ErrCode: cc.goAway.ErrCode,
-			DebugData: cc.goAwayDebug}}
+		unprocessed = http11Unprocessed{refused.GoAwayError}
 	}
 	for streamID, cs := range cc.streams {
 		if streamID > last {
@@ -1253,7 +1284,7 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 	// once, as Chrome's created streams fail with ERR_HTTP2_SERVER_REFUSED_STREAM
 	// (SpdySession::StartGoingAway) and are retried
 	for cs := range cc.unsent {
-		cc.refuseLocked(cs, headersNotWritten{err: errClientConnGotGoAway, resend: true})
+		cc.refuseLocked(cs, headersNotWritten{err: refused, resend: true})
 	}
 	// tamamo: and a request that waits for a stream (awaitOpenSlotForRequest) gets
 	// the refusal at once, as Chrome's pending stream requests do
@@ -1447,7 +1478,7 @@ func (cs *clientStream) openStream(trailers string, contentLen int64, endStream 
 	var err error
 	switch {
 	case cc.goAway != nil:
-		err = headersNotWritten{err: errClientConnGotGoAway, resend: true}
+		err = headersNotWritten{err: cc.goAwayRefusalLocked(), resend: true}
 	case cc.closed || cc.ping.lost.Load():
 		err = headersNotWritten{err: errClientConnUnusable, resend: true}
 	case cc.drainErr.Load() != nil:
@@ -1856,7 +1887,7 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 			// refusal is the request's, whatever ended the write then (this client
 			// closing the connection for a protocol error, say), as Chrome closes the
 			// stream at the GOAWAY (ERR_HTTP2_SERVER_REFUSED_STREAM)
-			if _, ok := re.err.(http11Unprocessed); ok || re.err == errClientConnGotGoAway {
+			if goAwayRefused(re.err) {
 				return nil, started, re.err
 			}
 		default:
@@ -1999,7 +2030,7 @@ func (cc *ClientConn) awaitOpenSlotForRequest(req *http.Request) error {
 				// tamamo: the server's GOAWAY came after the request took the connection:
 				// a refusal (RoundTripOpt), as Chrome fails the requests that wait for a
 				// stream with the GOAWAY's error (StartGoingAway)
-				return headersNotWritten{err: errClientConnGotGoAway, resend: true}
+				return headersNotWritten{err: cc.goAwayRefusalLocked(), resend: true}
 			}
 
 			return errClientConnUnusable

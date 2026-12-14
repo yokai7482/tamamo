@@ -684,11 +684,12 @@ def test_a_refused_stream_keeps_the_connection(native):
 
 
 @pytest.mark.parametrize("code", [0x0, 0xB])
-def test_a_goaway_refusal_keeps_the_protocol(native, code):
+def test_a_goaway_refusal_is_not_raced_again(native, code):
     # a request that the server's GOAWAY refused (without an error, after the 2
     # resends on new connections; with one, ENHANCE_YOUR_CALM, at once) raises
-    # ConnectError: it is not sent once more by a new race, and the remembered
-    # protocol serves the next request, as Chrome keeps it
+    # ConnectError: it is not sent once more by a new race. Its connection is gone,
+    # so the next request races again, as Chrome's go through the job controller
+    # after a GOAWAY: HTTP/3, which has come up meanwhile, wins
     import struct
 
     refusals = 3 if code == 0 else 1
@@ -701,21 +702,36 @@ def test_a_goaway_refusal_keeps_the_protocol(native, code):
                 raise ConnectionError
             super()._respond(s, stream)
 
-    srv = Draining()
+    for _ in range(20):
+        srv = Draining()
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            udp.bind(("127.0.0.1", srv.port))
+            break
+        except OSError:
+            srv.close()
+        finally:
+            udp.close()
+    else:
+        pytest.skip("no port usable for both TCP and UDP")
+    h3 = None
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             with Session(verify=False, timeout=5, http_version="3") as s:
                 url = f"https://localhost:{srv.port}/"
-                assert s.get(url).used_protocol == "HTTP/2.0"
+                assert s.get(url).used_protocol == "HTTP/2.0"  # nothing on UDP yet
+                h3 = H3Server(port=srv.port)
                 with pytest.raises(tamamo.ConnectError, match="GOAWAY") as info:
                     s.post(url, data=b"x")
                 assert info.value.stage == "connect"
-                assert s.get(url).used_protocol == "HTTP/2.0"
-        # the POST went out 1 + its resends; then the GET
-        assert srv.streams == 2 + refusals and srv.connections == 1 + refusals
+                assert s.get(url).used_protocol == "HTTP/3.0"
+        # the POST went out 1 + its resends, over HTTP/2 only; then the GET
+        assert srv.streams == 1 + refusals and len(h3.requests) == 1
     finally:
         srv.close()
+        if h3 is not None:
+            h3.close()
 
 
 # --- adversarial servers (raw HTTP/3) -------------------------------------------------

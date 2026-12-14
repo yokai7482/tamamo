@@ -884,9 +884,52 @@ func TestH2InvalidResponseHeadersShowTheConnWorks(t *testing.T) {
 // when the connection then fails for the server's protocol error: it goes again
 // on a new connection, as Chrome failed it at the GOAWAY
 // (ERR_HTTP2_SERVER_REFUSED_STREAM) and resent it. So does the one whose HEADERS
-// were being written, above the GOAWAY's last stream ID.
+// were being written, above the GOAWAY's last stream ID. One that asks for
+// HTTP/1.1 is as a stream that it did not process: each request goes once more
+// on a new connection of its own.
 func TestH2GoAwayRefusalOutlivesALaterProtocolError(t *testing.T) {
-	addr, send, _ := rawH2Server(t, emptySettings, func(n int32, stream uint32) []byte {
+	for _, tc := range []struct {
+		code  xhttp2.ErrCode
+		dials int32
+	}{{xhttp2.ErrCodeNo, 2}, {xhttp2.ErrCodeHTTP11Required, 3}} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			addr, send, _ := rawH2Server(t, emptySettings, func(n int32, stream uint32) []byte {
+				if n == 1 && stream > 1 {
+					return nil
+				}
+				return answer200(n, stream)
+			})
+			var dials atomic.Int32
+			var first atomic.Pointer[gateConn]
+			tr := gatedTransport(&dials, &first, true)
+			defer tr.CloseIdleConnections()
+			if errs, _ := h2Gets(tr, addr, 1)(); errs[0] != nil {
+				t.Fatal(errs[0])
+			}
+			first.Load().pass.Store(0)
+			wait := h2Gets(tr, addr, 2)
+			time.Sleep(300 * time.Millisecond) // the first HEADERS wait at the gate, the second in the queue
+			send(append(goAwayFrame(1, tc.code), badSettings...))
+			errs, _ := wait()
+			for i, err := range errs {
+				if err != nil {
+					t.Errorf("request %d: %T %v", i, err, err)
+				}
+			}
+			if n := dials.Load(); n != tc.dials {
+				t.Errorf("%d connections, want %d", n, tc.dials)
+			}
+		})
+	}
+}
+
+// A request keeps the refusal of the GOAWAY that refused it: one without an
+// error goes again on a new connection, even when a later GOAWAY of the
+// connection carries an error (INTERNAL_ERROR) before the request ends, as
+// Chrome failed the stream at the first GOAWAY (ERR_HTTP2_SERVER_REFUSED_STREAM)
+// and resent it.
+func TestH2GoAwayRefusalKeepsItsCode(t *testing.T) {
+	addr, send, end := rawH2Server(t, emptySettings, func(n int32, stream uint32) []byte {
 		if n == 1 && stream > 1 {
 			return nil
 		}
@@ -900,17 +943,87 @@ func TestH2GoAwayRefusalOutlivesALaterProtocolError(t *testing.T) {
 		t.Fatal(errs[0])
 	}
 	first.Load().pass.Store(0)
-	wait := h2Gets(tr, addr, 2)
-	time.Sleep(300 * time.Millisecond) // the first HEADERS wait at the gate, the second in the queue
-	send(append(goAwayFrame(1, xhttp2.ErrCodeNo), badSettings...))
-	errs, _ := wait()
-	for i, err := range errs {
-		if err != nil {
-			t.Errorf("request %d: %T %v", i, err, err)
-		}
+	wait := h2Gets(tr, addr, 1)
+	time.Sleep(300 * time.Millisecond) // its HEADERS wait at the gate
+	send(append(goAwayFrame(1, xhttp2.ErrCodeNo), goAwayFrame(1, xhttp2.ErrCodeInternal)...))
+	time.Sleep(100 * time.Millisecond)
+	end()
+	if errs, _ := wait(); errs[0] != nil {
+		t.Errorf("%T %v", errs[0], errs[0])
 	}
 	if n := dials.Load(); n != 2 {
 		t.Errorf("%d connections, want 2", n)
+	}
+}
+
+// A request that the server's GOAWAY with an error refused fails with it, and
+// does not go again when a PING of the connection then fails: Chrome failed it at
+// the GOAWAY (ERR_HTTP2_PROTOCOL_ERROR), before the PING.
+func TestH2GoAwayRefusalOutlivesALostPing(t *testing.T) {
+	addr, send, _ := rawH2Server(t, emptySettings, func(n int32, stream uint32) []byte {
+		if n == 1 && stream > 1 {
+			return nil
+		}
+		return answer200(n, stream)
+	})
+	var dials atomic.Int32
+	var first atomic.Pointer[gateConn]
+	tr := gatedTransport(&dials, &first, true)
+	tr.Pings = http2.PingPolicy{IdleAfter: 300 * time.Millisecond, IdleTimeout: 300 * time.Millisecond, Resends: 2}
+	defer tr.CloseIdleConnections()
+	if errs, _ := h2Gets(tr, addr, 1)(); errs[0] != nil {
+		t.Fatal(errs[0])
+	}
+	first.Load().pass.Store(0)
+	wait := h2Gets(tr, addr, 1)
+	time.Sleep(100 * time.Millisecond) // its HEADERS wait at the gate
+	send(goAwayFrame(1, xhttp2.ErrCodeEnhanceYourCalm))
+	errs, _ := wait() // the idle PING waits behind them, and fails
+	var goAway http2.GoAwayError
+	if !isNotSent(errs[0]) || !errors.As(errs[0], &goAway) || goAway.ErrCode != http2.ErrCodeEnhanceYourCalm {
+		t.Errorf("%T %v, want the GOAWAY's ENHANCE_YOUR_CALM", errs[0], errs[0])
+	}
+	if n := dials.Load(); n != 1 {
+		t.Errorf("%d connections, want 1", n)
+	}
+}
+
+// A response that came before its stream's reset is the request's: the reset
+// ends its body, as in Chrome, whichever the request saw first (the write's lag
+// lets both come while its HEADERS are being written).
+func TestH2ResponseBeforeAResetIsTheRequests(t *testing.T) {
+	addr, _, _ := rawH2Server(t, emptySettings, func(n int32, stream uint32) []byte {
+		if stream == 1 {
+			return answer200(n, stream)
+		}
+		var block, out bytes.Buffer
+		_ = hpack.NewEncoder(&block).WriteField(status200)
+		fr := xhttp2.NewFramer(&out, nil)
+		_ = fr.WriteHeaders(xhttp2.HeadersFrameParam{StreamID: stream, BlockFragment: block.Bytes(),
+			EndHeaders: true})
+		_ = fr.WriteRSTStream(stream, xhttp2.ErrCodeInternal)
+		return out.Bytes()
+	})
+	var dials atomic.Int32
+	var first atomic.Pointer[gateConn]
+	tr := gatedTransport(&dials, &first, true)
+	defer tr.CloseIdleConnections()
+	if errs, _ := h2Gets(tr, addr, 1)(); errs[0] != nil {
+		t.Fatal(errs[0])
+	}
+	first.Load().lag.Store(int64(30 * time.Millisecond))
+	for i := range 20 {
+		req, _ := http.NewRequest("GET", "https://"+addr+"/", nil)
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("try %d: %T %v, want the response", i, err, err)
+		}
+		_, err = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		var se http2.StreamError
+		if !errors.As(err, &se) || se.Code != http2.ErrCodeInternal {
+			t.Fatalf("try %d: the body: %T %v, want the reset's INTERNAL_ERROR", i, err, err)
+		}
 	}
 }
 

@@ -145,22 +145,27 @@ func retryRequest(req *http.Request, err error) *http.Request {
 	return again
 }
 
-// refusedOnly: err refuses this request only, and the protocol still serves the
-// host's other requests: HTTP/2 refused to send it (nothing wrong with the
-// connection), the server refused it without processing it (REFUSED_STREAM, or a
-// GOAWAY that ends the connection, after fhttp's resends: Chrome fails the
-// request then and keeps the protocol, and the transport takes a new
-// connection), or the server asks for HTTP/1.1 and would refuse it again (fhttp
-// has sent it once more if the server did not process it). Racing does not send
-// such a request again.
+// refusedOnly: err refuses this request only, and the protocol and its
+// connection still serve the host's other requests: HTTP/2 refused to send it
+// (nothing wrong with the connection), the server refused its stream without
+// processing it (REFUSED_STREAM, after fhttp's resends: Chrome fails the request
+// then and keeps the session), or the server asks for HTTP/1.1 and would refuse
+// it again (fhttp has sent it once more if the server did not process it).
+// Racing does not send such a request again.
 func refusedOnly(err error) bool {
 	var headerErr *http2.RequestHeaderError
 	var stream http2.StreamError
+	return errors.As(err, &headerErr) || http11Refusal(err) ||
+		errors.As(err, &stream) && stream.Code == http2.ErrCodeRefusedStream
+}
+
+// goAwayRefusal (tamamo): the server's GOAWAY refused the request, which did not
+// go out or was not processed (a NotSentError of the GOAWAY), after fhttp's
+// resends: racing does not send it again, but the connection is gone.
+func goAwayRefusal(err error) bool {
 	var unsent *http2.NotSentError
 	var goAway http2.GoAwayError
-	return errors.As(err, &headerErr) || http11Refusal(err) ||
-		errors.As(err, &stream) && stream.Code == http2.ErrCodeRefusedStream ||
-		errors.As(err, &unsent) && errors.As(unsent.Err, &goAway)
+	return errors.As(err, &unsent) && errors.As(unsent.Err, &goAway)
 }
 
 // http11Refusal (tamamo): err is the refusal of a server that serves the request
@@ -300,6 +305,14 @@ func (pr *protocolRacer) tryUseCachedProtocol(req *http.Request, addr string, ge
 	if req.Context().Err() == nil || cachedProtocol == "h3" {
 		pr.clearProtocolCache(addr)
 		pr.discardTransport(cachedProtocol, addr, transport)
+	}
+	if goAwayRefusal(err) {
+		// tamamo: the server refused it by a GOAWAY, and fhttp has sent it again as
+		// far as Chrome would (kMaxRetryAttempts; not at all after a GOAWAY with an
+		// error): racing does not send it once more. Its connection is gone, so the
+		// later requests race again (above), as Chrome's go through the job
+		// controller after a GOAWAY
+		return nil, err, nil
 	}
 	// Racing sends this request again: only when that is safe (and still wanted).
 	// A transport closed under the request (retired by a sibling's failure) refused
