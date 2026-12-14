@@ -518,81 +518,114 @@ func (c *slowWriteConn) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-// Requests that share a new connection which the server ends before it sends a
-// frame were not sent and fail at once, as in Chrome, which resends a request
-// only on a connection that has shown it works (SpdySession::IsReused): they do
-// not go round new connections with backoff.
+// Requests that share a new connection which the server ends before it answers
+// a request were not sent and fail at once, as in Chrome, which resends a
+// request only on a connection that has shown it works (SpdySession::IsReused:
+// a HEADERS, DATA or PUSH_PROMISE frame, not the SETTINGS that every server
+// sends): they do not go round new connections with backoff. A connection that
+// this client ends for the server's protocol error gives that error to them.
 func TestH2NewConnEndedBeforeAFrameFailsItsQueuedRequests(t *testing.T) {
-	cert := httptest.NewTLSServer(nil)
-	cert.Close()
-	ln, err := stdtls.Listen("tcp", "127.0.0.1:0",
-		&stdtls.Config{Certificates: cert.TLS.Certificates, NextProtos: []string{"h2"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	go func() {
-		for {
-			c, err := ln.Accept()
+	// an empty SETTINGS frame, and one with SETTINGS_INITIAL_WINDOW_SIZE 2^31
+	settings := []byte{0, 0, 0, 4, 0, 0, 0, 0, 0}
+	badSettings := []byte{0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 4, 0x80, 0, 0, 0}
+	for _, tc := range []struct {
+		name  string
+		send  func(c net.Conn)
+		check func(err error) bool
+		want  string
+	}{
+		{"nothing", func(c net.Conn) { time.Sleep(500 * time.Millisecond) }, isNotSent, "NotSentError"},
+		{"settings", func(c net.Conn) {
+			_, _ = c.Write(settings)
+			time.Sleep(500 * time.Millisecond)
+		}, isNotSent, "NotSentError"},
+		{"bad settings", func(c net.Conn) {
+			time.Sleep(900 * time.Millisecond) // every request has taken the connection
+			_, _ = c.Write(badSettings)
+			time.Sleep(time.Second)
+		}, func(err error) bool {
+			var ce http2.ConnectionError
+			return errors.As(err, &ce) && http2.ErrCode(ce) == http2.ErrCodeFlowControl && !isNotSent(err)
+		}, "the FLOW_CONTROL_ERROR"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cert := httptest.NewTLSServer(nil)
+			cert.Close()
+			ln, err := stdtls.Listen("tcp", "127.0.0.1:0",
+				&stdtls.Config{Certificates: cert.TLS.Certificates, NextProtos: []string{"h2"}})
 			if err != nil {
-				return
+				t.Fatal(err)
 			}
+			t.Cleanup(func() { _ = ln.Close() })
 			go func() {
-				defer c.Close()
-				if c.(*stdtls.Conn).Handshake() != nil {
-					return
+				for {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer c.Close()
+						if c.(*stdtls.Conn).Handshake() != nil {
+							return
+						}
+						go func() { _, _ = io.Copy(io.Discard, c) }()
+						tc.send(c) // then the end
+					}()
 				}
-				go func() { _, _ = io.Copy(io.Discard, c) }()
-				time.Sleep(500 * time.Millisecond) // no SETTINGS, then the end
 			}()
-		}
-	}()
-	tr := pingTransport(http2.PingPolicy{})
-	var dials atomic.Int32
-	tr.DialTLSContext = func(ctx context.Context, network, address string, cfg *tls.Config) (net.Conn, error) {
-		dials.Add(1)
-		raw, err := (&net.Dialer{}).DialContext(ctx, network, address)
-		if err != nil {
-			return nil, err
-		}
-		slow := &slowWriteConn{Conn: raw, d: 300 * time.Millisecond}
-		conn := tls.Client(slow, cfg)
-		if err := conn.HandshakeContext(ctx); err != nil {
-			_ = raw.Close()
-			return nil, err
-		}
-		slow.slow.Store(true) // the HEADERS wait in the queue
-		return conn, nil
-	}
-	defer tr.CloseIdleConnections()
-	start := time.Now()
-	var wg sync.WaitGroup
-	took := make([]time.Duration, 4)
-	errs := make([]error, 4)
-	for i := range took {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+ln.Addr().String()+"/", nil)
-			resp, err := tr.RoundTrip(req)
-			if err == nil {
-				_ = resp.Body.Close()
+			tr := pingTransport(http2.PingPolicy{})
+			var dials atomic.Int32
+			tr.DialTLSContext = func(ctx context.Context, network, address string, cfg *tls.Config) (net.Conn, error) {
+				dials.Add(1)
+				raw, err := (&net.Dialer{}).DialContext(ctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				slow := &slowWriteConn{Conn: raw, d: 300 * time.Millisecond}
+				conn := tls.Client(slow, cfg)
+				if err := conn.HandshakeContext(ctx); err != nil {
+					_ = raw.Close()
+					return nil, err
+				}
+				slow.slow.Store(true) // the HEADERS wait in the queue
+				return conn, nil
 			}
-			took[i], errs[i] = time.Since(start), err
-		}()
-		time.Sleep(20 * time.Millisecond)
+			defer tr.CloseIdleConnections()
+			start := time.Now()
+			var wg sync.WaitGroup
+			took := make([]time.Duration, 4)
+			errs := make([]error, 4)
+			for i := range took {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+ln.Addr().String()+"/", nil)
+					resp, err := tr.RoundTrip(req)
+					if err == nil {
+						_ = resp.Body.Close()
+					}
+					took[i], errs[i] = time.Since(start), err
+				}()
+				time.Sleep(20 * time.Millisecond)
+			}
+			wg.Wait()
+			for i, err := range errs {
+				if !tc.check(err) || took[i] > 2*time.Second {
+					t.Errorf("request %d: %T %v after %v, want %s within 2 s", i, err, err, took[i], tc.want)
+				}
+			}
+			if n := dials.Load(); n != 1 {
+				t.Errorf("%d connections, want 1", n)
+			}
+		})
 	}
-	wg.Wait()
-	for i, err := range errs {
-		if err == nil || took[i] > 2*time.Second {
-			t.Errorf("request %d: %v after %v, want an error within 2 s", i, err, took[i])
-		}
-	}
-	if n := dials.Load(); n != 1 {
-		t.Errorf("%d connections, want 1", n)
-	}
+}
+
+func isNotSent(err error) bool {
+	var ns *http2.NotSentError
+	return errors.As(err, &ns)
 }
 
 // A slow uplink that moves a large DATA frame on is not a stuck connection: a

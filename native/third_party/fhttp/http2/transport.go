@@ -387,10 +387,12 @@ type ClientConn struct {
 	// tamamo: a request ended before its response while a write had blocked for a
 	// second or more (noteStuck): no new request, closed once idle
 	stuck atomic.Bool
-	// tamamo: the read loop has read a frame: the connection works, as Chrome's
-	// SpdySession::IsReused (frames_received > 0), for the requests that take it
-	// from then on (RoundTripOpt)
-	sawFrame atomic.Bool
+	// tamamo: the server has answered on the connection, a HEADERS, DATA or
+	// PUSH_PROMISE frame (not SETTINGS, which every server sends first): the
+	// connection works, as Chrome's SpdySession::IsReused (frames_received > 0,
+	// BufferedSpdyFramer), for the requests that take it from then on
+	// (RoundTripOpt)
+	answered atomic.Bool
 	// tamamo: when the socket write in progress began or last moved on
 	// (monoNow), 0 with none (failedWriter)
 	writingSince atomic.Int64
@@ -659,7 +661,7 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 	addr := authorityAddr(req.URL.Scheme, req.URL.Host)
 	goAwayRetried := false // tamamo: see below
 	http11Retried := false
-	resends := 0 // tamamo: at once on a new connection, see below
+	pingResends, lostResends := 0, 0 // tamamo: at once on another connection, see below
 	for retry := 0; ; retry++ {
 		var cc *ClientConn
 		var err error
@@ -683,8 +685,8 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 		reused := !atomic.CompareAndSwapUint32(&cc.reused, 0, 1)
 		// tamamo: the connection had shown that it works when the request took it,
 		// as Chrome's SpdyHttpStream::IsConnectionReused, taken when the stream is
-		// created: the server had sent a frame on it
-		proven := reused && cc.sawFrame.Load()
+		// created: the server had answered on it
+		proven := reused && cc.answered.Load()
 		traceGotConn(req, cc, reused)
 		res, gotErrAfterReqBodyWrite, err := cc.roundTrip(req)
 		bodyKept = !gotErrAfterReqBodyWrite
@@ -696,10 +698,19 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 			err = ErrPingFailed
 		}
 		hw, headersFailed := err.(headersNotWritten)
+		drainErr := cc.drainErr.Load()
 		if headersFailed {
 			err = hw.err
+			if drainErr != nil {
+				// tamamo: this client closes the connection for the server's protocol
+				// error (goAwayBeforeClose): the requests whose HEADERS did not go out
+				// fail with that error, whatever ended their write, and do not go out
+				// again, as Chrome's DoDrainSession fails them (it resends none for an
+				// HTTP/2 protocol error)
+				err, hw.resend = *drainErr, false
+			}
 		}
-		if !reused && err == errClientConnUnusable || headersFailed && !proven {
+		if !reused && err == errClientConnUnusable || headersFailed && !proven && drainErr == nil {
 			// tamamo: the first request to take a new connection, or one whose HEADERS
 			// did not go out on a connection that had not shown it works, which the
 			// server ended before the request went out (or while its HEADERS were being
@@ -708,7 +719,9 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 			// connection that worked), rather than on new connections with backoff (1,
 			// 2, 4... s) until the timeout; a GOAWAY (a server that drains) is tried
 			// once more at once, on a new connection. net.ErrClosed: this client closed
-			// it (CloseIdleConnections), as before.
+			// it (CloseIdleConnections), as before. Not when this client closed it for
+			// the server's protocol error (drainErr): that error is the request's, as
+			// in Chrome (ERR_HTTP2_PROTOCOL_ERROR and the like).
 			dead := cc.deadReason(req.Context())
 			if headersFailed && errors.Is(dead, net.ErrClosed) {
 				dead = err // the read loop saw only the close: the write's error tells
@@ -739,24 +752,24 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 			}
 			return nil, unprocessed.notProcessed()
 		}
-		if errors.Is(err, ErrPingFailed) && resends < t.Pings.Resends {
+		if errors.Is(err, ErrPingFailed) && pingResends < t.Pings.Resends {
 			// tamamo: a request that a failed PING ended before its response goes out
 			// again at once, on another connection (PingPolicy.Resends)
 			if again, rerr := shouldRetryRequest(req, errClientConnUnusable, gotErrAfterReqBodyWrite); rerr == nil {
-				resends++
+				pingResends++
 				retryWith(again)
 				retry--
 				continue
 			}
 		}
-		if headersFailed && hw.resend && proven && resends < t.lostResends() {
+		if headersFailed && hw.resend && proven && lostResends < maxLostResends {
 			// tamamo: HEADERS that waited in the queue of a connection that worked and
 			// was lost (its end, a GOAWAY, a write that failed) did not go out: the
 			// request goes again at once on another connection, as Chrome resends a
 			// request that such a connection lost before its response
-			// (ShouldResendRequest), within the same count as the PING's resends
+			// (ShouldResendRequest)
 			if again, rerr := shouldRetryRequest(req, errClientConnUnusable, gotErrAfterReqBodyWrite); rerr == nil {
-				resends++
+				lostResends++
 				retryWith(again)
 				retry--
 				continue
@@ -793,16 +806,14 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 	}
 }
 
-// lostResends (tamamo): how many times a request goes out again at once when a
-// connection that worked is lost before the request's HEADERS went out (and
-// after a failed PING, PingPolicy.Resends): the browser's count, Chrome 2
-// (kMaxRetryAttempts), Firefox 9; 2 for other clients.
-func (t *Transport) lostResends() int {
-	if t.Pings.Resends > 0 {
-		return t.Pings.Resends
-	}
-	return 2
-}
+// maxLostResends (tamamo): how many times a request goes out again at once when
+// a connection that worked is lost before the request's HEADERS went out:
+// Chrome's kMaxRetryAttemptsOnConnectionErrors, a count apart from that of the
+// failed PING's resends (kMaxRetryAttempts, PingPolicy.Resends). Firefox counts
+// all its restarts together, 9 at most, which tamamo does not do. A request comes
+// back only from another connection that had worked when it took it, so the
+// count seldom passes 1.
+const maxLostResends = 50
 
 // CloseIdleConnections closes any connections which were previously
 // connected from previous requests but are now sitting idle.
@@ -2826,8 +2837,11 @@ func (rl *clientConnReadLoop) run() error {
 		if t != nil {
 			t.Reset(readIdleTimeout)
 		}
-		if err == nil && !cc.sawFrame.Load() {
-			cc.sawFrame.Store(true) // tamamo
+		if err == nil && !cc.answered.Load() {
+			switch f.(type) {
+			case *MetaHeadersFrame, *DataFrame, *MetaPushPromiseFrame:
+				cc.answered.Store(true) // tamamo
+			}
 		}
 		if err != nil {
 			cc.vlogf("http2: Transport readFrame error on conn %p: (%T) %v", cc, err, err)
