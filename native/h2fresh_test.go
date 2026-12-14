@@ -511,6 +511,53 @@ func TestFreshConnHeadersAfterGoAway(t *testing.T) {
 	}
 }
 
+// A server that drains every new connection before the request's HEADERS go out
+// on it (their write fails, the read loop saw the GOAWAY): the request goes again
+// at once twice, counted as the other refusals (maxAttempts), and then fails as
+// not sent, rather than going round new connections until its timeout.
+func TestFreshConnHeadersAfterGoAwayFailAfterTheResends(t *testing.T) {
+	var frames bytes.Buffer
+	if err := http2.NewFramer(&frames, nil).WriteGoAway(0, http2.ErrCodeNo, nil); err != nil {
+		t.Fatal(err)
+	}
+	closed := &net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed}
+	var dials atomic.Int32
+	var last atomic.Pointer[failingConn]
+	tr := &http2.Transport{
+		DialTLSContext: func(context.Context, string, string, *tls.Config) (net.Conn, error) {
+			if dials.Add(1) > 10 {
+				return nil, errSecondConn
+			}
+			conn := newFailingConn(closed, nil)
+			conn.frames = bytes.NewReader(frames.Bytes())
+			last.Store(conn)
+			return conn, nil
+		},
+	}
+	defer tr.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { last.Load().fail.Store(true) },
+	})
+	req, err := http.NewRequestWithContext(ctx, "POST", "https://example.test/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	resp, err := tr.RoundTrip(req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	var goAway http2.GoAwayError
+	if !isNotSent(err) || !errors.As(err, &goAway) || goAway.ErrCode != http2.ErrCodeNo {
+		t.Fatalf("%T: %v", err, err)
+	}
+	if n := dials.Load(); n != 3 || time.Since(start) > 2*time.Second {
+		t.Errorf("%d connections in %v, want 3 at once", n, time.Since(start))
+	}
+}
+
 // The copy of the body that the retry took (GetBody) is closed when the retry
 // gets no connection; the request's own body is left as it was, for net/http.
 func TestRetryBodyCopyClosedWithoutAConnection(t *testing.T) {

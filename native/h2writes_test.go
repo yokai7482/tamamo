@@ -20,6 +20,7 @@ import (
 
 	http "github.com/bogdanfinn/fhttp"
 	"github.com/bogdanfinn/fhttp/http2"
+	"github.com/bogdanfinn/fhttp/httptrace"
 	tls "github.com/bogdanfinn/utls"
 	xhttp2 "golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
@@ -506,12 +507,14 @@ func TestH2QueuedHeadersOfAnEndedConnGoOnANewOne(t *testing.T) {
 
 // gateConn: a client's socket whose writes past the first pass ones wait until
 // open, or until it is closed (as the transport does when it gives the
-// connection up), and then go on, to the closed socket in that case.
+// connection up), and then go on, to the closed socket in that case. A write
+// returns lag after its bytes went out.
 type gateConn struct {
 	net.Conn
 	pass atomic.Int32
 	gate chan struct{}
 	once sync.Once
+	lag  atomic.Int64
 }
 
 func newGateConn(c net.Conn) *gateConn {
@@ -526,7 +529,9 @@ func (c *gateConn) Write(p []byte) (int, error) {
 	if c.pass.Add(-1) < 0 {
 		<-c.gate
 	}
-	return c.Conn.Write(p)
+	n, err := c.Conn.Write(p)
+	time.Sleep(time.Duration(c.lag.Load()))
+	return n, err
 }
 
 func (c *gateConn) Close() error { c.open(); return c.Conn.Close() }
@@ -561,9 +566,9 @@ func gatedTransport(dials *atomic.Int32, first *atomic.Pointer[gateConn], more b
 
 // rawH2Server: an HTTP/2 server that sends hello after the TLS handshake (its
 // SETTINGS, or nothing) and answers each request on its nth connection with the
-// fields of answer(n), unless answer or they are nil. send writes bytes on its
-// latest connection; end closes it.
-func rawH2Server(t *testing.T, hello []byte, answer func(n int32) []hpack.HeaderField) (addr string,
+// frames of answer(n, stream), unless answer or they are nil. send writes bytes
+// on its latest connection; end closes it.
+func rawH2Server(t *testing.T, hello []byte, answer func(n int32, stream uint32) []byte) (addr string,
 	send func([]byte), end func()) {
 	cert := httptest.NewTLSServer(nil)
 	cert.Close()
@@ -606,19 +611,14 @@ func rawH2Server(t *testing.T, hello []byte, answer func(n int32) []hpack.Header
 						return
 					}
 					h, ok := f.(*xhttp2.HeadersFrame)
-					if !ok || answer == nil || answer(n) == nil {
+					if !ok || answer == nil {
 						continue
 					}
-					var block, out bytes.Buffer
-					enc := hpack.NewEncoder(&block)
-					for _, field := range answer(n) {
-						_ = enc.WriteField(field)
+					if out := answer(n, h.StreamID); out != nil {
+						wmu.Lock()
+						_, _ = c.Write(out)
+						wmu.Unlock()
 					}
-					_ = xhttp2.NewFramer(&out, nil).WriteHeaders(xhttp2.HeadersFrameParam{StreamID: h.StreamID,
-						BlockFragment: block.Bytes(), EndStream: true, EndHeaders: true})
-					wmu.Lock()
-					_, _ = c.Write(out.Bytes())
-					wmu.Unlock()
 				}
 			}()
 		}
@@ -664,8 +664,51 @@ func h2Gets(tr *http2.Transport, addr string, n int) (wait func() ([]error, []ti
 }
 
 // answer200: a response of status 200 on every connection (rawH2Server).
-func answer200(int32) []hpack.HeaderField {
-	return []hpack.HeaderField{{Name: ":status", Value: "200"}}
+func answer200(_ int32, stream uint32) []byte {
+	return responseFrames(stream, false, status200)
+}
+
+var (
+	status200 = hpack.HeaderField{Name: ":status", Value: "200"}
+	badField  = hpack.HeaderField{Name: "Bad Name", Value: "x"} // an invalid field name
+)
+
+// responseFrames: a response that ends stream, with fields: a HEADERS frame, or
+// with split a HEADERS frame of the first field and a CONTINUATION of the rest.
+func responseFrames(stream uint32, split bool, fields ...hpack.HeaderField) []byte {
+	var block, out bytes.Buffer
+	enc := hpack.NewEncoder(&block)
+	first := 0
+	for i, field := range fields {
+		_ = enc.WriteField(field)
+		if i == 0 {
+			first = block.Len()
+		}
+	}
+	fr := xhttp2.NewFramer(&out, nil)
+	if !split {
+		first = block.Len()
+	}
+	_ = fr.WriteHeaders(xhttp2.HeadersFrameParam{StreamID: stream, BlockFragment: block.Bytes()[:first],
+		EndStream: true, EndHeaders: !split})
+	if split {
+		_ = fr.WriteContinuation(stream, true, block.Bytes()[first:])
+	}
+	return out.Bytes()
+}
+
+// goAwayFrame: a GOAWAY of the server's.
+func goAwayFrame(last uint32, code xhttp2.ErrCode) []byte {
+	var out bytes.Buffer
+	_ = xhttp2.NewFramer(&out, nil).WriteGoAway(last, code, nil)
+	return out.Bytes()
+}
+
+// resetFrame: a RST_STREAM of the server's.
+func resetFrame(stream uint32, code xhttp2.ErrCode) []byte {
+	var out bytes.Buffer
+	_ = xhttp2.NewFramer(&out, nil).WriteRSTStream(stream, code)
+	return out.Bytes()
 }
 
 var (
@@ -788,36 +831,198 @@ func TestH2ProvenConnProtocolErrorFailsItsQueuedRequests(t *testing.T) {
 
 // A response whose header block is refused (an invalid field: a stream error)
 // shows that the server answers on the connection, as Chrome counts the HEADERS
-// before it decodes them: a request whose HEADERS waited in its queue when it was
-// lost goes again on a new connection.
+// (or PUSH_PROMISE) before it decodes them, whichever frame of the block holds
+// the field: a request whose HEADERS waited in its queue when it was lost goes
+// again on a new connection.
 func TestH2InvalidResponseHeadersShowTheConnWorks(t *testing.T) {
-	addr, _, end := rawH2Server(t, emptySettings, func(n int32) []hpack.HeaderField {
-		if n == 1 {
-			return []hpack.HeaderField{{Name: ":status", Value: "200"}, {Name: "Bad Name", Value: "x"}}
+	for _, tc := range []struct {
+		name  string
+		frame func(stream uint32) []byte
+	}{
+		{"headers", func(stream uint32) []byte { return responseFrames(stream, false, status200, badField) }},
+		{"continuation", func(stream uint32) []byte { return responseFrames(stream, true, status200, badField) }},
+		{"push promise", func(stream uint32) []byte {
+			var block, out bytes.Buffer
+			_ = hpack.NewEncoder(&block).WriteField(badField)
+			_ = xhttp2.NewFramer(&out, nil).WritePushPromise(xhttp2.PushPromiseParam{StreamID: stream,
+				PromiseID: 2, BlockFragment: block.Bytes(), EndHeaders: true})
+			return out.Bytes()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, _, end := rawH2Server(t, emptySettings, func(n int32, stream uint32) []byte {
+				if n == 1 {
+					return tc.frame(stream)
+				}
+				return answer200(n, stream)
+			})
+			var dials atomic.Int32
+			var first atomic.Pointer[gateConn]
+			tr := gatedTransport(&dials, &first, true)
+			defer tr.CloseIdleConnections()
+			errs, _ := h2Gets(tr, addr, 1)()
+			var se http2.StreamError
+			if !errors.As(errs[0], &se) || se.Code != http2.ErrCodeProtocol {
+				t.Fatalf("the invalid response: %T %v", errs[0], errs[0])
+			}
+			first.Load().pass.Store(0)
+			wait := h2Gets(tr, addr, 2)
+			time.Sleep(300 * time.Millisecond) // the first HEADERS wait at the gate, the second in the queue
+			end()
+			errs, _ = wait()
+			if errs[1] != nil {
+				t.Errorf("the queued request: %T %v", errs[1], errs[1])
+			}
+			if n := dials.Load(); n != 2 {
+				t.Errorf("%d connections, want 2", n)
+			}
+		})
+	}
+}
+
+// A request that the server's GOAWAY without an error refused keeps that refusal
+// when the connection then fails for the server's protocol error: it goes again
+// on a new connection, as Chrome failed it at the GOAWAY
+// (ERR_HTTP2_SERVER_REFUSED_STREAM) and resent it. So does the one whose HEADERS
+// were being written, above the GOAWAY's last stream ID.
+func TestH2GoAwayRefusalOutlivesALaterProtocolError(t *testing.T) {
+	addr, send, _ := rawH2Server(t, emptySettings, func(n int32, stream uint32) []byte {
+		if n == 1 && stream > 1 {
+			return nil
 		}
-		return answer200(n)
+		return answer200(n, stream)
 	})
 	var dials atomic.Int32
 	var first atomic.Pointer[gateConn]
 	tr := gatedTransport(&dials, &first, true)
 	defer tr.CloseIdleConnections()
-	errs, _ := h2Gets(tr, addr, 1)()
-	var se http2.StreamError
-	if !errors.As(errs[0], &se) || se.Code != http2.ErrCodeProtocol {
-		t.Fatalf("the invalid response: %T %v", errs[0], errs[0])
+	if errs, _ := h2Gets(tr, addr, 1)(); errs[0] != nil {
+		t.Fatal(errs[0])
 	}
 	first.Load().pass.Store(0)
 	wait := h2Gets(tr, addr, 2)
 	time.Sleep(300 * time.Millisecond) // the first HEADERS wait at the gate, the second in the queue
-	end()
-	errs, _ = wait()
-	if errs[1] != nil {
-		t.Errorf("the queued request: %T %v", errs[1], errs[1])
+	send(append(goAwayFrame(1, xhttp2.ErrCodeNo), badSettings...))
+	errs, _ := wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("request %d: %T %v", i, err, err)
+		}
 	}
 	if n := dials.Load(); n != 2 {
 		t.Errorf("%d connections, want 2", n)
 	}
 }
+
+// A request that waits for a stream of the connection (StrictMaxConcurrentStreams)
+// gets the server's GOAWAY at once, and goes on a new connection, as Chrome's
+// pending stream requests do; it does not wait for the connection to end.
+func TestH2GoAwayRefusesARequestThatWaitsForAStream(t *testing.T) {
+	oneStream := []byte{0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1} // SETTINGS_MAX_CONCURRENT_STREAMS 1
+	addr, send, _ := rawH2Server(t, oneStream, func(n int32, stream uint32) []byte {
+		if n == 1 {
+			return nil // the first request waits for its response
+		}
+		return answer200(n, stream)
+	})
+	var dials atomic.Int32
+	var first atomic.Pointer[gateConn]
+	tr := gatedTransport(&dials, &first, true)
+	tr.StrictMaxConcurrentStreams = true
+	defer tr.CloseIdleConnections()
+	wait := h2Gets(tr, addr, 2)
+	time.Sleep(300 * time.Millisecond) // the first request has the stream, the second waits for it
+	refused := time.Now()
+	send(goAwayFrame(1, xhttp2.ErrCodeNo))
+	time.AfterFunc(1500*time.Millisecond, func() { _ = first.Load().Close() }) // the first request ends
+	errs, at := wait()
+	if errs[1] != nil || at[1].Sub(refused) > time.Second {
+		t.Errorf("the waiting request: %T %v after %v, want a response at once", errs[1], errs[1],
+			at[1].Sub(refused))
+	}
+	if n := dials.Load(); n != 2 {
+		t.Errorf("%d connections, want 2", n)
+	}
+}
+
+// A GOAWAY with an error that refuses a stream fails its request, even if a
+// REFUSED_STREAM of the stream follows it: Chrome removes the stream at the
+// GOAWAY (ERR_HTTP2_PROTOCOL_ERROR), and the reset finds none. Before, either
+// could end the request when both came while its HEADERS were being written (the
+// write's lag), and the reset sent it again.
+func TestH2GoAwayWithAnErrorOutranksALaterRefusedStream(t *testing.T) {
+	for i := range 20 {
+		addr, _, _ := rawH2Server(t, emptySettings, func(n int32, stream uint32) []byte {
+			if stream == 1 {
+				return answer200(n, stream)
+			}
+			return append(goAwayFrame(1, xhttp2.ErrCodeEnhanceYourCalm),
+				resetFrame(stream, xhttp2.ErrCodeRefusedStream)...)
+		})
+		var dials atomic.Int32
+		var first atomic.Pointer[gateConn]
+		tr := gatedTransport(&dials, &first, true)
+		if errs, _ := h2Gets(tr, addr, 1)(); errs[0] != nil {
+			t.Fatal(errs[0])
+		}
+		first.Load().lag.Store(int64(30 * time.Millisecond))
+		errs, _ := h2Gets(tr, addr, 1)()
+		tr.CloseIdleConnections()
+		var goAway http2.GoAwayError
+		if !isNotSent(errs[0]) || !errors.As(errs[0], &goAway) || goAway.ErrCode != http2.ErrCodeEnhanceYourCalm {
+			t.Fatalf("try %d: %T %v, want the GOAWAY's ENHANCE_YOUR_CALM", i, errs[0], errs[0])
+		}
+		if n := dials.Load(); n != 1 {
+			t.Fatalf("try %d: %d connections, want 1", i, n)
+		}
+	}
+}
+
+// A request whose context ends while it is set up to go again (its body by
+// GetBody, after a REFUSED_STREAM) does not go out again: it takes no connection.
+func TestH2RefusedRequestEndedByItsContextIsNotResent(t *testing.T) {
+	refused := make(chan struct{})
+	addr, _, _ := rawH2Server(t, emptySettings, func(n int32, stream uint32) []byte {
+		if stream == 1 {
+			close(refused)
+			return resetFrame(stream, xhttp2.ErrCodeRefusedStream)
+		}
+		return answer200(n, stream)
+	})
+	var dials atomic.Int32
+	var first atomic.Pointer[gateConn]
+	tr := gatedTransport(&dials, &first, true)
+	defer tr.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var conns atomic.Int32
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { conns.Add(1) },
+	})
+	// the body's writer has taken the body when the reset comes, so that the
+	// request goes again with a copy (GetBody)
+	body := io.MultiReader(readerFunc(func([]byte) (int, error) { <-refused; return 0, io.EOF }))
+	req, _ := http.NewRequestWithContext(ctx, "POST", "https://"+addr+"/", body)
+	req.ContentLength = -1
+	req.GetBody = func() (io.ReadCloser, error) {
+		cancel()
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	resp, err := tr.RoundTrip(req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("%T %v, want context.Canceled", err, err)
+	}
+	if n := conns.Load(); n != 1 {
+		t.Errorf("the request took a connection %d times, want 1", n)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 // A slow uplink that moves a large DATA frame on is not a stuck connection: a
 // request that ends meanwhile leaves the connection to the next ones.

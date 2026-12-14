@@ -648,11 +648,12 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 	// retryWith: the request goes out again as again: itself, with its body
 	// unread, or a copy with another body (GetBody, shouldRetryRequest), and the
 	// body it leaves is closed
+	resent := false
 	retryWith := func(again *http.Request) {
 		if again != req {
 			closeKept()
 		}
-		req, bodyKept = again, true
+		req, bodyKept, resent = again, true, true
 	}
 	if !(req.URL.Scheme == "https" || (req.URL.Scheme == "http" && t.AllowHTTP)) {
 		return nil, errors.New("http2: unsupported scheme")
@@ -668,6 +669,13 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 	for retry := 0; ; retry++ {
 		var cc *ClientConn
 		var err error
+		if resent {
+			// tamamo: a request whose context ended while it was set up to go again
+			// (GetBody) does not go out
+			if err := req.Context().Err(); err != nil {
+				return nil, err
+			}
+		}
 		if http11Retried {
 			// tamamo: a request that a GOAWAY asking for HTTP/1.1 did not process goes
 			// on a connection of its own, so that a refusal there is of this request
@@ -704,13 +712,15 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 		drainErr := cc.drainErr.Load()
 		if headersFailed {
 			err = hw.err
-			if drainErr != nil {
+			if drainErr != nil && hw.err != errClientConnGotGoAway {
 				// tamamo: this client closes the connection for the server's protocol
 				// error or a failed PING (goAwayBeforeClose): the requests whose HEADERS
 				// did not go out fail with that error, whatever ended their write, as
 				// Chrome's DoDrainSession fails them. One that a protocol error ended does
 				// not go out again (Chrome resends none for an HTTP/2 protocol error); one
-				// that a failed PING ended, under PingPolicy.Resends (below).
+				// that a failed PING ended, under PingPolicy.Resends (below). One that the
+				// server's GOAWAY refused before keeps that refusal, as Chrome's
+				// StartGoingAway failed it then (ERR_HTTP2_SERVER_REFUSED_STREAM).
 				err, hw.resend = *drainErr, false
 			}
 		}
@@ -1245,6 +1255,9 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 	for cs := range cc.unsent {
 		cc.refuseLocked(cs, headersNotWritten{err: errClientConnGotGoAway, resend: true})
 	}
+	// tamamo: and a request that waits for a stream (awaitOpenSlotForRequest) gets
+	// the refusal at once, as Chrome's pending stream requests do
+	cc.cond.Broadcast()
 }
 
 // CanTakeNewRequest reports whether the connection can take a new request,
@@ -1837,6 +1850,17 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 		started := hasBody && cs.stopBodyWrite(bodyWriter)
 		cc.forgetStreamID(cs.ID)
 		traceWroteRequest(cs.trace, werr)
+		select {
+		case re := <-cs.resc:
+			// tamamo: the server's GOAWAY refused the stream before (setGoAway): that
+			// refusal is the request's, whatever ended the write then (this client
+			// closing the connection for a protocol error, say), as Chrome closes the
+			// stream at the GOAWAY (ERR_HTTP2_SERVER_REFUSED_STREAM)
+			if _, ok := re.err.(http11Unprocessed); ok || re.err == errClientConnGotGoAway {
+				return nil, started, re.err
+			}
+		default:
+		}
 
 		return nil, started, headersNotWritten{err: werr, resend: true}
 	}
@@ -1919,6 +1943,14 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 			cs.resetRequest(hasBody, bodyWriter)
 			return nil, hasBody, errRequestCanceled
 		case <-cs.peerReset:
+			select {
+			case re := <-readLoopResCh:
+				// tamamo: what the read loop gave the stream before its reset ends it:
+				// a response, or the refusal of a GOAWAY (setGoAway), as Chrome removes
+				// the stream at the GOAWAY and a later RST_STREAM finds none
+				return handleReadLoopResponse(re)
+			default:
+			}
 			// processResetStream already removed the
 			// stream from the streams map; no need for
 			// forgetStreamID.
