@@ -2,7 +2,7 @@ diff --git a/racer_test.go b/racer_test.go
 new file mode 100644
 --- /dev/null
 +++ b/racer_test.go
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,166 @@
 +package tls_client
 +
 +// tamamo: which failures of an HTTP/2 transport make the racer forget it, so that
@@ -24,15 +24,22 @@ new file mode 100644
 +const racerTestAddr = "example.com:443"
 +
 +func newTestRacer(dropped *[]http.RoundTripper) *protocolRacer {
-+	return &protocolRacer{
++	pr := &protocolRacer{
 +		protocolCache:       map[string]string{},
 +		broken:              map[string]brokenHTTP3{},
 +		cachedTransports:    map[string]http.RoundTripper{},
 +		cachedTransportsLck: &sync.Mutex{},
-+		dropTransport: func(_ string, stale http.RoundTripper) {
-+			*dropped = append(*dropped, stale)
-+		},
 +	}
++	// as the round tripper's own (dropCachedTransport)
++	pr.dropTransport = func(addr string, stale http.RoundTripper) {
++		*dropped = append(*dropped, stale)
++		pr.cachedTransportsLck.Lock()
++		if pr.cachedTransports[addr] == stale {
++			delete(pr.cachedTransports, addr)
++		}
++		pr.cachedTransportsLck.Unlock()
++	}
++	return pr
 +}
 +
 +var http2Failures = []struct {
@@ -107,5 +114,58 @@ new file mode 100644
 +				t.Fatalf("transports dropped %d, want forgotten %v", len(dropped), c.forgotten)
 +			}
 +		})
++	}
++}
++
++// a failure of the HTTP/2 transport that a concurrent race has remembered for the
++// host makes the next request race again, as a failure of the remembered protocol
++// does (tryUseCachedProtocol), and as Chrome's next request goes through the job
++// controller once the session is gone; a refusal of this request only keeps it
++func TestRacer_RacedHTTP2FailureForgetsTheRememberedProtocol(t *testing.T) {
++	for _, c := range http2Failures {
++		t.Run(c.name, func(t *testing.T) {
++			var dropped []http.RoundTripper
++			pr := newTestRacer(&dropped)
++			ft := &failingTransport{err: c.err}
++			pr.cachedTransports[racerTestAddr] = ft // a concurrent race dialed it and won
++			pr.protocolCache[racerTestAddr] = "h2"
++			getTransport := func(*http.Request, string) error {
++				t.Error("dialed again")
++				return nil
++			}
++			h3Failed := make(chan struct{})
++			close(h3Failed)
++			results := make(chan racingResult, 1)
++			req, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)
++
++			pr.attemptHTTP2(req, racerTestAddr, getTransport, newRaceGate(), h3Failed, results)
++			if r := <-results; r.err != c.err {
++				t.Fatalf("got %v, want %v", r.err, c.err)
++			}
++			if _, remembered := pr.protocolCache[racerTestAddr]; remembered == c.forgotten {
++				t.Fatalf("protocol remembered %v, want forgotten %v", remembered, c.forgotten)
++			}
++		})
++	}
++}
++
++func TestRacer_ForgetHTTP2KeepsANewerTransportAndHTTP3(t *testing.T) {
++	var dropped []http.RoundTripper
++	failed, newer := &failingTransport{}, &failingTransport{}
++
++	pr := newTestRacer(&dropped)
++	pr.cachedTransports[racerTestAddr] = newer
++	pr.protocolCache[racerTestAddr] = "h2"
++	pr.forgetHTTP2(racerTestAddr, failed)
++	if pr.protocolCache[racerTestAddr] != "h2" {
++		t.Fatal("HTTP/2 forgotten with a newer transport")
++	}
++
++	pr = newTestRacer(&dropped)
++	pr.cachedTransports[racerTestAddr] = failed
++	pr.protocolCache[racerTestAddr] = "h3"
++	pr.forgetHTTP2(racerTestAddr, failed)
++	if pr.protocolCache[racerTestAddr] != "h3" {
++		t.Fatal("HTTP/3 forgotten after an HTTP/2 failure")
 +	}
 +}

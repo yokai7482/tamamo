@@ -1377,7 +1377,7 @@ diff --git a/racer.go b/racer.go
  	}
  
  	// For HTTP/2, use the standard transport creation
-@@ -155,76 +363,145 @@
+@@ -155,76 +363,147 @@
  }
  
  func (pr *protocolRacer) startRace(req *http.Request, addr string, getTransportFunc func(*http.Request, string) error) (*http.Response, error) {
@@ -1540,7 +1540,9 @@ diff --git a/racer.go b/racer.go
 +		// tamamo: as after a failure of the remembered protocol (tryUseCachedProtocol):
 +		// the next race dials again instead of taking this transport for a working
 +		// connection, which claimed the request without a handshake even while TCP
-+		// kept failing and HTTP/3 would have connected
++		// kept failing and HTTP/3 would have connected; when a concurrent race has
++		// remembered HTTP/2 with this transport, the next request races again too
++		pr.forgetHTTP2(addr, h2Transport)
 +		pr.discardTransport("h2", addr, h2Transport)
 +	}
  	resultCh <- racingResult{protocol: "h2", response: resp, err: err}
@@ -1574,7 +1576,7 @@ diff --git a/racer.go b/racer.go
  }
  
  // roundTrip sends the request over transport and, when the dial underneath
-@@ -239,12 +516,30 @@
+@@ -239,12 +518,30 @@
  // the transport stored under that key dials through the round tripper. The
  // HTTP/3 transport brings its own dialer and never reports this.
  func (pr *protocolRacer) roundTrip(transport http.RoundTripper, req *http.Request, addr string) (*http.Response, error) {
@@ -1608,7 +1610,7 @@ diff --git a/racer.go b/racer.go
  }
  
  func (pr *protocolRacer) getTransportKey(protocol, addr string) string {
-@@ -260,22 +555,70 @@
+@@ -260,22 +557,90 @@
  	pr.protocolCacheMu.Unlock()
  }
  
@@ -1637,6 +1639,26 @@ diff --git a/racer.go b/racer.go
 +			closeTransport(transport)
 +		}
 +	}
++}
++
++// forgetHTTP2 (tamamo): a race's HTTP/2 transport failed a request. When a
++// concurrent race has remembered HTTP/2 for the host with this transport, that is
++// forgotten as after a failure of the remembered protocol (tryUseCachedProtocol):
++// the next request races again instead of dialing HTTP/2 alone, as Chrome's goes
++// through the job controller once the session is gone. A newer transport, or
++// HTTP/3 remembered meanwhile, is left alone. Call it before discardTransport.
++func (pr *protocolRacer) forgetHTTP2(addr string, failed http.RoundTripper) {
++	pr.cachedTransportsLck.Lock()
++	current := pr.cachedTransports[addr] == failed
++	pr.cachedTransportsLck.Unlock()
++	if !current {
++		return
++	}
++	pr.protocolCacheMu.Lock()
++	if pr.protocolCache[addr] == "h2" {
++		delete(pr.protocolCache, addr)
++	}
++	pr.protocolCacheMu.Unlock()
 +}
 +
 +// discardTransport forgets a cached transport that failed a request so the next
@@ -1688,7 +1710,7 @@ diff --git a/racer.go b/racer.go
  }
  
  func (pr *protocolRacer) handleCachedProtocolError(err error, addr string, req *http.Request) {
-@@ -296,12 +639,14 @@
+@@ -296,12 +661,14 @@
  		http3PriorityParam:     pr.http3PriorityParam,
  		http3PseudoHeaderOrder: pr.http3PseudoHeaderOrder,
  		http3SendGreaseFrames:  pr.http3SendGreaseFrames,

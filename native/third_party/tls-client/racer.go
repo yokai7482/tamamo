@@ -498,7 +498,9 @@ func (pr *protocolRacer) attemptHTTP2(req *http.Request, addr string, getTranspo
 		// tamamo: as after a failure of the remembered protocol (tryUseCachedProtocol):
 		// the next race dials again instead of taking this transport for a working
 		// connection, which claimed the request without a handshake even while TCP
-		// kept failing and HTTP/3 would have connected
+		// kept failing and HTTP/3 would have connected; when a concurrent race has
+		// remembered HTTP/2 with this transport, the next request races again too
+		pr.forgetHTTP2(addr, h2Transport)
 		pr.discardTransport("h2", addr, h2Transport)
 	}
 	resultCh <- racingResult{protocol: "h2", response: resp, err: err}
@@ -579,6 +581,26 @@ func (pr *protocolRacer) cacheWinningProtocol(addr, protocol string, transport h
 			closeTransport(transport)
 		}
 	}
+}
+
+// forgetHTTP2 (tamamo): a race's HTTP/2 transport failed a request. When a
+// concurrent race has remembered HTTP/2 for the host with this transport, that is
+// forgotten as after a failure of the remembered protocol (tryUseCachedProtocol):
+// the next request races again instead of dialing HTTP/2 alone, as Chrome's goes
+// through the job controller once the session is gone. A newer transport, or
+// HTTP/3 remembered meanwhile, is left alone. Call it before discardTransport.
+func (pr *protocolRacer) forgetHTTP2(addr string, failed http.RoundTripper) {
+	pr.cachedTransportsLck.Lock()
+	current := pr.cachedTransports[addr] == failed
+	pr.cachedTransportsLck.Unlock()
+	if !current {
+		return
+	}
+	pr.protocolCacheMu.Lock()
+	if pr.protocolCache[addr] == "h2" {
+		delete(pr.protocolCache, addr)
+	}
+	pr.protocolCacheMu.Unlock()
 }
 
 // discardTransport forgets a cached transport that failed a request so the next
