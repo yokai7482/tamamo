@@ -1,0 +1,111 @@
+diff --git a/racer_test.go b/racer_test.go
+new file mode 100644
+--- /dev/null
++++ b/racer_test.go
+@@ -0,0 +1,106 @@
++package tls_client
++
++// tamamo: which failures of an HTTP/2 transport make the racer forget it, so that
++// the next request dials again instead of taking it for a working connection, and
++// which failures the racer sends again
++
++import (
++	"sync"
++	"testing"
++
++	http "github.com/bogdanfinn/fhttp"
++	"github.com/bogdanfinn/fhttp/http2"
++)
++
++type failingTransport struct{ err error }
++
++func (f *failingTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, f.err }
++
++const racerTestAddr = "example.com:443"
++
++func newTestRacer(dropped *[]http.RoundTripper) *protocolRacer {
++	return &protocolRacer{
++		protocolCache:       map[string]string{},
++		broken:              map[string]brokenHTTP3{},
++		cachedTransports:    map[string]http.RoundTripper{},
++		cachedTransportsLck: &sync.Mutex{},
++		dropTransport: func(_ string, stale http.RoundTripper) {
++			*dropped = append(*dropped, stale)
++		},
++	}
++}
++
++var http2Failures = []struct {
++	name      string
++	err       error
++	forgotten bool // the transport (and the remembered protocol) is dropped
++	sentAgain bool // the remembered protocol hands a GET back to racing
++}{
++	// the connection is gone; fhttp has sent the request again as far as Chrome would
++	{"GOAWAY", &http2.NotSentError{Err: http2.GoAwayError{ErrCode: http2.ErrCodeNo}}, true, false},
++	{"GOAWAY with an error", &http2.NotSentError{Err: http2.GoAwayError{ErrCode: http2.ErrCodeInternal}}, true, false},
++	// refusals of this request only: the connection still serves the others
++	{"REFUSED_STREAM", http2.StreamError{StreamID: 1, Code: http2.ErrCodeRefusedStream}, false, false},
++	{"HTTP_1_1_REQUIRED", &http2.NotSentError{Err: http2.GoAwayError{ErrCode: http2.ErrCodeHTTP11Required}}, false, false},
++	{"a reset", http2.StreamError{StreamID: 1, Code: http2.ErrCodeInternal}, true, true},
++}
++
++func TestRacer_RememberedHTTP2Failure(t *testing.T) {
++	for _, c := range http2Failures {
++		t.Run(c.name, func(t *testing.T) {
++			var dropped []http.RoundTripper
++			pr := newTestRacer(&dropped)
++			ft := &failingTransport{err: c.err}
++			pr.cachedTransports[racerTestAddr] = ft
++			pr.protocolCache[racerTestAddr] = "h2"
++			req, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)
++
++			resp, err, again := pr.tryUseCachedProtocol(req, racerTestAddr, nil)
++			if resp != nil {
++				t.Fatalf("response %v", resp)
++			}
++			if c.sentAgain {
++				if err != nil || again == nil {
++					t.Fatalf("got (%v, %v), want the request back for racing", err, again)
++				}
++			} else if err != c.err || again != nil {
++				t.Fatalf("got (%v, %v), want %v", err, again, c.err)
++			}
++			_, remembered := pr.protocolCache[racerTestAddr]
++			if remembered == c.forgotten || (len(dropped) == 1) != c.forgotten {
++				t.Fatalf("protocol remembered %v, transports dropped %d; want forgotten %v",
++					remembered, len(dropped), c.forgotten)
++			}
++			if c.forgotten && dropped[0] != ft {
++				t.Fatalf("dropped %v, want the failed transport", dropped[0])
++			}
++		})
++	}
++}
++
++func TestRacer_RacedHTTP2Failure(t *testing.T) {
++	for _, c := range http2Failures {
++		t.Run(c.name, func(t *testing.T) {
++			var dropped []http.RoundTripper
++			pr := newTestRacer(&dropped)
++			ft := &failingTransport{err: c.err}
++			// called under cachedTransportsLck, as the round tripper's own
++			getTransport := func(_ *http.Request, key string) error {
++				pr.cachedTransports[key] = ft
++				return nil
++			}
++			h3Failed := make(chan struct{})
++			close(h3Failed) // no 300 ms head start for HTTP/3
++			results := make(chan racingResult, 1)
++			req, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)
++
++			pr.attemptHTTP2(req, racerTestAddr, getTransport, newRaceGate(), h3Failed, results)
++			if r := <-results; r.err != c.err {
++				t.Fatalf("got %v, want %v", r.err, c.err)
++			}
++			if (len(dropped) == 1) != c.forgotten {
++				t.Fatalf("transports dropped %d, want forgotten %v", len(dropped), c.forgotten)
++			}
++		})
++	}
++}

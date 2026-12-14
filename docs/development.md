@@ -159,7 +159,7 @@ To change upstream code:
 1. Run the upstream tests of the module (see below).
 1. Commit both the copy and the patch.
 
-The copies have no tests. `scripts/upstream_tests.py` runs the upstream test suites against them: for each module it builds a tree in a temporary directory from the upstream module with its tests, the patched copy, and `native/third_party/upstream-tests/<name>.patch`, the changes to upstream tests that follow tamamo's changes, and runs `go test` on the packages that the patches touch. The tests in `native/third_party/upstream-tests/skips.json` are skipped, each with its reason: most fail on the upstream code too, a few are flaky on Windows and skipped only there, and a few race only under `--race`. tls-client runs only its tests that need no network.
+The copies have no tests. `scripts/upstream_tests.py` runs the upstream test suites against them: for each module it builds a tree in a temporary directory from the upstream module with its tests, the patched copy, and `native/third_party/upstream-tests/<name>.patch`, the changes to upstream tests that follow tamamo's changes and tests of its own for the patched code, and runs `go test` on the packages that the patches touch. The tests in `native/third_party/upstream-tests/skips.json` are skipped, each with its reason: most fail on the upstream code too, a few are flaky on Windows and skipped only there, and a few race only under `--race`. tls-client runs only its tests that need no network.
 
 ```shell
 python scripts/upstream_tests.py                          # all modules, about 4 minutes

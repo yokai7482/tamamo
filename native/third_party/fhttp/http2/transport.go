@@ -332,6 +332,8 @@ type ClientConn struct {
 
 	goAway      *GoAwayFrame // if non-nil, the GoAwayFrame we received
 	goAwayDebug string       // goAway frame's debug data, retained as a string
+	// tamamo: the refusal of the connection's first GOAWAY (goAwayRefusalLocked)
+	firstRefusal goAwayRefusal
 
 	hbuf             bytes.Buffer // HPACK encoder writes into this
 	henc             *hpack.Encoder
@@ -904,19 +906,22 @@ func refusalOf(err error) error {
 
 // goAwayRefusal (tamamo): the server's GOAWAY refused the request: its stream is
 // above the GOAWAY's last stream ID, or it had not gone out (its HEADERS waited
-// in the queue, or it waited for a stream). It holds the GOAWAY as it was then,
-// as Chrome fails such a request at once (SpdySession::StartGoingAway): what
-// comes after (another GOAWAY with an error, a failed PING, a protocol error that
+// in the queue, or it waited for a stream). It holds that GOAWAY frame's own
+// last stream ID, code and debug data, as Chrome fails such a request at once
+// with the frame's code (SpdySession::OnGoAway, StartGoingAway): what comes after
+// (another GOAWAY, with an error or not, a failed PING, a protocol error that
 // ends the connection) does not change its fate.
 type goAwayRefusal struct{ GoAwayError }
 
 func (e goAwayRefusal) Error() string { return errClientConnGotGoAway.Error() }
 
-// goAwayRefusalLocked (tamamo): a refusal by the connection's GOAWAY, as it is
-// now; cc.mu is held.
+// goAwayRefusalLocked (tamamo): the refusal of a request that took the
+// connection before its GOAWAY and meets it later (when its HEADERS would go
+// out, or while it waits for a stream): that of the connection's first GOAWAY,
+// which came after the request took it (the pool hands out no connection with
+// one). cc.mu is held, and cc.goAway is set.
 func (cc *ClientConn) goAwayRefusalLocked() goAwayRefusal {
-	return goAwayRefusal{GoAwayError{LastStreamID: cc.goAway.LastStreamID, ErrCode: cc.goAway.ErrCode,
-		DebugData: cc.goAwayDebug}}
+	return cc.firstRefusal
 }
 
 // goAwayRefused (tamamo): err is the server's GOAWAY refusing the request
@@ -1252,6 +1257,13 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 	defer cc.mu.Unlock()
 
 	old := cc.goAway
+	// tamamo: what this frame refuses, by its own code and last stream ID, before
+	// the merge below (which writes into f)
+	refused := goAwayRefusal{GoAwayError{LastStreamID: f.LastStreamID, ErrCode: f.ErrCode,
+		DebugData: string(f.DebugData())}}
+	if old == nil {
+		cc.firstRefusal = refused
+	}
 	cc.goAway = f
 
 	// Merge the previous and current GoAway error frames.
@@ -1267,9 +1279,8 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 	// connection of its own (RoundTripOpt): another request goes through, and the
 	// refused one meets the refusal again and fails, rather than being sent until
 	// it times out
-	refused := cc.goAwayRefusalLocked()
 	unprocessed := error(refused)
-	if cc.goAway.ErrCode == ErrCodeHTTP11Required {
+	if refused.ErrCode == ErrCodeHTTP11Required {
 		unprocessed = http11Unprocessed{refused.GoAwayError}
 	}
 	for streamID, cs := range cc.streams {
@@ -2982,6 +2993,13 @@ func (rl *clientConnReadLoop) run() error {
 		f, err := cc.fr.ReadFrame()
 		if t != nil {
 			t.Reset(readIdleTimeout)
+		}
+		if _, streamErr := err.(StreamError); (err == nil || streamErr) && cc.ping.lost.Load() {
+			// tamamo: a PING of the PingPolicy failed, and the connection closes once
+			// its GOAWAY went out (pingFailed): what the server sends meanwhile is not
+			// processed (a response, a GOAWAY that would refuse a request), as Chrome's
+			// draining session reads nothing more (SpdySession::PumpReadLoop)
+			continue
 		}
 		if !cc.answered.Load() {
 			// tamamo: a HEADERS, DATA or PUSH_PROMISE frame, also a header block that is

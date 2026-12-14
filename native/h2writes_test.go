@@ -515,6 +515,8 @@ type gateConn struct {
 	gate chan struct{}
 	once sync.Once
 	lag  atomic.Int64
+	// blocked, unless nil: told when a write waits at the gate
+	blocked atomic.Pointer[chan struct{}]
 }
 
 func newGateConn(c net.Conn) *gateConn {
@@ -527,6 +529,12 @@ func (c *gateConn) open() { c.once.Do(func() { close(c.gate) }) }
 
 func (c *gateConn) Write(p []byte) (int, error) {
 	if c.pass.Add(-1) < 0 {
+		if blocked := c.blocked.Load(); blocked != nil {
+			select {
+			case *blocked <- struct{}{}:
+			default:
+			}
+		}
 		<-c.gate
 	}
 	n, err := c.Conn.Write(p)
@@ -570,6 +578,18 @@ func gatedTransport(dials *atomic.Int32, first *atomic.Pointer[gateConn], more b
 // on its latest connection; end closes it.
 func rawH2Server(t *testing.T, hello []byte, answer func(n int32, stream uint32) []byte) (addr string,
 	send func([]byte), end func()) {
+	return rawH2FrameServer(t, hello, func(n int32, f xhttp2.Frame) []byte {
+		if h, ok := f.(*xhttp2.HeadersFrame); ok && answer != nil {
+			return answer(n, h.StreamID)
+		}
+		return nil
+	})
+}
+
+// rawH2FrameServer: rawH2Server that answers each frame f of the client's on its
+// nth connection with the frames of answer(n, f), unless they are nil.
+func rawH2FrameServer(t *testing.T, hello []byte, answer func(n int32, f xhttp2.Frame) []byte) (addr string,
+	send func([]byte), end func()) {
 	cert := httptest.NewTLSServer(nil)
 	cert.Close()
 	ln, err := stdtls.Listen("tcp", "127.0.0.1:0",
@@ -610,11 +630,7 @@ func rawH2Server(t *testing.T, hello []byte, answer func(n int32, stream uint32)
 					if err != nil {
 						return
 					}
-					h, ok := f.(*xhttp2.HeadersFrame)
-					if !ok || answer == nil {
-						continue
-					}
-					if out := answer(n, h.StreamID); out != nil {
+					if out := answer(n, f); out != nil {
 						wmu.Lock()
 						_, _ = c.Write(out)
 						wmu.Unlock()
@@ -956,6 +972,36 @@ func TestH2GoAwayRefusalKeepsItsCode(t *testing.T) {
 	}
 }
 
+// Each GOAWAY refuses the streams above its own last stream ID with its own code:
+// after GOAWAY(5, INTERNAL_ERROR), GOAWAY(1, NO_ERROR) refuses streams 3 and 5
+// without an error, and they go again on a new connection, as Chrome's OnGoAway
+// takes each frame's code (ERR_HTTP2_SERVER_REFUSED_STREAM).
+func TestH2GoAwayRefusalIsItsFramesOwn(t *testing.T) {
+	addr, send, _ := rawH2Server(t, emptySettings, func(n int32, stream uint32) []byte {
+		if n == 1 {
+			return nil
+		}
+		return answer200(n, stream)
+	})
+	var dials atomic.Int32
+	var first atomic.Pointer[gateConn]
+	tr := gatedTransport(&dials, &first, true)
+	defer tr.CloseIdleConnections()
+	wait := h2Gets(tr, addr, 3)
+	time.Sleep(300 * time.Millisecond) // streams 1, 3 and 5 went out
+	frames := append(goAwayFrame(5, xhttp2.ErrCodeInternal), goAwayFrame(1, xhttp2.ErrCodeNo)...)
+	send(append(frames, responseFrames(1, false, status200)...))
+	errs, _ := wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("request %d: %T %v", i, err, err)
+		}
+	}
+	if n := dials.Load(); n != 2 {
+		t.Errorf("%d connections, want 2", n)
+	}
+}
+
 // A request that the server's GOAWAY with an error refused fails with it, and
 // does not go again when a PING of the connection then fails: Chrome failed it at
 // the GOAWAY (ERR_HTTP2_PROTOCOL_ERROR), before the PING.
@@ -969,14 +1015,14 @@ func TestH2GoAwayRefusalOutlivesALostPing(t *testing.T) {
 	var dials atomic.Int32
 	var first atomic.Pointer[gateConn]
 	tr := gatedTransport(&dials, &first, true)
-	tr.Pings = http2.PingPolicy{IdleAfter: 300 * time.Millisecond, IdleTimeout: 300 * time.Millisecond, Resends: 2}
+	tr.Pings = http2.PingPolicy{IdleAfter: 600 * time.Millisecond, IdleTimeout: 300 * time.Millisecond, Resends: 2}
 	defer tr.CloseIdleConnections()
 	if errs, _ := h2Gets(tr, addr, 1)(); errs[0] != nil {
 		t.Fatal(errs[0])
 	}
 	first.Load().pass.Store(0)
 	wait := h2Gets(tr, addr, 1)
-	time.Sleep(100 * time.Millisecond) // its HEADERS wait at the gate
+	time.Sleep(300 * time.Millisecond) // its HEADERS wait at the gate
 	send(goAwayFrame(1, xhttp2.ErrCodeEnhanceYourCalm))
 	errs, _ := wait() // the idle PING waits behind them, and fails
 	var goAway http2.GoAwayError
@@ -985,6 +1031,60 @@ func TestH2GoAwayRefusalOutlivesALostPing(t *testing.T) {
 	}
 	if n := dials.Load(); n != 1 {
 		t.Errorf("%d connections, want 1", n)
+	}
+}
+
+// A connection whose PING failed reads nothing more while its GOAWAY goes out
+// (here held by a write that does not go on), as Chrome's draining session: a
+// GOAWAY with an error that comes then refuses no request. The request that
+// the PING ended goes again on a new connection (Resends).
+func TestH2LostPingConnReadsNothingMore(t *testing.T) {
+	pinged := make(chan struct{}, 1)
+	addr, send, _ := rawH2FrameServer(t, emptySettings, func(n int32, f xhttp2.Frame) []byte {
+		switch f := f.(type) {
+		case *xhttp2.HeadersFrame:
+			if n == 1 && f.StreamID > 1 {
+				return nil
+			}
+			return answer200(n, f.StreamID)
+		case *xhttp2.PingFrame:
+			if n == 1 && !f.IsAck() {
+				select {
+				case pinged <- struct{}{}:
+				default:
+				}
+			}
+		}
+		return nil
+	})
+	var dials atomic.Int32
+	var first atomic.Pointer[gateConn]
+	tr := gatedTransport(&dials, &first, true)
+	tr.Pings = http2.PingPolicy{IdleAfter: 300 * time.Millisecond, IdleTimeout: 300 * time.Millisecond, Resends: 2}
+	defer tr.CloseIdleConnections()
+	if errs, _ := h2Gets(tr, addr, 1)(); errs[0] != nil {
+		t.Fatal(errs[0])
+	}
+	blocked := make(chan struct{}, 1)
+	first.Load().blocked.Store(&blocked)
+	wait := h2Gets(tr, addr, 1) // stream 3 goes out, with no answer
+	select {
+	case <-pinged:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no PING")
+	}
+	first.Load().pass.Store(0) // the GOAWAY after the PING's failure waits at the gate
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no GOAWAY")
+	}
+	send(goAwayFrame(1, xhttp2.ErrCodeEnhanceYourCalm))
+	if errs, _ := wait(); errs[0] != nil {
+		t.Errorf("%T %v, want a response on a new connection", errs[0], errs[0])
+	}
+	if n := dials.Load(); n != 2 {
+		t.Errorf("%d connections, want 2", n)
 	}
 }
 
@@ -1029,32 +1129,43 @@ func TestH2ResponseBeforeAResetIsTheRequests(t *testing.T) {
 
 // A request that waits for a stream of the connection (StrictMaxConcurrentStreams)
 // gets the server's GOAWAY at once, and goes on a new connection, as Chrome's
-// pending stream requests do; it does not wait for the connection to end.
+// pending stream requests do; it does not wait for the connection to end. It is
+// refused by that GOAWAY, without an error, whatever GOAWAY comes next.
 func TestH2GoAwayRefusesARequestThatWaitsForAStream(t *testing.T) {
-	oneStream := []byte{0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1} // SETTINGS_MAX_CONCURRENT_STREAMS 1
-	addr, send, _ := rawH2Server(t, oneStream, func(n int32, stream uint32) []byte {
-		if n == 1 {
-			return nil // the first request waits for its response
-		}
-		return answer200(n, stream)
-	})
-	var dials atomic.Int32
-	var first atomic.Pointer[gateConn]
-	tr := gatedTransport(&dials, &first, true)
-	tr.StrictMaxConcurrentStreams = true
-	defer tr.CloseIdleConnections()
-	wait := h2Gets(tr, addr, 2)
-	time.Sleep(300 * time.Millisecond) // the first request has the stream, the second waits for it
-	refused := time.Now()
-	send(goAwayFrame(1, xhttp2.ErrCodeNo))
-	time.AfterFunc(1500*time.Millisecond, func() { _ = first.Load().Close() }) // the first request ends
-	errs, at := wait()
-	if errs[1] != nil || at[1].Sub(refused) > time.Second {
-		t.Errorf("the waiting request: %T %v after %v, want a response at once", errs[1], errs[1],
-			at[1].Sub(refused))
-	}
-	if n := dials.Load(); n != 2 {
-		t.Errorf("%d connections, want 2", n)
+	for _, tc := range []struct {
+		name   string
+		frames []byte
+	}{
+		{"one", goAwayFrame(1, xhttp2.ErrCodeNo)},
+		{"then an error", append(goAwayFrame(1, xhttp2.ErrCodeNo), goAwayFrame(1, xhttp2.ErrCodeInternal)...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oneStream := []byte{0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 1} // SETTINGS_MAX_CONCURRENT_STREAMS 1
+			addr, send, _ := rawH2Server(t, oneStream, func(n int32, stream uint32) []byte {
+				if n == 1 {
+					return nil // the first request waits for its response
+				}
+				return answer200(n, stream)
+			})
+			var dials atomic.Int32
+			var first atomic.Pointer[gateConn]
+			tr := gatedTransport(&dials, &first, true)
+			tr.StrictMaxConcurrentStreams = true
+			defer tr.CloseIdleConnections()
+			wait := h2Gets(tr, addr, 2)
+			time.Sleep(300 * time.Millisecond) // the first request has the stream, the second waits for it
+			refused := time.Now()
+			send(tc.frames)
+			time.AfterFunc(1500*time.Millisecond, func() { _ = first.Load().Close() }) // the first request ends
+			errs, at := wait()
+			if errs[1] != nil || at[1].Sub(refused) > time.Second {
+				t.Errorf("the waiting request: %T %v after %v, want a response at once", errs[1], errs[1],
+					at[1].Sub(refused))
+			}
+			if n := dials.Load(); n != 2 {
+				t.Errorf("%d connections, want 2", n)
+			}
+		})
 	}
 }
 

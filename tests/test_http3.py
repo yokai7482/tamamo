@@ -721,7 +721,10 @@ def test_a_goaway_refusal_is_not_raced_again(native, code):
             with Session(verify=False, timeout=5, http_version="3") as s:
                 url = f"https://localhost:{srv.port}/"
                 assert s.get(url).used_protocol == "HTTP/2.0"  # nothing on UDP yet
-                h3 = H3Server(port=srv.port)
+                try:
+                    h3 = H3Server(port=srv.port)
+                except OSError:  # taken since the probe
+                    pytest.skip("the UDP port is no longer free")
                 with pytest.raises(tamamo.ConnectError, match="GOAWAY") as info:
                     s.post(url, data=b"x")
                 assert info.value.stage == "connect"
