@@ -510,7 +510,7 @@ diff --git a/race_gate.go b/race_gate.go
 new file mode 100644
 --- /dev/null
 +++ b/race_gate.go
-@@ -0,0 +1,571 @@
+@@ -0,0 +1,576 @@
 +package tls_client
 +
 +// tamamo: protocol racing races connections, not requests.
@@ -639,7 +639,7 @@ new file mode 100644
 +
 +// roundTrip sends req through rt as a use (tamamo): begun now, ended by track, or
 +// at once by a panic in rt (on the caller's goroutine, where safeCall recovers it),
-+// so a retired transport still gets closed, and its session's close still runs.
++// so a retired transport still gets closed.
 +func (u *usage) roundTrip(rt http.RoundTripper, req *http.Request) (*http.Response, error) {
 +	u.begin()
 +	returned := false
@@ -664,16 +664,21 @@ new file mode 100644
 +	return resp, nil
 +}
 +
++// endOnClose: a body whose first Close runs end, also when the close panics; a
++// later Close returns the first one's error.
 +type endOnClose struct {
 +	io.ReadCloser
 +	once sync.Once
 +	end  func()
++	err  error
 +}
 +
 +func (b *endOnClose) Close() error {
-+	err := b.ReadCloser.Close()
-+	b.once.Do(b.end)
-+	return err
++	b.once.Do(func() {
++		defer b.end()
++		b.err = b.ReadCloser.Close()
++	})
++	return b.err
 +}
 +
 +// racedHTTP3 is an HTTP/3 transport whose dials go through a race gate. With its own
@@ -1119,7 +1124,7 @@ diff --git a/racer.go b/racer.go
 +	// takeConn takes the connection a lost HTTP/2 attempt dialed (stashed for the
 +	// transport by the round tripper's first dial) out of the stash, for closing.
 +	// Called with cachedTransportsLck held.
-+	takeConn func(addr string) net.Conn
++	takeConn func(addr string, owner http.RoundTripper) net.Conn
 +
 +	// uses counts the requests of HTTP/1.1 and HTTP/2 transports (http.RoundTripper
 +	// -> *usage) so a discarded one closes its connections after them.
@@ -1577,7 +1582,7 @@ diff --git a/racer.go b/racer.go
 +		// address stashes its own)
 +		delete(pr.cachedTransports, addr)
 +		if pr.takeConn != nil {
-+			unused = pr.takeConn(addr)
++			unused = pr.takeConn(addr, h2Transport)
 +		}
 +	}
  	pr.cachedTransportsLck.Unlock()
@@ -1978,13 +1983,13 @@ diff --git a/roundtripper.go b/roundtripper.go
 +	rt.Unlock()
 +}
 +
-+// takeCachedConnection takes the connection of the first dial stashed for addr
-+// out of the stash (nil if there is none), for the caller to close.
-+func (rt *roundTripper) takeCachedConnection(addr string) net.Conn {
++// takeCachedConnection takes the connection of the first dial stashed for addr and
++// owner out of the stash (nil if there is none), for the caller to close.
++func (rt *roundTripper) takeCachedConnection(addr string, owner http.RoundTripper) net.Conn {
 +	rt.Lock()
 +	defer rt.Unlock()
 +	stashed, ok := rt.cachedConnections[addr]
-+	if !ok {
++	if !ok || stashed.owner != owner {
 +		return nil
 +	}
 +	delete(rt.cachedConnections, addr)
@@ -2277,18 +2282,24 @@ diff --git a/roundtripper.go b/roundtripper.go
  	if network == "tcp" && rt.disableIPV6 {
  		network = "tcp4"
  	}
-@@ -392,6 +572,11 @@
+@@ -392,9 +572,14 @@
  	if err != nil {
  		return nil, err
  	}
+-
+-	var host string
+-	if host, _, err = net.SplitHostPort(addr); err != nil {
 +	defer func() {
 +		if conn == nil && err == nil {
 +			_ = rawConn.Close() // a panic in the handshake or the pinning (tamamo)
 +		}
 +	}()
++
++	host, _, splitErr := net.SplitHostPort(addr) // not err: the deferred close reads it
++	if splitErr != nil {
+ 		host = addr
+ 	}
  
- 	var host string
- 	if host, _, err = net.SplitHostPort(addr); err != nil {
 @@ -402,61 +587,41 @@
  		host = rt.serverNameOverwrite
  	}

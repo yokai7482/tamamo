@@ -45,7 +45,7 @@ type protocolRacer struct {
 	// takeConn takes the connection a lost HTTP/2 attempt dialed (stashed for the
 	// transport by the round tripper's first dial) out of the stash, for closing.
 	// Called with cachedTransportsLck held.
-	takeConn func(addr string) net.Conn
+	takeConn func(addr string, owner http.RoundTripper) net.Conn
 
 	// uses counts the requests of HTTP/1.1 and HTTP/2 transports (http.RoundTripper
 	// -> *usage) so a discarded one closes its connections after them.
@@ -491,7 +491,7 @@ func (pr *protocolRacer) attemptHTTP2(req *http.Request, addr string, getTranspo
 		// address stashes its own)
 		delete(pr.cachedTransports, addr)
 		if pr.takeConn != nil {
-			unused = pr.takeConn(addr)
+			unused = pr.takeConn(addr, h2Transport)
 		}
 	}
 	pr.cachedTransportsLck.Unlock()

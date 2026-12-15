@@ -126,7 +126,7 @@ func (u *usage) retire(fn func()) {
 
 // roundTrip sends req through rt as a use (tamamo): begun now, ended by track, or
 // at once by a panic in rt (on the caller's goroutine, where safeCall recovers it),
-// so a retired transport still gets closed, and its session's close still runs.
+// so a retired transport still gets closed.
 func (u *usage) roundTrip(rt http.RoundTripper, req *http.Request) (*http.Response, error) {
 	u.begin()
 	returned := false
@@ -151,16 +151,21 @@ func (u *usage) track(resp *http.Response, err error) (*http.Response, error) {
 	return resp, nil
 }
 
+// endOnClose: a body whose first Close runs end, also when the close panics; a
+// later Close returns the first one's error.
 type endOnClose struct {
 	io.ReadCloser
 	once sync.Once
 	end  func()
+	err  error
 }
 
 func (b *endOnClose) Close() error {
-	err := b.ReadCloser.Close()
-	b.once.Do(b.end)
-	return err
+	b.once.Do(func() {
+		defer b.end()
+		b.err = b.ReadCloser.Close()
+	})
+	return b.err
 }
 
 // racedHTTP3 is an HTTP/3 transport whose dials go through a race gate. With its own

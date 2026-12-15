@@ -195,13 +195,13 @@ func (rt *roundTripper) Close() {
 	rt.Unlock()
 }
 
-// takeCachedConnection takes the connection of the first dial stashed for addr
-// out of the stash (nil if there is none), for the caller to close.
-func (rt *roundTripper) takeCachedConnection(addr string) net.Conn {
+// takeCachedConnection takes the connection of the first dial stashed for addr and
+// owner out of the stash (nil if there is none), for the caller to close.
+func (rt *roundTripper) takeCachedConnection(addr string, owner http.RoundTripper) net.Conn {
 	rt.Lock()
 	defer rt.Unlock()
 	stashed, ok := rt.cachedConnections[addr]
-	if !ok {
+	if !ok || stashed.owner != owner {
 		return nil
 	}
 	delete(rt.cachedConnections, addr)
@@ -578,8 +578,8 @@ func (rt *roundTripper) handshakeTLS(ctx context.Context, network, addr string) 
 		}
 	}()
 
-	var host string
-	if host, _, err = net.SplitHostPort(addr); err != nil {
+	host, _, splitErr := net.SplitHostPort(addr) // not err: the deferred close reads it
+	if splitErr != nil {
 		host = addr
 	}
 

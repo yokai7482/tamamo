@@ -2,7 +2,7 @@ diff --git a/racer_test.go b/racer_test.go
 new file mode 100644
 --- /dev/null
 +++ b/racer_test.go
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,277 @@
 +package tls_client
 +
 +// tamamo: which failures of an HTTP/2 transport make the racer forget it, so that
@@ -224,7 +224,10 @@ new file mode 100644
 +		pr := newTestRacer(&dropped)
 +		ft := &failingTransport{}
 +		var taken []string
-+		pr.takeConn = func(addr string) net.Conn {
++		pr.takeConn = func(addr string, owner http.RoundTripper) net.Conn {
++			if owner != ft {
++				t.Errorf("a connection taken for %v, want the lost attempt's transport %v", owner, ft)
++			}
 +			taken = append(taken, addr)
 +			return nil
 +		}
@@ -281,7 +284,7 @@ diff --git a/roundtripper_dial_test.go b/roundtripper_dial_test.go
 new file mode 100644
 --- /dev/null
 +++ b/roundtripper_dial_test.go
-@@ -0,0 +1,444 @@
+@@ -0,0 +1,468 @@
 +package tls_client
 +
 +// tamamo: the round tripper's first dial for an address (getTransport) and the
@@ -295,6 +298,7 @@ new file mode 100644
 +	"net"
 +	stdhttp "net/http"
 +	"net/http/httptest"
++	"runtime"
 +	"strings"
 +	"sync"
 +	"sync/atomic"
@@ -692,6 +696,23 @@ new file mode 100644
 +
 +// a request waiting for a first dial that panics goes on when the dial ends, and
 +// dials itself (a waiter not woken by the panic waited until its own timeout)
++// waitForAWaiter waits until a request waits in getTransport for the first dial of
++// its address.
++func waitForAWaiter(t *testing.T) {
++	t.Helper()
++	buf := make([]byte, 1<<20)
++	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
++		n := runtime.Stack(buf, true)
++		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
++			lines := strings.SplitN(g, "\n", 3)
++			if len(lines) > 1 && strings.Contains(lines[0], "[select") && strings.Contains(lines[1], ").getTransport(") {
++				return
++			}
++		}
++	}
++	t.Fatal("no request waits for the first dial")
++}
++
 +func TestRoundTripper_WaiterOfAPanickedDial(t *testing.T) {
 +	for _, racing := range []bool{false, true} {
 +		t.Run(fmt.Sprint("racing ", racing), func(t *testing.T) {
@@ -710,12 +731,18 @@ new file mode 100644
 +			}
 +			panicked := make(chan any, 1)
 +			go func() { panicked <- recovered(func() { _ = transport(context.Background()) }) }()
-+			<-pinner.entered
++			select {
++			case <-pinner.entered:
++			case p := <-panicked:
++				t.Fatalf("the first dial ended before its pinning: %v", p)
++			case <-time.After(10 * time.Second):
++				t.Fatal("the first dial did not reach its pinning")
++			}
 +			waiter := make(chan error, 1)
 +			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 +			defer cancel()
 +			go func() { waiter <- transport(ctx) }()
-+			time.Sleep(200 * time.Millisecond) // the waiter waits for the first dial
++			waitForAWaiter(t) // a late one would find no first dial, and dial itself
 +			close(pinner.hold)
 +			if p := <-panicked; p == nil {
 +				t.Fatal("the dial did not panic")

@@ -269,8 +269,7 @@ func runCall(rawInput []byte) map[string]any {
 		return payload
 	}
 
-	data, readErr := io.ReadAll(body)
-	_ = body.Close()
+	data, readErr := readAll(body)
 	if readErr != nil {
 		return errorPayload(readErr, ctl)
 	}
@@ -282,6 +281,13 @@ func runCall(rawInput []byte) map[string]any {
 	payload["body"] = base64.StdEncoding.EncodeToString(data)
 	finishPayload(payload, in, rawInput, hopClient, resp, trace, ctl, false)
 	return payload
+}
+
+// readAll reads body to its end and closes it, also after a panic in the read (a
+// decoder of the server's bytes).
+func readAll(body io.ReadCloser) ([]byte, error) {
+	defer func() { _ = body.Close() }()
+	return io.ReadAll(body)
 }
 
 func withControl(ctx context.Context, ctl *reqControl) context.Context {
@@ -418,18 +424,22 @@ func closeStream(id string) {
 	if s == nil {
 		return
 	}
+	// also after a panic in a close: the request ends, and its finish closes the
+	// bodies of its hops (closeAtFinish)
+	defer func() {
+		unregisterRequest(s.ctl)
+		s.ctl.finish()
+	}()
 	if !s.eof.Load() {
 		s.ctl.cancel(errStreamClosed) // unblocks a read in progress
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.closed {
 		s.closed = true
 		_ = s.body.Close()
 		_ = s.raw.Close()
 	}
-	s.mu.Unlock()
-	unregisterRequest(s.ctl)
-	s.ctl.finish()
 }
 
 //export tamamo_stream_close

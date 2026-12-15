@@ -749,16 +749,34 @@ func (u *inUse) whenIdle(fn func()) {
 	fn()
 }
 
+// endOnClose: a body whose first Close runs end, also when the close panics; a
+// later Close returns the first one's error.
 type endOnClose struct {
 	io.ReadCloser
 	once sync.Once
 	end  func()
+	err  error
 }
 
 func (b *endOnClose) Close() error {
-	err := b.ReadCloser.Close()
-	b.once.Do(b.end)
-	return err
+	b.once.Do(func() {
+		defer b.end()
+		b.err = b.ReadCloser.Close()
+	})
+	return b.err
+}
+
+// closeAtFinish returns body, closed when the request finishes if nothing closed it
+// before: a panic between a round trip and the close of its body (in a decoder,
+// a redirect check, the jar) leaves no use of the session open for good, which
+// its close would wait for.
+func (c *reqControl) closeAtFinish(body io.ReadCloser) io.ReadCloser {
+	b := &endOnClose{ReadCloser: body, end: func() {}}
+	c.addRelease(func() {
+		defer func() { _ = recover() }() // the request has its outcome; the rest of the release runs
+		_ = b.Close()
+	})
+	return b
 }
 
 // CloseIdleConnections lets http.Client.CloseIdleConnections (session close) reach the
@@ -834,6 +852,9 @@ func (h *hopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, err
 	}
 	resp.Body = &endOnClose{ReadCloser: resp.Body, end: h.use.end}
+	if c := controlFrom(req.Context()); c != nil {
+		resp.Body = c.closeAtFinish(resp.Body)
+	}
 	return resp, nil
 }
 
@@ -926,6 +947,9 @@ func (h *hopTransport) roundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	resp, err := rt.RoundTrip(req)
+	if c != nil && err == nil && resp != nil && resp.Body != nil {
+		resp.Body = c.closeAtFinish(resp.Body) // a panic below (the jar, recordHop)
+	}
 	if c != nil && err == nil {
 		c.hopReturned()
 		if c.jar != nil {
