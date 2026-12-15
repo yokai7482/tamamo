@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] — 2026-12-15
 
 ### Added
 - [Where the Apple profiles come from](docs/provenance.md): for every Safari, Chrome on iOS, and URLSession profile and every layer (TLS, HTTP/2 preface, headers over HTTP/2 and HTTP/1.1, User-Agent, QUIC, HTTP/3), whether it is recorded from that client and version, taken from another version or another client on the same network stack, or not recorded, and from which captures. `tests/test_apple_captures.py` sends every recorded request, over HTTP/1.1, HTTP/2, and HTTP/3, through the capture server with the profile and compares it with the recording, so a profile can no longer drift from what was recorded. Requests that were not recorded are listed as assumed. For more information, see [Change an Apple profile](docs/development.md#change-an-apple-profile).
@@ -226,6 +226,7 @@ First release.
 - The JA3, JA4, and Akamai fingerprints of every request on its response.
 - Wheels for Windows x64, Linux x86_64 and aarch64, and macOS (universal2), for Python 3.11 and later.
 
+[0.5.0]: https://github.com/yokai7482/tamamo/releases/tag/v0.5.0
 [0.4.0]: https://github.com/yokai7482/tamamo/releases/tag/v0.4.0
 [0.3.1]: https://github.com/yokai7482/tamamo/releases/tag/v0.3.1
 [0.3.0]: https://github.com/yokai7482/tamamo/releases/tag/v0.3.0
