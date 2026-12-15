@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -41,9 +42,10 @@ type protocolRacer struct {
 	// before the branch that would otherwise do it.
 	dropTransport func(addr string, stale http.RoundTripper)
 
-	// discardConn closes the connection a lost HTTP/2 attempt dialed (stashed for
-	// the transport by dialTLS).
-	discardConn func(addr string)
+	// takeConn takes the connection a lost HTTP/2 attempt dialed (stashed for the
+	// transport by the round tripper's first dial) out of the stash, for closing.
+	// Called with cachedTransportsLck held.
+	takeConn func(addr string) net.Conn
 
 	// uses counts the requests of HTTP/1.1 and HTTP/2 transports (http.RoundTripper
 	// -> *usage) so a discarded one closes its connections after them.
@@ -104,9 +106,14 @@ func newProtocolRacer(
 	}
 }
 
+// transportGetter (the round tripper's getTransport) returns the transport cached
+// for an address, or builds one from a first dial; dialed reports the latter. It is
+// called with cachedTransportsLck held, which it releases during the dial.
+type transportGetter func(req *http.Request, addr string) (t http.RoundTripper, dialed bool, err error)
+
 // race races HTTP/3 and HTTP/2 connections and sends the request over whichever
 // connects first. Similar to Chrome's "Happy Eyeballs" approach.
-func (pr *protocolRacer) race(req *http.Request, addr string, getTransportFunc func(*http.Request, string) error) (*http.Response, error) {
+func (pr *protocolRacer) race(req *http.Request, addr string, getTransportFunc transportGetter) (*http.Response, error) {
 	if pr.isClosed() {
 		return nil, errClosed
 	}
@@ -147,16 +154,17 @@ func retryRequest(req *http.Request, err error) *http.Request {
 
 // refusedOnly: err refuses this request only, and the protocol and its
 // connection still serve the host's other requests: HTTP/2 refused to send it
-// (nothing wrong with the connection), the server refused its stream without
-// processing it (REFUSED_STREAM, after fhttp's resends: Chrome fails the request
-// then and keeps the session), or the server asks for HTTP/1.1 and would refuse
-// it again (fhttp has sent it once more if the server did not process it).
-// Racing does not send such a request again.
+// (nothing wrong with the connection), the server asks for HTTP/1.1 and would
+// refuse it again (fhttp has sent it once more if the server did not process
+// it), or the request's HTTP/2 stream was reset, by the server or for a malformed
+// response (tamamo: any code; REFUSED_STREAM after fhttp's resends). Chrome
+// closes just the stream then and keeps the session (SpdySession::OnRstStream:
+// ERR_HTTP2_SERVER_REFUSED_STREAM, ERR_HTTP2_PROTOCOL_ERROR and so on, none of
+// them retried). Racing does not send such a request again.
 func refusedOnly(err error) bool {
 	var headerErr *http2.RequestHeaderError
 	var stream http2.StreamError
-	return errors.As(err, &headerErr) || http11Refusal(err) ||
-		errors.As(err, &stream) && stream.Code == http2.ErrCodeRefusedStream
+	return errors.As(err, &headerErr) || http11Refusal(err) || errors.As(err, &stream)
 }
 
 // goAwayRefusal (tamamo): the server's GOAWAY refused the request, which did not
@@ -268,7 +276,7 @@ func (pr *protocolRacer) http3Broken(addr string) bool {
 
 // tryUseCachedProtocol returns the request to race with when there is no cached
 // protocol or it failed in a way that allows sending the request again.
-func (pr *protocolRacer) tryUseCachedProtocol(req *http.Request, addr string, getTransportFunc func(*http.Request, string) error) (*http.Response, error, *http.Request) {
+func (pr *protocolRacer) tryUseCachedProtocol(req *http.Request, addr string, getTransportFunc transportGetter) (*http.Response, error, *http.Request) {
 	pr.protocolCacheMu.RLock()
 	cachedProtocol, found := pr.protocolCache[addr]
 	pr.protocolCacheMu.RUnlock()
@@ -324,7 +332,7 @@ func (pr *protocolRacer) tryUseCachedProtocol(req *http.Request, addr string, ge
 	return nil, nil, retry
 }
 
-func (pr *protocolRacer) getOrCreateTransport(protocol, addr string, req *http.Request, getTransportFunc func(*http.Request, string) error) (http.RoundTripper, error) {
+func (pr *protocolRacer) getOrCreateTransport(protocol, addr string, req *http.Request, getTransportFunc transportGetter) (http.RoundTripper, error) {
 	transportKey := pr.getTransportKey(protocol, addr)
 
 	pr.cachedTransportsLck.Lock()
@@ -346,7 +354,7 @@ func (pr *protocolRacer) getOrCreateTransport(protocol, addr string, req *http.R
 	return transport, nil
 }
 
-func (pr *protocolRacer) createTransportForProtocol(protocol, addr string, req *http.Request, getTransportFunc func(*http.Request, string) error) (http.RoundTripper, error) {
+func (pr *protocolRacer) createTransportForProtocol(protocol, addr string, req *http.Request, getTransportFunc transportGetter) (http.RoundTripper, error) {
 	if protocol == "h3" {
 		gate := newRaceGate()
 		gate.claim("h3")
@@ -354,15 +362,11 @@ func (pr *protocolRacer) createTransportForProtocol(protocol, addr string, req *
 	}
 
 	// For HTTP/2, use the standard transport creation
-	transportKey := pr.getTransportKey(protocol, addr)
-	if err := getTransportFunc(req, transportKey); err != nil {
-		return nil, err
-	}
-
-	return pr.cachedTransports[transportKey], nil
+	transport, _, err := getTransportFunc(req, pr.getTransportKey(protocol, addr))
+	return transport, err
 }
 
-func (pr *protocolRacer) startRace(req *http.Request, addr string, getTransportFunc func(*http.Request, string) error) (*http.Response, error) {
+func (pr *protocolRacer) startRace(req *http.Request, addr string, getTransportFunc transportGetter) (*http.Response, error) {
 	gate := newRaceGate()
 	h3Failed := make(chan struct{})
 	resultCh := make(chan racingResult, 2)
@@ -436,7 +440,7 @@ func (pr *protocolRacer) attemptHTTP3(req *http.Request, gate *raceGate, failed 
 	resultCh <- racingResult{protocol: "h3", err: err}
 }
 
-func (pr *protocolRacer) attemptHTTP2(req *http.Request, addr string, getTransportFunc func(*http.Request, string) error, gate *raceGate, h3Failed <-chan struct{}, resultCh chan<- racingResult) {
+func (pr *protocolRacer) attemptHTTP2(req *http.Request, addr string, getTransportFunc transportGetter, gate *raceGate, h3Failed <-chan struct{}, resultCh chan<- racingResult) {
 	// Chrome-like 300ms delay before starting HTTP/2 (none once HTTP/3 has failed)
 	// https://groups.google.com/a/chromium.org/g/proto-quic/c/igD7dLSct24
 	delay := time.NewTimer(300 * time.Millisecond)
@@ -462,11 +466,12 @@ func (pr *protocolRacer) attemptHTTP2(req *http.Request, addr string, getTranspo
 		resultCh <- racingResult{protocol: "h2", err: errClosed}
 		return
 	}
-	_, cached := pr.cachedTransports[addr]
+	h2Transport, cached := pr.cachedTransports[addr]
 	if !cached {
-		// the dial is abandoned as soon as HTTP/3 wins
+		// the dial is abandoned as soon as HTTP/3 wins (tamamo: a concurrent first
+		// dial for the address is waited for, and its transport is a cached one)
 		dctx, cancel := gate.cancelOnLoss(req.Context(), "h2")
-		err := getTransportFunc(req.WithContext(dctx), addr)
+		t, dialed, err := getTransportFunc(req.WithContext(dctx), addr)
 		cancel()
 		if err != nil {
 			pr.cachedTransportsLck.Unlock()
@@ -476,18 +481,24 @@ func (pr *protocolRacer) attemptHTTP2(req *http.Request, addr string, getTranspo
 			resultCh <- racingResult{protocol: "h2", err: err}
 			return
 		}
+		h2Transport, cached = t, !dialed
 	}
-	h2Transport := pr.cachedTransports[addr]
 	won := gate.claim("h2")
+	var unused net.Conn
 	if !won && !cached && pr.cachedTransports[addr] == h2Transport {
-		// built for this race only: no later race may take it for a connected one
+		// built for this race only: no later race may take it for a connected one,
+		// and its connection goes (taken under the lock: a later first dial for the
+		// address stashes its own)
 		delete(pr.cachedTransports, addr)
+		if pr.takeConn != nil {
+			unused = pr.takeConn(addr)
+		}
 	}
 	pr.cachedTransportsLck.Unlock()
 
 	if !won {
-		if !cached && pr.discardConn != nil {
-			pr.discardConn(addr)
+		if unused != nil {
+			_ = unused.Close()
 		}
 		resultCh <- racingResult{protocol: "h2", err: errLostRace}
 		return
@@ -498,12 +509,11 @@ func (pr *protocolRacer) attemptHTTP2(req *http.Request, addr string, getTranspo
 		// tamamo: as after a failure of the remembered protocol (tryUseCachedProtocol):
 		// the next race dials again instead of taking this transport for a working
 		// connection, which claimed the request without a handshake even while TCP
-		// kept failing and HTTP/3 would have connected; when a concurrent race has
-		// remembered HTTP/2 with this transport, the next request races again too
-		pr.forgetHTTP2(addr, h2Transport)
+		// kept failing and HTTP/3 would have connected; HTTP/2 remembered with this
+		// transport by a concurrent race is forgotten with it (discardTransport)
 		pr.discardTransport("h2", addr, h2Transport)
 	}
-	resultCh <- racingResult{protocol: "h2", response: resp, err: err}
+	resultCh <- racingResult{protocol: "h2", response: resp, err: err, transport: h2Transport}
 }
 
 // roundTrip sends the request over transport and, when the dial underneath
@@ -559,15 +569,28 @@ func (pr *protocolRacer) clearProtocolCache(addr string) {
 
 // cacheWinningProtocol remembers the protocol and, for HTTP/3, keeps the transport
 // that won (upstream cached a fresh one and leaked the winner with its connection).
+//
+// tamamo: TCP (HTTP/2 or HTTP/1.1) is remembered only while the transport that
+// won is still the cached one, checked together with remembering it: one that
+// failed another request meanwhile is gone (discardTransport), and remembering
+// TCP without it made the next requests dial TCP alone instead of racing.
 func (pr *protocolRacer) cacheWinningProtocol(addr, protocol string, transport http.RoundTripper) {
+	if protocol != "h3" {
+		pr.cachedTransportsLck.Lock()
+		if !pr.closed && transport != nil && pr.cachedTransports[addr] == transport {
+			pr.protocolCacheMu.Lock()
+			pr.protocolCache[addr] = protocol
+			pr.protocolCacheMu.Unlock()
+		}
+		pr.cachedTransportsLck.Unlock()
+		return
+	}
 	pr.protocolCacheMu.Lock()
 	pr.protocolCache[addr] = protocol
-	if protocol == "h3" {
-		delete(pr.broken, addr) // HTTP/3 works again
-	}
+	delete(pr.broken, addr) // HTTP/3 works again
 	pr.protocolCacheMu.Unlock()
 
-	if protocol == "h3" && transport != nil {
+	if transport != nil {
 		pr.cachedTransportsLck.Lock()
 		_, exists := pr.cachedTransports[addr+":h3"]
 		keep := !exists && !pr.closed
@@ -583,30 +606,16 @@ func (pr *protocolRacer) cacheWinningProtocol(addr, protocol string, transport h
 	}
 }
 
-// forgetHTTP2 (tamamo): a race's HTTP/2 transport failed a request. When a
-// concurrent race has remembered HTTP/2 for the host with this transport, that is
-// forgotten as after a failure of the remembered protocol (tryUseCachedProtocol):
-// the next request races again instead of dialing HTTP/2 alone, as Chrome's goes
-// through the job controller once the session is gone. A newer transport, or
-// HTTP/3 remembered meanwhile, is left alone. Call it before discardTransport.
-func (pr *protocolRacer) forgetHTTP2(addr string, failed http.RoundTripper) {
-	pr.cachedTransportsLck.Lock()
-	current := pr.cachedTransports[addr] == failed
-	pr.cachedTransportsLck.Unlock()
-	if !current {
-		return
-	}
-	pr.protocolCacheMu.Lock()
-	if pr.protocolCache[addr] == "h2" {
-		delete(pr.protocolCache, addr)
-	}
-	pr.protocolCacheMu.Unlock()
-}
-
 // discardTransport forgets a cached transport that failed a request so the next
 // race starts from new connections. Requests still using it are left alone: the
 // transport is closed (HTTP/3) or has its idle connections closed (HTTP/1.1,
 // HTTP/2) once they are done.
+//
+// tamamo: TCP remembered for the address goes with its transport, in one step
+// with dropping it (cacheWinningProtocol checks the transport under the same
+// lock): the next request races again instead of dialing TCP alone, as Chrome's
+// goes through the job controller once the session is gone, whichever request
+// found out. A newer transport, or HTTP/3 remembered meanwhile, is left alone.
 func (pr *protocolRacer) discardTransport(protocol, addr string, transport http.RoundTripper) {
 	if protocol == "h3" {
 		pr.cachedTransportsLck.Lock()
@@ -617,7 +626,17 @@ func (pr *protocolRacer) discardTransport(protocol, addr string, transport http.
 		closeTransport(transport)
 		return
 	}
-	if pr.dropTransport != nil {
+	pr.cachedTransportsLck.Lock()
+	if pr.cachedTransports[addr] == transport {
+		delete(pr.cachedTransports, addr)
+		pr.protocolCacheMu.Lock()
+		if pr.protocolCache[addr] != "h3" {
+			delete(pr.protocolCache, addr)
+		}
+		pr.protocolCacheMu.Unlock()
+	}
+	pr.cachedTransportsLck.Unlock()
+	if pr.dropTransport != nil { // closes its idle connections
 		pr.dropTransport(addr, transport)
 	}
 	pr.usageOf(transport).retire(func() {
@@ -670,5 +689,5 @@ type racingResult struct {
 	protocol  string
 	response  *http.Response
 	err       error
-	transport http.RoundTripper // the HTTP/3 transport that served response
+	transport http.RoundTripper // the transport that served response
 }

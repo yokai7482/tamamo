@@ -228,7 +228,7 @@ diff --git a/http2/tamamo_goaway_test.go b/http2/tamamo_goaway_test.go
 new file mode 100644
 --- /dev/null
 +++ b/http2/tamamo_goaway_test.go
-@@ -0,0 +1,49 @@
+@@ -0,0 +1,90 @@
 +package http2
 +
 +// tamamo: the refusal that a request gets when it took the connection before the
@@ -274,6 +274,47 @@ new file mode 100644
 +			refusal, isRefusal := hw.err.(goAwayRefusal)
 +			if !ok || !isRefusal || !hw.resend || refusal.ErrCode != tt.want {
 +				t.Fatalf("got %#v, want a refusal with %v", err, tt.want)
++			}
++		})
++	}
++}
++
++// tamamo: the merged GOAWAY error keeps the first debug data, as upstream, unless
++// the frame whose error code it keeps (the first with an error) brings its own
++func TestTamamoGoAwayDebugDataOfTheMergedCode(t *testing.T) {
++	type frame struct {
++		code  ErrCode
++		debug string
++	}
++	want := func(code ErrCode, debug string) GoAwayError {
++		return GoAwayError{LastStreamID: 1, ErrCode: code, DebugData: debug}
++	}
++	tests := []struct {
++		name   string
++		frames []frame
++		want   GoAwayError
++	}{
++		{"the error's own", []frame{{ErrCodeNo, "a"}, {ErrCodeInternal, "b"}}, want(ErrCodeInternal, "b")},
++		{"the error has none", []frame{{ErrCodeNo, "a"}, {ErrCodeInternal, ""}}, want(ErrCodeInternal, "a")},
++		{"after the error", []frame{{ErrCodeInternal, "a"}, {ErrCodeNo, "b"}}, want(ErrCodeInternal, "a")},
++		{"a second error", []frame{{ErrCodeInternal, "a"}, {ErrCodeProtocol, "b"}}, want(ErrCodeInternal, "a")},
++		{"without errors", []frame{{ErrCodeNo, "a"}, {ErrCodeNo, "b"}}, want(ErrCodeNo, "a")},
++		{"the first without", []frame{{ErrCodeInternal, ""}, {ErrCodeNo, "b"}}, want(ErrCodeInternal, "b")},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			cc := &ClientConn{t: &Transport{}, streams: map[uint32]*clientStream{}}
++			cc.cond = sync.NewCond(&cc.mu)
++			for _, f := range tt.frames {
++				gf := &GoAwayFrame{FrameHeader: FrameHeader{valid: true, Type: FrameGoAway},
++					LastStreamID: 1, ErrCode: f.code, debugData: []byte(f.debug)}
++				cc.setGoAway(gf)
++			}
++			cc.mu.Lock()
++			got := cc.goAwayRefusalLocked(false).GoAwayError
++			cc.mu.Unlock()
++			if got != tt.want {
++				t.Fatalf("got %#v, want %#v", got, tt.want)
 +			}
 +		})
 +	}

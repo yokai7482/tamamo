@@ -23,8 +23,6 @@ import (
 const defaultIdleConnectionTimeout = 90 * time.Second
 const CHROME_MAX_FIELD_SECTION_SIZE = 262144
 
-var errProtocolNegotiated = errors.New("protocol negotiated")
-
 type roundTripper struct {
 	initialStreamID   uint32
 	allowHTTP         bool
@@ -38,25 +36,14 @@ type roundTripper struct {
 	clientSessionCache tls.ClientSessionCache
 
 	badPinHandlerFunc BadPinHandlerFunc
-	cachedConnections map[string]net.Conn
+	// cachedConnections: the connection of a first dial for an address
+	// (getTransport), kept for the transport built from it (guarded by the
+	// embedded mutex)
+	cachedConnections map[string]stashedConn
 	cachedTransports  map[string]http.RoundTripper
-
-	// cachedKinds records which kind of transport is cached for each address, so
-	// a later handshake to the same address can tell whether it still fits the
-	// protocol the server just negotiated.
-	//
-	// It holds the kind rather than the ALPN string because several protocols
-	// share one transport: a server that negotiates nothing and one that
-	// negotiates "http/1.1" both get the HTTP/1 transport, and comparing the raw
-	// strings would throw away a perfectly good transport when a load balancer
-	// omits ALPN on one connection.
-	//
-	// It has a mutex of its own rather than sharing cachedTransportsLck, because
-	// dialTLS runs both with that lock held, on the first dial through
-	// getTransport, and without it, on a reconnect from the transport's own
-	// dialer. Taking it here would deadlock the first of those.
-	cachedKinds    map[string]transportKind
-	cachedKindsLck sync.Mutex
+	// firstDials (tamamo): the first dial in flight for an address, closed when it
+	// ends (guarded by cachedTransportsLck)
+	firstDials map[string]chan struct{}
 
 	headerPriority      *http2.PriorityParam
 	settings            map[http2.SettingID]uint32
@@ -115,8 +102,17 @@ type http3Config struct {
 
 // transportKind is which of the three transports an ALPN result maps to.
 // Several protocols share one, which is why the kind rather than the protocol
-// string is what gets compared on a reconnect.
+// string is what gets compared on a reconnect: a server that negotiates nothing
+// and one that negotiates "http/1.1" both get the HTTP/1 transport, and comparing
+// the raw strings would throw away a perfectly good transport when a load
+// balancer omits ALPN on one connection.
 type transportKind int
+
+// stashedConn: the connection of a first dial, for the transport of its kind.
+type stashedConn struct {
+	conn net.Conn
+	kind transportKind
+}
 
 const (
 	transportHTTP1 transportKind = iota
@@ -135,42 +131,19 @@ func kindForProtocol(protocol string) transportKind {
 	}
 }
 
-// errProtocolChanged is returned by dialTLS when the handshake negotiated a
-// protocol the cached transport for that address cannot speak.
+// errProtocolChanged is returned by a transport's dial (dialAs) when the
+// handshake negotiated a protocol the transport cannot speak.
 var errProtocolChanged = errors.New("tls-client: the server negotiated a protocol the cached transport does not speak")
 
-func (rt *roundTripper) cachedKind(addr string) (transportKind, bool) {
-	rt.cachedKindsLck.Lock()
-	defer rt.cachedKindsLck.Unlock()
-
-	kind, ok := rt.cachedKinds[addr]
-	return kind, ok
-}
-
-func (rt *roundTripper) setCachedKind(addr string, kind transportKind) {
-	rt.cachedKindsLck.Lock()
-	defer rt.cachedKindsLck.Unlock()
-
-	rt.cachedKinds[addr] = kind
-}
-
-// dropCachedTransport forgets the transport cached for addr.
-//
-// This lives here rather than in dialTLS because it writes cachedTransports,
-// and dialTLS runs without the lock that guards it whenever a cached transport
-// dials a replacement connection. It is only dropped when it is still the one
-// that failed, so a transport another goroutine has already replaced is left
-// alone.
+// dropCachedTransport forgets the transport cached for addr and closes its idle
+// connections. It is only dropped when it is still the one that failed, so a
+// transport another goroutine has already replaced is left alone.
 func (rt *roundTripper) dropCachedTransport(addr string, stale http.RoundTripper) {
 	rt.cachedTransportsLck.Lock()
 	if rt.cachedTransports[addr] == stale {
 		delete(rt.cachedTransports, addr)
 	}
 	rt.cachedTransportsLck.Unlock()
-
-	rt.cachedKindsLck.Lock()
-	delete(rt.cachedKinds, addr)
-	rt.cachedKindsLck.Unlock()
 
 	if closer, ok := stale.(interface{ CloseIdleConnections() }); ok {
 		closer.CloseIdleConnections()
@@ -194,7 +167,7 @@ func (rt *roundTripper) CloseIdleConnections() {
 }
 
 // Close closes every cached transport — HTTP/3 ones with their UDP sockets, which
-// CloseIdleConnections leaves open — and connections stashed by dialTLS. Responses
+// CloseIdleConnections leaves open — and connections stashed by first dials. Responses
 // still being read are left alone: HTTP/3 transports close after them, HTTP/1.1 and
 // HTTP/2 ones close idle connections only.
 func (rt *roundTripper) Close() {
@@ -209,31 +182,30 @@ func (rt *roundTripper) Close() {
 		delete(rt.cachedTransports, addr)
 	}
 	rt.cachedTransportsLck.Unlock()
-	rt.cachedKindsLck.Lock()
-	rt.cachedKinds = make(map[string]transportKind)
-	rt.cachedKindsLck.Unlock()
 	for _, transport := range transports {
 		closeTransport(transport)
 	}
 	rt.closeH2C()
 
 	rt.Lock()
-	for addr, conn := range rt.cachedConnections {
-		_ = conn.Close()
+	for addr, stashed := range rt.cachedConnections {
+		_ = stashed.conn.Close()
 		delete(rt.cachedConnections, addr)
 	}
 	rt.Unlock()
 }
 
-// discardCachedConnection closes the connection dialTLS stashed for addr, if any.
-func (rt *roundTripper) discardCachedConnection(addr string) {
+// takeCachedConnection takes the connection of the first dial stashed for addr
+// out of the stash (nil if there is none), for the caller to close.
+func (rt *roundTripper) takeCachedConnection(addr string) net.Conn {
 	rt.Lock()
-	conn := rt.cachedConnections[addr]
-	delete(rt.cachedConnections, addr)
-	rt.Unlock()
-	if conn != nil {
-		_ = conn.Close()
+	defer rt.Unlock()
+	stashed, ok := rt.cachedConnections[addr]
+	if !ok {
+		return nil
 	}
+	delete(rt.cachedConnections, addr)
+	return stashed.conn
 }
 
 func (rt *roundTripper) getHttp3Settings() map[uint64]uint64 {
@@ -398,24 +370,15 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	rt.cachedTransportsLck.Lock()
-	if rt.closed {
-		rt.cachedTransportsLck.Unlock()
-		return nil, errClosed
-	}
-	if _, ok := rt.cachedTransports[addr]; !ok {
-		if err := rt.getTransport(req, addr); err != nil {
-			rt.cachedTransportsLck.Unlock()
-
-			if errors.Is(err, ErrBadPinDetected) && rt.badPinHandlerFunc != nil {
-				rt.badPinHandlerFunc(req)
-			}
-
-			return nil, err
-		}
-	}
-
-	t := rt.cachedTransports[addr]
+	t, _, err := rt.getTransport(req, addr)
 	rt.cachedTransportsLck.Unlock()
+	if err != nil {
+		if errors.Is(err, ErrBadPinDetected) && rt.badPinHandlerFunc != nil {
+			rt.badPinHandlerFunc(req)
+		}
+
+		return nil, err
+	}
 
 	resp, err := t.RoundTrip(req)
 	if err != nil && errors.Is(err, errProtocolChanged) {
@@ -425,41 +388,149 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, err
 }
 
-func (rt *roundTripper) getTransport(req *http.Request, addr string) error {
+// getTransport returns the transport cached for addr, or builds one from a first
+// connection: for https, the protocol that the server negotiates on it picks the
+// transport, which then takes the connection over (cachedConnections). dialed
+// reports that this call built the transport.
+//
+// It is called with cachedTransportsLck held and returns with it held, but
+// releases it during the dial (tamamo): the lock, and the round tripper's own
+// mutex that the dial held as well, kept every request of the session, to every
+// server, waiting for one slow handshake until its timeout. A concurrent call for
+// the same address waits for that dial and takes its transport, as it waited for
+// the lock before (or until its own context ends); when the dial fails, it dials
+// itself.
+func (rt *roundTripper) getTransport(req *http.Request, addr string) (t http.RoundTripper, dialed bool, err error) {
+	ctx := req.Context()
+	for {
+		if rt.closed {
+			return nil, false, errClosed
+		}
+		if cached, ok := rt.cachedTransports[addr]; ok {
+			return cached, false, nil
+		}
+		pending := rt.firstDials[addr]
+		if pending == nil {
+			break
+		}
+		rt.cachedTransportsLck.Unlock()
+		select {
+		case <-pending:
+		case <-ctx.Done():
+			rt.cachedTransportsLck.Lock()
+			return nil, false, context.Cause(ctx)
+		}
+		rt.cachedTransportsLck.Lock()
+	}
+
 	switch strings.ToLower(req.URL.Scheme) {
 	case "http":
-		rt.cachedTransports[addr] = rt.buildHttp1Transport()
-		return nil
+		t = rt.buildHttp1Transport()
+		rt.cachedTransports[addr] = t
+		return t, true, nil
 	case "https":
 	default:
-		return fmt.Errorf("invalid URL scheme: [%v]", req.URL.Scheme)
+		return nil, false, fmt.Errorf("invalid URL scheme: [%v]", req.URL.Scheme)
 	}
 
-	_, err := rt.dialTLS(req.Context(), "tcp", addr)
-	switch err {
-	case errProtocolNegotiated:
-	case nil:
-		// Should never happen.
-		panic("dialTLS returned no error when determining cachedTransports")
-	default:
-		return err
+	done := make(chan struct{})
+	rt.firstDials[addr] = done
+	rt.cachedTransportsLck.Unlock()
+	t, conn, kind, err := rt.firstDial(ctx, addr)
+	rt.cachedTransportsLck.Lock()
+	delete(rt.firstDials, addr)
+	close(done)
+	if err == nil && rt.closed {
+		// closed during the dial
+		closeTransport(t)
+		err = errClosed
 	}
-
-	return nil
+	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return nil, false, err
+	}
+	rt.cachedTransports[addr] = t
+	if conn != nil {
+		// for use servicing the actual request (should be near-immediate)
+		rt.Lock()
+		old, had := rt.cachedConnections[addr]
+		rt.cachedConnections[addr] = stashedConn{conn: conn, kind: kind}
+		rt.Unlock()
+		if had {
+			// of a transport that never dialed (closed without holding the lock)
+			go old.conn.Close()
+		}
+	}
+	return t, true, nil
 }
 
-func (rt *roundTripper) dialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
-	rt.Lock()
-	defer rt.Unlock()
-
-	// If we have the connection from when we determined the HTTPS
-	// cachedTransports to use, return that.
-	if conn := rt.cachedConnections[addr]; conn != nil {
-		delete(rt.cachedConnections, addr)
-
-		return conn, nil
+// firstDial (tamamo: was dialTLS's first half) dials addr and builds the transport
+// for the protocol the server negotiates, which takes the connection over. No lock
+// is held.
+func (rt *roundTripper) firstDial(ctx context.Context, addr string) (http.RoundTripper, net.Conn, transportKind, error) {
+	conn, err := rt.handshakeTLS(ctx, "tcp", addr)
+	if err != nil {
+		return nil, nil, 0, err
 	}
+	// create the transport based on the results of ALPN
+	kind := kindForProtocol(conn.ConnectionState().NegotiatedProtocol)
+	t, err := rt.buildTransport(kind)
+	if err != nil {
+		_ = conn.Close()
+		return nil, nil, 0, err
+	}
+	if kind == transportHTTP3 {
+		_ = conn.Close() // HTTP/3 has a connection of its own
+		return t, nil, kind, nil
+	}
+	return t, conn, kind, nil
+}
 
+// dialAs is the dial of a transport of kind: it takes the connection of the first
+// dial for addr when that was made for a transport of this kind, and dials one
+// otherwise.
+//
+// Servers do change their mind: an address behind a load balancer can offer
+// http/1.1 on one connection and h2 on the next. Handing the new connection to
+// the transport regardless means an HTTP/1 transport reading an HTTP/2 SETTINGS
+// frame as if it were a status line, which fails with a "malformed HTTP response"
+// naming the raw frame bytes and keeps failing for that address until the whole
+// client is thrown away.
+//
+// This connection cannot be rescued, because the dial belongs to the transport
+// that speaks the wrong protocol. Report it instead (errProtocolChanged), and let
+// RoundTrip drop the transport so the next request builds one that fits.
+//
+// tamamo: the kind is the transport's own, not the one cached for the address,
+// which a transport that is no longer cached (dropped after a failure, while one
+// of its requests dials again) did not find, and took its connection for a first
+// dial: it built a transport behind cachedTransportsLck's back and failed the
+// request.
+func (rt *roundTripper) dialAs(ctx context.Context, network, addr string, kind transportKind) (net.Conn, error) {
+	rt.Lock()
+	if stashed, ok := rt.cachedConnections[addr]; ok && stashed.kind == kind {
+		delete(rt.cachedConnections, addr)
+		rt.Unlock()
+		return stashed.conn, nil
+	}
+	rt.Unlock()
+
+	conn, err := rt.handshakeTLS(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	if negotiated := conn.ConnectionState().NegotiatedProtocol; kindForProtocol(negotiated) != kind {
+		_ = conn.Close()
+		return nil, fmt.Errorf("%w: %s negotiated %q", errProtocolChanged, addr, negotiated)
+	}
+	return conn, nil
+}
+
+// handshakeTLS dials addr and completes the TLS handshake with the profile's
+// ClientHello, and pins the certificate.
+func (rt *roundTripper) handshakeTLS(ctx context.Context, network, addr string) (*tls.UConn, error) {
 	if network == "tcp" && rt.disableIPV6 {
 		network = "tcp4"
 	}
@@ -509,38 +580,14 @@ func (rt *roundTripper) dialTLS(ctx context.Context, network, addr string) (net.
 		return nil, err
 	}
 
-	negotiatedProtocol := conn.ConnectionState().NegotiatedProtocol
-	negotiatedKind := kindForProtocol(negotiatedProtocol)
+	return conn, nil
+}
 
-	// A transport is already cached for this address. Reuse it only when the
-	// handshake that just completed negotiated a protocol it can speak.
-	//
-	// Servers do change their mind: an address behind a load balancer can offer
-	// http/1.1 on one connection and h2 on the next. Handing the new connection to
-	// the cached transport regardless means an HTTP/1 transport reading an HTTP/2
-	// SETTINGS frame as if it were a status line, which fails with a "malformed
-	// HTTP response" naming the raw frame bytes and keeps failing for that address
-	// until the whole client is thrown away.
-	//
-	// This connection cannot be rescued, because the dial belongs to the transport
-	// that speaks the wrong protocol. Report it instead, and let RoundTrip drop the
-	// cache entry: it holds the lock that guards cachedTransports, and this
-	// function does not.
-	if cachedKind, ok := rt.cachedKind(addr); ok {
-		if cachedKind == negotiatedKind {
-			return conn, nil
-		}
-
-		_ = conn.Close()
-
-		return nil, fmt.Errorf("%w: %s negotiated %q", errProtocolChanged, addr, negotiatedProtocol)
-	}
-
-	// No usable http.Transport for this address yet, create one based on the
-	// results of ALPN if no http1 is enforced.
-
-	switch negotiatedProtocol {
-	case http2.NextProtoTLS:
+// buildTransport builds the transport of kind for the round tripper's
+// fingerprint, with a dial of its kind (dialAs).
+func (rt *roundTripper) buildTransport(kind transportKind) (http.RoundTripper, error) {
+	switch kind {
+	case transportHTTP2:
 		utlsConfig := &tls.Config{ClientSessionCache: rt.clientSessionCache, InsecureSkipVerify: rt.insecureSkipVerify, OmitEmptyPsk: true}
 		if rt.transportOptions != nil {
 			utlsConfig.RootCAs = rt.transportOptions.RootCAs
@@ -558,8 +605,13 @@ func (rt *roundTripper) dialTLS(ctx context.Context, network, addr string) (net.
 		}
 
 		t2 := http2.Transport{
-			DialTLS:         rt.dialTLSHTTP2,
-			DialTLSContext:  rt.dialTLSHTTP2Context, // tamamo: later connections get the request context
+			DialTLS: func(network, addr string, _ *tls.Config) (net.Conn, error) {
+				return rt.dialAs(context.Background(), network, addr, transportHTTP2)
+			},
+			// tamamo: later connections get the request context
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				return rt.dialAs(ctx, network, addr, transportHTTP2)
+			},
 			TLSClientConfig: utlsConfig,
 			ConnectionFlow:  rt.connectionFlow,
 			HeaderPriority:  rt.headerPriority,
@@ -624,10 +676,9 @@ func (rt *roundTripper) dialTLS(ctx context.Context, network, addr string) (net.
 		t2.Priorities = rt.priorities
 
 		t2.PushHandler = &http2.DefaultPushHandler{}
-		rt.cachedTransports[addr] = &t2
-		rt.setCachedKind(addr, transportHTTP2)
-	case http3.NextProtoH3:
-		t3, err := buildHTTP3Transport(&http3Config{
+		return &t2, nil
+	case transportHTTP3:
+		return buildHTTP3Transport(&http3Config{
 			clientSessionCache:     rt.clientSessionCache,
 			insecureSkipVerify:     rt.insecureSkipVerify,
 			serverNameOverwrite:    rt.serverNameOverwrite,
@@ -640,21 +691,9 @@ func (rt *roundTripper) dialTLS(ctx context.Context, network, addr string) (net.
 			http3Fingerprint:       rt.http3Fingerprint,
 			proxyURL:               rt.proxyURL,
 		})
-		if err != nil {
-			return nil, err
-		}
-		rt.cachedTransports[addr] = t3
-		rt.setCachedKind(addr, transportHTTP3)
 	default:
-		rt.cachedTransports[addr] = rt.buildHttp1Transport()
-		rt.setCachedKind(addr, transportHTTP1)
+		return rt.buildHttp1Transport(), nil
 	}
-
-	// Stash the connection just established for use servicing the
-	// actual request (should be near-immediate).
-	rt.cachedConnections[addr] = conn
-
-	return nil, errProtocolNegotiated
 }
 
 func (rt *roundTripper) dial(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -681,7 +720,10 @@ func (rt *roundTripper) buildHttp1Transport() *http.Transport {
 		idleConnectionTimeout = *rt.transportOptions.IdleConnTimeout
 	}
 
-	t := &http.Transport{DialContext: rt.dial, DialTLSContext: rt.dialTLS, TLSClientConfig: utlsConfig, ConnectionFlow: rt.connectionFlow, IdleConnTimeout: idleConnectionTimeout}
+	dialTLS := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return rt.dialAs(ctx, network, addr, transportHTTP1)
+	}
+	t := &http.Transport{DialContext: rt.dial, DialTLSContext: dialTLS, TLSClientConfig: utlsConfig, ConnectionFlow: rt.connectionFlow, IdleConnTimeout: idleConnectionTimeout}
 
 	if rt.transportOptions != nil {
 		t.DisableKeepAlives = rt.transportOptions.DisableKeepAlives
@@ -700,16 +742,8 @@ func (rt *roundTripper) buildHttp1Transport() *http.Transport {
 	return t
 }
 
-func (rt *roundTripper) dialTLSHTTP2(network, addr string, _ *tls.Config) (net.Conn, error) {
-	return rt.dialTLS(context.Background(), network, addr)
-}
-
-func (rt *roundTripper) dialTLSHTTP2Context(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-	return rt.dialTLS(ctx, network, addr)
-}
-
 // dialTLSForWebsocket establishes a TLS connection for WebSocket use.
-// Unlike dialTLS, this method doesn't cache connections or create transports -
+// Unlike a first dial (getTransport), this method doesn't cache connections or create transports -
 // it simply performs the TLS handshake with the same fingerprinting configuration.
 func (rt *roundTripper) dialTLSForWebsocket(ctx context.Context, network, addr string) (net.Conn, error) {
 	if network == "tcp" && rt.disableIPV6 {
@@ -739,7 +773,7 @@ func (rt *roundTripper) dialTLSForWebsocket(ctx context.Context, network, addr s
 		ServerName:                  host,
 		InsecureSkipVerify:          rt.insecureSkipVerify,
 		OmitEmptyPsk:                true,
-		DynamicRecordSizingDisabled: true, // tamamo: as dialTLS
+		DynamicRecordSizingDisabled: true, // tamamo: as handshakeTLS
 	}
 	if rt.transportOptions != nil {
 		tlsConfig.RootCAs = rt.transportOptions.RootCAs
@@ -809,8 +843,8 @@ func newRoundTripper(clientProfile profiles.ClientProfile, transportOptions *Tra
 		connectionFlow:              clientProfile.GetConnectionFlow(),
 		clientHelloId:               clientProfile.GetClientHelloId(),
 		cachedTransports:            make(map[string]http.RoundTripper),
-		cachedConnections:           make(map[string]net.Conn),
-		cachedKinds:                 make(map[string]transportKind),
+		cachedConnections:           make(map[string]stashedConn),
+		firstDials:                  make(map[string]chan struct{}),
 		disableIPV6:                 disableIPV6,
 		disableIPV4:                 disableIPV4,
 		bandwidthTracker:            bandwidthTracker,
@@ -848,7 +882,7 @@ func newRoundTripper(clientProfile profiles.ClientProfile, transportOptions *Tra
 			clientProfile.GetHttp3SendGreaseFrames(),
 			proxyURL,
 		)
-		rt.racer.discardConn = rt.discardCachedConnection
+		rt.racer.takeConn = rt.takeCachedConnection
 		rt.racer.http3Fingerprint = clientProfile.GetHTTP3Fingerprint()
 	}
 

@@ -1277,8 +1277,13 @@ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
 	cc.goAway = f
 
 	// Merge the previous and current GoAway error frames.
-	if cc.goAwayDebug == "" {
-		cc.goAwayDebug = string(f.DebugData())
+	// tamamo: the first debug data, unless the frame whose error code the merge
+	// keeps (the first with an error) has its own: the debug data of an earlier
+	// GOAWAY without an error did not explain that code
+	debug := string(f.DebugData())
+	firstError := f.ErrCode != ErrCodeNo && (old == nil || old.ErrCode == ErrCodeNo)
+	if cc.goAwayDebug == "" || firstError && debug != "" {
+		cc.goAwayDebug = debug
 	}
 	if old != nil && old.ErrCode != ErrCodeNo {
 		cc.goAway.ErrCode = old.ErrCode

@@ -1070,7 +1070,13 @@ new file mode 100644
 diff --git a/racer.go b/racer.go
 --- a/racer.go
 +++ b/racer.go
-@@ -9,13 +9,20 @@
+@@ -4,18 +4,26 @@
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"net"
+ 	"sync"
+ 	"time"
  
  	http "github.com/bogdanfinn/fhttp"
  	"github.com/bogdanfinn/fhttp/http2"
@@ -1091,13 +1097,14 @@ diff --git a/racer.go b/racer.go
  
  	clientSessionCache  tls.ClientSessionCache
  	insecureSkipVerify  bool
-@@ -34,12 +41,24 @@
+@@ -34,12 +42,25 @@
  	// before the branch that would otherwise do it.
  	dropTransport func(addr string, stale http.RoundTripper)
  
-+	// discardConn closes the connection a lost HTTP/2 attempt dialed (stashed for
-+	// the transport by dialTLS).
-+	discardConn func(addr string)
++	// takeConn takes the connection a lost HTTP/2 attempt dialed (stashed for the
++	// transport by the round tripper's first dial) out of the stash, for closing.
++	// Called with cachedTransportsLck held.
++	takeConn func(addr string) net.Conn
 +
 +	// uses counts the requests of HTTP/1.1 and HTTP/2 transports (http.RoundTripper
 +	// -> *usage) so a discarded one closes its connections after them.
@@ -1116,15 +1123,21 @@ diff --git a/racer.go b/racer.go
  
  	proxyURL string
  }
-@@ -85,40 +104,224 @@
+@@ -85,48 +106,241 @@
  	}
  }
  
 -// race races HTTP/3 and HTTP/2 connections and uses whichever responds first.
 -// Similar to Chrome's "Happy Eyeballs" approach.
+-func (pr *protocolRacer) race(req *http.Request, addr string, getTransportFunc func(*http.Request, string) error) (*http.Response, error) {
++// transportGetter (the round tripper's getTransport) returns the transport cached
++// for an address, or builds one from a first dial; dialed reports the latter. It is
++// called with cachedTransportsLck held, which it releases during the dial.
++type transportGetter func(req *http.Request, addr string) (t http.RoundTripper, dialed bool, err error)
++
 +// race races HTTP/3 and HTTP/2 connections and sends the request over whichever
 +// connects first. Similar to Chrome's "Happy Eyeballs" approach.
- func (pr *protocolRacer) race(req *http.Request, addr string, getTransportFunc func(*http.Request, string) error) (*http.Response, error) {
++func (pr *protocolRacer) race(req *http.Request, addr string, getTransportFunc transportGetter) (*http.Response, error) {
 +	if pr.isClosed() {
 +		return nil, errClosed
 +	}
@@ -1171,16 +1184,17 @@ diff --git a/racer.go b/racer.go
 +
 +// refusedOnly: err refuses this request only, and the protocol and its
 +// connection still serve the host's other requests: HTTP/2 refused to send it
-+// (nothing wrong with the connection), the server refused its stream without
-+// processing it (REFUSED_STREAM, after fhttp's resends: Chrome fails the request
-+// then and keeps the session), or the server asks for HTTP/1.1 and would refuse
-+// it again (fhttp has sent it once more if the server did not process it).
-+// Racing does not send such a request again.
++// (nothing wrong with the connection), the server asks for HTTP/1.1 and would
++// refuse it again (fhttp has sent it once more if the server did not process
++// it), or the request's HTTP/2 stream was reset, by the server or for a malformed
++// response (tamamo: any code; REFUSED_STREAM after fhttp's resends). Chrome
++// closes just the stream then and keeps the session (SpdySession::OnRstStream:
++// ERR_HTTP2_SERVER_REFUSED_STREAM, ERR_HTTP2_PROTOCOL_ERROR and so on, none of
++// them retried). Racing does not send such a request again.
 +func refusedOnly(err error) bool {
 +	var headerErr *http2.RequestHeaderError
 +	var stream http2.StreamError
-+	return errors.As(err, &headerErr) || http11Refusal(err) ||
-+		errors.As(err, &stream) && stream.Code == http2.ErrCodeRefusedStream
++	return errors.As(err, &headerErr) || http11Refusal(err) || errors.As(err, &stream)
 +}
 +
 +// goAwayRefusal (tamamo): the server's GOAWAY refused the request, which did not
@@ -1292,7 +1306,7 @@ diff --git a/racer.go b/racer.go
 +
 +// tryUseCachedProtocol returns the request to race with when there is no cached
 +// protocol or it failed in a way that allows sending the request again.
-+func (pr *protocolRacer) tryUseCachedProtocol(req *http.Request, addr string, getTransportFunc func(*http.Request, string) error) (*http.Response, error, *http.Request) {
++func (pr *protocolRacer) tryUseCachedProtocol(req *http.Request, addr string, getTransportFunc transportGetter) (*http.Response, error, *http.Request) {
  	pr.protocolCacheMu.RLock()
  	cachedProtocol, found := pr.protocolCache[addr]
  	pr.protocolCacheMu.RUnlock()
@@ -1319,6 +1333,9 @@ diff --git a/racer.go b/racer.go
 -
 -	pr.clearProtocolCache(addr)
 -	return nil, true
+-}
+-
+-func (pr *protocolRacer) getOrCreateTransport(protocol, addr string, req *http.Request, getTransportFunc func(*http.Request, string) error) (http.RoundTripper, error) {
 +		return resp, nil, nil // Success!
 +	}
 +	if refusedOnly(err) {
@@ -1353,10 +1370,11 @@ diff --git a/racer.go b/racer.go
 +		return nil, err, nil
 +	}
 +	return nil, nil, retry
- }
++}
++
++func (pr *protocolRacer) getOrCreateTransport(protocol, addr string, req *http.Request, getTransportFunc transportGetter) (http.RoundTripper, error) {
+ 	transportKey := pr.getTransportKey(protocol, addr)
  
- func (pr *protocolRacer) getOrCreateTransport(protocol, addr string, req *http.Request, getTransportFunc func(*http.Request, string) error) (http.RoundTripper, error) {
-@@ -127,6 +330,9 @@
  	pr.cachedTransportsLck.Lock()
  	defer pr.cachedTransportsLck.Unlock()
  
@@ -1366,9 +1384,12 @@ diff --git a/racer.go b/racer.go
  	if transport, exists := pr.cachedTransports[transportKey]; exists {
  		return transport, nil
  	}
-@@ -142,7 +348,9 @@
+@@ -140,91 +354,166 @@
+ 	return transport, nil
+ }
  
- func (pr *protocolRacer) createTransportForProtocol(protocol, addr string, req *http.Request, getTransportFunc func(*http.Request, string) error) (http.RoundTripper, error) {
+-func (pr *protocolRacer) createTransportForProtocol(protocol, addr string, req *http.Request, getTransportFunc func(*http.Request, string) error) (http.RoundTripper, error) {
++func (pr *protocolRacer) createTransportForProtocol(protocol, addr string, req *http.Request, getTransportFunc transportGetter) (http.RoundTripper, error) {
  	if protocol == "h3" {
 -		return buildHTTP3Transport(pr.getHTTP3Config())
 +		gate := newRaceGate()
@@ -1377,10 +1398,20 @@ diff --git a/racer.go b/racer.go
  	}
  
  	// For HTTP/2, use the standard transport creation
-@@ -155,76 +363,147 @@
- }
- 
- func (pr *protocolRacer) startRace(req *http.Request, addr string, getTransportFunc func(*http.Request, string) error) (*http.Response, error) {
+-	transportKey := pr.getTransportKey(protocol, addr)
+-	if err := getTransportFunc(req, transportKey); err != nil {
+-		return nil, err
+-	}
+-
+-	return pr.cachedTransports[transportKey], nil
+-}
+-
+-func (pr *protocolRacer) startRace(req *http.Request, addr string, getTransportFunc func(*http.Request, string) error) (*http.Response, error) {
++	transport, _, err := getTransportFunc(req, pr.getTransportKey(protocol, addr))
++	return transport, err
++}
++
++func (pr *protocolRacer) startRace(req *http.Request, addr string, getTransportFunc transportGetter) (*http.Response, error) {
 +	gate := newRaceGate()
 +	h3Failed := make(chan struct{})
  	resultCh := make(chan racingResult, 2)
@@ -1474,7 +1505,7 @@ diff --git a/racer.go b/racer.go
 +	resultCh <- racingResult{protocol: "h3", err: err}
 +}
 +
-+func (pr *protocolRacer) attemptHTTP2(req *http.Request, addr string, getTransportFunc func(*http.Request, string) error, gate *raceGate, h3Failed <-chan struct{}, resultCh chan<- racingResult) {
++func (pr *protocolRacer) attemptHTTP2(req *http.Request, addr string, getTransportFunc transportGetter, gate *raceGate, h3Failed <-chan struct{}, resultCh chan<- racingResult) {
 +	// Chrome-like 300ms delay before starting HTTP/2 (none once HTTP/3 has failed)
  	// https://groups.google.com/a/chromium.org/g/proto-quic/c/igD7dLSct24
 -	time.Sleep(300 * time.Millisecond)
@@ -1504,11 +1535,12 @@ diff --git a/racer.go b/racer.go
 +		resultCh <- racingResult{protocol: "h2", err: errClosed}
 +		return
 +	}
-+	_, cached := pr.cachedTransports[addr]
++	h2Transport, cached := pr.cachedTransports[addr]
 +	if !cached {
-+		// the dial is abandoned as soon as HTTP/3 wins
++		// the dial is abandoned as soon as HTTP/3 wins (tamamo: a concurrent first
++		// dial for the address is waited for, and its transport is a cached one)
 +		dctx, cancel := gate.cancelOnLoss(req.Context(), "h2")
-+		err := getTransportFunc(req.WithContext(dctx), addr)
++		t, dialed, err := getTransportFunc(req.WithContext(dctx), addr)
 +		cancel()
 +		if err != nil {
  			pr.cachedTransportsLck.Unlock()
@@ -1518,34 +1550,33 @@ diff --git a/racer.go b/racer.go
  			resultCh <- racingResult{protocol: "h2", err: err}
  			return
  		}
- 	}
- 	h2Transport := pr.cachedTransports[addr]
+-	}
+-	h2Transport := pr.cachedTransports[addr]
++		h2Transport, cached = t, !dialed
++	}
 +	won := gate.claim("h2")
++	var unused net.Conn
 +	if !won && !cached && pr.cachedTransports[addr] == h2Transport {
-+		// built for this race only: no later race may take it for a connected one
++		// built for this race only: no later race may take it for a connected one,
++		// and its connection goes (taken under the lock: a later first dial for the
++		// address stashes its own)
 +		delete(pr.cachedTransports, addr)
++		if pr.takeConn != nil {
++			unused = pr.takeConn(addr)
++		}
 +	}
  	pr.cachedTransportsLck.Unlock()
  
 +	if !won {
-+		if !cached && pr.discardConn != nil {
-+			pr.discardConn(addr)
++		if unused != nil {
++			_ = unused.Close()
 +		}
 +		resultCh <- racingResult{protocol: "h2", err: errLostRace}
 +		return
 +	}
 +
  	resp, err := pr.roundTrip(h2Transport, req, addr)
-+	if err != nil && req.Context().Err() == nil && !refusedOnly(err) {
-+		// tamamo: as after a failure of the remembered protocol (tryUseCachedProtocol):
-+		// the next race dials again instead of taking this transport for a working
-+		// connection, which claimed the request without a handshake even while TCP
-+		// kept failing and HTTP/3 would have connected; when a concurrent race has
-+		// remembered HTTP/2 with this transport, the next request races again too
-+		pr.forgetHTTP2(addr, h2Transport)
-+		pr.discardTransport("h2", addr, h2Transport)
-+	}
- 	resultCh <- racingResult{protocol: "h2", response: resp, err: err}
+-	resultCh <- racingResult{protocol: "h2", response: resp, err: err}
 -}
 -
 -func (pr *protocolRacer) waitForRaceWinner(ctx context.Context, addr string, resultCh <-chan racingResult, cancel context.CancelFunc) (*http.Response, error) {
@@ -1573,10 +1604,19 @@ diff --git a/racer.go b/racer.go
 -		return nil, lastErr
 -	}
 -	return nil, errors.New("http3 racing: both protocols failed to connect")
++	if err != nil && req.Context().Err() == nil && !refusedOnly(err) {
++		// tamamo: as after a failure of the remembered protocol (tryUseCachedProtocol):
++		// the next race dials again instead of taking this transport for a working
++		// connection, which claimed the request without a handshake even while TCP
++		// kept failing and HTTP/3 would have connected; HTTP/2 remembered with this
++		// transport by a concurrent race is forgotten with it (discardTransport)
++		pr.discardTransport("h2", addr, h2Transport)
++	}
++	resultCh <- racingResult{protocol: "h2", response: resp, err: err, transport: h2Transport}
  }
  
  // roundTrip sends the request over transport and, when the dial underneath
-@@ -239,12 +518,30 @@
+@@ -239,12 +528,30 @@
  // the transport stored under that key dials through the round tripper. The
  // HTTP/3 transport brings its own dialer and never reports this.
  func (pr *protocolRacer) roundTrip(transport http.RoundTripper, req *http.Request, addr string) (*http.Response, error) {
@@ -1610,22 +1650,35 @@ diff --git a/racer.go b/racer.go
  }
  
  func (pr *protocolRacer) getTransportKey(protocol, addr string) string {
-@@ -260,22 +557,90 @@
+@@ -260,22 +567,99 @@
  	pr.protocolCacheMu.Unlock()
  }
  
 -func (pr *protocolRacer) cacheWinningProtocol(addr, protocol string) {
 +// cacheWinningProtocol remembers the protocol and, for HTTP/3, keeps the transport
 +// that won (upstream cached a fresh one and leaked the winner with its connection).
++//
++// tamamo: TCP (HTTP/2 or HTTP/1.1) is remembered only while the transport that
++// won is still the cached one, checked together with remembering it: one that
++// failed another request meanwhile is gone (discardTransport), and remembering
++// TCP without it made the next requests dial TCP alone instead of racing.
 +func (pr *protocolRacer) cacheWinningProtocol(addr, protocol string, transport http.RoundTripper) {
++	if protocol != "h3" {
++		pr.cachedTransportsLck.Lock()
++		if !pr.closed && transport != nil && pr.cachedTransports[addr] == transport {
++			pr.protocolCacheMu.Lock()
++			pr.protocolCache[addr] = protocol
++			pr.protocolCacheMu.Unlock()
++		}
++		pr.cachedTransportsLck.Unlock()
++		return
++	}
  	pr.protocolCacheMu.Lock()
  	pr.protocolCache[addr] = protocol
-+	if protocol == "h3" {
-+		delete(pr.broken, addr) // HTTP/3 works again
-+	}
++	delete(pr.broken, addr) // HTTP/3 works again
  	pr.protocolCacheMu.Unlock()
  
-+	if protocol == "h3" && transport != nil {
++	if transport != nil {
 +		pr.cachedTransportsLck.Lock()
 +		_, exists := pr.cachedTransports[addr+":h3"]
 +		keep := !exists && !pr.closed
@@ -1641,30 +1694,16 @@ diff --git a/racer.go b/racer.go
 +	}
 +}
 +
-+// forgetHTTP2 (tamamo): a race's HTTP/2 transport failed a request. When a
-+// concurrent race has remembered HTTP/2 for the host with this transport, that is
-+// forgotten as after a failure of the remembered protocol (tryUseCachedProtocol):
-+// the next request races again instead of dialing HTTP/2 alone, as Chrome's goes
-+// through the job controller once the session is gone. A newer transport, or
-+// HTTP/3 remembered meanwhile, is left alone. Call it before discardTransport.
-+func (pr *protocolRacer) forgetHTTP2(addr string, failed http.RoundTripper) {
-+	pr.cachedTransportsLck.Lock()
-+	current := pr.cachedTransports[addr] == failed
-+	pr.cachedTransportsLck.Unlock()
-+	if !current {
-+		return
-+	}
-+	pr.protocolCacheMu.Lock()
-+	if pr.protocolCache[addr] == "h2" {
-+		delete(pr.protocolCache, addr)
-+	}
-+	pr.protocolCacheMu.Unlock()
-+}
-+
 +// discardTransport forgets a cached transport that failed a request so the next
 +// race starts from new connections. Requests still using it are left alone: the
 +// transport is closed (HTTP/3) or has its idle connections closed (HTTP/1.1,
 +// HTTP/2) once they are done.
++//
++// tamamo: TCP remembered for the address goes with its transport, in one step
++// with dropping it (cacheWinningProtocol checks the transport under the same
++// lock): the next request races again instead of dialing TCP alone, as Chrome's
++// goes through the job controller once the session is gone, whichever request
++// found out. A newer transport, or HTTP/3 remembered meanwhile, is left alone.
 +func (pr *protocolRacer) discardTransport(protocol, addr string, transport http.RoundTripper) {
  	if protocol == "h3" {
 -		h3Transport, err := buildHTTP3Transport(pr.getHTTP3Config())
@@ -1683,7 +1722,17 @@ diff --git a/racer.go b/racer.go
 +		closeTransport(transport)
 +		return
 +	}
-+	if pr.dropTransport != nil {
++	pr.cachedTransportsLck.Lock()
++	if pr.cachedTransports[addr] == transport {
++		delete(pr.cachedTransports, addr)
++		pr.protocolCacheMu.Lock()
++		if pr.protocolCache[addr] != "h3" {
++			delete(pr.protocolCache, addr)
++		}
++		pr.protocolCacheMu.Unlock()
++	}
++	pr.cachedTransportsLck.Unlock()
++	if pr.dropTransport != nil { // closes its idle connections
 +		pr.dropTransport(addr, transport)
 +	}
 +	pr.usageOf(transport).retire(func() {
@@ -1710,7 +1759,7 @@ diff --git a/racer.go b/racer.go
  }
  
  func (pr *protocolRacer) handleCachedProtocolError(err error, addr string, req *http.Request) {
-@@ -296,12 +661,14 @@
+@@ -296,12 +680,14 @@
  		http3PriorityParam:     pr.http3PriorityParam,
  		http3PseudoHeaderOrder: pr.http3PseudoHeaderOrder,
  		http3SendGreaseFrames:  pr.http3SendGreaseFrames,
@@ -1727,7 +1776,7 @@ diff --git a/racer.go b/racer.go
 +	protocol  string
 +	response  *http.Response
 +	err       error
-+	transport http.RoundTripper // the HTTP/3 transport that served response
++	transport http.RoundTripper // the transport that served response
 +}
 diff --git a/roundtripper.go b/roundtripper.go
 --- a/roundtripper.go
@@ -1740,7 +1789,49 @@ diff --git a/roundtripper.go b/roundtripper.go
  	"github.com/bogdanfinn/quic-go-utls/http3"
  	"github.com/bogdanfinn/tls-client/bandwidth"
  	"github.com/bogdanfinn/tls-client/profiles"
-@@ -67,7 +68,12 @@
+@@ -22,8 +23,6 @@
+ const defaultIdleConnectionTimeout = 90 * time.Second
+ const CHROME_MAX_FIELD_SECTION_SIZE = 262144
+ 
+-var errProtocolNegotiated = errors.New("protocol negotiated")
+-
+ type roundTripper struct {
+ 	initialStreamID   uint32
+ 	allowHTTP         bool
+@@ -37,25 +36,14 @@
+ 	clientSessionCache tls.ClientSessionCache
+ 
+ 	badPinHandlerFunc BadPinHandlerFunc
+-	cachedConnections map[string]net.Conn
++	// cachedConnections: the connection of a first dial for an address
++	// (getTransport), kept for the transport built from it (guarded by the
++	// embedded mutex)
++	cachedConnections map[string]stashedConn
+ 	cachedTransports  map[string]http.RoundTripper
+-
+-	// cachedKinds records which kind of transport is cached for each address, so
+-	// a later handshake to the same address can tell whether it still fits the
+-	// protocol the server just negotiated.
+-	//
+-	// It holds the kind rather than the ALPN string because several protocols
+-	// share one transport: a server that negotiates nothing and one that
+-	// negotiates "http/1.1" both get the HTTP/1 transport, and comparing the raw
+-	// strings would throw away a perfectly good transport when a load balancer
+-	// omits ALPN on one connection.
+-	//
+-	// It has a mutex of its own rather than sharing cachedTransportsLck, because
+-	// dialTLS runs both with that lock held, on the first dial through
+-	// getTransport, and without it, on a reconnect from the transport's own
+-	// dialer. Taking it here would deadlock the first of those.
+-	cachedKinds    map[string]transportKind
+-	cachedKindsLck sync.Mutex
++	// firstDials (tamamo): the first dial in flight for an address, closed when it
++	// ends (guarded by cachedTransportsLck)
++	firstDials map[string]chan struct{}
+ 
+ 	headerPriority      *http2.PriorityParam
+ 	settings            map[http2.SettingID]uint32
+@@ -67,7 +55,12 @@
  	sync.Mutex
  
  	cachedTransportsLck sync.Mutex
@@ -1754,7 +1845,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  
  	forceHttp1   bool
  	disableHttp3 bool
-@@ -82,6 +88,9 @@
+@@ -82,6 +75,9 @@
  	http3PriorityParam     uint32
  	http3PseudoHeaderOrder []string
  	http3SendGreaseFrames  bool
@@ -1764,7 +1855,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  
  	insecureSkipVerify          bool
  	withRandomTlsExtensionOrder bool
-@@ -100,6 +109,7 @@
+@@ -100,13 +96,23 @@
  	http3PriorityParam     uint32
  	http3PseudoHeaderOrder []string
  	http3SendGreaseFrames  bool
@@ -1772,7 +1863,73 @@ diff --git a/roundtripper.go b/roundtripper.go
  	proxyURL               string
  }
  
-@@ -180,6 +190,50 @@
+ // transportKind is which of the three transports an ALPN result maps to.
+ // Several protocols share one, which is why the kind rather than the protocol
+-// string is what gets compared on a reconnect.
++// string is what gets compared on a reconnect: a server that negotiates nothing
++// and one that negotiates "http/1.1" both get the HTTP/1 transport, and comparing
++// the raw strings would throw away a perfectly good transport when a load
++// balancer omits ALPN on one connection.
+ type transportKind int
++
++// stashedConn: the connection of a first dial, for the transport of its kind.
++type stashedConn struct {
++	conn net.Conn
++	kind transportKind
++}
+ 
+ const (
+ 	transportHTTP1 transportKind = iota
+@@ -125,32 +131,13 @@
+ 	}
+ }
+ 
+-// errProtocolChanged is returned by dialTLS when the handshake negotiated a
+-// protocol the cached transport for that address cannot speak.
++// errProtocolChanged is returned by a transport's dial (dialAs) when the
++// handshake negotiated a protocol the transport cannot speak.
+ var errProtocolChanged = errors.New("tls-client: the server negotiated a protocol the cached transport does not speak")
+ 
+-func (rt *roundTripper) cachedKind(addr string) (transportKind, bool) {
+-	rt.cachedKindsLck.Lock()
+-	defer rt.cachedKindsLck.Unlock()
+-
+-	kind, ok := rt.cachedKinds[addr]
+-	return kind, ok
+-}
+-
+-func (rt *roundTripper) setCachedKind(addr string, kind transportKind) {
+-	rt.cachedKindsLck.Lock()
+-	defer rt.cachedKindsLck.Unlock()
+-
+-	rt.cachedKinds[addr] = kind
+-}
+-
+-// dropCachedTransport forgets the transport cached for addr.
+-//
+-// This lives here rather than in dialTLS because it writes cachedTransports,
+-// and dialTLS runs without the lock that guards it whenever a cached transport
+-// dials a replacement connection. It is only dropped when it is still the one
+-// that failed, so a transport another goroutine has already replaced is left
+-// alone.
++// dropCachedTransport forgets the transport cached for addr and closes its idle
++// connections. It is only dropped when it is still the one that failed, so a
++// transport another goroutine has already replaced is left alone.
+ func (rt *roundTripper) dropCachedTransport(addr string, stale http.RoundTripper) {
+ 	rt.cachedTransportsLck.Lock()
+ 	if rt.cachedTransports[addr] == stale {
+@@ -158,10 +145,6 @@
+ 	}
+ 	rt.cachedTransportsLck.Unlock()
+ 
+-	rt.cachedKindsLck.Lock()
+-	delete(rt.cachedKinds, addr)
+-	rt.cachedKindsLck.Unlock()
+-
+ 	if closer, ok := stale.(interface{ CloseIdleConnections() }); ok {
+ 		closer.CloseIdleConnections()
+ 	}
+@@ -180,6 +163,49 @@
  			tr.CloseIdleConnections()
  		}
  	}
@@ -1780,7 +1937,7 @@ diff --git a/roundtripper.go b/roundtripper.go
 +}
 +
 +// Close closes every cached transport — HTTP/3 ones with their UDP sockets, which
-+// CloseIdleConnections leaves open — and connections stashed by dialTLS. Responses
++// CloseIdleConnections leaves open — and connections stashed by first dials. Responses
 +// still being read are left alone: HTTP/3 transports close after them, HTTP/1.1 and
 +// HTTP/2 ones close idle connections only.
 +func (rt *roundTripper) Close() {
@@ -1795,35 +1952,34 @@ diff --git a/roundtripper.go b/roundtripper.go
 +		delete(rt.cachedTransports, addr)
 +	}
 +	rt.cachedTransportsLck.Unlock()
-+	rt.cachedKindsLck.Lock()
-+	rt.cachedKinds = make(map[string]transportKind)
-+	rt.cachedKindsLck.Unlock()
 +	for _, transport := range transports {
 +		closeTransport(transport)
 +	}
 +	rt.closeH2C()
 +
 +	rt.Lock()
-+	for addr, conn := range rt.cachedConnections {
-+		_ = conn.Close()
++	for addr, stashed := range rt.cachedConnections {
++		_ = stashed.conn.Close()
 +		delete(rt.cachedConnections, addr)
 +	}
 +	rt.Unlock()
 +}
 +
-+// discardCachedConnection closes the connection dialTLS stashed for addr, if any.
-+func (rt *roundTripper) discardCachedConnection(addr string) {
++// takeCachedConnection takes the connection of the first dial stashed for addr
++// out of the stash (nil if there is none), for the caller to close.
++func (rt *roundTripper) takeCachedConnection(addr string) net.Conn {
 +	rt.Lock()
-+	conn := rt.cachedConnections[addr]
-+	delete(rt.cachedConnections, addr)
-+	rt.Unlock()
-+	if conn != nil {
-+		_ = conn.Close()
++	defer rt.Unlock()
++	stashed, ok := rt.cachedConnections[addr]
++	if !ok {
++		return nil
 +	}
++	delete(rt.cachedConnections, addr)
++	return stashed.conn
  }
  
  func (rt *roundTripper) getHttp3Settings() map[uint64]uint64 {
-@@ -220,6 +274,24 @@
+@@ -220,6 +246,24 @@
  		TLSClientConfig: utlsConfig,
  		EnableDatagrams: true, // Chrome enables H3_DATAGRAM (setting 0x33)
  	}
@@ -1848,7 +2004,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  
  	if cfg.proxyURL != "" {
  		parsedURL, parseErr := url.Parse(cfg.proxyURL)
-@@ -250,7 +322,7 @@
+@@ -250,7 +294,7 @@
  	// Add random GREASE setting only for browsers that send it (Chrome)
  	// Firefox sends GREASE frames but not random GREASE settings
  	// Use priority parameter as identification: Chrome has it, Firefox doesn't
@@ -1857,7 +2013,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  		greaseID := generateGREASESettingID()
  		greaseValue := generateGREASESettingValue()
  
-@@ -303,6 +375,10 @@
+@@ -303,6 +347,10 @@
  	} else {
  		t3.MaxResponseHeaderBytes = profileDefaultMaxResponseHeaderBytes(cfg)
  	}
@@ -1868,18 +2024,215 @@ diff --git a/roundtripper.go b/roundtripper.go
  
  	return t3, nil
  }
-@@ -322,6 +398,10 @@
+@@ -322,20 +370,15 @@
  	}
  
  	rt.cachedTransportsLck.Lock()
-+	if rt.closed {
-+		rt.cachedTransportsLck.Unlock()
-+		return nil, errClosed
+-	if _, ok := rt.cachedTransports[addr]; !ok {
+-		if err := rt.getTransport(req, addr); err != nil {
+-			rt.cachedTransportsLck.Unlock()
+-
+-			if errors.Is(err, ErrBadPinDetected) && rt.badPinHandlerFunc != nil {
+-				rt.badPinHandlerFunc(req)
+-			}
+-
+-			return nil, err
+-		}
+-	}
+-
+-	t := rt.cachedTransports[addr]
++	t, _, err := rt.getTransport(req, addr)
+ 	rt.cachedTransportsLck.Unlock()
++	if err != nil {
++		if errors.Is(err, ErrBadPinDetected) && rt.badPinHandlerFunc != nil {
++			rt.badPinHandlerFunc(req)
++		}
++
++		return nil, err
 +	}
- 	if _, ok := rt.cachedTransports[addr]; !ok {
- 		if err := rt.getTransport(req, addr); err != nil {
- 			rt.cachedTransportsLck.Unlock()
-@@ -402,11 +482,15 @@
+ 
+ 	resp, err := t.RoundTrip(req)
+ 	if err != nil && errors.Is(err, errProtocolChanged) {
+@@ -345,41 +388,149 @@
+ 	return resp, err
+ }
+ 
+-func (rt *roundTripper) getTransport(req *http.Request, addr string) error {
++// getTransport returns the transport cached for addr, or builds one from a first
++// connection: for https, the protocol that the server negotiates on it picks the
++// transport, which then takes the connection over (cachedConnections). dialed
++// reports that this call built the transport.
++//
++// It is called with cachedTransportsLck held and returns with it held, but
++// releases it during the dial (tamamo): the lock, and the round tripper's own
++// mutex that the dial held as well, kept every request of the session, to every
++// server, waiting for one slow handshake until its timeout. A concurrent call for
++// the same address waits for that dial and takes its transport, as it waited for
++// the lock before (or until its own context ends); when the dial fails, it dials
++// itself.
++func (rt *roundTripper) getTransport(req *http.Request, addr string) (t http.RoundTripper, dialed bool, err error) {
++	ctx := req.Context()
++	for {
++		if rt.closed {
++			return nil, false, errClosed
++		}
++		if cached, ok := rt.cachedTransports[addr]; ok {
++			return cached, false, nil
++		}
++		pending := rt.firstDials[addr]
++		if pending == nil {
++			break
++		}
++		rt.cachedTransportsLck.Unlock()
++		select {
++		case <-pending:
++		case <-ctx.Done():
++			rt.cachedTransportsLck.Lock()
++			return nil, false, context.Cause(ctx)
++		}
++		rt.cachedTransportsLck.Lock()
++	}
++
+ 	switch strings.ToLower(req.URL.Scheme) {
+ 	case "http":
+-		rt.cachedTransports[addr] = rt.buildHttp1Transport()
+-		return nil
++		t = rt.buildHttp1Transport()
++		rt.cachedTransports[addr] = t
++		return t, true, nil
+ 	case "https":
+ 	default:
+-		return fmt.Errorf("invalid URL scheme: [%v]", req.URL.Scheme)
+-	}
+-
+-	_, err := rt.dialTLS(req.Context(), "tcp", addr)
+-	switch err {
+-	case errProtocolNegotiated:
+-	case nil:
+-		// Should never happen.
+-		panic("dialTLS returned no error when determining cachedTransports")
+-	default:
+-		return err
+-	}
+-
+-	return nil
+-}
+-
+-func (rt *roundTripper) dialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
++		return nil, false, fmt.Errorf("invalid URL scheme: [%v]", req.URL.Scheme)
++	}
++
++	done := make(chan struct{})
++	rt.firstDials[addr] = done
++	rt.cachedTransportsLck.Unlock()
++	t, conn, kind, err := rt.firstDial(ctx, addr)
++	rt.cachedTransportsLck.Lock()
++	delete(rt.firstDials, addr)
++	close(done)
++	if err == nil && rt.closed {
++		// closed during the dial
++		closeTransport(t)
++		err = errClosed
++	}
++	if err != nil {
++		if conn != nil {
++			_ = conn.Close()
++		}
++		return nil, false, err
++	}
++	rt.cachedTransports[addr] = t
++	if conn != nil {
++		// for use servicing the actual request (should be near-immediate)
++		rt.Lock()
++		old, had := rt.cachedConnections[addr]
++		rt.cachedConnections[addr] = stashedConn{conn: conn, kind: kind}
++		rt.Unlock()
++		if had {
++			// of a transport that never dialed (closed without holding the lock)
++			go old.conn.Close()
++		}
++	}
++	return t, true, nil
++}
++
++// firstDial (tamamo: was dialTLS's first half) dials addr and builds the transport
++// for the protocol the server negotiates, which takes the connection over. No lock
++// is held.
++func (rt *roundTripper) firstDial(ctx context.Context, addr string) (http.RoundTripper, net.Conn, transportKind, error) {
++	conn, err := rt.handshakeTLS(ctx, "tcp", addr)
++	if err != nil {
++		return nil, nil, 0, err
++	}
++	// create the transport based on the results of ALPN
++	kind := kindForProtocol(conn.ConnectionState().NegotiatedProtocol)
++	t, err := rt.buildTransport(kind)
++	if err != nil {
++		_ = conn.Close()
++		return nil, nil, 0, err
++	}
++	if kind == transportHTTP3 {
++		_ = conn.Close() // HTTP/3 has a connection of its own
++		return t, nil, kind, nil
++	}
++	return t, conn, kind, nil
++}
++
++// dialAs is the dial of a transport of kind: it takes the connection of the first
++// dial for addr when that was made for a transport of this kind, and dials one
++// otherwise.
++//
++// Servers do change their mind: an address behind a load balancer can offer
++// http/1.1 on one connection and h2 on the next. Handing the new connection to
++// the transport regardless means an HTTP/1 transport reading an HTTP/2 SETTINGS
++// frame as if it were a status line, which fails with a "malformed HTTP response"
++// naming the raw frame bytes and keeps failing for that address until the whole
++// client is thrown away.
++//
++// This connection cannot be rescued, because the dial belongs to the transport
++// that speaks the wrong protocol. Report it instead (errProtocolChanged), and let
++// RoundTrip drop the transport so the next request builds one that fits.
++//
++// tamamo: the kind is the transport's own, not the one cached for the address,
++// which a transport that is no longer cached (dropped after a failure, while one
++// of its requests dials again) did not find, and took its connection for a first
++// dial: it built a transport behind cachedTransportsLck's back and failed the
++// request.
++func (rt *roundTripper) dialAs(ctx context.Context, network, addr string, kind transportKind) (net.Conn, error) {
+ 	rt.Lock()
+-	defer rt.Unlock()
+-
+-	// If we have the connection from when we determined the HTTPS
+-	// cachedTransports to use, return that.
+-	if conn := rt.cachedConnections[addr]; conn != nil {
++	if stashed, ok := rt.cachedConnections[addr]; ok && stashed.kind == kind {
+ 		delete(rt.cachedConnections, addr)
+-
+-		return conn, nil
+-	}
+-
++		rt.Unlock()
++		return stashed.conn, nil
++	}
++	rt.Unlock()
++
++	conn, err := rt.handshakeTLS(ctx, network, addr)
++	if err != nil {
++		return nil, err
++	}
++	if negotiated := conn.ConnectionState().NegotiatedProtocol; kindForProtocol(negotiated) != kind {
++		_ = conn.Close()
++		return nil, fmt.Errorf("%w: %s negotiated %q", errProtocolChanged, addr, negotiated)
++	}
++	return conn, nil
++}
++
++// handshakeTLS dials addr and completes the TLS handshake with the profile's
++// ClientHello, and pins the certificate.
++func (rt *roundTripper) handshakeTLS(ctx context.Context, network, addr string) (*tls.UConn, error) {
+ 	if network == "tcp" && rt.disableIPV6 {
+ 		network = "tcp4"
+ 	}
+@@ -402,11 +553,15 @@
  		host = rt.serverNameOverwrite
  	}
  
@@ -1896,11 +2249,65 @@ diff --git a/roundtripper.go b/roundtripper.go
  	}
  
  	rawConn = rt.bandwidthTracker.TrackConnection(ctx, rawConn)
-@@ -475,12 +559,15 @@
+@@ -425,38 +580,14 @@
+ 		return nil, err
+ 	}
+ 
+-	negotiatedProtocol := conn.ConnectionState().NegotiatedProtocol
+-	negotiatedKind := kindForProtocol(negotiatedProtocol)
+-
+-	// A transport is already cached for this address. Reuse it only when the
+-	// handshake that just completed negotiated a protocol it can speak.
+-	//
+-	// Servers do change their mind: an address behind a load balancer can offer
+-	// http/1.1 on one connection and h2 on the next. Handing the new connection to
+-	// the cached transport regardless means an HTTP/1 transport reading an HTTP/2
+-	// SETTINGS frame as if it were a status line, which fails with a "malformed
+-	// HTTP response" naming the raw frame bytes and keeps failing for that address
+-	// until the whole client is thrown away.
+-	//
+-	// This connection cannot be rescued, because the dial belongs to the transport
+-	// that speaks the wrong protocol. Report it instead, and let RoundTrip drop the
+-	// cache entry: it holds the lock that guards cachedTransports, and this
+-	// function does not.
+-	if cachedKind, ok := rt.cachedKind(addr); ok {
+-		if cachedKind == negotiatedKind {
+-			return conn, nil
+-		}
+-
+-		_ = conn.Close()
+-
+-		return nil, fmt.Errorf("%w: %s negotiated %q", errProtocolChanged, addr, negotiatedProtocol)
+-	}
+-
+-	// No usable http.Transport for this address yet, create one based on the
+-	// results of ALPN if no http1 is enforced.
+-
+-	switch negotiatedProtocol {
+-	case http2.NextProtoTLS:
++	return conn, nil
++}
++
++// buildTransport builds the transport of kind for the round tripper's
++// fingerprint, with a dial of its kind (dialAs).
++func (rt *roundTripper) buildTransport(kind transportKind) (http.RoundTripper, error) {
++	switch kind {
++	case transportHTTP2:
+ 		utlsConfig := &tls.Config{ClientSessionCache: rt.clientSessionCache, InsecureSkipVerify: rt.insecureSkipVerify, OmitEmptyPsk: true}
+ 		if rt.transportOptions != nil {
+ 			utlsConfig.RootCAs = rt.transportOptions.RootCAs
+@@ -474,13 +605,21 @@
+ 		}
  
  		t2 := http2.Transport{
- 			DialTLS:         rt.dialTLSHTTP2,
-+			DialTLSContext:  rt.dialTLSHTTP2Context, // tamamo: later connections get the request context
+-			DialTLS:         rt.dialTLSHTTP2,
++			DialTLS: func(network, addr string, _ *tls.Config) (net.Conn, error) {
++				return rt.dialAs(context.Background(), network, addr, transportHTTP2)
++			},
++			// tamamo: later connections get the request context
++			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
++				return rt.dialAs(ctx, network, addr, transportHTTP2)
++			},
  			TLSClientConfig: utlsConfig,
  			ConnectionFlow:  rt.connectionFlow,
  			HeaderPriority:  rt.headerPriority,
@@ -1912,26 +2319,74 @@ diff --git a/roundtripper.go b/roundtripper.go
  		}
  
  		if rt.transportOptions != nil {
-@@ -550,6 +637,7 @@
+@@ -537,10 +676,9 @@
+ 		t2.Priorities = rt.priorities
+ 
+ 		t2.PushHandler = &http2.DefaultPushHandler{}
+-		rt.cachedTransports[addr] = &t2
+-		rt.setCachedKind(addr, transportHTTP2)
+-	case http3.NextProtoH3:
+-		t3, err := buildHTTP3Transport(&http3Config{
++		return &t2, nil
++	case transportHTTP3:
++		return buildHTTP3Transport(&http3Config{
+ 			clientSessionCache:     rt.clientSessionCache,
+ 			insecureSkipVerify:     rt.insecureSkipVerify,
+ 			serverNameOverwrite:    rt.serverNameOverwrite,
+@@ -550,23 +688,12 @@
  			http3PriorityParam:     rt.http3PriorityParam,
  			http3PseudoHeaderOrder: rt.http3PseudoHeaderOrder,
  			http3SendGreaseFrames:  rt.http3SendGreaseFrames,
 +			http3Fingerprint:       rt.http3Fingerprint,
  			proxyURL:               rt.proxyURL,
  		})
- 		if err != nil {
-@@ -616,6 +704,10 @@
- 	return rt.dialTLS(context.Background(), network, addr)
+-		if err != nil {
+-			return nil, err
+-		}
+-		rt.cachedTransports[addr] = t3
+-		rt.setCachedKind(addr, transportHTTP3)
+ 	default:
+-		rt.cachedTransports[addr] = rt.buildHttp1Transport()
+-		rt.setCachedKind(addr, transportHTTP1)
+-	}
+-
+-	// Stash the connection just established for use servicing the
+-	// actual request (should be near-immediate).
+-	rt.cachedConnections[addr] = conn
+-
+-	return nil, errProtocolNegotiated
++		return rt.buildHttp1Transport(), nil
++	}
  }
  
-+func (rt *roundTripper) dialTLSHTTP2Context(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-+	return rt.dialTLS(ctx, network, addr)
-+}
-+
+ func (rt *roundTripper) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+@@ -593,7 +720,10 @@
+ 		idleConnectionTimeout = *rt.transportOptions.IdleConnTimeout
+ 	}
+ 
+-	t := &http.Transport{DialContext: rt.dial, DialTLSContext: rt.dialTLS, TLSClientConfig: utlsConfig, ConnectionFlow: rt.connectionFlow, IdleConnTimeout: idleConnectionTimeout}
++	dialTLS := func(ctx context.Context, network, addr string) (net.Conn, error) {
++		return rt.dialAs(ctx, network, addr, transportHTTP1)
++	}
++	t := &http.Transport{DialContext: rt.dial, DialTLSContext: dialTLS, TLSClientConfig: utlsConfig, ConnectionFlow: rt.connectionFlow, IdleConnTimeout: idleConnectionTimeout}
+ 
+ 	if rt.transportOptions != nil {
+ 		t.DisableKeepAlives = rt.transportOptions.DisableKeepAlives
+@@ -612,12 +742,8 @@
+ 	return t
+ }
+ 
+-func (rt *roundTripper) dialTLSHTTP2(network, addr string, _ *tls.Config) (net.Conn, error) {
+-	return rt.dialTLS(context.Background(), network, addr)
+-}
+-
  // dialTLSForWebsocket establishes a TLS connection for WebSocket use.
- // Unlike dialTLS, this method doesn't cache connections or create transports -
+-// Unlike dialTLS, this method doesn't cache connections or create transports -
++// Unlike a first dial (getTransport), this method doesn't cache connections or create transports -
  // it simply performs the TLS handshake with the same fingerprinting configuration.
-@@ -643,15 +735,17 @@
+ func (rt *roundTripper) dialTLSForWebsocket(ctx context.Context, network, addr string) (net.Conn, error) {
+ 	if network == "tcp" && rt.disableIPV6 {
+@@ -643,15 +769,17 @@
  	}
  
  	tlsConfig := &tls.Config{
@@ -1943,7 +2398,7 @@ diff --git a/roundtripper.go b/roundtripper.go
 +		ServerName:                  host,
 +		InsecureSkipVerify:          rt.insecureSkipVerify,
 +		OmitEmptyPsk:                true,
-+		DynamicRecordSizingDisabled: true, // tamamo: as dialTLS
++		DynamicRecordSizingDisabled: true, // tamamo: as handshakeTLS
  	}
  	if rt.transportOptions != nil {
  		tlsConfig.RootCAs = rt.transportOptions.RootCAs
@@ -1953,7 +2408,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  	}
  
  	rawConn = rt.bandwidthTracker.TrackConnection(ctx, rawConn)
-@@ -681,7 +775,7 @@
+@@ -681,7 +809,7 @@
  	return net.JoinHostPort(host, "443")
  }
  
@@ -1962,7 +2417,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  	pinner, err := NewCertificatePinner(certificatePins)
  	if err != nil {
  		return nil, fmt.Errorf("can not instantiate certificate pinner: %w", err)
-@@ -692,7 +786,8 @@
+@@ -692,7 +820,8 @@
  	withSessionResumption := !disableSessionTickets && supportsSessionResumption(clientProfile.GetClientHelloId())
  
  	if withSessionResumption {
@@ -1972,7 +2427,18 @@ diff --git a/roundtripper.go b/roundtripper.go
  	}
  
  	rt := &roundTripper{
-@@ -726,6 +821,9 @@
+@@ -714,8 +843,8 @@
+ 		connectionFlow:              clientProfile.GetConnectionFlow(),
+ 		clientHelloId:               clientProfile.GetClientHelloId(),
+ 		cachedTransports:            make(map[string]http.RoundTripper),
+-		cachedConnections:           make(map[string]net.Conn),
+-		cachedKinds:                 make(map[string]transportKind),
++		cachedConnections:           make(map[string]stashedConn),
++		firstDials:                  make(map[string]chan struct{}),
+ 		disableIPV6:                 disableIPV6,
+ 		disableIPV4:                 disableIPV4,
+ 		bandwidthTracker:            bandwidthTracker,
+@@ -726,6 +855,9 @@
  		http3PriorityParam:          clientProfile.GetHttp3PriorityParam(),
  		http3PseudoHeaderOrder:      clientProfile.GetHttp3PseudoHeaderOrder(),
  		http3SendGreaseFrames:       clientProfile.GetHttp3SendGreaseFrames(),
@@ -1982,11 +2448,11 @@ diff --git a/roundtripper.go b/roundtripper.go
  		proxyURL:                    proxyURL,
  	}
  
-@@ -750,6 +848,8 @@
+@@ -750,6 +882,8 @@
  			clientProfile.GetHttp3SendGreaseFrames(),
  			proxyURL,
  		)
-+		rt.racer.discardConn = rt.discardCachedConnection
++		rt.racer.takeConn = rt.takeCachedConnection
 +		rt.racer.http3Fingerprint = clientProfile.GetHTTP3Fingerprint()
  	}
  

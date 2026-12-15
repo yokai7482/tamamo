@@ -975,8 +975,10 @@ func TestH2GoAwayRefusalKeepsItsCode(t *testing.T) {
 // Each GOAWAY refuses the streams above its own last stream ID with its own code:
 // after GOAWAY(5, INTERNAL_ERROR), GOAWAY(1, NO_ERROR) refuses streams 3 and 5
 // without an error, and they go again on a new connection, as Chrome's OnGoAway
-// takes each frame's code (ERR_HTTP2_SERVER_REFUSED_STREAM); so after
-// GOAWAY(5, HTTP_1_1_REQUIRED), which would send each on a connection of its own.
+// takes each frame's code (ERR_HTTP2_SERVER_REFUSED_STREAM). After
+// GOAWAY(5, HTTP_1_1_REQUIRED) as well (Chrome drains the session at the first
+// frame and fails stream 1 too; only the per-frame code is checked here), where
+// the later frame's code keeps them from going each on a connection of its own.
 func TestH2GoAwayRefusalIsItsFramesOwn(t *testing.T) {
 	for _, code := range []xhttp2.ErrCode{xhttp2.ErrCodeInternal, xhttp2.ErrCodeHTTP11Required} {
 		t.Run(code.String(), func(t *testing.T) {
