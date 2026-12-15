@@ -343,7 +343,39 @@ diff --git a/http2/transport_test.go b/http2/transport_test.go
  	req, err := http.NewRequest("GET", st.ts.URL, nil)
  	if err != nil {
  		t.Fatal(err)
-@@ -5493,7 +5493,7 @@
+@@ -5216,6 +5216,10 @@
+ 		t.Skipf("skipping flaky test on %s; https://golang.org/issue/31260", runtime.GOOS)
+ 	}
+ 	clientDone := make(chan struct{})
++	// tamamo: the RST_STREAM is queued and written on a goroutine of its own
++	// (frameQueue), and may go out after RoundTrip returns: the client waits for
++	// the server to read it, at most 5 s, before it closes its side
++	resetSeen := make(chan struct{})
+ 	ct := newClientTester(t)
+ 	ct.client = func() error {
+ 		defer ct.cc.(*net.TCPConn).CloseWrite()
+@@ -5256,6 +5260,10 @@
+ 		}
+ 		if err = checkNoStreams(); err != nil {
+ 			return err
++		}
++		select {
++		case <-resetSeen:
++		case <-time.After(5 * time.Second):
+ 		}
+ 		return nil
+ 	}
+@@ -5290,6 +5298,9 @@
+ 				receivedBody = append(receivedBody, f.Data()...)
+ 			case *RSTStreamFrame:
+ 				resetCount++
++				if resetCount == 1 {
++					close(resetSeen)
++				}
+ 			default:
+ 				return fmt.Errorf("Unexpected client frame %v", f)
+ 			}
+@@ -5493,7 +5504,7 @@
  
  	tr := &Transport{TLSClientConfig: tlsConfigInsecure}
  	defer tr.CloseIdleConnections()

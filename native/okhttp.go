@@ -46,7 +46,6 @@ import (
 	"github.com/bogdanfinn/fhttp/httptrace"
 	tls_client "github.com/bogdanfinn/tls-client"
 	tls "github.com/bogdanfinn/utls"
-	"golang.org/x/net/idna"
 	proxy "golang.org/x/net/proxy"
 )
 
@@ -472,7 +471,7 @@ func okhttpHostHeader(r *http.Request, httpUrl bool) string {
 			host = strings.Trim(http.CanonicalHost("", "["+host+"]"), "[]")
 		}
 	}
-	if a, err := idna.Lookup.ToASCII(host); err == nil && a != "" {
+	if a, err := lookupToASCII(host); err == nil && a != "" {
 		host = a
 	}
 	if strings.Contains(host, ":") {

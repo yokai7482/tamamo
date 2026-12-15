@@ -130,7 +130,7 @@ func asciiName(name string) string {
 func toASCII(name string) (string, error) {
 	for i := 0; i < len(name); i++ {
 		if name[i] >= utf8.RuneSelf {
-			a, err := idna.Lookup.ToASCII(name)
+			a, err := lookupToASCII(name)
 			if err == nil {
 				err = dnsLength(a)
 			}
@@ -141,6 +141,13 @@ func toASCII(name string) (string, error) {
 		}
 	}
 	return name, nil
+}
+
+// lookupToASCII: idna.Lookup.ToASCII with the mapping of Unicode 15.1 and later, which
+// the idna tables for Go 1.27 have and those for older Go do not: "ẞ" (U+1E9E) is "ß",
+// not "ss", so "STRAẞE.de" is "xn--strae-oqa.de" whichever Go built the library.
+func lookupToASCII(name string) (string, error) {
+	return idna.Lookup.ToASCII(strings.ReplaceAll(name, "\u1e9e", "\u00df"))
 }
 
 // dnsLength: an error for an ASCII name that DNS cannot carry; a dot at the end is the

@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"errors"
+	"io"
 	"net"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -51,8 +53,10 @@ func TestUploadResetKeepsTheErrorNumber(t *testing.T) {
 		tr := &http.Transport{}
 		_, err = tr.RoundTrip(req)
 		tr.CloseIdleConnections()
+		// Linux reports a reset once: when the write takes it, the read loop then sees
+		// an end of file, which is the error when it comes first
 		var errno syscall.Errno
-		if !errors.As(err, &errno) {
+		if !errors.As(err, &errno) && (runtime.GOOS == "windows" || !errors.Is(err, io.EOF)) {
 			t.Fatalf("%T: %v", err, err)
 		}
 		if kind, _ := classifyError(err, nil); kind != "connection_closed" {

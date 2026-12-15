@@ -742,18 +742,20 @@ def test_an_upload_to_a_server_that_stops_reading_ends_at_the_timeout(native, al
     # the write of the body blocks for good, and the request ends at its timeout all the
     # same. The next request goes to a new connection, over HTTP/2 too: the stuck
     # connection takes no new request, whose HEADERS would wait behind the body's frame.
-    # This server answers none, so it ends at its timeout too
+    # This server answers none, so it ends at its timeout too. The connection is stuck once
+    # its write has not moved on for a second (stuckWriteAfter), and filling the buffers of
+    # the loopback can take most of a second, so the timeout leaves room for both
     srv = _StopsReading(alpn)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            with Session(verify=False, timeout=1.5) as s:
+            with Session(verify=False, timeout=3) as s:
                 url = f"https://127.0.0.1:{srv.port}/"
                 for send in (lambda: s.post(url, data=b"x" * (32 << 20)), lambda: s.get(url)):
                     t0 = time.monotonic()
                     with pytest.raises(tamamo.Timeout):
                         send()
-                    assert time.monotonic() - t0 < 3
+                    assert time.monotonic() - t0 < 5
         assert len(srv.conns) == 2
     finally:
         srv.close()
