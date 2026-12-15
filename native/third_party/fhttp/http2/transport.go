@@ -771,8 +771,10 @@ func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.R
 			// (drainErr): that error is the request's, as in Chrome
 			// (ERR_HTTP2_PROTOCOL_ERROR and the like).
 			dead := cc.deadReason(req.Context())
-			if d := cc.drainErr.Load(); d != nil && headersFailed {
-				// the read loop has ended for the server's protocol error since
+			if d := cc.drainErr.Load(); d != nil {
+				// the read loop has ended for the server's protocol error since, or had
+				// before the request took the connection (errClientConnUnusable: the
+				// GOAWAY of goAwayBeforeClose goes out), as when its HEADERS waited
 				err, hw.resend, dead = *d, false, nil
 			}
 			if headersFailed && errors.Is(dead, net.ErrClosed) {

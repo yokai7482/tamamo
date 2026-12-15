@@ -742,20 +742,23 @@ def test_an_upload_to_a_server_that_stops_reading_ends_at_the_timeout(native, al
     # the write of the body blocks for good, and the request ends at its timeout all the
     # same. The next request goes to a new connection, over HTTP/2 too: the stuck
     # connection takes no new request, whose HEADERS would wait behind the body's frame.
-    # This server answers none, so it ends at its timeout too. The connection is stuck once
-    # its write has not moved on for a second (stuckWriteAfter), and filling the buffers of
-    # the loopback can take most of a second, so the timeout leaves room for both
+    # This server answers none, so it ends at its timeout too. The connection is stuck when
+    # its write has not moved on for a second (stuckWriteAfter) as the request ends. Filling
+    # the buffers of the loopback can take seconds under load, and macOS moves a blocked
+    # write on by a record some 5 s after it stopped (its window probe): the upload's
+    # timeout leaves room for the first and comes before the second
     srv = _StopsReading(alpn)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            with Session(verify=False, timeout=3) as s:
+            with Session(verify=False) as s:
                 url = f"https://127.0.0.1:{srv.port}/"
-                for send in (lambda: s.post(url, data=b"x" * (32 << 20)), lambda: s.get(url)):
+                for send, timeout in ((lambda t: s.post(url, data=b"x" * (32 << 20), timeout=t), 5),
+                                      (lambda t: s.get(url, timeout=t), 1)):
                     t0 = time.monotonic()
                     with pytest.raises(tamamo.Timeout):
-                        send()
-                    assert time.monotonic() - t0 < 5
+                        send(timeout)
+                    assert time.monotonic() - t0 < timeout + 2
         assert len(srv.conns) == 2
     finally:
         srv.close()

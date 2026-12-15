@@ -27,7 +27,7 @@ import (
 // freshConnServer: an HTTP/2 server that ends its first `bad` connections right
 // after the TLS handshake, as `end` says (a GOAWAY without an error, "calm": with
 // ENHANCE_YOUR_CALM, "http11": with HTTP_1_1_REQUIRED, a reset; "late-goaway":
-// the first after the request), and
+// the first after the request; "flow": SETTINGS that break the protocol), and
 // serves the rest; conns counts the connections.
 func freshConnServer(t *testing.T, end string, bad int32) (addr string, conns *atomic.Int32) {
 	cert := httptest.NewTLSServer(nil)
@@ -91,6 +91,11 @@ func freshConnServer(t *testing.T, end string, bad int32) (addr string, conns *a
 				case "reset":
 					_ = tc.NetConn().(*net.TCPConn).SetLinger(0)
 					_ = tc.NetConn().Close()
+				case "flow": // SETTINGS_INITIAL_WINDOW_SIZE above 2^31-1: a FLOW_CONTROL_ERROR
+					_ = xhttp2.NewFramer(tc, tc).WriteSettings(xhttp2.Setting{ID: xhttp2.SettingInitialWindowSize, Val: 1 << 31})
+					_ = tc.SetReadDeadline(time.Now().Add(5 * time.Second))
+					_, _ = io.Copy(io.Discard, tc)
+					_ = tc.Close()
 				}
 			}()
 		}
@@ -192,6 +197,27 @@ func TestFreshConnGoAwayFailsAfterTheResends(t *testing.T) {
 		if n := conns.Load(); n != tc.conns || took > 3*time.Second {
 			t.Errorf("Resends %d: %d connections in %v, want %d at once", tc.resends, n, took, tc.conns)
 		}
+	}
+}
+
+// A new connection that this client closes for the server's protocol error (here a
+// SETTINGS_INITIAL_WINDOW_SIZE above 2^31-1) while the request that dialed it waits
+// after GotConn: the request fails with that error at once, as when its HEADERS waited
+// in the queue (Chrome's ERR_HTTP2_FLOW_CONTROL_ERROR), and is not sent again. It
+// found the connection unusable, and failed as not sent (a ConnectError, which
+// retries= repeated) or, before the read loop's end, went on a new connection
+func TestFreshConnProtocolErrorBeforeTheRequestFails(t *testing.T) {
+	addr, conns := freshConnServer(t, "flow", 1000)
+	took, got, err := freshConnPost(t, addr)
+	var ce http2.ConnectionError
+	if !got || isNotSent(err) || !errors.As(err, &ce) || http2.ErrCode(ce) != http2.ErrCodeFlowControl {
+		t.Fatalf("GotConn %v: %T: %v", got, err, err)
+	}
+	if kind, _ := classifyError(err, nil); kind != "request" {
+		t.Errorf("kind %q, want request", kind)
+	}
+	if n := conns.Load(); n != 1 || took > 900*time.Millisecond {
+		t.Errorf("%d connections in %v, want 1 at once", n, took)
 	}
 }
 
