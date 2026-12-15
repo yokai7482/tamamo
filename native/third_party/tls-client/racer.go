@@ -533,9 +533,7 @@ func (pr *protocolRacer) roundTrip(transport http.RoundTripper, req *http.Reques
 	if _, ok := transport.(*racedHTTP3); ok {
 		resp, err = transport.RoundTrip(req) // counts its own uses
 	} else {
-		use := pr.usageOf(transport)
-		use.begin()
-		resp, err = use.track(transport.RoundTrip(req))
+		resp, err = pr.usageOf(transport).roundTrip(transport, req)
 	}
 	if err != nil && errors.Is(err, errProtocolChanged) {
 		// forgotten and, once its last request is done, closed

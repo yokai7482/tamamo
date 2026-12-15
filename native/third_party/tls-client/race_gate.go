@@ -124,6 +124,22 @@ func (u *usage) retire(fn func()) {
 	}
 }
 
+// roundTrip sends req through rt as a use (tamamo): begun now, ended by track, or
+// at once by a panic in rt (on the caller's goroutine, where safeCall recovers it),
+// so a retired transport still gets closed, and its session's close still runs.
+func (u *usage) roundTrip(rt http.RoundTripper, req *http.Request) (*http.Response, error) {
+	u.begin()
+	returned := false
+	defer func() {
+		if !returned {
+			u.end()
+		}
+	}()
+	resp, err := rt.RoundTrip(req)
+	returned = true
+	return u.track(resp, err)
+}
+
 // track ends the use begun for a round trip when it failed, or when the response
 // body is closed.
 func (u *usage) track(resp *http.Response, err error) (*http.Response, error) {
@@ -187,8 +203,7 @@ func (pr *protocolRacer) newHTTP3(gate *raceGate) (*racedHTTP3, error) {
 }
 
 func (r *racedHTTP3) RoundTrip(req *http.Request) (*http.Response, error) {
-	r.use.begin()
-	return r.use.track(r.Transport.RoundTrip(req))
+	return r.use.roundTrip(r.Transport, req)
 }
 
 // CloseIdleConnections: quic-go counts a connection idle as soon as RoundTrip has

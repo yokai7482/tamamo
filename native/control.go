@@ -817,7 +817,15 @@ func (h *hopTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, err
 	}
 	h.use.begin()
+	returned := false
+	defer func() {
+		if !returned {
+			// a panic (safeCall recovers it): the session's close waits for no request
+			h.use.end()
+		}
+	}()
 	resp, err := h.roundTrip(req)
+	returned = true
 	if resp != nil && resp.Request == nil {
 		resp.Request = req // the hop before a redirect (sameAddress)
 	}

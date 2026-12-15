@@ -108,10 +108,10 @@ type http3Config struct {
 // balancer omits ALPN on one connection.
 type transportKind int
 
-// stashedConn: the connection of a first dial, for the transport of its kind.
+// stashedConn: the connection of a first dial, for the transport built from it.
 type stashedConn struct {
-	conn net.Conn
-	kind transportKind
+	conn  net.Conn
+	owner http.RoundTripper
 }
 
 const (
@@ -432,7 +432,7 @@ func (rt *roundTripper) getTransport(req *http.Request, addr string) (t http.Rou
 		return nil, false, fmt.Errorf("invalid URL scheme: [%v]", req.URL.Scheme)
 	}
 
-	t, conn, kind, err := rt.unlockedFirstDial(ctx, addr)
+	t, conn, err := rt.unlockedFirstDial(ctx, addr)
 	if err == nil && rt.closed {
 		// closed during the dial
 		closeTransport(t)
@@ -449,7 +449,7 @@ func (rt *roundTripper) getTransport(req *http.Request, addr string) (t http.Rou
 		// for use servicing the actual request (should be near-immediate)
 		rt.Lock()
 		old, had := rt.cachedConnections[addr]
-		rt.cachedConnections[addr] = stashedConn{conn: conn, kind: kind}
+		rt.cachedConnections[addr] = stashedConn{conn: conn, owner: t}
 		rt.Unlock()
 		if had {
 			// of a transport that never dialed (closed without holding the lock)
@@ -475,7 +475,7 @@ func (rt *roundTripper) lockedGetTransport(req *http.Request, addr string) (http
 // dial too: an entry left in firstDials would keep every later request for the
 // address waiting until its timeout, and the caller's deferred unlock of a lock
 // that is not held is a fatal error, which not even safeCall recovers.
-func (rt *roundTripper) unlockedFirstDial(ctx context.Context, addr string) (http.RoundTripper, net.Conn, transportKind, error) {
+func (rt *roundTripper) unlockedFirstDial(ctx context.Context, addr string) (http.RoundTripper, net.Conn, error) {
 	done := make(chan struct{})
 	rt.firstDials[addr] = done
 	rt.cachedTransportsLck.Unlock()
@@ -490,28 +490,34 @@ func (rt *roundTripper) unlockedFirstDial(ctx context.Context, addr string) (htt
 // firstDial (tamamo: was dialTLS's first half) dials addr and builds the transport
 // for the protocol the server negotiates, which takes the connection over. No lock
 // is held.
-func (rt *roundTripper) firstDial(ctx context.Context, addr string) (http.RoundTripper, net.Conn, transportKind, error) {
+func (rt *roundTripper) firstDial(ctx context.Context, addr string) (http.RoundTripper, net.Conn, error) {
 	conn, err := rt.handshakeTLS(ctx, "tcp", addr)
 	if err != nil {
-		return nil, nil, 0, err
+		return nil, nil, err
 	}
+	returned := false
+	defer func() {
+		if !returned {
+			_ = conn.Close() // a panic in building the transport (tamamo)
+		}
+	}()
 	// create the transport based on the results of ALPN
 	kind := kindForProtocol(conn.ConnectionState().NegotiatedProtocol)
 	t, err := rt.buildTransport(kind)
+	returned = true
 	if err != nil {
 		_ = conn.Close()
-		return nil, nil, 0, err
+		return nil, nil, err
 	}
 	if kind == transportHTTP3 {
 		_ = conn.Close() // HTTP/3 has a connection of its own
-		return t, nil, kind, nil
+		return t, nil, nil
 	}
-	return t, conn, kind, nil
+	return t, conn, nil
 }
 
-// dialAs is the dial of a transport of kind: it takes the connection of the first
-// dial for addr when that was made for a transport of this kind, and dials one
-// otherwise.
+// dialAs is the dial of owner, a transport of kind: it takes the connection of the
+// first dial for addr when owner was built from it, and dials one otherwise.
 //
 // Servers do change their mind: an address behind a load balancer can offer
 // http/1.1 on one connection and h2 on the next. Handing the new connection to
@@ -528,10 +534,12 @@ func (rt *roundTripper) firstDial(ctx context.Context, addr string) (http.RoundT
 // which a transport that is no longer cached (dropped after a failure, while one
 // of its requests dials again) did not find, and took its connection for a first
 // dial: it built a transport behind cachedTransportsLck's back and failed the
-// request.
-func (rt *roundTripper) dialAs(ctx context.Context, network, addr string, kind transportKind) (net.Conn, error) {
+// request. Nor does such a transport take the connection of the first dial that
+// built its successor (of another kind, it spoke the wrong protocol on it; of its
+// kind, the successor dialed again for the request that built it).
+func (rt *roundTripper) dialAs(ctx context.Context, network, addr string, kind transportKind, owner http.RoundTripper) (net.Conn, error) {
 	rt.Lock()
-	if stashed, ok := rt.cachedConnections[addr]; ok && stashed.kind == kind {
+	if stashed, ok := rt.cachedConnections[addr]; ok && stashed.owner == owner {
 		delete(rt.cachedConnections, addr)
 		rt.Unlock()
 		return stashed.conn, nil
@@ -551,7 +559,7 @@ func (rt *roundTripper) dialAs(ctx context.Context, network, addr string, kind t
 
 // handshakeTLS dials addr and completes the TLS handshake with the profile's
 // ClientHello, and pins the certificate.
-func (rt *roundTripper) handshakeTLS(ctx context.Context, network, addr string) (*tls.UConn, error) {
+func (rt *roundTripper) handshakeTLS(ctx context.Context, network, addr string) (conn *tls.UConn, err error) {
 	if network == "tcp" && rt.disableIPV6 {
 		network = "tcp4"
 	}
@@ -564,6 +572,11 @@ func (rt *roundTripper) handshakeTLS(ctx context.Context, network, addr string) 
 	if err != nil {
 		return nil, err
 	}
+	defer func() {
+		if conn == nil && err == nil {
+			_ = rawConn.Close() // a panic in the handshake or the pinning (tamamo)
+		}
+	}()
 
 	var host string
 	if host, _, err = net.SplitHostPort(addr); err != nil {
@@ -587,21 +600,21 @@ func (rt *roundTripper) handshakeTLS(ctx context.Context, network, addr string) 
 
 	rawConn = rt.bandwidthTracker.TrackConnection(ctx, rawConn)
 
-	conn := tls.UClient(rawConn, tlsConfig, rt.clientHelloId, rt.withRandomTlsExtensionOrder, rt.forceHttp1, rt.disableHttp3)
-	if err = conn.HandshakeContext(ctx); err != nil {
-		_ = conn.Close()
+	uconn := tls.UClient(rawConn, tlsConfig, rt.clientHelloId, rt.withRandomTlsExtensionOrder, rt.forceHttp1, rt.disableHttp3)
+	if err = uconn.HandshakeContext(ctx); err != nil {
+		_ = uconn.Close()
 
 		return nil, err
 	}
 
-	err = rt.certificatePinner.Pin(conn, host)
+	err = rt.certificatePinner.Pin(uconn, host)
 
 	if err != nil {
-		_ = conn.Close()
+		_ = uconn.Close()
 		return nil, err
 	}
 
-	return conn, nil
+	return uconn, nil
 }
 
 // buildTransport builds the transport of kind for the round tripper's
@@ -625,13 +638,14 @@ func (rt *roundTripper) buildTransport(kind transportKind) (http.RoundTripper, e
 			idleConnectionTimeout = *rt.transportOptions.IdleConnTimeout
 		}
 
-		t2 := http2.Transport{
+		var t2 http2.Transport
+		t2 = http2.Transport{
 			DialTLS: func(network, addr string, _ *tls.Config) (net.Conn, error) {
-				return rt.dialAs(context.Background(), network, addr, transportHTTP2)
+				return rt.dialAs(context.Background(), network, addr, transportHTTP2, &t2)
 			},
 			// tamamo: later connections get the request context
 			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-				return rt.dialAs(ctx, network, addr, transportHTTP2)
+				return rt.dialAs(ctx, network, addr, transportHTTP2, &t2)
 			},
 			TLSClientConfig: utlsConfig,
 			ConnectionFlow:  rt.connectionFlow,
@@ -741,10 +755,11 @@ func (rt *roundTripper) buildHttp1Transport() *http.Transport {
 		idleConnectionTimeout = *rt.transportOptions.IdleConnTimeout
 	}
 
+	var t *http.Transport
 	dialTLS := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return rt.dialAs(ctx, network, addr, transportHTTP1)
+		return rt.dialAs(ctx, network, addr, transportHTTP1, t)
 	}
-	t := &http.Transport{DialContext: rt.dial, DialTLSContext: dialTLS, TLSClientConfig: utlsConfig, ConnectionFlow: rt.connectionFlow, IdleConnTimeout: idleConnectionTimeout}
+	t = &http.Transport{DialContext: rt.dial, DialTLSContext: dialTLS, TLSClientConfig: utlsConfig, ConnectionFlow: rt.connectionFlow, IdleConnTimeout: idleConnectionTimeout}
 
 	if rt.transportOptions != nil {
 		t.DisableKeepAlives = rt.transportOptions.DisableKeepAlives

@@ -2,7 +2,7 @@ diff --git a/racer_test.go b/racer_test.go
 new file mode 100644
 --- /dev/null
 +++ b/racer_test.go
-@@ -0,0 +1,246 @@
+@@ -0,0 +1,274 @@
 +package tls_client
 +
 +// tamamo: which failures of an HTTP/2 transport make the racer forget it, so that
@@ -249,11 +249,39 @@ new file mode 100644
 +		}
 +	}
 +}
++
++type panickyRoundTripper struct{}
++
++func (*panickyRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
++	panic("a bug in a round trip")
++}
++
++// a round trip that panics (on the caller's goroutine, where safeCall recovers it)
++// ends its use, of an HTTP/1.1 or HTTP/2 transport and of an HTTP/3 one alike: the
++// transport, once retired, is still closed (the use stayed begun for good)
++func TestRacer_PanicEndsTheUse(t *testing.T) {
++	pr := newTestRacer(nil)
++	req, _ := http.NewRequest(http.MethodGet, "https://"+racerTestAddr+"/", nil)
++	tcp := &panickyRoundTripper{}
++	h3 := &racedHTTP3{} // without a transport, its round trip panics
++	for name, rt := range map[string]http.RoundTripper{"TCP": tcp, "HTTP/3": h3} {
++		if p := recovered(func() { _, _ = pr.roundTrip(rt, req, racerTestAddr) }); p == nil {
++			t.Fatalf("%s: the round trip did not panic", name)
++		}
++	}
++	for name, use := range map[string]*usage{"TCP": pr.usageOf(tcp), "HTTP/3": &h3.use} {
++		closed := false
++		use.retire(func() { closed = true })
++		if !closed {
++			t.Errorf("%s: the retired transport is not closed after the panic", name)
++		}
++	}
++}
 diff --git a/roundtripper_dial_test.go b/roundtripper_dial_test.go
 new file mode 100644
 --- /dev/null
 +++ b/roundtripper_dial_test.go
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,444 @@
 +package tls_client
 +
 +// tamamo: the round tripper's first dial for an address (getTransport) and the
@@ -263,6 +291,7 @@ new file mode 100644
 +	"context"
 +	"crypto/tls"
 +	"errors"
++	"fmt"
 +	"net"
 +	stdhttp "net/http"
 +	"net/http/httptest"
@@ -275,26 +304,36 @@ new file mode 100644
 +	http "github.com/bogdanfinn/fhttp"
 +	"github.com/bogdanfinn/tls-client/bandwidth"
 +	"github.com/bogdanfinn/tls-client/profiles"
++	utls "github.com/bogdanfinn/utls"
 +	"golang.org/x/net/proxy"
 +)
 +
 +// dialTestServer: an HTTP/2 server on 127.0.0.1 and the count of its connections
 +func dialTestServer(t *testing.T) (string, *atomic.Int32) {
-+	var conns atomic.Int32
++	url, opened, _ := dialTestServerCounting(t)
++	return url, opened
++}
++
++// dialTestServerCounting: dialTestServer, with the count of the connections closed
++func dialTestServerCounting(t *testing.T) (string, *atomic.Int32, *atomic.Int32) {
++	var opened, closed atomic.Int32
 +	srv := httptest.NewUnstartedServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 +		_, _ = w.Write([]byte(r.Proto))
 +	}))
 +	srv.EnableHTTP2 = true
 +	srv.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}}
 +	srv.Config.ConnState = func(_ net.Conn, state stdhttp.ConnState) {
-+		if state == stdhttp.StateNew {
-+			conns.Add(1)
++		switch state {
++		case stdhttp.StateNew:
++			opened.Add(1)
++		case stdhttp.StateClosed:
++			closed.Add(1)
 +		}
 +	}
 +	srv.StartTLS()
 +	t.Cleanup(srv.Close)
 +	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
-+	return "https://127.0.0.1:" + port + "/", &conns
++	return "https://127.0.0.1:" + port + "/", &opened, &closed
 +}
 +
 +// silentServer accepts connections and never answers a ClientHello
@@ -343,15 +382,37 @@ new file mode 100644
 +	return strings.TrimSuffix(strings.TrimPrefix(url, "https://"), "/")
 +}
 +
-+// panickyDialer panics in its first dial, as a bug in vendored code would, and
-+// dials after that
-+type panickyDialer struct{ dials atomic.Int32 }
++// panickyPinner panics in the first dial's pinning, after its handshake, as a bug
++// in vendored code on the dial's goroutine would (the handshake, the pinning or
++// building the transport: tamamo's dialer runs on a goroutine of its own, where a
++// panic cannot be recovered); then it pins nothing. When hold is set, the panic
++// waits for it to be closed.
++type panickyPinner struct {
++	pins    atomic.Int32
++	entered chan struct{}
++	hold    chan struct{}
++}
 +
-+func (d *panickyDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-+	if d.dials.Add(1) == 1 {
-+		panic("a bug in a dial")
++func (p *panickyPinner) Pin(_ *utls.UConn, _ string) error {
++	if p.pins.Add(1) > 1 {
++		return nil
 +	}
-+	return (&net.Dialer{}).DialContext(ctx, network, addr)
++	if p.entered != nil {
++		close(p.entered)
++	}
++	if p.hold != nil {
++		<-p.hold
++	}
++	panic("a bug in a dial")
++}
++
++// withPanickyPinner: rt with a panickyPinner
++func withPanickyPinner(rt *roundTripper, p *panickyPinner) *roundTripper {
++	rt.certificatePinner = p
++	if rt.racer != nil {
++		rt.racer.certificatePinner = p
++	}
++	return rt
 +}
 +
 +// gatedDialer holds each dial until release is closed
@@ -516,15 +577,21 @@ new file mode 100644
 +	}
 +}
 +
-+// a panic in a first dial (a bug in vendored code) ends the dial: the next request
-+// to the server dials again (the dial's entry stayed behind, and the request waited
-+// for it until its own timeout), and the session's lock is free (a panic during the
-+// dial left it held before, and every request of the session waited)
++// a panic in a first dial (a bug in vendored code) ends the dial: its connection is
++// closed (it was left open), the next request to the server dials again (the dial's
++// entry stayed behind, and the request waited for it until its own timeout), and
++// the session's lock is free (a panic during the dial left it held before, and
++// every request of the session waited)
 +func TestRoundTripper_PanicInAFirstDialEndsIt(t *testing.T) {
-+	url, _ := dialTestServer(t)
-+	rt := newDialTestRTWith(t, false, &panickyDialer{})
++	url, _, closed := dialTestServerCounting(t)
++	rt := withPanickyPinner(newDialTestRT(t), &panickyPinner{})
 +	if p := recovered(func() { _ = get(t, rt, context.Background(), url) }); p == nil {
 +		t.Fatal("the dial did not panic")
++	}
++	for deadline := time.Now().Add(2 * time.Second); closed.Load() == 0; time.Sleep(10 * time.Millisecond) {
++		if time.Now().After(deadline) {
++			t.Fatal("the connection of the dial that panicked is still open")
++		}
 +	}
 +	if !rt.cachedTransportsLck.TryLock() {
 +		rt.cachedTransportsLck.Unlock() // for Close
@@ -543,7 +610,7 @@ new file mode 100644
 +// where safeCall recovers it, rather than a fatal unlock of a lock not held
 +func TestRoundTripper_PanicInARacersFirstDial(t *testing.T) {
 +	url, _ := dialTestServer(t)
-+	rt := newDialTestRTWith(t, true, &panickyDialer{})
++	rt := withPanickyPinner(newDialTestRTWith(t, true, proxy.Direct), &panickyPinner{})
 +	if rt.racer == nil {
 +		t.Fatal("no racer")
 +	}
@@ -559,33 +626,41 @@ new file mode 100644
 +	}
 +}
 +
-+// a transport's dial takes the connection of a first dial only when it was made
-+// for a transport of its kind: an HTTP/1 transport no longer cached took the
-+// connection that an HTTP/2 first dial stashed for its new transport, and spoke
-+// HTTP/1.1 on it
-+func TestRoundTripper_DialTakesAConnectionOfItsKindOnly(t *testing.T) {
-+	url := http1TestServer(t)
-+	addr := hostPort(url)
-+	rt := newDialTestRT(t)
-+	stashed, other := net.Pipe()
-+	defer other.Close()
-+	rt.Lock()
-+	rt.cachedConnections[addr] = stashedConn{conn: stashed, kind: transportHTTP2}
-+	rt.Unlock()
++// a transport's dial takes the connection of a first dial only when the transport
++// was built from it: an HTTP/1 transport no longer cached took the connection that
++// an HTTP/2 first dial stashed for its new transport, and spoke HTTP/1.1 on it
++// (and one of the same kind left that transport to dial again)
++func TestRoundTripper_DialTakesOnlyItsOwnConnection(t *testing.T) {
++	for name, kind := range map[string]transportKind{"HTTP/1": transportHTTP1, "HTTP/2": transportHTTP2} {
++		t.Run(name, func(t *testing.T) {
++			url := http1TestServer(t)
++			if kind == transportHTTP2 {
++				url, _ = dialTestServer(t)
++			}
++			addr := hostPort(url)
++			rt := newDialTestRT(t)
++			owner, _ := rt.buildTransport(transportHTTP2)
++			other, _ := rt.buildTransport(kind)
++			stashed, peer := net.Pipe()
++			defer stashed.Close()
++			defer peer.Close()
++			rt.Lock()
++			rt.cachedConnections[addr] = stashedConn{conn: stashed, owner: owner}
++			rt.Unlock()
 +
-+	conn, err := rt.dialAs(context.Background(), "tcp", addr, transportHTTP1)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	defer conn.Close()
-+	if conn == stashed {
-+		t.Fatal("the HTTP/1 dial took the connection stashed for HTTP/2")
-+	}
-+	rt.Lock()
-+	left := rt.cachedConnections[addr]
-+	rt.Unlock()
-+	if left.conn != stashed {
-+		t.Fatal("the stashed connection is gone")
++			conn, err := rt.dialAs(context.Background(), "tcp", addr, kind, other)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer conn.Close()
++			if conn == stashed {
++				t.Fatal("another transport took the connection stashed for the new one")
++			}
++			conn, err = rt.dialAs(context.Background(), "tcp", addr, transportHTTP2, owner)
++			if err != nil || conn != stashed {
++				t.Fatalf("the transport built from the first dial got %v, %v", conn, err)
++			}
++		})
 +	}
 +}
 +
@@ -612,5 +687,42 @@ new file mode 100644
 +	rt.Unlock()
 +	if transports != 0 || conns != 0 {
 +		t.Fatalf("%d transports and %d connections cached after Close", transports, conns)
++	}
++}
++
++// a request waiting for a first dial that panics goes on when the dial ends, and
++// dials itself (a waiter not woken by the panic waited until its own timeout)
++func TestRoundTripper_WaiterOfAPanickedDial(t *testing.T) {
++	for _, racing := range []bool{false, true} {
++		t.Run(fmt.Sprint("racing ", racing), func(t *testing.T) {
++			url, _ := dialTestServer(t)
++			addr := hostPort(url)
++			pinner := &panickyPinner{entered: make(chan struct{}), hold: make(chan struct{})}
++			rt := withPanickyPinner(newDialTestRTWith(t, racing, proxy.Direct), pinner)
++			transport := func(ctx context.Context) error {
++				if !racing {
++					return get(t, rt, ctx, url)
++				}
++				// the racer's path to the transport of a remembered protocol
++				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
++				_, err := rt.racer.getOrCreateTransport("h2", addr, req, rt.getTransport)
++				return err
++			}
++			panicked := make(chan any, 1)
++			go func() { panicked <- recovered(func() { _ = transport(context.Background()) }) }()
++			<-pinner.entered
++			waiter := make(chan error, 1)
++			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++			defer cancel()
++			go func() { waiter <- transport(ctx) }()
++			time.Sleep(200 * time.Millisecond) // the waiter waits for the first dial
++			close(pinner.hold)
++			if p := <-panicked; p == nil {
++				t.Fatal("the dial did not panic")
++			}
++			if err := <-waiter; err != nil {
++				t.Fatalf("the waiter: %v", err)
++			}
++		})
 +	}
 +}
