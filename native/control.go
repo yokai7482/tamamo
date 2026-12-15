@@ -766,16 +766,30 @@ func (b *endOnClose) Close() error {
 	return b.err
 }
 
+// Unwrap: the body under b (limitTransport looks for a decompressor under it).
+func (b *endOnClose) Unwrap() io.ReadCloser { return b.ReadCloser }
+
+// underWrappers returns rc without the wrappers of tamamo's bookkeeping (endOnClose
+// here and in tls-client), which hide the decompressor or http.NoBody under them.
+func underWrappers(rc io.ReadCloser) io.ReadCloser {
+	for {
+		u, ok := rc.(interface{ Unwrap() io.ReadCloser })
+		if !ok {
+			return rc
+		}
+		rc = u.Unwrap()
+	}
+}
+
 // closeAtFinish returns body, closed when the request finishes if nothing closed it
 // before: a panic between a round trip and the close of its body (in a decoder,
 // a redirect check, the jar) leaves no use of the session open for good, which
 // its close would wait for.
 func (c *reqControl) closeAtFinish(body io.ReadCloser) io.ReadCloser {
 	b := &endOnClose{ReadCloser: body, end: func() {}}
-	c.addRelease(func() {
-		defer func() { _ = recover() }() // the request has its outcome; the rest of the release runs
-		_ = b.Close()
-	})
+	// a panic (also in the session's close that the end of the request's use runs) is
+	// reported, and the rest of the release runs: the request has its outcome
+	c.addRelease(func() { safeDo("request finish", func() { _ = b.Close() }) })
 	return b
 }
 
@@ -1034,7 +1048,7 @@ func (c *reqControl) recordHop(req *http.Request, resp *http.Response) {
 		rec.elapsed = time.Since(c.hopStart).Seconds() // this hop, up to its headers (as requests)
 	}
 	c.mu.Unlock()
-	if resp.Body != nil && resp.Body != http.NoBody {
+	if resp.Body != nil && underWrappers(resp.Body) != http.NoBody {
 		var raw []byte
 		complete := false
 		// complete: read to EOF, the connection goes back to the pool; otherwise it
@@ -1074,14 +1088,7 @@ func (c *reqControl) recordHop(req *http.Request, resp *http.Response) {
 // decoder during its Read blocks), and only once (HTTP/2 would reset the stream again
 // on the final Close).
 func (c *reqControl) captureRedirectBody(body io.ReadCloser) (raw []byte, complete bool) {
-	var transport *onceCloser
-	if !http.ReplaceCompressedBody(body, func(b io.ReadCloser) io.ReadCloser {
-		transport = &onceCloser{ReadCloser: b}
-		return transport
-	}) {
-		transport = &onceCloser{ReadCloser: body}
-		body = transport
-	}
+	transport, body := limitTransport(body)
 	defer func() { _ = body.Close() }() // a decompressor closes transport through it
 	pause := historyStallLimit
 	if c.read > 0 && c.read < pause {
@@ -1110,6 +1117,21 @@ func (c *reqControl) captureRedirectBody(body io.ReadCloser) (raw []byte, comple
 		}
 		stall.Reset(pause)
 	}
+}
+
+// limitTransport returns body with a onceCloser around its transport body: under the
+// decompressor, also when tamamo's wrappers are around that (underWrappers), else
+// around body.
+func limitTransport(body io.ReadCloser) (*onceCloser, io.ReadCloser) {
+	var transport *onceCloser
+	if http.ReplaceCompressedBody(underWrappers(body), func(b io.ReadCloser) io.ReadCloser {
+		transport = &onceCloser{ReadCloser: b}
+		return transport
+	}) {
+		return transport, body
+	}
+	transport = &onceCloser{ReadCloser: body}
+	return transport, transport
 }
 
 // onceCloser: Close runs the underlying Close once (the others wait for it).

@@ -510,7 +510,7 @@ diff --git a/race_gate.go b/race_gate.go
 new file mode 100644
 --- /dev/null
 +++ b/race_gate.go
-@@ -0,0 +1,576 @@
+@@ -0,0 +1,580 @@
 +package tls_client
 +
 +// tamamo: protocol racing races connections, not requests.
@@ -680,6 +680,10 @@ new file mode 100644
 +	})
 +	return b.err
 +}
++
++// Unwrap: the body under b (tamamo's capture of a redirect body looks for the
++// decompressor under it).
++func (b *endOnClose) Unwrap() io.ReadCloser { return b.ReadCloser }
 +
 +// racedHTTP3 is an HTTP/3 transport whose dials go through a race gate. With its own
 +// Dial an http3.Transport opens no UDP socket, so this one owns it; Close releases it

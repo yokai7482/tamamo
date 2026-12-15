@@ -168,6 +168,10 @@ func (b *endOnClose) Close() error {
 	return b.err
 }
 
+// Unwrap: the body under b (tamamo's capture of a redirect body looks for the
+// decompressor under it).
+func (b *endOnClose) Unwrap() io.ReadCloser { return b.ReadCloser }
+
 // racedHTTP3 is an HTTP/3 transport whose dials go through a race gate. With its own
 // Dial an http3.Transport opens no UDP socket, so this one owns it; Close releases it
 // (CloseIdleConnections alone left every transport's socket and its goroutines behind).

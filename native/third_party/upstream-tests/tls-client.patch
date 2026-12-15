@@ -694,8 +694,6 @@ new file mode 100644
 +	}
 +}
 +
-+// a request waiting for a first dial that panics goes on when the dial ends, and
-+// dials itself (a waiter not woken by the panic waited until its own timeout)
 +// waitForAWaiter waits until a request waits in getTransport for the first dial of
 +// its address.
 +func waitForAWaiter(t *testing.T) {
@@ -713,6 +711,8 @@ new file mode 100644
 +	t.Fatal("no request waits for the first dial")
 +}
 +
++// a request waiting for a first dial that panics goes on when the dial ends, and
++// dials itself (a waiter not woken by the panic waited until its own timeout)
 +func TestRoundTripper_WaiterOfAPanickedDial(t *testing.T) {
 +	for _, racing := range []bool{false, true} {
 +		t.Run(fmt.Sprint("racing ", racing), func(t *testing.T) {
