@@ -228,7 +228,7 @@ diff --git a/http2/tamamo_goaway_test.go b/http2/tamamo_goaway_test.go
 new file mode 100644
 --- /dev/null
 +++ b/http2/tamamo_goaway_test.go
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,93 @@
 +package http2
 +
 +// tamamo: the refusal that a request gets when it took the connection before the
@@ -279,8 +279,9 @@ new file mode 100644
 +	}
 +}
 +
-+// tamamo: the merged GOAWAY error keeps the first debug data, as upstream, unless
-+// the frame whose error code it keeps (the first with an error) brings its own
++// tamamo: the merged GOAWAY error has the debug data of the frame whose error code
++// it keeps (the first with an error); when that frame has none, the first debug
++// data before it, as upstream, and never the debug data of a later frame
 +func TestTamamoGoAwayDebugDataOfTheMergedCode(t *testing.T) {
 +	type frame struct {
 +		code  ErrCode
@@ -299,7 +300,9 @@ new file mode 100644
 +		{"after the error", []frame{{ErrCodeInternal, "a"}, {ErrCodeNo, "b"}}, want(ErrCodeInternal, "a")},
 +		{"a second error", []frame{{ErrCodeInternal, "a"}, {ErrCodeProtocol, "b"}}, want(ErrCodeInternal, "a")},
 +		{"without errors", []frame{{ErrCodeNo, "a"}, {ErrCodeNo, "b"}}, want(ErrCodeNo, "a")},
-+		{"the first without", []frame{{ErrCodeInternal, ""}, {ErrCodeNo, "b"}}, want(ErrCodeInternal, "b")},
++		{"after an error without", []frame{{ErrCodeInternal, ""}, {ErrCodeNo, "b"}}, want(ErrCodeInternal, "")},
++		{"a second error after one without", []frame{{ErrCodeProtocol, ""}, {ErrCodeInternal, "b"}}, want(ErrCodeProtocol, "")},
++		{"after an error that has none", []frame{{ErrCodeNo, "a"}, {ErrCodeInternal, ""}, {ErrCodeNo, "c"}}, want(ErrCodeInternal, "a")},
 +	}
 +	for _, tt := range tests {
 +		t.Run(tt.name, func(t *testing.T) {

@@ -369,9 +369,7 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		return rt.racer.race(req, addr, rt.getTransport)
 	}
 
-	rt.cachedTransportsLck.Lock()
-	t, _, err := rt.getTransport(req, addr)
-	rt.cachedTransportsLck.Unlock()
+	t, err := rt.lockedGetTransport(req, addr)
 	if err != nil {
 		if errors.Is(err, ErrBadPinDetected) && rt.badPinHandlerFunc != nil {
 			rt.badPinHandlerFunc(req)
@@ -399,7 +397,8 @@ func (rt *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 // server, waiting for one slow handshake until its timeout. A concurrent call for
 // the same address waits for that dial and takes its transport, as it waited for
 // the lock before (or until its own context ends); when the dial fails, it dials
-// itself.
+// itself. It returns with the lock held from a panic in the dial too, so a caller
+// that unlocks in a defer leaves the lock free (unlockedFirstDial).
 func (rt *roundTripper) getTransport(req *http.Request, addr string) (t http.RoundTripper, dialed bool, err error) {
 	ctx := req.Context()
 	for {
@@ -433,13 +432,7 @@ func (rt *roundTripper) getTransport(req *http.Request, addr string) (t http.Rou
 		return nil, false, fmt.Errorf("invalid URL scheme: [%v]", req.URL.Scheme)
 	}
 
-	done := make(chan struct{})
-	rt.firstDials[addr] = done
-	rt.cachedTransportsLck.Unlock()
-	t, conn, kind, err := rt.firstDial(ctx, addr)
-	rt.cachedTransportsLck.Lock()
-	delete(rt.firstDials, addr)
-	close(done)
+	t, conn, kind, err := rt.unlockedFirstDial(ctx, addr)
 	if err == nil && rt.closed {
 		// closed during the dial
 		closeTransport(t)
@@ -464,6 +457,34 @@ func (rt *roundTripper) getTransport(req *http.Request, addr string) (t http.Rou
 		}
 	}
 	return t, true, nil
+}
+
+// lockedGetTransport is getTransport under cachedTransportsLck, unlocked by a
+// defer (tamamo): a panic in a dial (a bug in vendored code) leaves the lock free
+// for the session's other requests, and the panic to safeCall.
+func (rt *roundTripper) lockedGetTransport(req *http.Request, addr string) (http.RoundTripper, error) {
+	rt.cachedTransportsLck.Lock()
+	defer rt.cachedTransportsLck.Unlock()
+	t, _, err := rt.getTransport(req, addr)
+	return t, err
+}
+
+// unlockedFirstDial is firstDial announced in firstDials, made without
+// cachedTransportsLck, which it takes back before it returns (tamamo). It does
+// that in a defer, so that a panic in the dial (a bug in vendored code) ends the
+// dial too: an entry left in firstDials would keep every later request for the
+// address waiting until its timeout, and the caller's deferred unlock of a lock
+// that is not held is a fatal error, which not even safeCall recovers.
+func (rt *roundTripper) unlockedFirstDial(ctx context.Context, addr string) (http.RoundTripper, net.Conn, transportKind, error) {
+	done := make(chan struct{})
+	rt.firstDials[addr] = done
+	rt.cachedTransportsLck.Unlock()
+	defer func() {
+		rt.cachedTransportsLck.Lock()
+		delete(rt.firstDials, addr)
+		close(done)
+	}()
+	return rt.firstDial(ctx, addr)
 }
 
 // firstDial (tamamo: was dialTLS's first half) dials addr and builds the transport
