@@ -70,9 +70,13 @@ func TestPanicBecomesInternalError(t *testing.T) {
 	if out := safeCall(func() map[string]any { return map[string]any{"status": 1} }); out["status"] != 1 {
 		t.Fatalf("%v", out)
 	}
+	reported := captureReports(t)
 	ran := false
 	safeDo("test", func() { ran = true; panic("boom") })
 	if !ran {
 		t.Fatal("work did not run")
+	}
+	if got, want := reported.String(), "tamamo: test: internal error: boom\n"; got != want {
+		t.Fatalf("reported %q, want %q", got, want)
 	}
 }

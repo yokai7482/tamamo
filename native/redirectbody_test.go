@@ -245,7 +245,7 @@ func (j *jarBreaker) RoundTrip(req *http.Request) (*http.Response, error) {
 // connection (with the hold ending first, the stream kept the connection out of the
 // close, open until its idle timeout)
 func TestPanicWithARemovedSessionClosesItsConnections(t *testing.T) {
-	captureReports(t)
+	reported := captureReports(t)
 	for _, racing := range []bool{false, true} {
 		t.Run(fmt.Sprintf("racing=%v", racing), func(t *testing.T) {
 			var mu sync.Mutex
@@ -291,8 +291,9 @@ func TestPanicWithARemovedSessionClosesItsConnections(t *testing.T) {
 			patchedSessions.Unlock()
 			hop := clientTransport(client).(*hopTransport)
 			hop.inner = &jarBreaker{RoundTripper: hop.inner, session: session}
-			if out := call("/break"); out["status"] == 200 {
-				t.Fatalf("the request did not panic: %v", out["status"])
+			out := call("/break")
+			if out["errorKind"] != "request" || !strings.HasPrefix(fmt.Sprint(out["body"]), "internal error: assignment to entry in nil map") {
+				t.Fatalf("got %v %v %.200v, want the jar's panic as an internal error", out["status"], out["errorKind"], out["body"])
 			}
 			deadline := time.Now().Add(3 * time.Second)
 			for {
@@ -300,12 +301,15 @@ func TestPanicWithARemovedSessionClosesItsConnections(t *testing.T) {
 				n := len(open)
 				mu.Unlock()
 				if n == 0 {
-					return
+					break
 				}
 				if time.Now().After(deadline) {
 					t.Fatalf("%d connections still open after the request finished", n)
 				}
 				time.Sleep(20 * time.Millisecond)
+			}
+			if got := reported.String(); got != "" { // the panic is the call's error
+				t.Fatalf("reported %q", got)
 			}
 		})
 	}

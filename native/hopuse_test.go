@@ -141,6 +141,7 @@ func TestBodyPanicEndsTheUse(t *testing.T) {
 		{"stream close", true, false, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			reported := captureReports(t)
 			session := "body-panic-" + strings.ReplaceAll(c.name, " ", "-")
 			defer removePatchedSession(session)
 			call := func() map[string]any {
@@ -180,6 +181,13 @@ func TestBodyPanicEndsTheUse(t *testing.T) {
 			hop.use.whenIdle(func() { closed = true })
 			if !closed {
 				t.Fatal("the session's close waits for the request that panicked")
+			}
+			want := "" // the others return the panic as the call's internal error
+			if c.stream && c.closePanic {
+				want = "tamamo: stream close: internal error: a bug in a body close\n"
+			}
+			if got := reported.String(); got != want {
+				t.Fatalf("reported %q, want %q", got, want)
 			}
 		})
 	}
