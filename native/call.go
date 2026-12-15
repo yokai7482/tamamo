@@ -113,11 +113,14 @@ func tamamo_host(input *C.char) *C.char {
 	}))
 }
 
+// internalErrors receives safeDo's reports (tests capture them).
+var internalErrors io.Writer = os.Stderr
+
 // safeDo: safeCall for entry points without a result; the panic goes to stderr.
 func safeDo(name string, work func()) {
 	defer func() {
 		if r := recover(); r != nil {
-			fmt.Fprintf(os.Stderr, "tamamo: %s: internal error: %v\n", name, r)
+			fmt.Fprintf(internalErrors, "tamamo: %s: internal error: %v\n", name, r)
 		}
 	}()
 	work()

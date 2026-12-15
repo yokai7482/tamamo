@@ -354,8 +354,9 @@ func (c *reqControl) finish() {
 // addRelease adds fn to the release of the request, or runs it when the request
 // has finished. Releases run newest first, as defers: the request's hold of its
 // session, added first, ends after the bodies of its hops are closed (a connection
-// with a stream still open would stay out of the session's close). A panic in fn (also in a session's close that the end of a use runs)
-// is reported, and the rest of the release runs: the request has its outcome.
+// with a stream still open would stay out of the session's close). A panic in fn
+// (also in a session's close that the end of a use runs) is reported, and the rest
+// of the release runs: the request has its outcome.
 func (c *reqControl) addRelease(release func()) {
 	fn := func() { safeDo("request finish", release) }
 	c.mu.Lock()
@@ -1234,7 +1235,7 @@ func checkRedirect(policy func(*http.Request, []*http.Request) error) func(*http
 // goroutines through CloseIdleConnections).
 // Requests still running on the session (a session is also removed after one of
 // its requests failed) finish first: the full close waits for them.
-// after runs once the client is closed. Each step reports its panic and the rest
+// after runs once the close has run. Each step reports its panic and the rest
 // run: a step skipped would leave HTTP/3 sockets or the session's entries for good.
 func closeClient(client tls_client.HttpClient, after func()) {
 	safeDo("session close", client.CloseIdleConnections)

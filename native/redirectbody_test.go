@@ -7,10 +7,11 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	stdhttp "net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -123,20 +124,35 @@ func TestStalledZstdRedirectBody(t *testing.T) {
 	}
 }
 
-// quietStderr sends safeDo's reports to the null device for the rest of the test.
-func quietStderr(t *testing.T) {
-	devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stderr := os.Stderr
-	os.Stderr = devnull
-	t.Cleanup(func() { os.Stderr = stderr; _ = devnull.Close() })
+// reports captures safeDo's reports for the rest of the test.
+type reports struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (r *reports) Write(p []byte) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.buf.Write(p)
+}
+
+func (r *reports) String() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.buf.String()
+}
+
+func captureReports(t *testing.T) *reports {
+	r := &reports{}
+	prev := internalErrors
+	internalErrors = r
+	t.Cleanup(func() { internalErrors = prev })
+	return r
 }
 
 // releases run newest first; a panic in one is reported and the rest run
 func TestReleasePanicRunsTheRest(t *testing.T) {
-	quietStderr(t)
+	reported := captureReports(t)
 	ctl := newReqControl("release-panic", requestOptions{}, false)
 	var ran []int
 	ctl.addRelease(func() { ran = append(ran, 1) })
@@ -147,6 +163,11 @@ func TestReleasePanicRunsTheRest(t *testing.T) {
 	ctl.addRelease(func() { ran = append(ran, 5) })
 	if fmt.Sprint(ran) != "[3 1 5]" {
 		t.Fatalf("releases ran %v, want [3 1 5]", ran)
+	}
+	want := "tamamo: request finish: internal error: release\n" +
+		"tamamo: request finish: internal error: after the finish\n"
+	if got := reported.String(); got != want {
+		t.Fatalf("reported %q, want %q", got, want)
 	}
 }
 
@@ -159,12 +180,13 @@ func (p closePanics) Close() { panic("a bug in the session close") }
 
 // a panic in the close of a session's transports leaves the rest of its close to run
 func TestSessionClosePanicRunsTheRest(t *testing.T) {
-	quietStderr(t)
+	reported := captureReports(t)
 	srv := httptest.NewTLSServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
 		_, _ = w.Write([]byte("hello"))
 	}))
 	defer srv.Close()
 	session := "session-close-panic"
+	t.Cleanup(func() { removePatchedSession(session) })
 	payload, _ := json.Marshal(map[string]any{
 		"requestMethod": "GET", "requestUrl": srv.URL, "tlsClientIdentifier": "chrome_160",
 		"sessionId": session, "headers": map[string]string{}, "headerOrder": []string{},
@@ -177,11 +199,114 @@ func TestSessionClosePanicRunsTheRest(t *testing.T) {
 	patchedSessions.Unlock()
 	hop := clientTransport(client).(*hopTransport)
 	inner := hop.inner
-	defer func() { inner.(interface{ Close() }).Close() }()
+	t.Cleanup(func() { inner.(interface{ Close() }).Close(); helloSinks.Delete(client) })
 	hop.inner = closePanics{inner}
 	helloSinks.Store(client, &helloSink{}) // as a session that captures its hellos
-	removePatchedSession(session)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("the session's close panicked: %v", r)
+			}
+		}()
+		removePatchedSession(session)
+	}()
 	if _, left := helloSinks.Load(client); left {
 		t.Fatal("the session's hello sink is left after a panic in its close")
+	}
+	if got, want := reported.String(), "tamamo: session close: internal error: a bug in the session close\n"; got != want {
+		t.Fatalf("reported %q, want %q", got, want)
+	}
+}
+
+// jarBreaker removes its session while a request runs and then makes the request
+// panic after its round trip (in the jar), with the response's HTTP/2 stream open.
+type jarBreaker struct {
+	http.RoundTripper
+	session string
+}
+
+func (j *jarBreaker) CloseIdleConnections() {
+	j.RoundTripper.(interface{ CloseIdleConnections() }).CloseIdleConnections()
+}
+func (j *jarBreaker) Close() { j.RoundTripper.(interface{ Close() }).Close() }
+func (j *jarBreaker) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := j.RoundTripper.RoundTrip(req)
+	if err == nil && req.URL.Path == "/break" {
+		removePatchedSession(j.session)
+		controlFrom(req.Context()).jar = &requestJar{} // nil maps: SetCookies panics
+		resp.Header = resp.Header.Clone()
+		resp.Header["Set-Cookie"] = []string{"a=b"}
+	}
+	return resp, err
+}
+
+// a request that panics after its round trip while its session is removed: the
+// session's close runs after the request's bodies are closed, so it closes the
+// connection (with the hold ending first, the stream kept the connection out of the
+// close, open until its idle timeout)
+func TestPanicWithARemovedSessionClosesItsConnections(t *testing.T) {
+	captureReports(t)
+	for _, racing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("racing=%v", racing), func(t *testing.T) {
+			var mu sync.Mutex
+			open := map[net.Conn]bool{}
+			srv := httptest.NewUnstartedServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+				_, _ = w.Write([]byte("partial"))
+				w.(stdhttp.Flusher).Flush()
+				if r.URL.Path == "/break" {
+					select {
+					case <-time.After(10 * time.Second):
+					case <-r.Context().Done():
+					}
+				}
+			}))
+			srv.Config.ConnState = func(c net.Conn, s stdhttp.ConnState) {
+				mu.Lock()
+				defer mu.Unlock()
+				if s == stdhttp.StateClosed || s == stdhttp.StateHijacked {
+					delete(open, c)
+				} else {
+					open[c] = true
+				}
+			}
+			srv.EnableHTTP2 = true
+			srv.TLS = &tls.Config{NextProtos: []string{"h2"}}
+			srv.StartTLS()
+			t.Cleanup(srv.Close)
+			session := fmt.Sprintf("panic-removed-session-%v", racing)
+			t.Cleanup(func() { removePatchedSession(session) })
+			call := func(path string) map[string]any {
+				payload, _ := json.Marshal(map[string]any{
+					"requestMethod": "GET", "requestUrl": srv.URL + path, "withProtocolRacing": racing,
+					"tlsClientIdentifier": "chrome_160", "sessionId": session,
+					"headers": map[string]string{}, "headerOrder": []string{}, "timeoutMilliseconds": 5000,
+					"insecureSkipVerify": true, "isByteResponse": true})
+				return safeCall(func() map[string]any { return runCall(payload) })
+			}
+			if out := call("/"); out["status"] != 200 {
+				t.Fatalf("first: %v %.200v", out["status"], out["body"])
+			}
+			patchedSessions.Lock()
+			client := patchedSessions.m[session]
+			patchedSessions.Unlock()
+			hop := clientTransport(client).(*hopTransport)
+			hop.inner = &jarBreaker{RoundTripper: hop.inner, session: session}
+			if out := call("/break"); out["status"] == 200 {
+				t.Fatalf("the request did not panic: %v", out["status"])
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				mu.Lock()
+				n := len(open)
+				mu.Unlock()
+				if n == 0 {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("%d connections still open after the request finished", n)
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
 	}
 }
