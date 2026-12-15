@@ -61,48 +61,74 @@ func zstdPrefix(t *testing.T) []byte {
 	return buf.Bytes()[:buf.Len()/3]
 }
 
-// a redirect over HTTP/2 whose zstd body stalls: the request follows it after the
-// stall limit, on the racer's path too, and never hangs
-func TestStalledZstdRedirectBodyOverHTTP2(t *testing.T) {
+// a redirect over HTTP/1.1 or HTTP/2 whose zstd body stalls: the request follows it
+// once the stall limit stops reading it, on the racer's path too, and never hangs
+// (fhttp decodes HTTP/1.1 too, as every profile sends Accept-Encoding with gzip)
+func TestStalledZstdRedirectBody(t *testing.T) {
 	part := zstdPrefix(t)
-	srv := httptest.NewUnstartedServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
-		if r.URL.Path == "/stall" {
-			w.Header().Set("Location", "/final")
-			w.Header().Set("Content-Encoding", "zstd")
-			w.WriteHeader(stdhttp.StatusFound)
-			_, _ = w.Write(part)
-			w.(stdhttp.Flusher).Flush()
-			select {
-			case <-time.After(8 * time.Second):
-			case <-r.Context().Done():
-			}
-			return
-		}
-		_, _ = w.Write([]byte("final"))
-	}))
-	srv.EnableHTTP2 = true
-	srv.TLS = &tls.Config{NextProtos: []string{"h2"}}
-	srv.StartTLS()
-	defer srv.Close()
-	for _, racing := range []bool{false, true} {
-		for i := 0; i < 4; i++ {
-			session := fmt.Sprintf("stalled-zstd-redirect-%v-%d", racing, i)
-			payload, _ := json.Marshal(map[string]any{
-				"requestMethod": "GET", "requestUrl": srv.URL + "/stall", "followRedirects": true,
-				"tlsClientIdentifier": "chrome_160", "sessionId": session, "withProtocolRacing": racing,
-				"headers": map[string]string{}, "headerOrder": []string{}, "timeoutMilliseconds": 15000,
-				"readTimeoutMilliseconds": 10000, "insecureSkipVerify": true, "isByteResponse": true})
-			done := make(chan map[string]any, 1)
-			go func() { done <- safeCall(func() map[string]any { return runCall(payload) }) }()
-			select {
-			case out := <-done:
-				if out["status"] != 200 || out["usedProtocol"] != "HTTP/2.0" {
-					t.Fatalf("racing %v: got %v %v: %.200v", racing, out["status"], out["usedProtocol"], out["body"])
+	for _, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
+		srv := httptest.NewUnstartedServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+			if r.URL.Path == "/stall" {
+				w.Header().Set("Location", "/final")
+				w.Header().Set("Content-Encoding", "zstd")
+				w.WriteHeader(stdhttp.StatusFound)
+				_, _ = w.Write(part)
+				w.(stdhttp.Flusher).Flush()
+				select { // longer than the request's timeouts: only the stall limit ends it in time
+				case <-time.After(30 * time.Second):
+				case <-r.Context().Done():
 				}
-			case <-time.After(10 * time.Second):
-				t.Fatalf("racing %v: the request hangs", racing)
+				return
 			}
-			removePatchedSession(session)
+			_, _ = w.Write([]byte("final"))
+		}))
+		if proto == "HTTP/2.0" {
+			srv.EnableHTTP2 = true
+			srv.TLS = &tls.Config{NextProtos: []string{"h2"}}
+		} else {
+			srv.TLS = &tls.Config{NextProtos: []string{"http/1.1"}}
 		}
+		srv.StartTLS()
+		for _, racing := range []bool{false, true} {
+			for i := 0; i < 4; i++ {
+				session := fmt.Sprintf("stalled-zstd-redirect-%s-%v-%d", proto, racing, i)
+				payload, _ := json.Marshal(map[string]any{
+					"requestMethod": "GET", "requestUrl": srv.URL + "/stall", "followRedirects": true,
+					"tlsClientIdentifier": "chrome_160", "sessionId": session, "withProtocolRacing": racing,
+					"headers": map[string]string{}, "headerOrder": []string{}, "timeoutMilliseconds": 15000,
+					"readTimeoutMilliseconds": 10000, "insecureSkipVerify": true, "isByteResponse": true})
+				done := make(chan map[string]any, 1)
+				start := time.Now()
+				go func() { done <- safeCall(func() map[string]any { return runCall(payload) }) }()
+				select {
+				case out := <-done:
+					if out["status"] != 200 || out["usedProtocol"] != proto {
+						t.Fatalf("%s racing %v: got %v %v: %.200v", proto, racing, out["status"], out["usedProtocol"], out["body"])
+					}
+					if took := time.Since(start); took > 5*time.Second { // the stall limit is 500 ms
+						t.Fatalf("%s racing %v: took %v", proto, racing, took)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("%s racing %v: the request hangs", proto, racing)
+				}
+				removePatchedSession(session)
+			}
+		}
+		srv.Close()
+	}
+}
+
+// a panic in a release is reported and the rest of the release runs
+func TestReleasePanicRunsTheRest(t *testing.T) {
+	ctl := newReqControl("release-panic", requestOptions{}, false)
+	ran := 0
+	ctl.addRelease(func() { ran++ })
+	ctl.addRelease(func() { panic("release") })
+	ctl.addRelease(func() { ran++ })
+	ctl.finish()
+	ctl.addRelease(func() { panic("after the finish") })
+	ctl.addRelease(func() { ran++ })
+	if ran != 3 {
+		t.Fatalf("%d releases ran, want 3", ran)
 	}
 }

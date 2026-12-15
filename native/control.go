@@ -352,8 +352,10 @@ func (c *reqControl) finish() {
 }
 
 // addRelease adds fn to the release of the request, or runs it when the request
-// has finished.
-func (c *reqControl) addRelease(fn func()) {
+// has finished. A panic in fn (also in a session's close that the end of a use runs)
+// is reported, and the rest of the release runs: the request has its outcome.
+func (c *reqControl) addRelease(release func()) {
+	fn := func() { safeDo("request finish", release) }
 	c.mu.Lock()
 	if c.finished {
 		c.mu.Unlock()
@@ -766,7 +768,8 @@ func (b *endOnClose) Close() error {
 	return b.err
 }
 
-// Unwrap: the body under b (limitTransport looks for a decompressor under it).
+// Unwrap: the body under b (underWrappers: limitTransport looks for a decompressor
+// under it, recordHop for http.NoBody).
 func (b *endOnClose) Unwrap() io.ReadCloser { return b.ReadCloser }
 
 // underWrappers returns rc without the wrappers of tamamo's bookkeeping (endOnClose
@@ -787,9 +790,7 @@ func underWrappers(rc io.ReadCloser) io.ReadCloser {
 // its close would wait for.
 func (c *reqControl) closeAtFinish(body io.ReadCloser) io.ReadCloser {
 	b := &endOnClose{ReadCloser: body, end: func() {}}
-	// a panic (also in the session's close that the end of the request's use runs) is
-	// reported, and the rest of the release runs: the request has its outcome
-	c.addRelease(func() { safeDo("request finish", func() { _ = b.Close() }) })
+	c.addRelease(func() { _ = b.Close() })
 	return b
 }
 
@@ -1279,9 +1280,7 @@ func holdSession(client tls_client.HttpClient, ctl *reqControl) bool {
 	if !hop.use.acquire() {
 		return false
 	}
-	ctl.mu.Lock()
-	ctl.release = hop.use.end
-	ctl.mu.Unlock()
+	ctl.addRelease(hop.use.end) // the first release: the request holds nothing else yet
 	return true
 }
 

@@ -169,7 +169,7 @@ func (b *endOnClose) Close() error {
 }
 
 // Unwrap: the body under b (tamamo's capture of a redirect body looks for the
-// decompressor under it).
+// decompressor under it, and for http.NoBody).
 func (b *endOnClose) Unwrap() io.ReadCloser { return b.ReadCloser }
 
 // racedHTTP3 is an HTTP/3 transport whose dials go through a race gate. With its own
