@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	stdhttp "net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -62,8 +63,9 @@ func zstdPrefix(t *testing.T) []byte {
 }
 
 // a redirect over HTTP/1.1 or HTTP/2 whose zstd body stalls: the request follows it
-// once the stall limit stops reading it, on the racer's path too, and never hangs
-// (fhttp decodes HTTP/1.1 too, as every profile sends Accept-Encoding with gzip)
+// once the stall limit stops reading it, before the capture limit would, on the
+// racer's path too, and never hangs (fhttp decodes HTTP/1.1 too, as every profile
+// sends Accept-Encoding with gzip)
 func TestStalledZstdRedirectBody(t *testing.T) {
 	part := zstdPrefix(t)
 	for _, proto := range []string{"HTTP/1.1", "HTTP/2.0"} {
@@ -74,7 +76,7 @@ func TestStalledZstdRedirectBody(t *testing.T) {
 				w.WriteHeader(stdhttp.StatusFound)
 				_, _ = w.Write(part)
 				w.(stdhttp.Flusher).Flush()
-				select { // longer than the request's timeouts: only the stall limit ends it in time
+				select { // longer than the request's timeouts: only the limits end it in time
 				case <-time.After(30 * time.Second):
 				case <-r.Context().Done():
 				}
@@ -89,46 +91,97 @@ func TestStalledZstdRedirectBody(t *testing.T) {
 			srv.TLS = &tls.Config{NextProtos: []string{"http/1.1"}}
 		}
 		srv.StartTLS()
+		t.Cleanup(srv.Close)
 		for _, racing := range []bool{false, true} {
-			for i := 0; i < 4; i++ {
-				session := fmt.Sprintf("stalled-zstd-redirect-%s-%v-%d", proto, racing, i)
-				payload, _ := json.Marshal(map[string]any{
-					"requestMethod": "GET", "requestUrl": srv.URL + "/stall", "followRedirects": true,
-					"tlsClientIdentifier": "chrome_160", "sessionId": session, "withProtocolRacing": racing,
-					"headers": map[string]string{}, "headerOrder": []string{}, "timeoutMilliseconds": 15000,
-					"readTimeoutMilliseconds": 10000, "insecureSkipVerify": true, "isByteResponse": true})
-				done := make(chan map[string]any, 1)
-				start := time.Now()
-				go func() { done <- safeCall(func() map[string]any { return runCall(payload) }) }()
-				select {
-				case out := <-done:
-					if out["status"] != 200 || out["usedProtocol"] != proto {
-						t.Fatalf("%s racing %v: got %v %v: %.200v", proto, racing, out["status"], out["usedProtocol"], out["body"])
+			t.Run(fmt.Sprintf("%s/racing=%v", proto, racing), func(t *testing.T) {
+				for i := 0; i < 4; i++ {
+					session := fmt.Sprintf("stalled-zstd-redirect-%s-%v-%d", proto, racing, i)
+					t.Cleanup(func() { removePatchedSession(session) })
+					payload, _ := json.Marshal(map[string]any{
+						"requestMethod": "GET", "requestUrl": srv.URL + "/stall", "followRedirects": true,
+						"tlsClientIdentifier": "chrome_160", "sessionId": session, "withProtocolRacing": racing,
+						"headers": map[string]string{}, "headerOrder": []string{}, "timeoutMilliseconds": 15000,
+						"readTimeoutMilliseconds": 10000, "insecureSkipVerify": true, "isByteResponse": true})
+					done := make(chan map[string]any, 1)
+					start := time.Now()
+					go func() { done <- safeCall(func() map[string]any { return runCall(payload) }) }()
+					select {
+					case out := <-done:
+						if out["status"] != 200 || out["usedProtocol"] != proto {
+							t.Fatalf("got %v %v: %.200v", out["status"], out["usedProtocol"], out["body"])
+						}
+						// the stall limit (500 ms) ends it: it takes 0.5 s, 0.8 s racing, also with -race
+						if took := time.Since(start); took >= historyCaptureLimit {
+							t.Fatalf("took %v: the capture limit ended the body, not the stall limit", took)
+						}
+					case <-time.After(10 * time.Second):
+						t.Fatal("the request hangs")
 					}
-					if took := time.Since(start); took > 5*time.Second { // the stall limit is 500 ms
-						t.Fatalf("%s racing %v: took %v", proto, racing, took)
-					}
-				case <-time.After(10 * time.Second):
-					t.Fatalf("%s racing %v: the request hangs", proto, racing)
 				}
-				removePatchedSession(session)
-			}
+			})
 		}
-		srv.Close()
 	}
 }
 
-// a panic in a release is reported and the rest of the release runs
+// quietStderr sends safeDo's reports to the null device for the rest of the test.
+func quietStderr(t *testing.T) {
+	devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr := os.Stderr
+	os.Stderr = devnull
+	t.Cleanup(func() { os.Stderr = stderr; _ = devnull.Close() })
+}
+
+// releases run newest first; a panic in one is reported and the rest run
 func TestReleasePanicRunsTheRest(t *testing.T) {
+	quietStderr(t)
 	ctl := newReqControl("release-panic", requestOptions{}, false)
-	ran := 0
-	ctl.addRelease(func() { ran++ })
+	var ran []int
+	ctl.addRelease(func() { ran = append(ran, 1) })
 	ctl.addRelease(func() { panic("release") })
-	ctl.addRelease(func() { ran++ })
+	ctl.addRelease(func() { ran = append(ran, 3) })
 	ctl.finish()
 	ctl.addRelease(func() { panic("after the finish") })
-	ctl.addRelease(func() { ran++ })
-	if ran != 3 {
-		t.Fatalf("%d releases ran, want 3", ran)
+	ctl.addRelease(func() { ran = append(ran, 5) })
+	if fmt.Sprint(ran) != "[3 1 5]" {
+		t.Fatalf("releases ran %v, want [3 1 5]", ran)
+	}
+}
+
+type closePanics struct{ http.RoundTripper }
+
+func (p closePanics) CloseIdleConnections() {
+	p.RoundTripper.(interface{ CloseIdleConnections() }).CloseIdleConnections()
+}
+func (p closePanics) Close() { panic("a bug in the session close") }
+
+// a panic in the close of a session's transports leaves the rest of its close to run
+func TestSessionClosePanicRunsTheRest(t *testing.T) {
+	quietStderr(t)
+	srv := httptest.NewTLSServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
+		_, _ = w.Write([]byte("hello"))
+	}))
+	defer srv.Close()
+	session := "session-close-panic"
+	payload, _ := json.Marshal(map[string]any{
+		"requestMethod": "GET", "requestUrl": srv.URL, "tlsClientIdentifier": "chrome_160",
+		"sessionId": session, "headers": map[string]string{}, "headerOrder": []string{},
+		"timeoutMilliseconds": 5000, "insecureSkipVerify": true, "isByteResponse": true})
+	if out := safeCall(func() map[string]any { return runCall(payload) }); out["status"] != 200 {
+		t.Fatalf("got %v: %.200v", out["status"], out["body"])
+	}
+	patchedSessions.Lock()
+	client := patchedSessions.m[session]
+	patchedSessions.Unlock()
+	hop := clientTransport(client).(*hopTransport)
+	inner := hop.inner
+	defer func() { inner.(interface{ Close() }).Close() }()
+	hop.inner = closePanics{inner}
+	helloSinks.Store(client, &helloSink{}) // as a session that captures its hellos
+	removePatchedSession(session)
+	if _, left := helloSinks.Load(client); left {
+		t.Fatal("the session's hello sink is left after a panic in its close")
 	}
 }

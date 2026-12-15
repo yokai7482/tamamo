@@ -352,7 +352,9 @@ func (c *reqControl) finish() {
 }
 
 // addRelease adds fn to the release of the request, or runs it when the request
-// has finished. A panic in fn (also in a session's close that the end of a use runs)
+// has finished. Releases run newest first, as defers: the request's hold of its
+// session, added first, ends after the bodies of its hops are closed (a connection
+// with a stream still open would stay out of the session's close). A panic in fn (also in a session's close that the end of a use runs)
 // is reported, and the rest of the release runs: the request has its outcome.
 func (c *reqControl) addRelease(release func()) {
 	fn := func() { safeDo("request finish", release) }
@@ -363,7 +365,7 @@ func (c *reqControl) addRelease(release func()) {
 		return
 	}
 	if prev := c.release; prev != nil {
-		c.release = func() { prev(); fn() }
+		c.release = func() { fn(); prev() }
 	} else {
 		c.release = fn
 	}
@@ -1232,25 +1234,28 @@ func checkRedirect(policy func(*http.Request, []*http.Request) error) func(*http
 // goroutines through CloseIdleConnections).
 // Requests still running on the session (a session is also removed after one of
 // its requests failed) finish first: the full close waits for them.
-// after runs once the client is closed.
+// after runs once the client is closed. Each step reports its panic and the rest
+// run: a step skipped would leave HTTP/3 sockets or the session's entries for good.
 func closeClient(client tls_client.HttpClient, after func()) {
-	client.CloseIdleConnections()
+	safeDo("session close", client.CloseIdleConnections)
 	tr := clientTransport(client)
 	closer, ok := tr.(interface{ Close() })
 	if !ok {
-		after()
+		safeDo("session close", after)
 		return
+	}
+	closeAll := func() {
+		safeDo("session close", closer.Close)
+		safeDo("session close", after)
 	}
 	if hop, isHop := tr.(*hopTransport); isHop {
 		hop.use.whenIdle(func() {
-			client.CloseIdleConnections()
-			closer.Close()
-			after()
+			safeDo("session close", client.CloseIdleConnections)
+			closeAll()
 		})
 		return
 	}
-	closer.Close()
-	after()
+	closeAll()
 }
 
 // clientTransport returns the Transport of the http.Client inside a tls-client
@@ -1280,7 +1285,7 @@ func holdSession(client tls_client.HttpClient, ctl *reqControl) bool {
 	if !hop.use.acquire() {
 		return false
 	}
-	ctl.addRelease(hop.use.end) // the first release: the request holds nothing else yet
+	ctl.addRelease(hop.use.end) // the first release, so the last to run
 	return true
 }
 
