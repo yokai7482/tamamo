@@ -263,11 +263,17 @@ func TestH2RequestEndsByItsContextBehindAStuckWrite(t *testing.T) {
 		return p, nil
 	}
 	defer tr.CloseIdleConnections()
+	// a test that fails while the connection is paused leaves no writer waiting
+	// at the gate
+	t.Cleanup(func() {
+		if p := first.Load(); p != nil {
+			p.unpause()
+		}
+	})
 	base := "https://" + addr
 	if err := pingGet(t, tr, base+"/"); err != nil {
 		t.Fatal(err)
 	}
-	conns()[0].stall.Store(true)
 
 	type end struct {
 		err  error
@@ -304,16 +310,25 @@ func TestH2RequestEndsByItsContextBehindAStuckWrite(t *testing.T) {
 	}
 	upload := &countingReader{r: bytes.NewReader(make([]byte, 64<<20))}
 	post := ends("POST", "/", upload, 6*time.Second)
-	// the upload's write blocks once its body is being sent, and has blocked for
-	// stuckWriteAfter (1 s) when the DELETE ends
 	for deadline := time.Now().Add(5 * time.Second); upload.n.Load() == 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the upload's body is not read")
 		}
 	}
-	first.Load().pause()
+	// pause the connection: the upload's next write waits at the gate, and only
+	// then does the server stop reading (at its next read). The DELETE starts
+	// once that write waits, so when the DELETE ends, the write has been blocked
+	// for at least the DELETE's 1 s timeout (stuckWriteAfter), however long the
+	// write that was in flight at the pause took to finish (Windows runners keep
+	// accepting data on loopback)
+	blocked := first.Load().pause()
 	paused := upload.n.Load()
-	time.Sleep(200 * time.Millisecond)
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the upload's write does not wait on the paused connection")
+	}
+	conns()[0].stall.Store(true)
 	wantDeadline("DELETE", ends("DELETE", "/probe", nil, time.Second))
 	if n := len(conns()); n != 1 {
 		t.Fatalf("%d connections before the GET, want 1", n)
@@ -375,11 +390,19 @@ func (c *countingReader) Read(p []byte) (int, error) {
 // pauseConn: a client's connection whose writes block while it is paused.
 type pauseConn struct {
 	net.Conn
-	mu   sync.Mutex
-	gate chan struct{} // non-nil: paused
+	mu      sync.Mutex
+	gate    chan struct{} // non-nil: paused
+	blocked chan struct{} // closed by the first write that waits at the gate
 }
 
-func (c *pauseConn) pause() { c.mu.Lock(); c.gate = make(chan struct{}); c.mu.Unlock() }
+// pause: writes block from now on. The returned channel closes when the first
+// write waits.
+func (c *pauseConn) pause() <-chan struct{} {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gate, c.blocked = make(chan struct{}), make(chan struct{})
+	return c.blocked
+}
 
 func (c *pauseConn) unpause() {
 	c.mu.Lock()
@@ -393,11 +416,26 @@ func (c *pauseConn) unpause() {
 func (c *pauseConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
 	g := c.gate
+	if g != nil && c.blocked != nil {
+		close(c.blocked)
+		c.blocked = nil
+	}
 	c.mu.Unlock()
 	if g != nil {
 		<-g
 	}
 	return c.Conn.Write(p)
+}
+
+// NetConn: the connection under TLS, which the transport closes when a TLS
+// close waits to send its close_notify to a server that stopped reading
+// (closeConn), as on a connection without pauseConn. Else that close takes the
+// TLS close's own limit, 5 s.
+func (c *pauseConn) NetConn() net.Conn {
+	if nc, ok := c.Conn.(interface{ NetConn() net.Conn }); ok {
+		return nc.NetConn()
+	}
+	return nil
 }
 
 // A body writer that took send window and found its request ended while it
