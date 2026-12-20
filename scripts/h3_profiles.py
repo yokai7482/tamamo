@@ -1,0 +1,610 @@
+"""Build native/h3profiles.json — the HTTP/3 and QUIC fingerprints of real browsers —
+from captures made with scripts/h3_browsers.py (scripts/h3_capture.py).
+
+  python scripts/h3_profiles.py CAPTURE_DIR [--out native/h3profiles.json] [--merge]
+  python scripts/h3_profiles.py --device LOG.jsonl [--device ...] --peer IP --merge
+
+--device reads the logs of scripts/device_capture.py (phones, the iOS Simulator):
+every QUIC connection of the peer becomes one capture of the Apple client its
+requests name (APPLE_CLIENTS).
+
+Every entry records the build it was captured from. Only the stable parts of a
+capture are kept; what varies per connection (extension and transport parameter
+order, GREASE values, connection IDs, chaos layout) is described, not copied.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import re
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from h3_capture import H3_SETTING_NAMES, TP_NAMES  # noqa: E402
+
+SETTING_IDS = {v: k for k, v in H3_SETTING_NAMES.items()}
+TP_IDS = {v: k for k, v in TP_NAMES.items()}
+VARINT_TPS = {0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0E, 0x20, 0x3127, 0xFF04DE1B}
+
+# tamamo profile -> capture, and how the capture relates to it
+PROFILE_SOURCES: dict[str, tuple[str, str]] = {}
+for v in (103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 116, 117, 120, 124, 130, 131, 133, 144, 146, 150, 152):
+    PROFILE_SOURCES[f"chrome_{v}"] = (f"chrome_{v}", "captured")
+for name in ("chrome_116_PSK", "chrome_130_PSK", "chrome_131_PSK", "chrome_133_PSK",
+             "chrome_144_PSK", "chrome_146_PSK", "chrome_150_PSK", "chrome_152_PSK"):
+    PROFILE_SOURCES[name] = (name.split("_PSK")[0], "captured (the PSK variant differs in TCP resumption only)")
+# Chrome 133 with a field-trial seed sends ALPS under the new codepoint (17613) over TCP
+# and QUIC; the capture (Chrome for Testing, no seed) has the old one (17513). The native
+# side rewrites it; ja4 is the QUIC JA4 then (Chrome 133 on the Android 16 emulator).
+PROFILE_OVERRIDES: dict[str, dict] = {
+    name: {"alps_codepoint": 17613, "ja4": "q13d0311h3_55b375c5d22e_653d80c3fe9d"}
+    for name in ("chrome_133", "chrome_133_PSK")}
+PROFILE_SOURCES["chrome_113"] = ("chrome_112", "Chrome 112: Chrome 113 on the Android 14 emulator sent its QUIC ClientHello and HTTP/3 layer")
+# Chrome 116 with the PostQuantumKyber field trial: X25519Kyber768 over QUIC as well
+PROFILE_SOURCES["chrome_116_PSK_PQ"] = ("chrome_116_pq", "captured with --enable-features=PostQuantumKyber")
+for name, base in (("edge_99", "chrome_99"), ("edge_101", "chrome_101"), ("edge_131", "chrome_131"),
+                   ("edge_latest", "chrome_131"), ("brave_146", "chrome_146"), ("brave_146_PSK", "chrome_146")):
+    PROFILE_SOURCES[name] = (base, "Chromium of the same major version (same network stack)")
+for name, base in (("opera_89", "opera_89.0.4447.83"), ("opera_90", "opera_90.0.4480.84"), ("opera_91", "opera_91.0.4516.77")):
+    PROFILE_SOURCES[name] = (base, "captured")
+for v in (102, 104, 105, 106, 108, 110, 117, 120, 123, 132, 133, 135, 146, 147, 148):
+    PROFILE_SOURCES[f"firefox_{v}"] = (f"firefox_{v}.0", "captured")
+PROFILE_SOURCES["firefox_146_PSK"] = ("firefox_146.0", "captured (the PSK variant differs in TCP resumption only)")
+PROFILE_SOURCES["firefox_147_PSK"] = ("firefox_147.0", "captured (the PSK variant differs in TCP resumption only)")
+PROFILE_SOURCES["firefox_159"] = ("firefox_159.0", "captured")
+PROFILE_SOURCES["firefox_161"] = ("firefox_161.0.1", "captured")
+# versions added from captures (scripts/browser_hellos.py): every profile in
+# chrome_hellos.json and firefox_hellos.json takes the HTTP/3 capture of its build
+# (h3_browsers.py names it chrome_<milestone>, firefox_<version>, and edge_, brave_,
+# opera_<version>, the key of the TCP capture)
+_NATIVE = Path(__file__).resolve().parents[1] / "native"
+for _browser in ("chrome", "firefox"):
+    _hellos = json.loads((_NATIVE / f"{_browser}_hellos.json").read_text(encoding="utf-8"))
+    for _name, _entry in _hellos["profiles"].items():
+        # chrome_*_android: Chrome 69 to 91 on Android emulators, no HTTP/3 capture
+        if _name in PROFILE_SOURCES or _name.endswith("_android"):
+            continue
+        if "_" in _entry["capture"]:  # Edge, Brave, Opera: <browser>_<version>, the name of both captures
+            _source = _entry["capture"]
+        else:
+            _source = f"chrome_{_entry['capture'].split('.')[0]}" if _browser == "chrome" else f"firefox_{_entry['capture']}"
+        PROFILE_SOURCES[_name] = (_source, "captured (the PSK variant differs in TCP resumption only)"
+                                  if _entry.get("psk") else "captured")
+# Apple: WebKit (Safari, and Chrome on iOS for page loads) and URLSession apps share
+# the system's QUIC stack, but differ in transport parameters from iOS 27 on and in
+# the HTTP/3 request headers. iPhone 13 Pro captures, 2026-12-09.
+_WEBKIT = "Safari and Chrome iOS page loads (WebKit) on the iPhone"
+PROFILE_SOURCES["safari_ios_26_0"] = ("safari_ios_26.6", "Safari 26.6 of iOS 26.6-26.7 (its TCP TLS and HTTP/2 SETTINGS match 26.0)")
+PROFILE_SOURCES["safari_ios_26_7"] = ("safari_ios_26.6", "captured (" + _WEBKIT + ")")
+PROFILE_SOURCES["chrome_ios_26_7"] = ("safari_ios_26.6", "captured (" + _WEBKIT + ")")
+PROFILE_SOURCES["safari_ios_27_2"] = ("safari_ios_27.2", "captured (" + _WEBKIT + ")")
+PROFILE_SOURCES["chrome_ios_27_2"] = ("safari_ios_27.2", "captured (" + _WEBKIT + ")")
+PROFILE_SOURCES["cfnetwork_ios_26_7"] = ("cfnetwork_ios_26", "captured (URLSession, Shortcuts)")
+# iOS 16: iPhone 8 captures of 16.7.8 and 16.7.16, 2026-12-09 (the same network side);
+# iOS 16.0 is not captured, its TCP TLS and HTTP/2 SETTINGS match 16.6
+PROFILE_SOURCES["safari_ios_16_7"] = ("safari_ios_16.6", "captured (Safari 16.6 and 16.6.2 on the iPhone)")
+PROFILE_SOURCES["safari_ios_16_0"] = ("safari_ios_16.6", "Safari 16.6 of iOS 16.7 (its TCP TLS and HTTP/2 match 16.0)")
+PROFILE_SOURCES["cfnetwork_ios_16_7"] = ("cfnetwork_ios_16", "captured (URLSession, Shortcuts)")
+PROFILE_SOURCES["cfnetwork_ios_27_2"] = ("cfnetwork_ios_27", "captured (URLSession, Shortcuts)")
+
+# Safari 18: the iOS Simulator on GitHub's macos-15-intel (scripts/apple_capture.sh),
+# 2026-12-09; Safari 18.5 and 18.6 there send the same TCP TLS, HTTP/2 and headers as
+# tamamo's safari_ios_18_5. Safari 18.5 kept TCP, 18.6 completed one HTTP/3 connection.
+PROFILE_SOURCES["safari_ios_18_5"] = ("safari_ios_18.6", "Safari 18.6 in the iOS Simulator (its TCP TLS, HTTP/2 and "
+                                                        "headers match 18.5 there)")
+# Safari 17.0 and 18.0: the iOS 17.0 and 18.0 Simulators (downloaded on GitHub's
+# macos-26-intel runner), 2026-12-10. Safari 18.0 kept TCP; its system's QUIC is that of
+# URLSession there, which is Safari 17.0's (ClientHello and transport parameters)
+PROFILE_SOURCES["safari_ios_17_0"] = ("safari_ios_17.0", "captured (Safari 17.0 in the iOS 17.0 Simulator)")
+PROFILE_SOURCES["safari_ios_18_0"] = ("safari_ios_18.0", "the QUIC of iOS 18.0 (URLSession in the iOS 18.0 Simulator, "
+                                                        "the same as Safari 17.0's) and the HTTP/3 layer of Safari "
+                                                        "18.6; Safari 18.0 there kept TCP")
+
+# Safari on macOS: the network stack of the macOS (GitHub's runners, apple_capture.sh,
+# 2026-12-10), the same as the iOS of its generation; Safari 18 runs on macOS 15,
+# Safari 26.0 on macOS 26. macOS 27 is not on the runners: Safari 27.2 there is not
+# captured (on iOS 27 Safari adds max_idle_timeout to its transport parameters).
+_MAC15 = "the network stack of macOS 15, which Safari 18 runs on"
+PROFILE_SOURCES["safari_macos_18_0"] = ("safari_macos_15", f"Safari 26.6 on macOS 15.7.9 ({_MAC15})")
+PROFILE_SOURCES["safari_macos_26_0"] = ("safari_macos_26", "Safari 26.6 and 27.2 on macOS 26.6.1 and 26.7.2 "
+                                                          "(the network stack of macOS 26)")
+PROFILE_SOURCES["safari_macos_26_6"] = ("safari_macos_26", "captured (Safari 26.6 on macOS 26.6.1)")
+PROFILE_SOURCES["safari_macos_27_2"] = ("safari_macos_26", "captured (Safari 27.2 on macOS 26.7.2)")
+PROFILE_SOURCES["safari_macos_26_6_on_15"] = ("safari_macos_15", "captured (Safari 26.6 on macOS 15.7.9)")
+
+# macOS clients, which a user agent does not tell apart (Safari's freezes the macOS
+# version): the client the capture script's last marker request named
+# (/api/marker?client=...), and what it was
+MARKER_CLIENTS: dict[str, tuple[str, dict]] = {
+    "safari_macos_15": (r"^macos-safari-15\.", {"source": "macos", "device": "GitHub macos-15-intel runner",
+                                                "os": "macOS 15.7.9", "version": "26.6", "clients": "Safari 26.6"}),
+    "safari_macos_26": (r"^macos-safari-26\.", {"source": "macos", "device": "GitHub macos-26 runners",
+                                                "os": "macOS 26.6.1 (x86_64), 26.7.2 (arm64)", "version": "26.6",
+                                                "clients": "Safari 26.6, 27.2"}),
+}
+
+# device capture name -> the user agents of its requests, and what it was; the first
+# match wins, a name starting with _ is not a client to build
+APPLE_CLIENTS: dict[str, tuple[str, dict]] = {
+    "safari_ios_18.6": (r"iPhone OS 18_[56] like Mac OS X\).*Version/18\.[56] ",
+                        {"source": "simulator", "device": "iPhone XS Max (Simulator)",
+                         "os": "iOS 18.5, 18.6 Simulator (Xcode 16.4, macOS 15.7.9)", "version": "18.6",
+                         "clients": "Safari 18.5, 18.6"}),
+    # URLSession from a command-line tool in the Simulator: the QUIC stack of the apps, but
+    # no app (it offers TLS 1.0 and 1.1), so it only lends its parameter rotation (LENDERS)
+    "cfnetwork_sim_18": (r"^urlsession-sim .*CFNetwork/3826\.",
+                         {"source": "simulator", "device": "iPhone XS Max (Simulator)",
+                          "os": "iOS 18.5, 18.6 Simulator (Xcode 16.4, macOS 15.7.9)", "version": "3826.600.41",
+                          "clients": "URLSession (command-line tool)"}),
+    "safari_ios_17.0": (r"iPhone OS 17_0 like Mac OS X\).*Version/17\.0 ",
+                        {"source": "simulator", "device": "iPhone XS Max (Simulator)",
+                         "os": "iOS 17.0 Simulator (Xcode 26.6, macOS 26.7.3)", "version": "17.0",
+                         "clients": "Safari 17.0"}),
+    # URLSession in the iOS 17.0 and 18.0 Simulators: one QUIC stack (the same ClientHello
+    # and transport parameters as Safari 17.0); lends its rotation and, to Safari 18.0
+    # (COMPOSED), its QUIC layer
+    "cfnetwork_sim_17_18": (r"^urlsession-sim .*CFNetwork/(1474|1568)\b",
+                            {"source": "simulator", "device": "iPhone XS Max (Simulator)",
+                             "os": "iOS 17.0, 18.0 Simulator (Xcode 26.6, macOS 26.7.3)", "version": "1568.100.1",
+                             "clients": "URLSession (command-line tool)"}),
+    # the other Simulator and macOS clients, and the capture script's own markers
+    "_other": (r"^urlsession-|^curl/|\(Macintosh;", {}),
+    "safari_ios_26.6": (r"Version/26\.6[ .]|iPhone OS 26_[67]_\d like Mac OS X\).*CriOS/",
+                        {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 26.6.1, 26.7.3",
+                         "version": "26.6", "clients": "Safari 26.6.1, 26.6.3; Chrome iOS 159"}),
+    "safari_ios_27.2": (r"Version/27\.2[ .]|iPhone OS 27_2_\d like Mac OS X\).*CriOS/",
+                        {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 27.2.1",
+                         "version": "27.2", "clients": "Safari 27.2; Chrome iOS 159"}),
+    "safari_ios_16.6": (r"Version/16\.6[ .]", {"source": "device", "device": "iPhone 8", "os": "iOS 16.7.8, 16.7.16",
+                                              "version": "16.6", "clients": "Safari 16.6, 16.6.2"}),
+    "cfnetwork_ios_16": (r"CFNetwork/1410\.", {"source": "device", "device": "iPhone 8", "os": "iOS 16.7.8, 16.7.16",
+                                               "version": "1410.1", "clients": "Shortcuts (URLSession)"}),
+    "cfnetwork_ios_26": (r"CFNetwork/3860\.", {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 26.6.1, 26.7.3",
+                                               "version": "3860.700", "clients": "Shortcuts (URLSession)"}),
+    "cfnetwork_ios_27": (r"CFNetwork/3896\.", {"source": "device", "device": "iPhone 13 Pro", "os": "iOS 27.2.1",
+                                               "version": "3896.200.61", "clients": "Shortcuts (URLSession)"}),
+}
+ALL_CLIENTS: dict[str, tuple[str, dict]] = {**MARKER_CLIENTS, **APPLE_CLIENTS}
+# Safari's own user agent on a Mac (MARKER_CLIENTS count only these connections)
+MAC_SAFARI_UA = r"\(Macintosh; .*\) AppleWebKit/[\d.]+ \(KHTML, like Gecko\) Version/[\d.]+ Safari/[\d.]+$"
+
+
+# Network.framework from iOS 18 to 26.2 (and macOS 15) ends the transport parameters
+# with 0xff080808 (one byte: 06 on iOS 18, 07 on iOS 26.0 to 26.2, 04 on macOS 15),
+# outside their rotation; iOS 16 and iOS 26.4 on, Simulator or phone, leave it out.
+# It is kept: the Simulator of 26.4 and 26.5 sends what a phone on 26.6 does.
+
+
+# Apple's stack before iOS 18 takes the header order from a hash table: it depends on
+# the set of headers (adding Referer reorders the rest), so the captured orders are
+# kept, and a request picks the one that has its headers
+HASHED_HEADER_ORDER: frozenset[str] = frozenset({"safari_ios_16.6", "cfnetwork_ios_16", "safari_ios_17.0"})
+
+# a client on the same QUIC stack (Network.framework of the same iOS) as another,
+# captured less: one connection takes the other's transport parameter rotation when
+# its order is a rotation of the same cycle, and a ClientHello sent to an IP address
+# (no server_name) takes the other's when it is the same apart from that
+SAME_STACK: dict[str, str] = {"cfnetwork_ios_16": "safari_ios_16.6", "safari_ios_18.6": "cfnetwork_sim_18",
+                              "safari_ios_17.0": "cfnetwork_sim_17_18"}
+# captures that only lend (SAME_STACK, COMPOSED), not written out
+LENDERS: frozenset[str] = frozenset({"cfnetwork_sim_18", "cfnetwork_sim_17_18"})
+# a client whose own HTTP/3 was not captured: the QUIC layer (ClientHello, transport
+# parameters, packets) of its system's stack, and the HTTP/3 layer (SETTINGS, priority,
+# header order) of the nearest release of the same browser; capture name -> (QUIC from,
+# HTTP/3 from, source). Safari 18.0's HTTP/3 SETTINGS are those of Safari 17.0 and 18.6
+# alike; its HTTP/2 header order is Safari 18.6's.
+COMPOSED: dict[str, tuple[str, str, dict]] = {
+    "safari_ios_18.0": ("cfnetwork_sim_17_18", "safari_ios_18.6",
+                        {"source": "simulator", "device": "iPhone XS Max (Simulator)",
+                         "os": "Xcode 26.6 on macOS 26.7.3, Xcode 16.4 on macOS 15.7.9", "version": "18.0",
+                         "clients": "URLSession in the iOS 18.0 Simulator (QUIC); Safari 18.6 in the iOS 18.6 Simulator (HTTP/3)"}),
+}
+
+
+def _num(name: str) -> int:
+    if name in SETTING_IDS:
+        return SETTING_IDS[name]
+    return int(name, 16)
+
+
+def _tp(t: dict, later: set[str]) -> dict:
+    name = t["name"]
+    if name == "grease":
+        return {"kind": "grease"}
+    tid = t["id"]
+    if name == "initial_source_connection_id":
+        return {"id": tid, "kind": "scid"}
+    if name in ("version_information", "version_information_draft"):
+        v = t.get("value")
+        if isinstance(v, list):
+            data = "".join(x[2:] for x in v)
+        else:
+            data = v
+        words = [data[i:i + 8] for i in range(0, len(data), 8)]
+        words = [w if (int(w, 16) & 0x0F0F0F0F) != 0x0A0A0A0A else "0a0a0a0a" for w in words]
+        # the available versions come in a random order: keep the chosen one first
+        return {"id": tid, "kind": "version_information", "hex": words[0] + "".join(sorted(words[1:]))}
+    if tid in VARINT_TPS:
+        return {"id": tid, "kind": "varint", "value": t.get("value", 0)}
+    return {"id": tid, "kind": "bytes", "hex": t.get("value", "")}
+
+
+def _shuffled(values: list) -> bool:
+    return len({json.dumps(v) for v in values}) > 1
+
+
+def _fixed_tail(name: str, orders: list[list]) -> int:
+    """How many extensions end every hello in the same order while the rest are shuffled:
+    NSS (Firefox) shuffles all but quic_transport_parameters and encrypted_client_hello;
+    BoringSSL shuffles all. pre_shared_key and early_data, which only a resumed hello has,
+    are left out."""
+    if name.startswith(("chrome", "chromium", "opera", "edge", "brave")) or not _shuffled(orders):
+        return 0
+    orders = [[e for e in o if str(e) not in ("41", "42")] for o in orders]
+    n = 0
+    while all(len(o) > n for o in orders) and len({json.dumps(o[-1 - n]) for o in orders}) == 1:
+        n += 1
+    return n
+
+
+def _is_rotation(order: list, cycle: list) -> bool:
+    return len(order) == len(cycle) and any(order == cycle[i:] + cycle[:i] for i in range(len(cycle)))
+
+
+def _rotation_tail(orders: list[list]) -> int | None:
+    """How many parameters end every order outside the rotation of the rest, when every
+    order is the same cycle entered at a different point (Network.framework); None if not."""
+    if not _shuffled(orders):
+        return None
+    base = orders[0]
+    for tail in range(len(base) - 1):
+        cut = len(base) - tail
+        if all(o[cut:] == base[cut:] and _is_rotation(o[:cut], base[:cut]) for o in orders):
+            return tail
+    return None
+
+
+def _pin_tail(params: list[dict], tail: int) -> None:
+    for t in params[len(params) - tail:] if tail else []:
+        t["pinned"] = True
+
+
+def _varint_len(v: int) -> int:
+    return 1 if v < 64 else 2 if v < 16384 else 4 if v < 1 << 30 else 8
+
+
+def _pn_len(packet: dict, quic: dict) -> int | None:
+    """The packet number length of an Initial packet: recorded, or what its size
+    leaves once the header, frames and AEAD tag are counted."""
+    if "pn_len" in packet:
+        return packet["pn_len"]
+    size = 0
+    for f in packet.get("frames", []):
+        m = re.fullmatch(r"CRYPTO\((\d+),(\d+)\)", f)
+        if m:
+            off, n = int(m[1]), int(m[2])
+            size += 1 + _varint_len(off) + _varint_len(n) + n
+        elif f.startswith("PADDING("):
+            size += int(f[8:-1])
+        elif f == "PING":
+            size += 1
+        else:
+            return None
+    header = 1 + 4 + 1 + quic["dcid_len"] + 1 + quic["scid_len"] + _varint_len(quic.get("token_len", 0)) + quic.get("token_len", 0)
+    rest = packet["len"] - header - size - 16
+    for length_len in (2, 4, 1):
+        if 1 <= rest - length_len <= 4:
+            return rest - length_len
+    return None
+
+
+def build(caps: list[dict], name: str, device: bool = False) -> dict:
+    firsts = [c["connections"][0] for c in caps if c.get("connections")]
+    later = [c for cap in caps for c in cap["connections"][1:]]
+    first = firsts[0]
+    tls = first["tls"]
+    tps = first["transport_parameters"]
+    later_names = {t["name"] for c in later for t in c["transport_parameters"]}
+    params = [_tp(t, later_names) for t in tps]
+    grease_lens = [t["len"] for c in firsts + later for t in c["transport_parameters"] if t["name"] == "grease"]
+    for p in params:
+        if p["kind"] == "grease":
+            p["max_len"] = 15 if max(grease_lens, default=0) > 0 else 0
+    if "google_initial_rtt" in later_names and not any(t["name"] == "google_initial_rtt" for t in tps):
+        # later connections to the same server announce the RTT measured before (us)
+        params.append({"id": 0x3127, "kind": "initial_rtt"})
+    # the connection that carried the navigation: its HTTP/3 control stream and requests
+    nav = next((c for c in [first] + later if c["h3"]["requests"]), first)
+    control = next((u for u in nav["h3"]["uni_streams"] if u["type"] == "control"), {"frames": []})
+    frames = control.get("frames", [])
+    settings = next((f["settings"] for f in frames if f["type"] == "SETTINGS"), [])
+    order = [f["type"] for f in frames]
+    greases = [f.get("len", 0) for cap in caps for c in cap["connections"] for u in c["h3"]["uni_streams"]
+               if u["type"] == "control" for f in u.get("frames", []) if f["type"] == "GREASE"]
+    updates = [f for f in frames if f["type"] == "PRIORITY_UPDATE"]
+    req = nav["h3"]["requests"][0]
+    headers = req.get("headers", [])
+    priority = next((v for k, v in headers if k == "priority"), None)
+    uni_ids = {u["type"]: u["stream"] for c in [first] + later for u in c["h3"]["uni_streams"]}
+    qpack_data = {u["type"]: u.get("data") for c in [first] + later for u in c["h3"]["uni_streams"]}
+    qpack = None
+    if device and "qpack_encoder" not in uni_ids:
+        qpack = None  # a decoder stream opened with its first instruction, never an encoder stream
+    elif "qpack_encoder" in uni_ids or "qpack_decoder" in uni_ids:
+        dec, enc = uni_ids.get("qpack_decoder", 1 << 30), uni_ids.get("qpack_encoder", 1 << 30)
+        qpack = {
+            "open": True,
+            "decoder_first": dec < enc,
+            # a stream type sent with no instruction behind it: the streams start eagerly
+            "eager": qpack_data.get("qpack_encoder") == "" or qpack_data.get("qpack_decoder") == "",
+            "zero_capacity": qpack_data.get("qpack_encoder") == "20",
+        }
+    packets = first["quic"]["initial_packets"]
+    dcid_lens = {c["quic"]["dcid_len"] for c in firsts + later}
+    pns = {c["quic"]["initial_packets"][0].get("pn", 0) for c in firsts + later if c["quic"]["initial_packets"]}
+    chaos_seen = any(sum(1 for f in p.get("frames", []) if f.startswith("CRYPTO")) > 1 or "PING" in p.get("frames", [])
+                     for c in firsts for p in c["quic"]["initial_packets"][:2])
+    multi = len(first["quic"]["initial_datagrams"]) > 1
+    chaos = "off"
+    p0 = [f for f in packets[0]["frames"] if f.startswith("CRYPTO")] if packets else []
+    if len(p0) == 2 and "PING" not in packets[0]["frames"] and p0[1].startswith("CRYPTO(0,") \
+            and not p0[0].startswith("CRYPTO(0,"):
+        chaos_seen = False
+        chaos = "sni_slice"  # neqo: the part after the middle of the SNI first, no PING/PADDING frames
+    if chaos_seen:
+        if multi:
+            p0 = [f for f in packets[0]["frames"] if f.startswith("CRYPTO")]
+            chaos = "last_packet" if len(p0) == 1 and "PING" not in packets[0]["frames"] else "multi_packet"
+        else:
+            chaos = "single_packet"
+    ext_orders = [c["tls"]["extensions"] for c in firsts + later if c["tls"]]
+    # GREASE ECH: the payload length varies per connection (extension length - 58)
+    ech = sorted({int(c["tls"]["extension_data"]["65037"][1:].split()[0]) - 58
+                  for c in firsts + later if c["tls"] and "65037" in c["tls"].get("extension_data", {})})
+    if ech and name.startswith(("chrome", "opera")) and set(ech) <= {128, 160, 192, 224}:
+        ech = [128, 160, 192, 224]  # BoringSSL's GREASE ECH payload lengths
+    tp_orders = [[t["name"] for t in c["transport_parameters"]] for c in firsts]
+    entry = {
+        "source": caps[0]["build"] | {"client_version": caps[0]["client"].get("version")},
+        "quic": {
+            "client_hello": tls["raw_hello"],
+            "ech_grease_payload_lens": ech,
+            "ja4": tls["ja4"],
+            "shuffle_extensions": _shuffled(ext_orders),
+            "shuffle_fixed_tail": _fixed_tail(name, ext_orders),
+            "transport_parameters": params,
+            "shuffle_transport_parameters": _shuffled(tp_orders),
+            "initial_packet_size": first["quic"]["initial_datagrams"][0],
+            # a length that varies between connections is random (quic-go: 8 to 20 bytes)
+            "dcid_len": dcid_lens.pop() if len(dcid_lens) == 1 else 0,
+            "scid_len": first["quic"]["scid_len"],
+            # a first packet number that varies is random (neqo's distribution)
+            "first_packet_number": pns.pop() if len(pns) == 1 else -1,
+            "chaos": chaos,
+            # PADDING frames fill the Initial packet, or zero bytes follow it (neqo)
+            "pad_with_zeros": bool(packets) and packets[0]["len"] < first["quic"]["initial_datagrams"][0],
+        },
+        "h3": {
+            "settings": [["GREASE"] if s[0] == "GREASE" else [_num(s[0]), s[1]] for s in settings],
+            "grease_frame": "GREASE" in order,
+            "grease_frame_max_len": max(greases, default=0),
+            "priority_updates": bool(updates),
+            "priority": priority or (updates[0]["value"] if updates else None),
+            "priority_header": priority is not None,
+            "pseudo_header_order": [k for k, _ in headers if k.startswith(":")],
+            "qpack": qpack,
+        },
+    }
+    tail = _rotation_tail(tp_orders)
+    if tail is not None:
+        entry["quic"]["shuffle_transport_parameters"] = False
+        entry["quic"]["rotate_transport_parameters"] = True
+        _pin_tail(params, tail)
+    if chaos == "off" and len(packets) > 1:
+        # the ClientHello split at a fixed size, the packets padded (Network.framework)
+        c0 = [f for f in packets[0]["frames"] if f.startswith("CRYPTO")]
+        c1 = [f for f in packets[1]["frames"] if f.startswith("CRYPTO")]
+        pad = [f for f in packets[0]["frames"] if f.startswith("PADDING")]
+        if len(c0) == 1 and c0[0].startswith("CRYPTO(0,") and pad and int(pad[0][8:-1]) > 32 and c1:
+            n0 = int(c0[0][9:-1])
+            if c1[0].startswith(f"CRYPTO({n0},"):
+                entry["quic"]["max_initial_crypto_data"] = n0
+    if chaos == "off":
+        # PADDING frames after the CRYPTO frames (Network.framework); quic-go puts them first
+        firsts_frames = [p["frames"] for c in firsts for p in c["quic"]["initial_packets"][:2] if "ACK" not in p.get("frames", [])]
+        if firsts_frames and all(len(f) > 1 and f[-1].startswith("PADDING") and f[0].startswith("CRYPTO") for f in firsts_frames):
+            entry["quic"]["initial_padding_last"] = True
+    lens = {_pn_len(p, c["quic"]) for c in firsts for p in c["quic"]["initial_packets"][:2] if "ACK" not in p.get("frames", [])}
+    if lens == {1}:
+        entry["quic"]["initial_packet_number_len"] = 1
+    if device and priority is not None:
+        names = [k for k, _ in headers if not k.startswith(":")]
+        i = names.index("priority")
+        if i > 0:
+            entry["h3"]["priority_after"] = names[i - 1]
+    # the value is in captures recorded since the MAX_PUSH_ID frame is parsed
+    push = next((f["value"] for c in firsts + later for u in c["h3"]["uni_streams"] if u["type"] == "control"
+                 for f in u.get("frames", []) if f["type"] == "MAX_PUSH_ID" and f.get("value") is not None), None)
+    if push is not None:
+        entry["h3"]["max_push_id"] = push
+    if name in HASHED_HEADER_ORDER:
+        orders: list[list[str]] = []
+        # every request recorded (a reload, with Cache-Control, has an order of its own),
+        # Cookie included: the hash table places it as well (Safari 17.0: before
+        # Sec-Fetch-Dest); a request without one takes the order without it
+        recorded = caps[0].get("h3_requests") or [r.get("headers", []) for cap in caps for c in cap["connections"]
+                                                   for r in c["h3"]["requests"]]
+        for headers in recorded:
+            o = [k.lower() for k, _ in headers if not k.startswith(":")]
+            if o not in orders:
+                orders.append(o)
+        entry["h3"]["header_orders"] = sorted(orders, key=len)
+    if len(caps) < 2:
+        entry["note"] = f"one capture: order randomisation of {name} not verified"
+    return entry
+
+
+def device_caps(files: list[str], peer: str | None) -> dict[str, list[dict]]:
+    """The QUIC connections in device_capture.py logs, one capture each, grouped by
+    the Apple client their requests name; a connection with a navigation first."""
+    groups: dict[str, list[dict]] = {}
+    # every HTTP/3 request of a client: a "quic" record holds only the first ones
+    # of its connection
+    requests: dict[str, list[list]] = {}
+
+    def client(marker: str, ua: str) -> str | None:
+        name = next((n for n, (pattern, _) in MARKER_CLIENTS.items()
+                     if re.search(pattern, marker) and re.search(MAC_SAFARI_UA, ua)), None)
+        name = name or next((n for n, (pattern, _) in APPLE_CLIENTS.items() if re.search(pattern, ua)), None)
+        return None if name is None or name.startswith("_") else name
+
+    for f in files:
+        marker = ""
+        for line in Path(f).read_text(encoding="utf-8").splitlines():
+            r = json.loads(line)
+            if r.get("kind") == "request" and "/api/marker?client=" in r.get("path", ""):
+                marker = r["path"].split("client=", 1)[1]
+            if peer and r.get("peer") and not str(r["peer"]).startswith(peer + ":"):
+                continue
+            if r.get("kind") == "request" and r.get("proto") == "h3":
+                name = client(marker, next((v for k, v in r["headers"] if k.lower() == "user-agent"), ""))
+                if name is not None:
+                    requests.setdefault(name, []).append(r["headers"])
+                continue
+            if r.get("kind") != "quic" or not r["h3"]["requests"] or not r.get("tls"):
+                continue
+            ua = next((v for q in r["h3"]["requests"] for k, v in q.get("headers", []) if k == "user-agent"), "")
+            name = client(marker, ua)
+            if name is None:
+                continue
+            conn = {k: r[k] for k in ("tls", "transport_parameters", "quic", "h3")}
+            path = dict(conn["h3"]["requests"][0].get("headers", [])).get(":path", "")
+            nav = path in ("/", "/urlsession") or path.startswith(("/auto", "/urlsession?"))
+            cap = {"ok": True, "build": ALL_CLIENTS[name][1], "client": {"version": ALL_CLIENTS[name][1]["version"]},
+                   "connections": [conn], "_nav": nav}
+            groups.setdefault(name, []).append(cap)
+    for name, caps in groups.items():
+        caps.sort(key=lambda c: not c.pop("_nav"))
+        caps[0]["h3_requests"] = requests.get(name, [])
+    return groups
+
+
+def known_profiles() -> set[str]:
+    """tamamo's client identifiers (tls-client's profile map + native extra profiles
+    + Firefox and Chrome profiles built from captures)."""
+    native = Path(__file__).resolve().parents[1] / "native"
+    names: set[str] = set()
+    for hellos in ("firefox_hellos.json", "chrome_hellos.json"):
+        names |= set(json.loads((native / hellos).read_text(encoding="utf-8"))["profiles"])
+    for src, var in ((native / "third_party" / "tls-client" / "profiles" / "profiles.go", "var MappedTLSClients"),
+                     (native / "main.go", "var extraProfiles")):
+        text = src.read_text(encoding="utf-8")
+        block = text[text.index(var):]
+        block = block[:block.index("\n}")]
+        names |= set(re.findall(r'"([^"]+)":', block))
+    return names
+
+
+def write_python_list(names: list[str]) -> None:
+    """tamamo/profiles.py HTTP3_FINGERPRINTS (warnings and checks on the Python side)."""
+    path = Path(__file__).resolve().parents[1] / "tamamo" / "profiles.py"
+    text = path.read_text(encoding="utf-8")
+    begin, end = "# --- HTTP3_FINGERPRINTS begin ---\n", "# --- HTTP3_FINGERPRINTS end ---"
+    head, rest = text.split(begin)
+    _, tail = rest.split(end)
+    lines, line = [], "   "
+    for name in names:
+        item = f' "{name}",'
+        if len(line) + len(item) > 100:
+            lines.append(line)
+            line = "   "
+        line += item
+    lines.append(line)
+    body = "HTTP3_FINGERPRINTS: Final[frozenset[str]] = frozenset({\n" + "\n".join(lines) + "\n})\n"
+    path.write_text(head + begin + body + end + tail, encoding="utf-8", newline="\n")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("captures", nargs="?")
+    ap.add_argument("--device", action="append", default=[], help="a device_capture.py log (JSONL)")
+    ap.add_argument("--peer", help="with --device: only this client address")
+    ap.add_argument("--only", action="append", default=[],
+                    help="with --device: build only this capture (repeatable); the log's other clients are left out")
+    ap.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "native" / "h3profiles.json"))
+    ap.add_argument("--merge", action="store_true",
+                    help="add the captures to the existing --out file (same name: replaced) instead of starting anew")
+    args = ap.parse_args()
+    groups: dict[str, list[dict]] = {}
+    for f in sorted(glob.glob(str(Path(args.captures) / "*.json"))) if args.captures else []:
+        stem = Path(f).stem
+        name = re.sub(r"_\d$", "", stem)
+        cap = json.loads(Path(f).read_text(encoding="utf-8"))
+        if not cap.get("ok") or not cap.get("connections") or "build" not in cap:
+            continue
+        if not cap["connections"][0]["tls"] or "raw_hello" not in cap["connections"][0]["tls"]:
+            continue
+        groups.setdefault(name, []).append(cap)
+    captures = {name: build(caps, name) for name, caps in groups.items()}
+    if args.device:
+        captures |= {name: build(caps, name, device=True) for name, caps in device_caps(args.device, args.peer).items()
+                     if not args.only or name in args.only}
+    if args.merge:
+        captures = json.loads(Path(args.out).read_text(encoding="utf-8"))["captures"] | captures
+    # a client whose Destination Connection ID length varies in any capture picks it
+    # at random: a few captures of one version may just happen to agree
+    for family in {n.split("_")[0] for n in captures}:
+        members = [c for n, c in captures.items() if n.split("_")[0] == family]
+        if any(c["quic"]["dcid_len"] == 0 for c in members):
+            for c in members:
+                c["quic"]["dcid_len"] = 0
+    for name, like in SAME_STACK.items():
+        c, sib = captures.get(name), captures.get(like)
+        if not c or not sib:
+            continue
+        notes = []
+        ids = [t.get("id", "grease") for t in c["quic"]["transport_parameters"]]
+        cycle = [t.get("id", "grease") for t in sib["quic"]["transport_parameters"]]
+        tail = sum(1 for t in sib["quic"]["transport_parameters"] if t.get("pinned"))
+        cut = len(cycle) - tail
+        if sib["quic"].get("rotate_transport_parameters") and not c["quic"].get("rotate_transport_parameters") \
+                and ids[cut:] == cycle[cut:] and _is_rotation(ids[:cut], cycle[:cut]):
+            c["quic"]["rotate_transport_parameters"] = True
+            c["quic"]["shuffle_transport_parameters"] = False
+            _pin_tail(c["quic"]["transport_parameters"], tail)
+            notes.append("transport parameter rotation")
+        ja4, sib_ja4 = c["quic"]["ja4"], sib["quic"]["ja4"]
+        if ja4[3] == "i" and sib_ja4[3] == "d" and ja4.split("_")[1:] == sib_ja4.split("_")[1:] \
+                and int(sib_ja4[6:8]) == int(ja4[6:8]) + 1:
+            c["quic"]["client_hello"], c["quic"]["ja4"] = sib["quic"]["client_hello"], sib_ja4
+            notes.append("ClientHello with server_name (captured to an IP address)")
+        if notes:
+            c["note"] = f"{' and '.join(notes)} from {like} (same iOS)"
+    for name, (quic_from, h3_from, source) in COMPOSED.items():
+        q, h = captures.get(quic_from), captures.get(h3_from)
+        if q and h:
+            captures[name] = {"source": source | {"client_version": source["version"]},
+                              "quic": json.loads(json.dumps(q["quic"])), "h3": json.loads(json.dumps(h["h3"])),
+                              "note": f"QUIC of {quic_from}, HTTP/3 of {h3_from}"}
+    for name in LENDERS:
+        captures.pop(name, None)
+    profiles = {}
+    missing = []
+    known = known_profiles()
+    for profile, (cap, relation) in sorted(PROFILE_SOURCES.items()):
+        if profile not in known:
+            continue
+        if cap in captures:
+            profiles[profile] = {"capture": cap, "relation": relation, **PROFILE_OVERRIDES.get(profile, {})}
+        else:
+            missing.append(profile)
+    out = {"format": "tamamo.h3profiles", "version": 1, "captures": captures, "profiles": profiles}
+    Path(args.out).write_text(json.dumps(out, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+    write_python_list(sorted(profiles))
+    print(f"{args.out}: {len(captures)} captures, {len(profiles)} profiles; no capture for: {', '.join(missing) or '-'}")
+
+
+if __name__ == "__main__":
+    main()

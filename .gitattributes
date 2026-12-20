@@ -1,0 +1,2 @@
+* text=auto
+native/third_party/** -text

@@ -1,0 +1,4094 @@
+# github.com/bogdanfinn/fhttp v0.6.9
+diff --git a/client.go b/client.go
+--- a/client.go
++++ b/client.go
+@@ -16,6 +16,7 @@
+ 	"fmt"
+ 	"io"
+ 	"log"
++	"net/netip"
+ 	"net/url"
+ 	"reflect"
+ 	"sort"
+@@ -59,6 +60,10 @@
+ 	// HTTP requests are made.
+ 	// If nil, DefaultTransport is used.
+ 	Transport RoundTripper
++
++	// tamamo: FollowMultipleChoices follows a 300 with a Location as a 302, as
++	// okhttp and HttpURLConnection do; browsers and Go return it.
++	FollowMultipleChoices bool
+ 
+ 	// CheckRedirect specifies the policy for handling redirects.
+ 	// If CheckRedirect is not nil, the client calls it before
+@@ -235,13 +240,7 @@
+ 		req.Header = make(Header)
+ 	}
+ 
+-	if u := req.URL.User; u != nil && req.Header.Get("Authorization") == "" {
+-		username := u.Username()
+-		password, _ := u.Password()
+-		forkReq()
+-		req.Header = cloneOrMakeHeader(ireq.Header)
+-		req.Header.Set("Authorization", "Basic "+basicAuth(username, password))
+-	}
++	// tamamo: the user info of a URL is sent by Client.do, for the first URL only
+ 
+ 	if !deadline.IsZero() {
+ 		forkReq()
+@@ -494,26 +493,40 @@
+ 
+ // redirectBehavior describes what should happen when the
+ // client encounters a 3xx status code from the server
+-func redirectBehavior(reqMethod string, resp *Response, ireq *Request) (redirectMethod string, shouldRedirect, includeBody bool) {
+-	switch resp.StatusCode {
++//
++// tamamo: last is the request that got resp. A follow-up carries the body of the first
++// request ireq only while the request before it did: none after a redirect that
++// dropped it (a 303 to GET, then a 307), as in browsers and okhttp, where Go sent the
++// first body again with the GET.
++func redirectBehavior(reqMethod string, resp *Response, ireq, last *Request, multipleChoices bool) (redirectMethod string, shouldRedirect, includeBody bool) {
++	code := resp.StatusCode
++	if code == 300 && multipleChoices {
++		code = 302 // tamamo: Client.FollowMultipleChoices
++	}
++	switch code {
+ 	case 301, 302, 303:
+ 		redirectMethod = reqMethod
+ 		shouldRedirect = true
+ 		includeBody = false
+ 
+-		// RFC 2616 allowed automatic redirection only with GET and
+-		// HEAD requests. RFC 7231 lifts this restriction, but we still
+-		// restrict other methods to GET to maintain compatibility.
+-		// See Issue 18570.
+-		if reqMethod != "GET" && reqMethod != "HEAD" {
++		// tamamo: the Fetch standard (browsers): 301/302 turn POST into GET, 303
++		// turns everything but GET/HEAD into GET; other methods keep the method and
++		// the body (Go turned every method into GET)
++		switch {
++		case code == 303 && reqMethod != "GET" && reqMethod != "HEAD", code != 303 && reqMethod == "POST":
+ 			redirectMethod = "GET"
++		case reqMethod != "GET" && reqMethod != "HEAD":
++			includeBody = last.outgoingLength() != 0
++			if includeBody && ireq.GetBody == nil {
++				shouldRedirect = false
++			}
+ 		}
+ 	case 307, 308:
+ 		redirectMethod = reqMethod
+ 		shouldRedirect = true
+-		includeBody = true
+-
+-		if ireq.GetBody == nil && ireq.outgoingLength() != 0 {
++		includeBody = last.outgoingLength() != 0
++
++		if includeBody && ireq.GetBody == nil {
+ 			// We had a request body, and 307/308 require
+ 			// re-sending it, but GetBody is not defined. So just
+ 			// return this response to the user instead of an
+@@ -588,11 +601,33 @@
+ 		}
+ 	}
+ 
++	// tamamo: the user info of the first URL is the Authorization of the request, as
++	// requests makes it (prepare_auth: none without a password, "http://u@host", or
++	// when the name and the password are both empty, "http://:@host"), but none over an
++	// Authorization header that the caller set, in any spelling (requests sends the
++	// Basic instead of the caller's): kept on the redirects
++	// that stay on the scheme, host, and port (a relative Location keeps the user info
++	// of its base, and the okhttp profiles read via[0]), dropped for good after another
++	// one, a subdomain too (requests' should_strip_auth), where the header copier keeps
++	// an Authorization header that the caller set. The user info of a Location is not
++	// sent: browsers and okhttp send none, requests only that of the first URL. Go made
++	// Basic from the URL of every hop.
++	urlAuth := false
++	if _, set := headerFold(req.Header, "Authorization"); req.URL.User != nil && !set {
++		u := req.URL.User
++		if password, ok := u.Password(); ok && (u.Username() != "" || password != "") {
++			withAuth := *req
++			withAuth.Header = cloneOrMakeHeader(req.Header)
++			withAuth.Header.Set("Authorization", "Basic "+basicAuth(u.Username(), password))
++			req, urlAuth = &withAuth, true
++		}
++	}
++
+ 	var (
+ 		deadline      = c.deadline()
+ 		reqs          []*Request
+ 		resp          *Response
+-		copyHeaders   = c.makeHeadersCopier(req)
++		copyHeaders   = c.makeHeadersCopier(req, urlAuth)
+ 		reqBodyClosed = false // have we closed the current req.Body?
+ 
+ 		// Redirect behavior:
+@@ -627,21 +662,47 @@
+ 				// observed in the wild. See issues #17773 and #49281.
+ 				return resp, nil
+ 			}
+-			u, err := req.URL.Parse(loc)
++			ref := LocationReference(req.URL, loc)
++			u, err := req.URL.Parse(ref)
+ 			if err != nil {
++				// tamamo: a CheckRedirect that does not follow a Location it
++				// cannot read (okhttp: HttpUrl.resolve returns null), or any
++				// redirect (allow_redirects=False), gets the follow-up without a
++				// URL and returns the response with ErrUseLastResponse
++				if c.CheckRedirect != nil && c.CheckRedirect(&Request{Method: redirectMethod, Response: resp,
++					Header: make(Header), ctx: reqs[0].ctx}, reqs) == ErrUseLastResponse {
++					return resp, nil
++				}
+ 				resp.closeBody()
+-				return nil, uerr(fmt.Errorf("failed to parse Location header %q: %v", loc, err))
+-			}
++				return nil, uerr(&LocationError{Location: loc, Err: err})
++			}
++			u.Host = CanonicalHost(u.Scheme, u.Host) // tamamo: one spelling for the header copier and the jar
++			keepZone(req.URL, u)
++			if specialScheme(u.Scheme) && u.Host != "" && u.Path == "" && u.Opaque == "" {
++				u.Path, u.RawPath = "/", "" // as RequestReference gives the first URL its path
++			}
++			if httpUrlHosts(req.Context()) {
++				u.Host = HttpUrlHost(u.Host)
++			}
++			// tamamo: a Location without a fragment has that of the request (RFC 9110
++			// 10.2.2), as browsers (Fetch, HTTP-redirect fetch) and requests give it, and
++			// okhttp (HttpUrl.resolve) none; one with an empty fragment ("#", "/x#") has
++			// none in both, though Go's ResolveReference gives "#" that of the request
++			switch i := strings.IndexByte(ref, '#'); {
++			case i >= 0 && i == len(ref)-1, i < 0 && keepsLocationFragment(req.Context()):
++				u.Fragment, u.RawFragment = "", ""
++			case i < 0:
++				u.Fragment, u.RawFragment = req.URL.Fragment, req.URL.RawFragment
++			}
++			ireq := reqs[0]
+ 			host := ""
+-			if req.Host != "" && req.Host != req.URL.Host {
+-				// If the caller specified a custom Host header and the
+-				// redirect location is relative, preserve the Host header
+-				// through the redirect. See issue #22233.
+-				if u, _ := url.Parse(loc); u != nil && !u.IsAbs() {
+-					host = req.Host
+-				}
+-			}
+-			ireq := reqs[0]
++			if ireq.Host != "" && ireq.Host != ireq.URL.Host && SameAuthority(ireq.URL, u) {
++				// tamamo: the Host of the first request (host_override)
++				// stays while the redirects stay on its host and port, as a
++				// Host header that the caller set does (makeHeadersCopier);
++				// Go kept it on relative redirects only (issue #22233)
++				host = ireq.Host
++			}
+ 			req = &Request{
+ 				Method:   redirectMethod,
+ 				Response: resp,
+@@ -660,17 +721,26 @@
+ 				req.ContentLength = ireq.ContentLength
+ 			}
+ 
+-			// Copy original headers before setting the Referer,
+-			// in case the user set Referer on their first request.
+-			// If they really want to override, they can do it in
+-			// their CheckRedirect func.
++			// Copy original headers. A Referer the caller set on the first
++			// request is kept; none is added: browsers keep the request's
++			// referrer across redirects (Fetch), and so does requests, while
++			// Go set the redirecting URL as Referer on every hop.
+ 			copyHeaders(req)
+ 
+-			// Add the Referer header from the most recent
+-			// request URL to the new one, if it's not https->http:
+-			if ref := refererForURL(reqs[len(reqs)-1].URL, req.URL); ref != "" {
+-				if !req.Header.has("Referer") && !req.Header.has("referer") {
+-					req.Header.Set("Referer", ref)
++			// a redirect that changes the method (POST -> GET on 301, 302,
++			// 303) drops the body headers and Origin, like Chromium
++			// (net/url_request/redirect_util.cc) and requests, and so do the
++			// redirects after it: copyHeaders gives each the headers of the
++			// first request, and Chromium those of the one before it. So does
++			// one that drops the body of a GET or HEAD (301, 302, 303), which
++			// browsers cannot send.
++			if redirectMethod != reqs[0].Method || (!includeBody && reqs[0].outgoingLength() != 0) {
++				for k := range req.Header {
++					switch strings.ToLower(k) {
++					case "content-type", "content-encoding", "content-language", "content-location",
++						"content-length", "transfer-encoding", "origin":
++						delete(req.Header, k)
++					}
+ 				}
+ 			}
+ 			err = c.checkRedirect(req, reqs)
+@@ -721,7 +791,7 @@
+ 		}
+ 
+ 		var shouldRedirect bool
+-		redirectMethod, shouldRedirect, includeBody = redirectBehavior(req.Method, resp, reqs[0])
++		redirectMethod, shouldRedirect, includeBody = redirectBehavior(req.Method, resp, reqs[0], req, c.FollowMultipleChoices)
+ 		if !shouldRedirect {
+ 			return resp, nil
+ 		}
+@@ -733,7 +803,7 @@
+ // makeHeadersCopier makes a function that copies headers from the
+ // initial Request, ireq. For every redirect, this function must be called
+ // so that it can copy headers into the upcoming Request.
+-func (c *Client) makeHeadersCopier(ireq *Request) func(*Request) {
++func (c *Client) makeHeadersCopier(ireq *Request, urlAuth bool) func(*Request) {
+ 	// The headers to copy are from the very initial request.
+ 	// We use a closured callback to keep a reference to these original headers.
+ 	var (
+@@ -747,7 +817,16 @@
+ 		}
+ 	}
+ 
+-	preq := ireq // The previous request
++	// tamamo: once a hop leaves the domain of the first request, the credentials
++	// that the caller set (Authorization, Cookie) are not sent again, even to a
++	// later hop on that domain: Go 1.23.5 (CVE-2024-45336) and Fetch drop them for
++	// good, and okhttp builds each hop from the previous one. fhttp compared each hop
++	// with the previous one, so A -> B -> B sent them to B. They are dropped on
++	// another scheme too, as requests drops them (should_strip_auth) and as browsers
++	// keep credentials to an origin: an https:// URL redirected to http:// on the same
++	// port would send them in clear. The Authorization made from the user info of the
++	// first URL (urlAuth) stays on its scheme, host, and port.
++	stripSensitive, stripAuth := false, false
+ 	return func(req *Request) {
+ 		// If Jar is present and there was some initial cookies provided
+ 		// via the request header, then we may need to alter the initial
+@@ -784,19 +863,471 @@
+ 
+ 		// Copy the initial request's Header Values
+ 		// (at least the safe ones).
++		sameScheme := strings.EqualFold(ireq.URL.Scheme, req.URL.Scheme)
++		if !stripSensitive && (!sameScheme || !shouldCopyHeaderOnRedirect("Authorization", ireq.URL, req.URL)) {
++			stripSensitive = true
++		}
++		if urlAuth && (!sameScheme || !SameAuthority(ireq.URL, req.URL)) {
++			stripAuth = true
++		}
+ 		for k, vv := range ireqhdr {
+-			if shouldCopyHeaderOnRedirect(k, preq.URL, req.URL) {
+-				req.Header[k] = vv
+-			}
+-		}
+-
+-		preq = req // Update previous Request with the current request
+-	}
+-}
+-
++			// tamamo: a Host header that the caller set goes only to the host
++			// and port of the first request (httpx: the origin; curl: the host
++			// name); elsewhere the hop names its own host (in Host and
++			// :authority, matching SNI)
++			if strings.EqualFold(k, "Host") && !SameAuthority(ireq.URL, req.URL) {
++				continue
++			}
++			switch CanonicalHeaderKey(k) {
++			case "Authorization", "Www-Authenticate", "Cookie", "Cookie2":
++				if stripSensitive {
++					continue
++				}
++			}
++			if stripAuth && strings.EqualFold(k, "Authorization") {
++				continue
++			}
++			req.Header[k] = vv
++		}
++	}
++}
++
++// LocationReference: the reference that a Location header loc of a response to base
++// names, in the form url.Parse reads as browsers (the WHATWG URL parser) and okhttp
++// (HttpUrl.Builder.parse) read an http or https URL:
++//   - a backslash before the query or fragment is a slash ("\\host\\x" is "//host/x");
++//   - after the scheme of base, fewer than two slashes make loc relative to base
++//     ("http:foo", "http:/a"), where url.Parse sees a URL without a host; requests
++//     (urljoin) reads these so too;
++//   - after another http or https scheme, or after two or more slashes, the authority
++//     comes after all of the slashes: "http:///get" and "///get" are http://get/, and
++//     "https:get" from an http:// page is https://get/ (requests: /get on the same host);
++//   - a first path segment with a colon that does not follow a scheme ("1abc:x") is a
++//     path, which url.Parse refuses;
++//   - an escape of an ASCII character in the host name is decoded ("ex%41mple.com",
++//     "a%3Cb" as "a<b", which asciiURL then refuses), unless url.Parse refuses the
++//     character in a host name ("a%2Fb", which then fails);
++//   - the path, query, and fragment are escaped as lenientPath escapes them.
++//
++// Tabs and newlines are removed, and spaces and control characters at the ends. Any
++// other loc, such as one with another scheme, is returned as it is.
++func LocationReference(base *url.URL, loc string) string {
++	if base == nil || !specialScheme(base.Scheme) {
++		return loc
++	}
++	loc = trimURL(loc)
++	scheme, rest, hasScheme := cutScheme(loc)
++	if hasScheme && !specialScheme(scheme) {
++		return loc
++	}
++	rest = backslashes(rest)
++	slashes := len(rest) - len(strings.TrimLeft(rest, "/"))
++	switch {
++	case hasScheme && (slashes >= 2 || !strings.EqualFold(scheme, base.Scheme)):
++		return scheme + "://" + lenientAuthority(rest[slashes:])
++	case slashes >= 2:
++		return "//" + lenientAuthority(rest[slashes:])
++	case slashes == 0 && rest != "" && rest[0] != '?' && rest[0] != '#':
++		if hasScheme || strings.Contains(rest[:strings.IndexAny(rest+"/", "/?#")], ":") {
++			return "./" + lenientPath(rest) // "http:a:b", "1abc:x": the path, not the scheme "a"
++		}
++	}
++	return lenientPath(rest)
++}
++
++// LocationError: the Location of a redirect is not a URL that url.Parse reads (after
++// LocationReference), such as one with a port that is not digits or a host in brackets
++// that is not an IPv6 address; browsers refuse these URLs too.
++type LocationError struct {
++	Location string
++	Err      error
++}
++
++func (e *LocationError) Error() string {
++	return fmt.Sprintf("failed to parse Location header %q: %v", e.Location, e.Err)
++}
++
++func (e *LocationError) Unwrap() error { return e.Err }
++
++// trimURL: s without tabs and newlines, and without spaces and control characters at
++// the ends, as the WHATWG URL parser and okhttp (HttpUrl.Builder.parse) read a URL.
++func trimURL(s string) string {
++	s = strings.Map(func(r rune) rune {
++		if r == '\t' || r == '\n' || r == '\r' {
++			return -1
++		}
++		return r
++	}, s)
++	return strings.TrimFunc(s, func(r rune) bool { return r <= ' ' })
++}
++
++// backslashes: s (what follows the scheme of an http or https URL) with a backslash
++// before the query or fragment as a slash, as browsers and okhttp read it.
++func backslashes(s string) string {
++	if end := strings.IndexAny(s, "?#"); end >= 0 {
++		return strings.ReplaceAll(s[:end], `\`, "/") + s[end:]
++	}
++	return strings.ReplaceAll(s, `\`, "/")
++}
++
++// dotNames: path (of a URL; a reference too) with a segment that is an escaped dot
++// segment ("%2e", ".%2E", "%2e%2e") as "." or "..", which browsers (the WHATWG URL
++// parser) and okhttp (HttpUrl.Builder) take as "." and "..", and url.URL then removes
++// as it resolves a reference.
++func dotNames(path string) string {
++	if !strings.Contains(path, "%2e") && !strings.Contains(path, "%2E") {
++		return path
++	}
++	segments := strings.Split(path, "/")
++	for i, s := range segments {
++		switch strings.ToLower(s) {
++		case "%2e":
++			segments[i] = "."
++		case ".%2e", "%2e.", "%2e%2e":
++			segments[i] = ".."
++		}
++	}
++	return strings.Join(segments, "/")
++}
++
++// removeDots: path (a path that starts with "/") without its dot segments, as browsers
++// and okhttp remove them: "." is dropped, ".." drops the segment before it too, and
++// either one at the end leaves a "/" ("/a/b/.." is "/a/").
++func removeDots(path string) string {
++	if !strings.Contains(path, "/.") {
++		return path
++	}
++	segments := strings.Split(path[1:], "/")
++	out := make([]string, 0, len(segments))
++	for i, s := range segments {
++		last := i == len(segments)-1
++		switch s {
++		case "..":
++			if len(out) > 0 {
++				out = out[:len(out)-1]
++			}
++			fallthrough
++		case ".":
++			if last {
++				out = append(out, "")
++			}
++		default:
++			out = append(out, s)
++		}
++	}
++	return "/" + strings.Join(out, "/")
++}
++
++// lenientAuthority: s (an authority and what follows it) with a "%" that does not start
++// an escape in the user info as "%25", and the escapes of ASCII characters in the host
++// name decoded (the WHATWG host parser and okhttp decode the host; url.Parse refuses an
++// escaped ASCII character there), but not in the port, which is digits; then lenientPath.
++func lenientAuthority(s string) string {
++	end := strings.IndexAny(s, "/?#")
++	if end < 0 {
++		end = len(s)
++	}
++	at := strings.LastIndex(s[:end], "@") + 1
++	userinfo, host, port := strayPercents(s[:at]), s[at:end], ""
++	if !strings.HasPrefix(host, "[") {
++		if i := strings.LastIndexByte(host, ':'); i >= 0 {
++			host, port = host[:i], host[i:]
++		}
++	}
++	if strings.HasPrefix(host, "[") || !strings.Contains(host, "%") {
++		return userinfo + host + port + lenientPath(s[end:])
++	}
++	var b strings.Builder
++	b.WriteString(userinfo)
++	for i := 0; i < len(host); i++ {
++		if host[i] == '%' && i+2 < len(host) && ishex(host[i+1]) && ishex(host[i+2]) {
++			c := unhex(host[i+1])<<4 | unhex(host[i+2])
++			if c > ' ' && c < 0x7f && !strings.ContainsRune(`#%/:?@[\]^|`, rune(c)) {
++				b.WriteByte(c)
++				i += 2
++				continue
++			}
++		}
++		b.WriteByte(host[i])
++	}
++	return b.String() + port + lenientPath(s[end:])
++}
++
++// strayPercents: s with a "%" that does not start an escape as "%25".
++func strayPercents(s string) string {
++	if !strings.Contains(s, "%") {
++		return s
++	}
++	var b strings.Builder
++	for i := 0; i < len(s); i++ {
++		if s[i] == '%' && !(i+2 < len(s) && ishex(s[i+1]) && ishex(s[i+2])) {
++			b.WriteString("%25")
++			continue
++		}
++		b.WriteByte(s[i])
++	}
++	return b.String()
++}
++
++// lenientPath: s (a path, query, and fragment) with control characters escaped, as the
++// WHATWG URL parser escapes them, and a "%" that does not start an escape in the path
++// and fragment as "%25" (url.Parse refuses both; the query keeps such a "%" as it is).
++//
++// In the query, a space, '"', "'", "<", ">" and the bytes of a character that is not
++// ASCII are escaped too, as browsers escape the query of an http or https URL and okhttp
++// does (QUERY_ENCODE_SET): url.Parse keeps the query as it is, and the request line
++// would carry them raw.
++//
++// In the path, a space, '"', "<", ">", "\\", "^", "`", "{", "|", "}" and the bytes of a
++// character that is not ASCII are escaped, as okhttp escapes them (PATH_SEGMENT_ENCODE_SET):
++// url.URL sends the path as it is written only when it has none of these; otherwise it
++// sends the decoded path escaped again, and "a%2Fb" goes as "a/b". Browsers escape these
++// too, except "\\" (a slash to them) and some of "^" and "|", which url.URL cannot send.
++func lenientPath(s string) string {
++	if end := strings.IndexAny(s, "?#"); end >= 0 {
++		s = dotNames(s[:end]) + s[end:]
++	} else {
++		s = dotNames(s)
++	}
++	inQuery, inFragment := false, false
++	var b strings.Builder
++	for i := 0; i < len(s); i++ {
++		c := s[i]
++		switch {
++		case c == '?' && !inFragment:
++			inQuery = true
++		case c == '#' && !inFragment:
++			inQuery, inFragment = false, true
++		case c < ' ' || c == 0x7f || inQuery && (c == ' ' || c == '"' || c == '\'' || c == '<' || c == '>' || c >= 0x80),
++			!inQuery && !inFragment && (c == ' ' || c >= 0x80 || strings.IndexByte("\"<>\\^`{|}", c) >= 0):
++			fmt.Fprintf(&b, "%%%02X", c)
++			continue
++		case c == '%' && !inQuery && !(i+2 < len(s) && ishex(s[i+1]) && ishex(s[i+2])):
++			b.WriteString("%25")
++			continue
++		}
++		b.WriteByte(c)
++	}
++	return b.String()
++}
++
++func ishex(c byte) bool {
++	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
++}
++
++func unhex(c byte) byte {
++	switch {
++	case '0' <= c && c <= '9':
++		return c - '0'
++	case 'a' <= c && c <= 'f':
++		return c - 'a' + 10
++	}
++	return c - 'A' + 10
++}
++
++// RequestReference: the URL of a request (an http or https URL with an authority) as
++// browsers (the WHATWG URL parser) and okhttp (HttpUrl) read it, in the form that
++// url.Parse reads and url.URL sends as it is written:
++//   - tabs and newlines are removed, and spaces and control characters at the ends;
++//   - a backslash before the query or fragment is a slash ("http://h\a" is "http://h/a");
++//   - the path has no dot segments (removeDots; "/a/../b" and "/a/%2e%2e/b" are "/b"),
++//     and an empty one is "/" ("http://h?q" is "http://h/?q");
++//   - the path, query, and fragment are escaped as lenientPath escapes them, so a space
++//     in the query is not sent raw and "a%2Fb c" goes as "a%2Fb%20c".
++//
++// Its authority is as it is: asciiURL and CanonicalHost then give its host one form.
++// Any other URL is returned as it is.
++func RequestReference(raw string) string {
++	scheme, rest, ok := cutScheme(trimURL(raw))
++	if !ok || !specialScheme(scheme) {
++		return raw
++	}
++	if rest = backslashes(rest); !strings.HasPrefix(rest, "//") {
++		return raw
++	}
++	end := strings.IndexAny(rest[2:], "/?#")
++	if end < 0 {
++		return scheme + ":" + rest + "/"
++	}
++	tail := lenientPath(rest[end+2:])
++	path := strings.IndexAny(tail, "?#")
++	if path < 0 {
++		path = len(tail)
++	}
++	if path == 0 { // "http://h?q": the path "/", as browsers and requests write it
++		return scheme + ":" + rest[:end+2] + "/" + tail
++	}
++	return scheme + ":" + rest[:end+2] + removeDots(tail[:path]) + tail[path:]
++}
++
++// cutScheme: the scheme of loc (a letter, then letters, digits, "+", "-", "."; then
++// ":") and the rest; otherwise loc itself.
++func cutScheme(loc string) (scheme, rest string, ok bool) {
++	for i := 0; i < len(loc); i++ {
++		c := loc[i]
++		switch {
++		case 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z':
++		case i > 0 && ('0' <= c && c <= '9' || c == '+' || c == '-' || c == '.'):
++		case i > 0 && c == ':':
++			return loc[:i], loc[i+1:], true
++		default:
++			return "", loc, false
++		}
++	}
++	return "", loc, false
++}
++
++func specialScheme(s string) bool {
++	return strings.EqualFold(s, "http") || strings.EqualFold(s, "https")
++}
++
++// CanonicalHost: host (host[:port], as url.URL.Host) of a URL with scheme in the form
++// that browsers (the WHATWG URL serializer) and okhttp (HttpUrl) give it, the one
++// spelling of a URL host for the header copier, the cookie jar, the Host header, and
++// the route (tamamo's asciiURL, which then encodes a name that is not ASCII by IDNA):
++//   - its ASCII letters in lower case, except the zone of an IPv6 address;
++//   - an IPv6 address in its short form (RFC 5952: "[0:0:0:0:0:0:0:1]" is "[::1]"), an
++//     IPv4-mapped one in hexadecimal ("[::ffff:7f00:1]"), as browsers write it;
++//   - a port as a number ("080" is "80"), and none for the default port of the scheme
++//     or an empty one ("http://h:80/" and "http://h:/" are "http://h/").
++//
++// A port that is not digits is left as it is, and a host with another colon
++// ("a.example:80:80") all of it, for the checks of the route.
++func CanonicalHost(scheme, host string) string {
++	name, port := host, ""
++	if strings.HasPrefix(host, "[") {
++		if i := strings.LastIndexByte(host, ']'); i >= 0 {
++			name, port = host[:i+1], host[i+1:]
++		}
++	} else if i := strings.LastIndexByte(host, ':'); i >= 0 {
++		name, port = host[:i], host[i:]
++		if strings.Contains(name, ":") {
++			return host
++		}
++	}
++	if a, err := netip.ParseAddr(strings.TrimSuffix(strings.TrimPrefix(name, "["), "]")); err == nil &&
++		a.Is6() && strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
++		name = "[" + ipv6Text(a) + "]"
++	} else {
++		name = lowerHost(name)
++	}
++	if digits := strings.TrimPrefix(port, ":"); port == ":" {
++		port = ""
++	} else if len(digits) < len(port) && digits != "" && strings.Trim(digits, "0123456789") == "" {
++		if digits = strings.TrimLeft(digits, "0"); digits == "" {
++			digits = "0" // refused by the route
++		}
++		port = ":" + digits
++		if digits == "80" && strings.EqualFold(scheme, "http") || digits == "443" && strings.EqualFold(scheme, "https") {
++			port = ""
++		}
++	}
++	return name + port
++}
++
++type httpUrlHostsKey struct{}
++
++type locationFragmentKey struct{}
++
++// WithLocationFragment: ctx for a request whose redirects have the fragment of their
++// Location only, as okhttp's HttpUrl.resolve gives it (okhttp 4, and 2.7.5 under
++// Android's HttpURLConnection), not that of the request when the Location has none.
++func WithLocationFragment(ctx context.Context) context.Context {
++	return context.WithValue(ctx, locationFragmentKey{}, true)
++}
++
++func keepsLocationFragment(ctx context.Context) bool {
++	on, _ := ctx.Value(locationFragmentKey{}).(bool)
++	return on
++}
++
++// WithHttpUrlHosts: ctx for a request whose URL and redirects have their host in the
++// form of okhttp's HttpUrl (HttpUrlHost).
++func WithHttpUrlHosts(ctx context.Context) context.Context {
++	return context.WithValue(ctx, httpUrlHostsKey{}, true)
++}
++
++func httpUrlHosts(ctx context.Context) bool {
++	on, _ := ctx.Value(httpUrlHostsKey{}).(bool)
++	return on
++}
++
++// HttpUrlHost: host (host[:port], in the CanonicalHost form) as okhttp's HttpUrl holds
++// it (toCanonicalHost): an IPv4-mapped address as the IPv4 address ("[::ffff:7f00:1]"
++// is "127.0.0.1"; InetAddress makes an Inet4Address of it), so the Host header, the
++// cookies, the redirects, and the URL of the response have that address. One with a
++// zone, which HttpUrl refuses, is left as it is.
++func HttpUrlHost(host string) string {
++	end := strings.IndexByte(host, ']')
++	if !strings.HasPrefix(host, "[") || end < 0 {
++		return host
++	}
++	a, err := netip.ParseAddr(host[1:end])
++	if err != nil || !a.Is4In6() || a.Zone() != "" {
++		return host
++	}
++	return a.Unmap().String() + host[end+1:]
++}
++
++// keepZone: to, the URL of a redirect from from, with the zone of from when it names the
++// IPv6 address of from without one: the server, which a zone does not reach (RFC 6874:
++// a Host header has none), writes the address in a Location without it, and an address
++// with a zone (a link-local one) needs it.
++func keepZone(from, to *url.URL) {
++	if from == nil || to == nil || !strings.HasPrefix(to.Host, "[") || strings.Contains(to.Host, "%") {
++		return
++	}
++	a, errA := netip.ParseAddr(from.Hostname())
++	b, errB := netip.ParseAddr(to.Hostname())
++	if errA != nil || errB != nil || a.Zone() == "" || a.WithZone("") != b {
++		return
++	}
++	to.Host = "[" + ipv6Text(a) + "]" + to.Host[strings.LastIndexByte(to.Host, ']')+1:]
++}
++
++// ipv6Text: a in the form of the WHATWG IPv6 serializer, its zone as it is: netip's
++// short form, but an IPv4-mapped address in hexadecimal.
++func ipv6Text(a netip.Addr) string {
++	if !a.Is4In6() {
++		return a.String()
++	}
++	b := a.As16()
++	text := fmt.Sprintf("::ffff:%x:%x", uint16(b[12])<<8|uint16(b[13]), uint16(b[14])<<8|uint16(b[15]))
++	if zone := a.Zone(); zone != "" {
++		text += "%" + zone
++	}
++	return text
++}
++
++// lowerHost: host with its ASCII letters in lower case, except the zone of an IPv6
++// address ("[FE80::1%Eth0]" is "[fe80::1%Eth0]").
++func lowerHost(host string) string {
++	end := len(host)
++	if strings.HasPrefix(host, "[") {
++		if i := strings.Index(host, "%"); i >= 0 {
++			end = i
++		}
++	}
++	b := []byte(host)
++	for i := 0; i < end; i++ {
++		if 'A' <= b[i] && b[i] <= 'Z' {
++			b[i] += 'a' - 'A'
++		}
++	}
++	return string(b)
++}
++
++// SameAuthority: a and b name the same host (in any case) and port, the default port
++// of their scheme if none.
++func SameAuthority(a, b *url.URL) bool {
++	return strings.EqualFold(canonicalAddr(a), canonicalAddr(b))
++}
++
++// tamamo: up to 20 redirects, as in the Fetch standard and Chromium; Go stopped at
++// the 10th (following 9)
+ func defaultCheckRedirect(req *Request, via []*Request) error {
+-	if len(via) >= 10 {
+-		return errors.New("stopped after 10 redirects")
++	if len(via) > 20 {
++		return errors.New("stopped after 20 redirects")
+ 	}
+ 	return nil
+ }
+diff --git a/cookie.go b/cookie.go
+--- a/cookie.go
++++ b/cookie.go
+@@ -11,6 +11,7 @@
+ 	"strconv"
+ 	"strings"
+ 	"time"
++	"unicode/utf8"
+ )
+ 
+ // A Cookie represents an HTTP cookie as sent in the Set-Cookie header of an
+@@ -96,7 +97,13 @@
+ 				attr, val = attr[:j], attr[j+1:]
+ 			}
+ 			lowerAttr := strings.ToLower(attr)
++			raw := val
+ 			val, _, ok = parseCookieValue(val, false)
++			if !ok && lowerAttr == "domain" && cookieDomainBytes(raw) {
++				// tamamo: a name that is not ASCII ("Domain=bücher.example"), which
++				// Chrome and okhttp take in its IDNA form, as the jar does
++				val, ok = raw, true
++			}
+ 			if !ok {
+ 				c.Unparsed = append(c.Unparsed, parts[i])
+ 				continue
+@@ -420,6 +427,17 @@
+ 	return string(buf)
+ }
+ 
++// cookieDomainBytes: raw (the value of a Domain attribute) has only bytes that a cookie
++// value can have, and bytes that are not ASCII.
++func cookieDomainBytes(raw string) bool {
++	for i := 0; i < len(raw); i++ {
++		if raw[i] < utf8.RuneSelf && !validCookieValueByte(raw[i]) {
++			return false
++		}
++	}
++	return true
++}
++
+ // parseCookieValue parses a cookie value according to RFC 6265.
+ func parseCookieValue(raw string, allowDoubleQuote bool) (value string, quoted, ok bool) {
+ 	// Strip the quotes, if present.
+diff --git a/http2/client_conn_pool.go b/http2/client_conn_pool.go
+--- a/http2/client_conn_pool.go
++++ b/http2/client_conn_pool.go
+@@ -7,6 +7,8 @@
+ package http2
+ 
+ import (
++	"context"
++	"errors"
+ 	"sync"
+ 
+ 	tls "github.com/bogdanfinn/utls"
+@@ -80,49 +82,74 @@
+ 		// It gets its own connection.
+ 		traceGetConn(req, addr)
+ 		const singleUse = true
+-		cc, err := p.t.dialClientConn(addr, singleUse)
++		cc, err := p.t.dialClientConn(req.Context(), addr, singleUse)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+ 		return cc, nil
+ 	}
+-	p.mu.Lock()
+-	for _, cc := range p.conns[addr] {
+-		if st := cc.idleState(); st.canTakeNewRequest {
+-			if p.shouldTraceGetConn(st) {
+-				traceGetConn(req, addr)
++	for {
++		p.mu.Lock()
++		for _, cc := range p.conns[addr] {
++			if st := cc.idleState(); st.canTakeNewRequest {
++				if p.shouldTraceGetConn(st) {
++					traceGetConn(req, addr)
++				}
++				p.mu.Unlock()
++				return cc, nil
+ 			}
++		}
++		if !dialOnMiss {
+ 			p.mu.Unlock()
+-			return cc, nil
+-		}
+-	}
+-	if !dialOnMiss {
++			return nil, ErrNoCachedConn
++		}
++		traceGetConn(req, addr)
++		// tamamo: the dial runs with the context of the request that started it
++		// (as in current x/net); requests that joined it retry when it failed only
++		// because that request was cancelled, and stop waiting when they are
++		call := p.getStartDialLocked(req.Context(), addr)
+ 		p.mu.Unlock()
+-		return nil, ErrNoCachedConn
+-	}
+-	traceGetConn(req, addr)
+-	call := p.getStartDialLocked(addr)
+-	p.mu.Unlock()
+-	<-call.done
+-	return call.res, call.err
++		select {
++		case <-call.done:
++		case <-req.Context().Done():
++			return nil, req.Context().Err()
++		}
++		if shouldRetryDial(call, req) {
++			continue
++		}
++		return call.res, call.err
++	}
++}
++
++// shouldRetryDial reports whether req should dial again after joining a dial
++// that failed because the request that started it was cancelled.
++func shouldRetryDial(call *dialCall, req *http.Request) bool {
++	if call.err == nil || call.ctx == req.Context() {
++		return false
++	}
++	if !errors.Is(call.err, context.Canceled) && !errors.Is(call.err, context.DeadlineExceeded) {
++		return false
++	}
++	return call.ctx.Err() != nil && req.Context().Err() == nil
+ }
+ 
+ // dialCall is an in-flight Transport dial call to a host.
+ type dialCall struct {
+ 	_    incomparable
+ 	p    *clientConnPool
+-	done chan struct{} // closed when done
+-	res  *ClientConn   // valid after done is closed
+-	err  error         // valid after done is closed
++	ctx  context.Context // context of the request that started the dial
++	done chan struct{}   // closed when done
++	res  *ClientConn     // valid after done is closed
++	err  error           // valid after done is closed
+ }
+ 
+ // requires p.mu is held.
+-func (p *clientConnPool) getStartDialLocked(addr string) *dialCall {
++func (p *clientConnPool) getStartDialLocked(ctx context.Context, addr string) *dialCall {
+ 	if call, ok := p.dialing[addr]; ok {
+ 		// A dial is already in-flight. Don't start another.
+ 		return call
+ 	}
+-	call := &dialCall{p: p, done: make(chan struct{})}
++	call := &dialCall{p: p, ctx: ctx, done: make(chan struct{})}
+ 	if p.dialing == nil {
+ 		p.dialing = make(map[string]*dialCall)
+ 	}
+@@ -134,8 +161,7 @@
+ // run in its own goroutine.
+ func (c *dialCall) dial(addr string) {
+ 	const singleUse = false // shared conn
+-	c.res, c.err = c.p.t.dialClientConn(addr, singleUse)
+-	close(c.done)
++	c.res, c.err = c.p.t.dialClientConn(c.ctx, addr, singleUse)
+ 
+ 	c.p.mu.Lock()
+ 	delete(c.p.dialing, addr)
+@@ -143,6 +169,9 @@
+ 		c.p.addConnLocked(addr, c.res)
+ 	}
+ 	c.p.mu.Unlock()
++	// tamamo: after the delete (as x/net), so a waiter that retries starts a
++	// new dial instead of joining this finished one again
++	close(c.done)
+ }
+ 
+ // addConnIfNeeded makes a NewClientConn out of c if a connection for key doesn't
+diff --git a/http2/frame.go b/http2/frame.go
+--- a/http2/frame.go
++++ b/http2/frame.go
+@@ -272,6 +272,10 @@
+ 	// unfinished HEADERS/PUSH_PROMISE/CONTINUATION.
+ 	lastHeaderStream uint32
+ 
++	// headerBlock (tamamo): the last frame read is a HEADERS or PUSH_PROMISE, or a
++	// CONTINUATION of one, also when it is refused (an error)
++	headerBlock bool
++
+ 	maxReadSize uint32
+ 	headerBuf   [frameHeaderLen]byte
+ 
+@@ -494,6 +498,9 @@
+ 	fh, err := readFrameHeader(fr.headerBuf[:], fr.r)
+ 	if err != nil {
+ 		return nil, err
++	}
++	if fh.Type != FrameContinuation {
++		fr.headerBlock = fh.Type == FrameHeaders || fh.Type == FramePushPromise
+ 	}
+ 	if fh.Length > fr.maxReadSize {
+ 		return nil, ErrFrameTooLarge
+diff --git a/http2/pings.go b/http2/pings.go
+new file mode 100644
+--- /dev/null
++++ b/http2/pings.go
+@@ -0,0 +1,319 @@
++package http2
++
++// tamamo: the PINGs that a browser sends on its own (PingPolicy).
++
++import (
++	"encoding/binary"
++	"errors"
++	"io"
++	"sync"
++	"sync/atomic"
++	"time"
++)
++
++// PingPolicy (tamamo) is when a connection sends PINGs of its own, as a browser
++// does. The zero value sends none.
++type PingPolicy struct {
++	// PrefaceAfter (Chrome's preface PING): a HEADERS frame of a request, or a
++	// DATA frame that carries data, written when nothing was read for longer
++	// than PrefaceAfter is followed by a PING whose payload counts the PINGs of
++	// the connection from 1, unless the last one is still being checked. The
++	// connection is lost when nothing is read within PrefaceTimeout of the PING,
++	// or, before its acknowledgement, within PrefaceTimeout of the last read.
++	PrefaceAfter, PrefaceTimeout time.Duration
++	// IdleAfter (Firefox): when nothing was read for IdleAfter, with requests or
++	// without, a PING with a payload of zeros. The connection is lost when
++	// nothing is read within IdleTimeout of it.
++	IdleAfter, IdleTimeout time.Duration
++	// Resends: a request that a failed PING ended before its response, or that
++	// the server refused (a REFUSED_STREAM reset, a GOAWAY without an error that
++	// left it unprocessed), goes out again at once, on another connection, at
++	// most Resends times for all of these together, as the browsers do: Chrome
++	// twice (HttpNetworkTransaction::HandleIOError, kMaxRetryAttempts), Firefox up
++	// to 9 times (nsHttpTransaction::Close, Restart and
++	// network.http.request.max-attempts 10), whatever its method. A body that
++	// cannot be read again (no GetBody) once it started to go out is not resent.
++	// Without it (0), a refused request goes out again twice, and one that a
++	// failed PING ended, never.
++	Resends int
++}
++
++// ErrPingFailed (tamamo): the connection was closed because the server did not
++// answer a PING of the Transport's PingPolicy in time. The requests that wait
++// on it fail with this error.
++var ErrPingFailed = errors.New("http2: connection lost: the server did not answer a PING")
++
++// pingState is a connection's side of the PingPolicy. Lock order: cc.wmu, cc.mu,
++// mu; nothing waits for cc.mu, cc.wmu or a write while it holds mu.
++type pingState struct {
++	born     time.Time    // the base of the times below (monotonic)
++	lastRead atomic.Int64 // the last read from the socket (pingReader)
++	lost     atomic.Bool  // the connection was closed by a failed PING
++
++	mu      sync.Mutex
++	stopped bool // the read loop ended
++	// Chrome: a PING waits for its acknowledgement, a check of it is planned, the
++	// payload of the last one
++	prefaceInFlight, checking bool
++	prefaceID                 uint64
++	prefaceTimer              *time.Timer
++	// Firefox: a PING waits for its acknowledgement, since sentAt
++	idleInFlight bool
++	sentAt       time.Duration
++	idleTimer    *time.Timer
++}
++
++func (p *pingState) now() time.Duration { return time.Since(p.born) }
++
++func (p *pingState) read() time.Duration { return time.Duration(p.lastRead.Load()) }
++
++// startPings: the connection is up, its read loop starts.
++func (cc *ClientConn) startPings() {
++	cc.ping.born = time.Now()
++	if after := cc.t.Pings.IdleAfter; after > 0 {
++		cc.ping.mu.Lock()
++		cc.ping.idleTimer = time.AfterFunc(after, cc.idlePingTick)
++		cc.ping.mu.Unlock()
++	}
++}
++
++// noteRead: bytes were read from the socket.
++func (cc *ClientConn) noteRead() { cc.ping.lastRead.Store(int64(cc.ping.now())) }
++
++// pingReader notes each read from the socket of a connection with a PingPolicy:
++// the browsers take any bytes read for a sign of life, a frame still arriving
++// too (Chrome's SpdySession::DoReadComplete, Firefox's Http2Session::OnWriteSegment).
++type pingReader struct {
++	r  io.Reader
++	cc *ClientConn
++}
++
++func (r pingReader) Read(b []byte) (int, error) {
++	n, err := r.r.Read(b)
++	if n > 0 {
++		r.cc.noteRead()
++	}
++	return n, err
++}
++
++// stopPings: the read loop ended.
++func (cc *ClientConn) stopPings() {
++	p := &cc.ping
++	p.mu.Lock()
++	p.stopped = true
++	for _, t := range []*time.Timer{p.prefaceTimer, p.idleTimer} {
++		if t != nil {
++			t.Stop()
++		}
++	}
++	p.mu.Unlock()
++}
++
++// pingAcked: a PING acknowledgement that answers no Ping call. As in the
++// browsers, any acknowledgement answers the PING in flight. One with no PING in
++// flight is Chrome's connection error (SpdySession::OnPing, "Unexpected PING
++// ACK."); Firefox ignores it (Http2Session::RecvPing). cc.mu is held.
++func (cc *ClientConn) pingAcked() error {
++	p := &cc.ping
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if cc.t.Pings.PrefaceAfter > 0 && !p.prefaceInFlight {
++		return goAwayConnError{ErrCodeProtocol, "Unexpected PING ACK."}
++	}
++	p.prefaceInFlight, p.idleInFlight = false, false
++	return nil
++}
++
++// goAwayConnError (tamamo) is a connection error whose GOAWAY carries a reason,
++// as Chrome's do (SpdySession::DoDrainSession).
++type goAwayConnError struct {
++	code   ErrCode
++	reason string
++}
++
++func (e goAwayConnError) Error() string {
++	return "http2: connection error: " + e.code.String() + ": " + e.reason
++}
++
++// maybePrefacePing (Chrome's SpdySession::MaybeSendPrefacePing): after a HEADERS
++// frame of a request or a DATA frame with data went out. cc.wmu is held.
++func (cc *ClientConn) maybePrefacePing() {
++	after := cc.t.Pings.PrefaceAfter
++	if after <= 0 || cc.werr != nil {
++		return
++	}
++	p := &cc.ping
++	p.mu.Lock()
++	now := p.now()
++	if p.prefaceInFlight || p.checking || p.stopped || now <= p.read()+after {
++		p.mu.Unlock()
++		return
++	}
++	p.prefaceID++
++	var data [8]byte
++	binary.BigEndian.PutUint64(data[:], p.prefaceID)
++	// in flight before it goes out: its acknowledgement may come at once; its
++	// check is planned when it is queued, as Chrome's WritePingFrame does
++	// (PlanToCheckPingStatus): a write that blocks (a server that stopped reading)
++	// fails the PING too
++	p.prefaceInFlight, p.checking = true, true
++	timer := time.AfterFunc(cc.t.Pings.PrefaceTimeout, func() { cc.checkPrefacePing(now) })
++	p.prefaceTimer = timer
++	p.mu.Unlock()
++	// written outside p.mu: its acknowledgement is taken (pingAcked) and its check
++	// runs while the write blocks
++	if cc.fr.WritePing(false, data) != nil || cc.bw.Flush() != nil {
++		// the connection is broken, its read loop ends
++		p.mu.Lock()
++		if timer.Stop() {
++			p.prefaceInFlight, p.checking = false, false
++		}
++		p.mu.Unlock()
++	}
++}
++
++// checkPrefacePing (Chrome's SpdySession::CheckPingStatus): planned is when the
++// check was planned.
++func (cc *ClientConn) checkPrefacePing(planned time.Duration) {
++	p := &cc.ping
++	p.mu.Lock()
++	if !p.prefaceInFlight || p.stopped {
++		p.checking = false
++		p.mu.Unlock()
++		return
++	}
++	now, last, timeout := p.now(), p.read(), cc.t.Pings.PrefaceTimeout
++	if now > last+timeout || last < planned {
++		p.checking = false
++		p.mu.Unlock()
++		// Chrome: DoDrainSession(ERR_HTTP2_PING_FAILED, "Failed ping."), whose
++		// GOAWAY carries PROTOCOL_ERROR (MapNetErrorToGoAwayStatus)
++		cc.pingFailed(ErrCodeProtocol, []byte("Failed ping."))
++		return
++	}
++	p.prefaceTimer = time.AfterFunc(last+timeout-now, func() { cc.checkPrefacePing(now) })
++	p.mu.Unlock()
++}
++
++// idlePingTick (Firefox's Http2Session::ReadTimeoutTick).
++func (cc *ClientConn) idlePingTick() {
++	p := &cc.ping
++	pol := cc.t.Pings
++	p.mu.Lock()
++	if p.stopped {
++		p.mu.Unlock()
++		return
++	}
++	now := p.now()
++	if idle := now - p.read(); idle < pol.IdleAfter {
++		// a read since: the PING in flight, if any, is answered
++		p.idleInFlight = false
++		p.idleTimer = time.AfterFunc(pol.IdleAfter-idle, cc.idlePingTick)
++		p.mu.Unlock()
++		return
++	}
++	if p.idleInFlight {
++		if waited := now - p.sentAt; waited < pol.IdleTimeout {
++			p.idleTimer = time.AfterFunc(pol.IdleTimeout-waited, cc.idlePingTick)
++			p.mu.Unlock()
++			return
++		}
++		p.idleInFlight = false
++		p.mu.Unlock()
++		// Firefox: Close(NS_ERROR_NET_TIMEOUT), whose GOAWAY carries INTERNAL_ERROR
++		cc.pingFailed(ErrCodeInternal, nil)
++		return
++	}
++	p.idleInFlight, p.sentAt = true, now
++	p.idleTimer = time.AfterFunc(pol.IdleTimeout, cc.idlePingTick)
++	p.mu.Unlock()
++	// written outside p.mu: a write that blocks does not hold the check back
++	cc.lockWrite()
++	if cc.werr == nil {
++		cc.fr.WritePing(false, [8]byte{})
++		cc.bw.Flush()
++	}
++	cc.wmu.Unlock()
++}
++
++// pingFailed closes the connection, with the browser's GOAWAY unless a write
++// holds the connection for 250 ms. The read loop ends, and the requests with no
++// response yet fail with ErrPingFailed (cleanup, RoundTripOpt). It waits for no
++// lock but the PING's: a write stuck on a server that stopped reading holds
++// cc.wmu, and only the close ends it.
++func (cc *ClientConn) pingFailed(code ErrCode, debug []byte) {
++	cc.ping.lost.Store(true)
++	cc.goAwayBeforeClose(code, debug, ErrPingFailed)
++	cc.closeConn()
++}
++
++// goAwayBeforeClose (tamamo) writes the GOAWAY of a connection about to close
++// for err, unless a write holds the connection for 250 ms. The connection takes
++// no new request from then on, as the browsers' draining one, and the HEADERS
++// still queued do not go out before the GOAWAY: their requests fail with err
++// (openStream). It takes no cc.mu (see pingFailed).
++func (cc *ClientConn) goAwayBeforeClose(code ErrCode, debug []byte, err error) {
++	cc.drainErr.CompareAndSwap(nil, &err)
++	// no new request (idleStateLocked), no other GOAWAY (sendGoAway)
++	if !cc.goingAway.CompareAndSwap(false, true) {
++		return // one went out already (Shutdown) or goes out
++	}
++	wrote := make(chan struct{})
++	go func() {
++		defer close(wrote)
++		cc.lockWrite()
++		defer cc.wmu.Unlock()
++		if cc.werr == nil {
++			cc.fr.WriteGoAway(0, code, debug)
++			cc.bw.Flush()
++		}
++	}()
++	select {
++	case <-wrote:
++	case <-time.After(250 * time.Millisecond):
++	}
++}
++
++// DataFramePolicy (tamamo) is how a browser cuts a request body into DATA
++// frames: it reads the body Read bytes at a time, sends each read at once, and
++// puts at most Max bytes in a frame, whatever SETTINGS_MAX_FRAME_SIZE the server
++// allows. Chrome 89 and later read 16375 bytes and send them in one frame
++// (kRequestBodyBufferSize = kMaxSpdyFrameChunkSize, 16 KiB less a frame header);
++// Chrome 88 and earlier read 16384 bytes and send them in frames of 2852
++// (kMaxSpdyFrameChunkSize = 2 * kMss - 8); Firefox's frames carry 16000 bytes
++// at most (network.http.http2.chunk-size). Read 0: Max, or the scratch buffer
++// (the server's maximum frame size, 512 KB at most) when Max is 0 too; Max 0:
++// the server's maximum frame size, as Go's.
++type DataFramePolicy struct {
++	Read, Max int
++}
++
++// readSize: how much of the body is read at a time, 0 for the scratch buffer.
++func (p DataFramePolicy) readSize() int {
++	if p.Read > 0 {
++		return p.Read
++	}
++	return p.Max
++}
++
++// StreamPolicy (tamamo) is what a browser does with the server's
++// SETTINGS_MAX_CONCURRENT_STREAMS. Queue: a request that finds the connection at
++// the limit waits on it for a stream, first come first served, as Chrome's
++// (SpdySession::TryCreateStream, pending_create_stream_queues_) and Firefox's
++// (Http2Session::TryToActivate, QueueStream) do, rather than going on another
++// connection, as Go's and OkHttp's do (StrictMaxConcurrentStreams queues too).
++// Before is the limit until the server's SETTINGS set one (Chrome
++// kInitialMaxConcurrentStreams 100, Firefox network.http.http2.default-concurrent
++// 100); 0: Go's 1000. Max caps the server's limit (Chrome
++// kMaxConcurrentStreamLimit 256); 0: none. ResendAnyGoAway: a request that the
++// server's GOAWAY did not process (its stream above the last stream ID, or it had
++// not gone out) goes again on a new connection whatever the GOAWAY's error code,
++// as Firefox's (Http2Session::RecvGoAway closes it with NS_ERROR_NET_RESET, which
++// nsHttpTransaction restarts within network.http.request.max-attempts); false:
++// only after a GOAWAY without an error, as Chrome's (ERR_HTTP2_SERVER_REFUSED_STREAM;
++// with an error, ERR_HTTP2_PROTOCOL_ERROR fails it).
++type StreamPolicy struct {
++	Queue           bool
++	Before, Max     uint32
++	ResendAnyGoAway bool
++}
+diff --git a/http2/transport.go b/http2/transport.go
+--- a/http2/transport.go
++++ b/http2/transport.go
+@@ -81,6 +81,11 @@
+ 	// it will be used to set http.Response.TLS.
+ 	DialTLS func(network, addr string, cfg *tls.Config) (net.Conn, error)
+ 
++	// DialTLSContext, when set, is used instead of DialTLS with the context of
++	// the request that caused the dial (tamamo: cancellation, deadlines and
++	// request tracing reach connections dialed after the first one).
++	DialTLSContext func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error)
++
+ 	// DisableCompression, if true, prevents the Transport from
+ 	// requesting compression with an "Accept-Encoding: gzip"
+ 	// request header when the Request contains no existing
+@@ -105,6 +110,18 @@
+ 	// if a response to Ping is not received.
+ 	// Defaults to 15s.
+ 	PingTimeout time.Duration
++
++	// Pings (tamamo) is when a connection sends PINGs of its own, as a browser
++	// (pings.go).
++	Pings PingPolicy
++
++	// DataFrames (tamamo) is how a request body is cut into DATA frames, as a
++	// browser cuts it. Zero: as Go's.
++	DataFrames DataFramePolicy
++
++	// Streams (tamamo) is what the client does with the server's limit of
++	// concurrent streams, as a browser. Zero: as Go's.
++	Streams StreamPolicy
+ 
+ 	Priorities        []Priority
+ 	PseudoHeaderOrder []string
+@@ -319,6 +336,8 @@
+ 
+ 	goAway      *GoAwayFrame // if non-nil, the GoAwayFrame we received
+ 	goAwayDebug string       // goAway frame's debug data, retained as a string
++	// tamamo: the refusal of the connection's first GOAWAY (goAwayRefusalLocked)
++	firstRefusal goAwayRefusal
+ 
+ 	hbuf             bytes.Buffer // HPACK encoder writes into this
+ 	henc             *hpack.Encoder
+@@ -339,6 +358,7 @@
+ 
+ 	mu                    sync.Mutex // guards following
+ 	nextStreamID          uint32
++	firstStreamID         uint32 // tamamo: nextStreamID before any request (above 1 with AllowHTTP, InitialStreamID, Priorities)
+ 	peerMaxHeaderListSize uint64
+ 	pendingRequests       int                       // requests blocked and waiting to be sent because len(streams) == maxConcurrentStreams
+ 	pings                 map[[8]byte]chan struct{} // in flight ping data to notification channel
+@@ -357,9 +377,46 @@
+ 	wantSettingsAck bool                 // we sent a SETTINGS frame and haven't heard back
+ 	werr            error                // first write error that has occurred
+ 
+-	wmu        sync.Mutex // held while writing; acquire AFTER mu if holding both
++	// held while writing. tamamo: acquire BEFORE mu if holding both (a queued
++	// write takes mu, openStream); nothing holds mu while it waits for wmu
++	wmu        sync.Mutex
+ 	connFlow   uint32
+ 	streamFlow uint32
++
++	// tamamo: the frames written without the read loop, or a holder of mu, waiting
++	// for a write (writequeue.go).
++	wq frameQueue
++	// tamamo: the requests whose HEADERS wait in the frame queue. They have no
++	// stream ID, nor a header block, until their HEADERS go out (openStream), and
++	// count as streams. Guarded by mu.
++	unsent map[*clientStream]struct{}
++	// tamamo: the requests waiting for a stream (awaitOpenSlotForRequest), in the
++	// order they came; the first one takes the next stream. Guarded by mu.
++	slotQueue []*slotTurn
++	// tamamo: a request ended before its response while a write had blocked for a
++	// second or more (noteStuck): no new request, closed once idle
++	stuck atomic.Bool
++	// tamamo: the server has answered on the connection, a HEADERS, DATA or
++	// PUSH_PROMISE frame (not SETTINGS, which every server sends first): the
++	// connection works, as Chrome's SpdySession::IsReused (frames_received > 0,
++	// BufferedSpdyFramer), for the requests that take it from then on
++	// (RoundTripOpt)
++	answered atomic.Bool
++	// tamamo: when the socket write in progress began or last moved on
++	// (monoNow), 0 with none (failedWriter)
++	writingSince atomic.Int64
++	// tamamo: werr is set, read without wmu (failedWriter), and its value
++	wfailed  atomic.Bool
++	wfailErr atomic.Pointer[error]
++	// tamamo: the error that closes the connection after its GOAWAY
++	// (goAwayBeforeClose): the queued HEADERS do not go out (openStream)
++	drainErr atomic.Pointer[error]
++
++	ping pingState // tamamo: the Transport's PingPolicy (pings.go)
++	// tamamo: a GOAWAY went out or goes out (sendGoAway, goAwayBeforeClose): no new
++	// request, no other GOAWAY. Atomic: a connection that a failed PING closes
++	// waits for no other lock (pingFailed).
++	goingAway atomic.Bool
+ }
+ 
+ // clientStream is the state for a single HTTP/2 stream. One of these
+@@ -397,6 +454,13 @@
+ 	startedWrite bool                   // started request body write; guarded by cc.mu
+ 	stopReqBody  error                  // if non-nil, stop writing req body; guarded by cc.mu
+ 	trace        *httptrace.ClientTrace // or nil
++
++	// tamamo: closed when the request's queued HEADERS will not go out (refuseLocked),
++	// refuseErr says why; sentReset: a RST_STREAM of the request's stream is queued
++	// (resetStream). Guarded by cc.mu.
++	refused   chan struct{}
++	refuseErr error
++	sentReset bool
+ 
+ 	trailer http.Header // accumulated trailers
+ }
+@@ -455,12 +519,33 @@
+ 	}
+ }
+ 
++// bodyStopped (tamamo) tells why the request body's writer, which holds cc.wmu,
++// writes no more: the request stopped it (stopBodyWrite), the stream was reset or
++// is done. A frame of the stream after its RST_STREAM would be a protocol error.
++func (cs *clientStream) bodyStopped() error {
++	cs.cc.mu.Lock()
++	defer cs.cc.mu.Unlock()
++	if cs.stopReqBody != nil {
++		return cs.stopReqBody
++	}
++	if cs.sentReset {
++		return errStreamClosed
++	}
++	return cs.checkResetOrDone()
++}
++
+ // checkResetOrDone reports any error sent in a RST_STREAM frame by the
+ // server, or errStreamClosed if the stream is complete.
++// tamamo: the reset first: a reset stream is done too, and a select between the
++// two would report errStreamClosed at random instead of its code (a
++// REFUSED_STREAM that goes again)
+ func (cs *clientStream) checkResetOrDone() error {
+ 	select {
+ 	case <-cs.peerReset:
+ 		return cs.resetErr
++	default:
++	}
++	select {
+ 	case <-cs.done:
+ 		return errStreamClosed
+ 	default:
+@@ -474,17 +559,6 @@
+ 	defer cc.mu.Unlock()
+ 
+ 	return cs.startedWrite
+-}
+-
+-func (cs *clientStream) abortRequestBodyWrite(err error) {
+-	if err == nil {
+-		panic("nil error")
+-	}
+-	cc := cs.cc
+-	cc.mu.Lock()
+-	cs.stopReqBody = err
+-	cc.cond.Broadcast()
+-	cc.mu.Unlock()
+ }
+ 
+ type stickyErrWriter struct {
+@@ -568,24 +642,244 @@
+ }
+ 
+ // RoundTripOpt is like RoundTrip, but takes options.
+-func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Response, error) {
++func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (_ *http.Response, err error) {
++	// tamamo: a request that fails with its body unread, as no writer took it
++	// (roundTrip), closes it, as the RoundTripper contract asks; a writer closes the
++	// body that it took. One that got no connection leaves it as it was, as x/net
++	// does: net/http sends it on a connection of its own on ErrNoCachedConn
++	// (noDialH2RoundTripper)
++	bodyKept := false
++	orig := req
++	closeKept := func() {
++		if bodyKept && req.Body != nil && req.Body != http.NoBody {
++			req.Body.Close()
++		}
++	}
++	defer func() {
++		if err != nil {
++			closeKept()
++		}
++	}()
++	// retryWith: the request goes out again as again: itself, with its body
++	// unread, or a copy with another body (GetBody, shouldRetryRequest), and the
++	// body it leaves is closed
++	resent := false
++	retryWith := func(again *http.Request) {
++		if again != req {
++			closeKept()
++		}
++		req, bodyKept, resent = again, true, true
++	}
+ 	if !(req.URL.Scheme == "https" || (req.URL.Scheme == "http" && t.AllowHTTP)) {
+ 		return nil, errors.New("http2: unsupported scheme")
+ 	}
+ 
+ 	addr := authorityAddr(req.URL.Scheme, req.URL.Host)
++	goAwayRetried := false // tamamo: see below
++	http11Retried := false
++	// tamamo: resends at once on another connection, see below: after a failed PING
++	// or a refusal (Chrome's retry_attempts_), and of requests that a connection
++	// which worked lost before their HEADERS went out
++	attempts, lostResends := new(int), 0
++	resends, _ := req.Context().Value(resendsKey{}).(*Resends)
++	if resends != nil {
++		attempts = &resends.attempts
++	}
++	// handBack: a request that goes again on another connection after the server's
++	// GOAWAY or a failed PING goes back to the caller (Resends), with its count
++	handBack := func(again *http.Request, cause error) (*http.Response, error) {
++		retryWith(again)
++		bodyKept = false // the caller's now
++		return nil, &ResendError{Err: cause, Req: again}
++	}
+ 	for retry := 0; ; retry++ {
+-		cc, err := t.connPool().GetClientConn(req, addr)
++		var cc *ClientConn
++		var err error
++		if resent {
++			// tamamo: a request whose context ended while it was set up to go again
++			// (GetBody) does not go out
++			if err := req.Context().Err(); err != nil {
++				return nil, err
++			}
++		}
++		if http11Retried {
++			// tamamo: a request that a GOAWAY asking for HTTP/1.1 did not process goes
++			// on a connection of its own, so that a refusal there is of this request
++			// and not of another one sent with it
++			traceGetConn(req, addr)
++			cc, err = t.dialClientConn(req.Context(), addr, true)
++		} else {
++			cc, err = t.connPool().GetClientConn(req, addr)
++		}
+ 		if err != nil {
+ 			t.vlogf("http2: Transport failed to get client conn for %s: %v", addr, err)
++			// the request's own body is left as it was (above); a copy that a retry
++			// took (GetBody) is closed
++			bodyKept = req != orig
+ 
+ 			return nil, err
+ 		}
+ 		reused := !atomic.CompareAndSwapUint32(&cc.reused, 0, 1)
++		// tamamo: the connection had shown that it works when the request took it,
++		// as Chrome's SpdyHttpStream::IsConnectionReused, taken when the stream is
++		// created: the server had answered on it
++		proven := reused && cc.answered.Load()
+ 		traceGotConn(req, cc, reused)
+ 		res, gotErrAfterReqBodyWrite, err := cc.roundTrip(req)
++		bodyKept = !gotErrAfterReqBodyWrite
++		if err != nil && cc.ping.lost.Load() && req.Context().Err() == nil && !goAwayRefused(err) {
++			// tamamo: a failed PING ends each request of the connection that has no
++			// response yet with ErrPingFailed, as Chrome's DoDrainSession does, whatever
++			// it saw of the close: a write into the closed socket, the read loop's end,
++			// the close of a request whose write failed (ClientConn.Close). Not one that
++			// the server's GOAWAY refused before (goAwayRefusal), which Chrome failed then
++			err = ErrPingFailed
++		}
++		hw, headersFailed := err.(headersNotWritten)
++		drainErr := cc.drainErr.Load()
++		if headersFailed {
++			err = hw.err
++			if drainErr != nil && !goAwayRefused(hw.err) {
++				// tamamo: this client closes the connection for the server's protocol
++				// error or a failed PING (goAwayBeforeClose): the requests whose HEADERS
++				// did not go out fail with that error, whatever ended their write, as
++				// Chrome's DoDrainSession fails them. One that a protocol error ended does
++				// not go out again (Chrome resends none for an HTTP/2 protocol error); one
++				// that a failed PING ended, under PingPolicy.Resends (below). One that the
++				// server's GOAWAY refused before keeps that refusal, as Chrome's
++				// StartGoingAway failed it then (ERR_HTTP2_SERVER_REFUSED_STREAM).
++				err, hw.resend = *drainErr, false
++			}
++		}
++		if refusal := refusalOf(err); refusal != nil {
++			// tamamo: the server refused the request: by its GOAWAY (the request's
++			// HEADERS waited in the queue, or its stream is above the GOAWAY's last
++			// stream ID) or by a REFUSED_STREAM reset. As Chrome (SpdySession::OnGoAway,
++			// StartGoingAway): after a GOAWAY without an error
++			// (ERR_HTTP2_SERVER_REFUSED_STREAM) or a REFUSED_STREAM, the request goes
++			// again at once, whatever its method and whether the connection had worked,
++			// within the count that the failed PING's resends share (kMaxRetryAttempts,
++			// maxAttempts); after a GOAWAY with an error (ERR_HTTP2_PROTOCOL_ERROR) it
++			// fails, as one whose body cannot go out again: as not sent (NotSentError),
++			// as the server did not process it (RFC 9113, 8.7); under
++			// StreamPolicy.ResendAnyGoAway (Firefox) it goes again after any GOAWAY. One
++			// that asks for HTTP/1.1 is as a stream that it did not process (below).
++			var goAway GoAwayError
++			isGoAway := errors.As(refusal, &goAway)
++			if isGoAway && goAway.ErrCode == ErrCodeHTTP11Required {
++				err, headersFailed = http11Unprocessed{goAway}, false
++			} else {
++				if (!isGoAway || goAway.ErrCode == ErrCodeNo || t.Streams.ResendAnyGoAway) && *attempts < t.maxAttempts() {
++					if again, rerr := shouldRetryRequest(req, errClientConnUnusable, gotErrAfterReqBodyWrite); rerr == nil {
++						*attempts++
++						if isGoAway && resends != nil {
++							return handBack(again, refusal)
++						}
++						retryWith(again)
++						retry--
++						continue
++					}
++				}
++				// the server did not process it, whether it went out or not
++				return nil, &NotSentError{Err: refusal}
++			}
++		}
++		if !reused && err == errClientConnUnusable || headersFailed && !proven && drainErr == nil {
++			// tamamo: the first request to take a new connection, or one whose HEADERS
++			// did not go out on a connection that had not shown it works, which the
++			// server ended before the request went out (or while its HEADERS were being
++			// written): a TLS alert (a client certificate it lacks or refuses) or a
++			// reset fails at once, as in Go's http2 and Chrome (which resends only on a
++			// connection that worked), rather than on new connections with backoff (1,
++			// 2, 4... s) until the timeout. A GOAWAY (a server that drains) is a
++			// refusal (above): without an error (or with any, under
++			// StreamPolicy.ResendAnyGoAway), the request goes again at once on a new
++			// connection, within maxAttempts; one that asks for HTTP/1.1, once.
++			// net.ErrClosed: this client closed it (CloseIdleConnections), as before.
++			// Not when this client closed it for the server's protocol error
++			// (drainErr): that error is the request's, as in Chrome
++			// (ERR_HTTP2_PROTOCOL_ERROR and the like).
++			dead := cc.deadReason(req.Context())
++			if d := cc.drainErr.Load(); d != nil {
++				// the read loop has ended for the server's protocol error since, or had
++				// before the request took the connection (errClientConnUnusable: the
++				// GOAWAY of goAwayBeforeClose goes out), as when its HEADERS waited
++				err, hw.resend, dead = *d, false, nil
++			}
++			if headersFailed && errors.Is(dead, net.ErrClosed) {
++				dead = err // the read loop saw only the close: the write's error tells
++			}
++			if dead != nil && !errors.Is(dead, net.ErrClosed) {
++				var goAway GoAwayError
++				resend, back := false, false
++				if errors.As(dead, &goAway) {
++					switch {
++					case goAway.ErrCode == ErrCodeHTTP11Required:
++						resend, goAwayRetried = !goAwayRetried, true
++					case (goAway.ErrCode == ErrCodeNo || t.Streams.ResendAnyGoAway) && *attempts < t.maxAttempts():
++						*attempts++
++						resend, back = true, resends != nil
++					}
++				}
++				if resend {
++					if again, rerr := shouldRetryRequest(req, errClientConnUnusable, gotErrAfterReqBodyWrite); rerr == nil {
++						if back {
++							return handBack(again, dead)
++						}
++						retryWith(again)
++						retry-- // at once, and not counted for the backoff of later retries
++						continue
++					}
++				}
++				return nil, &NotSentError{Err: dead}
++			}
++		}
++		if unprocessed, ok := err.(http11Unprocessed); ok {
++			// tamamo: a stream that a GOAWAY asking for HTTP/1.1 did not process
++			// (setGoAway): once more on a new connection of its own, then its refusal
++			if !http11Retried {
++				http11Retried = true
++				if again, rerr := shouldRetryRequest(req, errClientConnGotGoAway, gotErrAfterReqBodyWrite); rerr == nil {
++					retryWith(again)
++					retry--
++					continue
++				}
++			}
++			return nil, unprocessed.notProcessed()
++		}
++		if errors.Is(err, ErrPingFailed) && *attempts < t.Pings.Resends {
++			// tamamo: a request that a failed PING ended before its response goes out
++			// again at once, on another connection (PingPolicy.Resends)
++			if again, rerr := shouldRetryRequest(req, errClientConnUnusable, gotErrAfterReqBodyWrite); rerr == nil {
++				*attempts++
++				if resends != nil {
++					return handBack(again, err)
++				}
++				retryWith(again)
++				retry--
++				continue
++			}
++		}
++		if headersFailed && hw.resend && proven && lostResends < maxLostResends {
++			// tamamo: HEADERS that waited in the queue of a connection that worked and
++			// was lost (its end, a write that failed) did not go out: the
++			// request goes again at once on another connection, as Chrome resends a
++			// request that such a connection lost before its response
++			// (ShouldResendRequest)
++			if again, rerr := shouldRetryRequest(req, errClientConnUnusable, gotErrAfterReqBodyWrite); rerr == nil {
++				lostResends++
++				retryWith(again)
++				retry--
++				continue
++			}
++		}
+ 		if err != nil && retry <= 6 {
+-			if req, err = shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); err == nil {
++			if again, rerr := shouldRetryRequest(req, err, gotErrAfterReqBodyWrite); rerr != nil {
++				if rerr != err {
++					err = rerr
++				}
++			} else {
++				retryWith(again)
+ 				// After the first retry, do exponential backoff with 10% jitter.
+ 				if retry == 0 {
+ 					continue
+@@ -610,6 +904,85 @@
+ 	}
+ }
+ 
++// maxLostResends (tamamo): how many times a request goes out again at once when
++// a connection that worked is lost before the request's HEADERS went out:
++// Chrome's kMaxRetryAttemptsOnConnectionErrors, a count apart from that of the
++// failed PING's resends and the refusals (kMaxRetryAttempts, maxAttempts).
++// Firefox counts all its restarts together, 9 at most, which tamamo does not do.
++// A request comes back only from another connection that had worked when it took
++// it, so the count seldom passes 1.
++const maxLostResends = 50
++
++// maxAttempts (tamamo): how many times a request goes out again at once after a
++// failed PING or the server's refusal (a GOAWAY without an error, a REFUSED_STREAM
++// reset), all counted together: the browser's PingPolicy.Resends, Chrome 2
++// (kMaxRetryAttempts), Firefox 9 (network.http.request.max-attempts); 2 for other
++// clients.
++func (t *Transport) maxAttempts() int {
++	if t.Pings.Resends > 0 {
++		return t.Pings.Resends
++	}
++	return 2
++}
++
++// refusalOf (tamamo) is err as the server's refusal of the request, nil when it
++// is none: the GOAWAY that refused it (GoAwayError, from a goAwayRefusal), a
++// REFUSED_STREAM reset (StreamError).
++func refusalOf(err error) error {
++	switch e := err.(type) {
++	case StreamError:
++		if e.Code == ErrCodeRefusedStream {
++			return e
++		}
++	case goAwayRefusal:
++		return e.GoAwayError
++	}
++	return nil
++}
++
++// goAwayRefusal (tamamo): the server's GOAWAY refused the request: its stream is
++// above the GOAWAY's last stream ID, or it had not gone out (its HEADERS waited
++// in the queue, or it waited for a stream). A request in flight, queued or
++// waiting holds that GOAWAY frame's own last stream ID, code and debug data, as
++// Chrome fails such a request at once with the frame's code (SpdySession::OnGoAway,
++// StartGoingAway): what comes after (another GOAWAY, with an error or not, a
++// failed PING, a protocol error that ends the connection) does not change its
++// fate. One that meets the GOAWAY only later gets the connection's state then
++// (goAwayRefusalLocked).
++type goAwayRefusal struct{ GoAwayError }
++
++func (e goAwayRefusal) Error() string { return errClientConnGotGoAway.Error() }
++
++// goAwayRefusalLocked (tamamo): the refusal of a request that took the
++// connection before its GOAWAY (the pool hands out no connection with one) and
++// meets it later. One that waited for a stream gets that of the connection's
++// first GOAWAY, as Chrome fails its pending stream requests with the first
++// frame's code (SpdySession::StartGoingAwayInternal). One that comes only after
++// the GOAWAYs gets the connection's state: without an error only while every
++// GOAWAY was without one (upstream's merge in setGoAway keeps the first error
++// code), as Chrome's GetErrorForUnavailableSession refuses it for a resend only
++// while received_graceful_goaway_ holds. cc.mu is held, and cc.goAway is set.
++func (cc *ClientConn) goAwayRefusalLocked(waited bool) goAwayRefusal {
++	if waited {
++		return cc.firstRefusal
++	}
++	return goAwayRefusal{GoAwayError{LastStreamID: cc.goAway.LastStreamID, ErrCode: cc.goAway.ErrCode,
++		DebugData: cc.goAwayDebug}}
++}
++
++// goAwayRefused (tamamo): err is the server's GOAWAY refusing the request
++// (goAwayRefusal, http11Unprocessed), also as HEADERS that did not go out.
++func goAwayRefused(err error) bool {
++	if hw, ok := err.(headersNotWritten); ok {
++		err = hw.err
++	}
++	switch err.(type) {
++	case goAwayRefusal, http11Unprocessed:
++		return true
++	}
++	return false
++}
++
+ // CloseIdleConnections closes any connections which were previously
+ // connected from previous requests but are now sitting idle.
+ // It does not interrupt any connections currently in use.
+@@ -663,7 +1036,7 @@
+ 		return req, nil
+ 	}
+ 
+-	return nil, fmt.Errorf("http2: Transport: cannot retry err [%v] after Request.Body was written; define Request.GetBody to avoid this error", err)
++	return nil, fmt.Errorf("http2: Transport: cannot retry err [%w] after Request.Body was written; define Request.GetBody to avoid this error", err)
+ }
+ 
+ func canRetryError(err error) bool {
+@@ -677,12 +1050,17 @@
+ 	return false
+ }
+ 
+-func (t *Transport) dialClientConn(addr string, singleUse bool) (*ClientConn, error) {
++func (t *Transport) dialClientConn(ctx context.Context, addr string, singleUse bool) (*ClientConn, error) {
+ 	host, _, err := net.SplitHostPort(addr)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	tconn, err := t.dialTLS()("tcp", addr, t.newTLSConfig(host))
++	var tconn net.Conn
++	if t.DialTLSContext != nil {
++		tconn, err = t.DialTLSContext(ctx, "tcp", addr, t.newTLSConfig(host))
++	} else {
++		tconn, err = t.dialTLS()("tcp", addr, t.newTLSConfig(host))
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -771,6 +1149,10 @@
+ 		wantSettingsAck:       true,
+ 		pings:                 make(map[[8]byte]chan struct{}),
+ 	}
++	// tamamo: the browser's limit until the server's SETTINGS set one
++	if b := t.Streams.Before; b > 0 {
++		cc.maxConcurrentStreams = b
++	}
+ 
+ 	// ------------------------------------------------------------------
+ 	// FIX: Initialize dynamic flow control variables correctly
+@@ -817,8 +1199,11 @@
+ 
+ 	// TODO: adjust this writer size to account for frame size +
+ 	// MTU + crypto/tls record padding.
+-	cc.bw = bufio.NewWriter(stickyErrWriter{&cc.werr, c})
++	cc.bw = bufio.NewWriter(failedWriter{stickyErrWriter{&cc.werr, c}, cc})
+ 	cc.br = bufio.NewReader(c)
++	if t.Pings.PrefaceAfter > 0 || t.Pings.IdleAfter > 0 {
++		cc.br = bufio.NewReader(pingReader{c, cc}) // tamamo: the reads count for the PINGs (pings.go)
++	}
+ 	cc.fr = NewFramer(cc.bw, cc.br)
+ 
+ 	customHeaderTableSize, ok := t.Settings[SettingHeaderTableSize]
+@@ -885,6 +1270,7 @@
+ 		cc.fr.WritePriority(priority.StreamID, priority.PriorityParam)
+ 		cc.nextStreamID = priority.StreamID + 2
+ 	}
++	cc.firstStreamID = cc.nextStreamID
+ 
+ 	// Use the dynamic connection flow value we calculated earlier
+ 	cc.inflow.add(int32(cc.connFlow) + int32(initialWindowSize))
+@@ -895,6 +1281,7 @@
+ 		return nil, cc.werr
+ 	}
+ 
++	cc.startPings()
+ 	go cc.readLoop()
+ 
+ 	return cc, nil
+@@ -920,24 +1307,56 @@
+ 	defer cc.mu.Unlock()
+ 
+ 	old := cc.goAway
++	// tamamo: what this frame refuses, by its own code and last stream ID, before
++	// the merge below (which writes into f)
++	refused := goAwayRefusal{GoAwayError{LastStreamID: f.LastStreamID, ErrCode: f.ErrCode,
++		DebugData: string(f.DebugData())}}
++	if old == nil {
++		cc.firstRefusal = refused
++	}
+ 	cc.goAway = f
+ 
+ 	// Merge the previous and current GoAway error frames.
+-	if cc.goAwayDebug == "" {
+-		cc.goAwayDebug = string(f.DebugData())
++	// tamamo: the debug data of the frame whose error code the merge keeps (the
++	// first with an error), when it has any. Until that frame, the first debug data
++	// of the GOAWAYs without an error, which upstream reports with the code of a
++	// later frame that has none; after it, none: a later frame's debug data does
++	// not explain the code that is reported.
++	if debug := string(f.DebugData()); old == nil || old.ErrCode == ErrCodeNo {
++		if cc.goAwayDebug == "" || f.ErrCode != ErrCodeNo && debug != "" {
++			cc.goAwayDebug = debug
++		}
+ 	}
+ 	if old != nil && old.ErrCode != ErrCodeNo {
+ 		cc.goAway.ErrCode = old.ErrCode
+ 	}
+ 	last := f.LastStreamID
++	// tamamo: a GOAWAY that asks for HTTP/1.1 does not say which request the server
++	// refuses. The streams that it did not process are sent once more, each on a
++	// connection of its own (RoundTripOpt): another request goes through, and the
++	// refused one meets the refusal again and fails, rather than being sent until
++	// it times out
++	unprocessed := error(refused)
++	if refused.ErrCode == ErrCodeHTTP11Required {
++		unprocessed = http11Unprocessed{refused.GoAwayError}
++	}
+ 	for streamID, cs := range cc.streams {
+ 		if streamID > last {
+ 			select {
+-			case cs.resc <- resAndError{err: errClientConnGotGoAway}:
++			case cs.resc <- resAndError{err: unprocessed}:
+ 			default:
+ 			}
+ 		}
+ 	}
++	// tamamo: a request whose HEADERS wait in the queue goes on a new connection, at
++	// once, as Chrome's created streams fail with ERR_HTTP2_SERVER_REFUSED_STREAM
++	// (SpdySession::StartGoingAway) and are retried
++	for cs := range cc.unsent {
++		cc.refuseLocked(cs, headersNotWritten{err: refused, resend: true})
++	}
++	// tamamo: and a request that waits for a stream (awaitOpenSlotForRequest) gets
++	// the refusal at once, as Chrome's pending stream requests do
++	cc.cond.Broadcast()
+ }
+ 
+ // CanTakeNewRequest reports whether the connection can take a new request,
+@@ -964,24 +1383,30 @@
+ }
+ 
+ func (cc *ClientConn) idleStateLocked() (st clientConnIdleState) {
+-	if cc.singleUse && cc.nextStreamID > 1 {
++	// tamamo: whether a request went out by the first stream ID of the connection,
++	// not by 1 (a single-use connection with another first ID took no request, and
++	// its request was dialed again and again until it timed out), or waits in the
++	// queue
++	if cc.singleUse && (cc.nextStreamID > cc.firstStreamID || len(cc.unsent) > 0) {
+ 		return
+ 	}
+ 	var maxConcurrentOkay bool
+-	if cc.t.StrictMaxConcurrentStreams {
++	if cc.t.StrictMaxConcurrentStreams || cc.t.Streams.Queue {
+ 		// We'll tell the caller we can take a new request to
+ 		// prevent the caller from dialing a new TCP
+ 		// connection, but then we'll block later before
+ 		// writing it.
+ 		maxConcurrentOkay = true
+ 	} else {
+-		maxConcurrentOkay = int64(len(cc.streams)+1) < int64(cc.maxConcurrentStreams)
+-	}
+-
+-	st.canTakeNewRequest = cc.goAway == nil && !cc.closed && !cc.closing && maxConcurrentOkay &&
+-		int64(cc.nextStreamID)+2*int64(cc.pendingRequests) < math.MaxInt32 &&
+-		!cc.tooIdleLocked()
+-	st.freshConn = cc.nextStreamID == 1 && st.canTakeNewRequest
++		// tamamo: up to the server's limit, not one below it (golang/go#49045): a
++		// server that allows one stream at a time got a new connection per request
++		maxConcurrentOkay = int64(len(cc.streams)+len(cc.unsent)+1) <= int64(cc.maxConcurrentStreams)
++	}
++
++	st.canTakeNewRequest = cc.goAway == nil && !cc.closed && !cc.closing && !cc.goingAway.Load() && maxConcurrentOkay &&
++		int64(cc.nextStreamID)+2*int64(cc.pendingRequests+len(cc.unsent)) < math.MaxInt32 &&
++		!cc.tooIdleLocked() && !cc.stuck.Load()
++	st.freshConn = cc.nextStreamID == cc.firstStreamID && len(cc.unsent) == 0 && st.canTakeNewRequest
+ 
+ 	return
+ }
+@@ -1014,7 +1439,7 @@
+ 
+ func (cc *ClientConn) closeIfIdle() {
+ 	cc.mu.Lock()
+-	if len(cc.streams) > 0 {
++	if len(cc.streams) > 0 || len(cc.unsent) > 0 {
+ 		cc.mu.Unlock()
+ 
+ 		return
+@@ -1027,7 +1452,25 @@
+ 	if VerboseLogs {
+ 		cc.vlogf("http2: Transport closing idle conn %p (forSingleUse=%v, maxStream=%v)", cc, cc.singleUse, nextID-2)
+ 	}
+-	cc.tconn.Close()
++	cc.closeConn()
++}
++
++// closeConn (tamamo, from x/net): closeIfIdle also runs on the caller's goroutine
++// (a response body closed, a timeout), and a TLS close can wait up to 5 s to send
++// its close_notify to a peer that stopped reading: after 250 ms the connection
++// under TLS is closed.
++func (cc *ClientConn) closeConn() error {
++	t := time.AfterFunc(250*time.Millisecond, cc.forceCloseConn)
++	defer t.Stop()
++	return cc.tconn.Close()
++}
++
++func (cc *ClientConn) forceCloseConn() {
++	if tc, ok := cc.tconn.(interface{ NetConn() net.Conn }); ok {
++		if nc := tc.NetConn(); nc != nil {
++			nc.Close()
++		}
++	}
+ }
+ 
+ var shutdownEnterWaitStateHook = func() {}
+@@ -1044,7 +1487,7 @@
+ 		cc.mu.Lock()
+ 		defer cc.mu.Unlock()
+ 		for {
+-			if len(cc.streams) == 0 || cc.closed {
++			if len(cc.streams) == 0 && len(cc.unsent) == 0 || cc.closed {
+ 				cc.closed = true
+ 				done <- cc.tconn.Close()
+ 
+@@ -1070,35 +1513,223 @@
+ 	}
+ }
+ 
++// newQueuedStream (tamamo): a request whose HEADERS are queued (openStream).
++// cc.mu is held.
++func (cc *ClientConn) newQueuedStream() *clientStream {
++	cs := &clientStream{
++		cc:        cc,
++		resc:      make(chan resAndError, 1),
++		peerReset: make(chan struct{}),
++		done:      make(chan struct{}),
++		refused:   make(chan struct{}),
++	}
++	if cc.unsent == nil {
++		cc.unsent = make(map[*clientStream]struct{})
++	}
++	cc.unsent[cs] = struct{}{}
++	return cs
++}
++
++// openStream (tamamo), a queued write: the request's stream takes its ID, and
++// its header block the HPACK state, as its HEADERS go out, as Chrome's do
++// (SpdySession::DoWrite, CreateHeaders): a request that ended before (abandon),
++// or that the connection refused (a GOAWAY, its end), sends nothing, and the
++// next one takes the ID. cc.wmu is held.
++func (cs *clientStream) openStream(trailers string, contentLen int64, endStream bool) error {
++	cc := cs.cc
++	cc.mu.Lock()
++	if _, ok := cc.unsent[cs]; !ok {
++		cc.mu.Unlock()
++		return nil // ended or refused already
++	}
++	var hdrs []byte
++	var err error
++	switch {
++	case cc.goAway != nil:
++		err = headersNotWritten{err: cc.goAwayRefusalLocked(false), resend: true}
++	case cc.closed || cc.ping.lost.Load():
++		err = headersNotWritten{err: errClientConnUnusable, resend: true}
++	case cc.drainErr.Load() != nil:
++		// closing for an error that the connection's GOAWAY tells (goAwayBeforeClose),
++		// as Chrome's StartGoingAway fails the streams that it did not send with it
++		err = headersNotWritten{err: *cc.drainErr.Load()}
++	case cc.werr != nil:
++		err = headersNotWritten{err: cc.werr, resend: true}
++	default:
++		// checked by roundTrip: an error here (a SETTINGS since) left the HPACK state as it was
++		hdrs, err = cc.encodeHeaders(cs.req, cs.requestedGzip, trailers, contentLen)
++	}
++	if err != nil {
++		cc.refuseLocked(cs, err)
++		cc.mu.Unlock()
++		return nil
++	}
++	delete(cc.unsent, cs)
++	cc.initStreamLocked(cs, cc.nextStreamID)
++	cc.nextStreamID += 2
++	maxFrameSize := int(cc.maxFrameSize)
++	cc.mu.Unlock()
++	// hdrs is cc.hbuf's, which only an encoder under cc.wmu takes (openStream,
++	// writeRequestBody's trailers)
++	err = cc.writeHeaders(cs.ID, endStream, maxFrameSize, hdrs)
++	if err == nil {
++		cc.maybePrefacePing() // Chrome's PING after the HEADERS frame
++	}
++	return err
++}
++
++// refuseLocked (tamamo): the request's queued HEADERS will not go out; err, a
++// headersNotWritten for a connection that cannot take it, is the request's.
++// cc.mu is held.
++func (cc *ClientConn) refuseLocked(cs *clientStream, err error) {
++	delete(cc.unsent, cs)
++	cs.refuseErr = err
++	close(cs.refused)
++	cc.streamGoneLocked()
++}
++
++// streamGoneLocked (tamamo): a stream, or a queued one, is gone: the requests
++// that wait for a slot wake up, and the idle timer starts when none is left.
++// cc.mu is held.
++func (cc *ClientConn) streamGoneLocked() {
++	if len(cc.streams) == 0 && len(cc.unsent) == 0 && cc.idleTimer != nil && !cc.closed {
++		cc.idleTimer.Reset(cc.idleTimeout)
++		cc.lastIdle = time.Now()
++	}
++	cc.cond.Broadcast()
++}
++
++// abandon (tamamo): the request ends (its context, a cancel) before its HEADERS
++// were seen written. Still queued, it sends nothing, as Chrome drops the queued
++// frames of a stream that it deletes (SpdySession::DeleteStream,
++// RemovePendingWritesForStream), its stream having no ID yet: its body, unread,
++// is closed. Open, its HEADERS going out, it is reset after them (resetRequest).
++func (cs *clientStream) abandon(hasBody bool, bodyWriter bodyWriterState, err error) error {
++	cc := cs.cc
++	cc.mu.Lock()
++	open := cs.ID != 0
++	if _, ok := cc.unsent[cs]; ok {
++		delete(cc.unsent, cs)
++		cc.streamGoneLocked()
++	}
++	cc.mu.Unlock()
++	cc.noteStuck()
++	if open {
++		cs.resetRequest(hasBody, bodyWriter)
++	} else {
++		if hasBody {
++			// no writer took it: one starts after the HEADERS (scheduleBodyWrite, on100)
++			bodyWriter.cancel()
++			cs.req.Body.Close()
++		}
++		if cc.singleUse || cc.stuck.Load() {
++			cc.closeIfIdle()
++		}
++	}
++	traceWroteRequest(cs.trace, err)
++	return err
++}
++
++// resetRequest (tamamo): a request whose stream is open ends before its
++// response (its context, its timeout, a cancel): its body's writer stops before
++// its next frame, the stream is reset, and the body is closed, by its writer if
++// one started.
++func (cs *clientStream) resetRequest(hasBody bool, bodyWriter bodyWriterState) {
++	if hasBody && !cs.stopBodyWrite(bodyWriter) {
++		cs.req.Body.Close()
++	}
++	cs.resetStream(ErrCodeCancel, nil)
++	cs.cc.forgetStreamID(cs.ID)
++}
++
++// resetStream (tamamo) queues a RST_STREAM of the request's stream, once: its
++// body's writer and the end of the request may both reset it.
++func (cs *clientStream) resetStream(code ErrCode, err error) {
++	cc := cs.cc
++	cc.mu.Lock()
++	sent := cs.sentReset
++	cs.sentReset = true
++	cc.mu.Unlock()
++	if !sent {
++		cc.writeStreamReset(cs.ID, code, err)
++	}
++}
++
++// stopBodyWrite (tamamo) stops the request body's writer before its next frame,
++// for good, and tells whether it started: one that started closes the body as it
++// ends, one that did not never starts (getBodyWriterState) and leaves the body
++// unread.
++func (cs *clientStream) stopBodyWrite(bodyWriter bodyWriterState) (started bool) {
++	cc := cs.cc
++	cc.mu.Lock()
++	if cs.stopReqBody == nil {
++		cs.stopReqBody = errStopReqBodyWrite
++	}
++	started = cs.startedWrite
++	cc.cond.Broadcast()
++	cc.mu.Unlock()
++	bodyWriter.cancel()
++	return started
++}
++
++// stuckWriteAfter: a socket write that has not moved on (progressChunk) for this
++// long tells a server that stopped reading (noteStuck).
++const stuckWriteAfter = time.Second
++
++// noteStuck (tamamo): a request ends before its response while a socket write
++// has blocked for stuckWriteAfter or more: the server stopped reading, and every
++// new request would wait behind the write until its own timeout, as on Chrome's
++// connection. The connection takes no new request, and closes once it has no
++// stream (forgetStreamID); nothing of it goes on the wire.
++func (cc *ClientConn) noteStuck() {
++	if since := cc.writingSince.Load(); since != 0 && monoNow()-since >= int64(stuckWriteAfter) {
++		cc.stuck.Store(true)
++	}
++}
++
+ func (cc *ClientConn) sendGoAway() error {
+ 	cc.mu.Lock()
+-	defer cc.mu.Unlock()
+-	cc.wmu.Lock()
+-	defer cc.wmu.Unlock()
+-	if cc.closing {
+-		// GOAWAY sent already
++	if cc.closing || !cc.goingAway.CompareAndSwap(false, true) {
++		cc.mu.Unlock()
++		// GOAWAY sent already (tamamo: or being sent, goAwayBeforeClose)
+ 		return nil
+ 	}
+ 	// Send a graceful shutdown frame to server
+-	maxStreamID := cc.nextStreamID
+-	if err := cc.fr.WriteGoAway(maxStreamID, ErrCodeNo, nil); err != nil {
+-		return err
+-	}
+-	if err := cc.bw.Flush(); err != nil {
+-		return err
+-	}
++	// tamamo: queued under mu, after the HEADERS of the requests before it, which
++	// take their stream IDs as they go out (openStream), and written without mu
++	// (frameQueue)
++	w := cc.queueWrite(func() error {
++		cc.mu.Lock()
++		maxStreamID := cc.nextStreamID
++		cc.mu.Unlock()
++		if err := cc.fr.WriteGoAway(maxStreamID, ErrCodeNo, nil); err != nil {
++			return err
++		}
++		return cc.bw.Flush()
++	}, true)
+ 	// Prevent new requests
+ 	cc.closing = true
+-
+-	return nil
++	cc.mu.Unlock()
++
++	return cc.awaitWrite(w)
+ }
+ 
+ // closes the client connection immediately. In-flight requests are interrupted.
+ // err is sent to streams.
+ func (cc *ClientConn) closeForError(err error) error {
++	return cc.closeForErrorResend(err, false)
++}
++
++// closeForErrorResend (tamamo): resend, the connection was lost: the requests
++// whose HEADERS wait in the queue go on another connection (RoundTripOpt).
++func (cc *ClientConn) closeForErrorResend(err error, resend bool) error {
++	if cc.ping.lost.Load() {
++		// tamamo: the connection was closed by a failed PING; a request whose write
++		// failed then closes it again (roundTrip), and its error must not take the
++		// place of ErrPingFailed in a response body being read (pings.go)
++		err = ErrPingFailed
++	}
+ 	cc.mu.Lock()
+-	defer cc.cond.Broadcast()
+-	defer cc.mu.Unlock()
+ 	for id, cs := range cc.streams {
+ 		select {
+ 		case cs.resc <- resAndError{err: err}:
+@@ -1108,8 +1739,16 @@
+ 		delete(cc.streams, id)
+ 	}
+ 	cc.closed = true
+-
+-	return cc.tconn.Close()
++	for cs := range cc.unsent {
++		cc.refuseLocked(cs, headersNotWritten{err: err, resend: resend}) // tamamo: queued, see openStream
++	}
++	cc.mu.Unlock()
++	cc.cond.Broadcast()
++
++	// tamamo: closed without cc.mu, as x/net does: a TLS close can wait up to 5 s
++	// to send its close_notify to a peer that stopped reading (closeConn), and the
++	// connection's other users would wait as long for cc.mu
++	return cc.closeConn()
+ }
+ 
+ // Close closes the client connection immediately.
+@@ -1125,7 +1764,7 @@
+ func (cc *ClientConn) closeForLostPing() error {
+ 	err := errors.New("http2: client connection lost")
+ 
+-	return cc.closeForError(err)
++	return cc.closeForErrorResend(err, true)
+ }
+ 
+ // errRequestCanceled is a copy of net/http's errRequestCanceled because it's not
+@@ -1163,18 +1802,28 @@
+ 	return 0
+ }
+ 
++// RequestHeaderError reports a request header HTTP/2 cannot carry. The request
++// was refused before anything was written: the connection stays usable.
++type RequestHeaderError struct{ msg string }
++
++func (e *RequestHeaderError) Error() string { return e.msg }
++
++func requestHeaderError(format string, args ...any) error {
++	return &RequestHeaderError{msg: fmt.Sprintf(format, args...)}
++}
++
+ // checkConnHeaders checks whether req has any invalid connection-level headers.
+ // per RFC 7540 section 8.1.2.2: Connection-Specific Header Fields.
+ // Certain headers are special-cased as okay but not transmitted later.
+ func checkConnHeaders(req *http.Request) error {
+ 	if v := req.Header.Get("Upgrade"); v != "" {
+-		return fmt.Errorf("http2: invalid Upgrade request header: %q", req.Header["Upgrade"])
++		return requestHeaderError("http2: invalid Upgrade request header: %q", req.Header["Upgrade"])
+ 	}
+ 	if vv := req.Header["Transfer-Encoding"]; len(vv) > 0 && (len(vv) > 1 || vv[0] != "" && vv[0] != "chunked") {
+-		return fmt.Errorf("http2: invalid Transfer-Encoding request header: %q", vv)
++		return requestHeaderError("http2: invalid Transfer-Encoding request header: %q", vv)
+ 	}
+ 	if vv := req.Header["Connection"]; len(vv) > 0 && (len(vv) > 1 || vv[0] != "" && !strings.EqualFold(vv[0], "close") && !strings.EqualFold(vv[0], "keep-alive")) {
+-		return fmt.Errorf("http2: invalid Connection request header: %q", vv)
++		return requestHeaderError("http2: invalid Connection request header: %q", vv)
+ 	}
+ 
+ 	return nil
+@@ -1195,7 +1844,16 @@
+ }
+ 
+ func (cc *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
+-	resp, _, err := cc.roundTrip(req)
++	resp, bodyTaken, err := cc.roundTrip(req)
++	if err != nil && !bodyTaken && req.Body != nil && req.Body != http.NoBody {
++		req.Body.Close() // tamamo: as RoundTripOpt does
++	}
++	if hw, ok := err.(headersNotWritten); ok {
++		err = hw.err
++	}
++	if unprocessed, ok := err.(http11Unprocessed); ok {
++		err = unprocessed.notProcessed()
++	}
+ 
+ 	return resp, err
+ }
+@@ -1218,6 +1876,11 @@
+ 	cc.mu.Lock()
+ 	if err := cc.awaitOpenSlotForRequest(req); err != nil {
+ 		cc.mu.Unlock()
++		if cc.singleUse {
++			// tamamo: a single-use connection that cannot take its request (a
++			// GOAWAY before it) takes no other: closed, not left to the idle timer
++			cc.closeIfIdle()
++		}
+ 
+ 		return nil, false, err
+ 	}
+@@ -1230,14 +1893,14 @@
+ 	// we send: HEADERS{1}, CONTINUATION{0,} + DATA{0,} (DATA is
+ 	// sent by writeRequestBody below, along with any Trailers,
+ 	// again in form HEADERS{1}, CONTINUATION{0,})
+-	hdrs, err := cc.encodeHeaders(req, requestedGzip, trailers, contentLen)
+-	if err != nil {
++	// tamamo: checked here, encoded as they go out (openStream)
++	if err := cc.checkHeaders(req, requestedGzip, trailers, contentLen); err != nil {
+ 		cc.mu.Unlock()
+ 
+ 		return nil, false, err
+ 	}
+ 
+-	cs := cc.newStream()
++	cs := cc.newQueuedStream()
+ 	cs.req = req
+ 	cs.trace = httptrace.ContextClientTrace(req.Context())
+ 	cs.requestedGzip = requestedGzip
+@@ -1245,32 +1908,63 @@
+ 	cs.on100 = bodyWriter.on100
+ 
+ 	defer func() {
+-		cc.wmu.Lock()
+-		werr := cc.werr
+-		cc.wmu.Unlock()
+-		if werr != nil {
+-			cc.Close()
++		// tamamo: without wmu, which a write to a server that reads slowly holds;
++		// with the write's error, which the requests without a response get, and the
++		// queued ones go on another connection (closeForErrorResend)
++		if cc.wfailed.Load() {
++			cc.closeForErrorResend(cc.writeErr(), true)
+ 		}
+ 	}()
+ 
+-	cc.wmu.Lock()
+ 	endStream := !hasBody && !hasTrailers
+-	werr := cc.writeHeaders(cs.ID, endStream, int(cc.maxFrameSize), hdrs)
+-	cc.wmu.Unlock()
++	// tamamo: queued under mu and written without it (frameQueue); the stream
++	// takes its ID and the HPACK state as its HEADERS go out (openStream). The
++	// request waits for them, or ends meanwhile: by its context or a cancel
++	// (abandon), or as the connection refuses it (a GOAWAY, its end: refused).
++	w := cc.queueWaited(func() error { return cs.openStream(trailers, contentLen, endStream) })
++	cc.mu.Unlock()
++	ctx := req.Context()
++	var werr error
++	select {
++	case <-w.done:
++		werr = w.err
++	case <-cs.refused:
++		bodyWriter.cancel()
++		return nil, false, cs.refuseErr // the body is left unread
++	case <-ctx.Done():
++		return nil, hasBody, cs.abandon(hasBody, bodyWriter, ctx.Err())
++	case <-req.Cancel:
++		return nil, hasBody, cs.abandon(hasBody, bodyWriter, errRequestCanceled)
++	}
++	if cs.ID == 0 {
++		// refused as it was to go out (openStream, which set refuseErr)
++		bodyWriter.cancel()
++		return nil, false, cs.refuseErr
++	}
+ 	traceWroteHeaders(cs.trace)
+-	cc.mu.Unlock()
+ 
+ 	if werr != nil {
+-		if hasBody {
+-			req.Body.Close() // per RoundTripper contract
+-			bodyWriter.cancel()
+-		}
+-		cc.forgetStreamID(cs.ID)
+ 		// Don't bother sending a RST_STREAM (our write already failed;
+ 		// no need to keep writing)
++		// tamamo: a body that no writer took is left unread, for a retry. The
++		// HEADERS did not all go out, and the server does not process them: on a
++		// connection that worked the request goes on another one (RoundTripOpt)
++		started := hasBody && cs.stopBodyWrite(bodyWriter)
++		cc.forgetStreamID(cs.ID)
+ 		traceWroteRequest(cs.trace, werr)
+-
+-		return nil, false, werr
++		select {
++		case re := <-cs.resc:
++			// tamamo: the server's GOAWAY refused the stream before (setGoAway): that
++			// refusal is the request's, whatever ended the write then (this client
++			// closing the connection for a protocol error, say), as Chrome closes the
++			// stream at the GOAWAY (ERR_HTTP2_SERVER_REFUSED_STREAM)
++			if goAwayRefused(re.err) {
++				return nil, started, re.err
++			}
++		default:
++		}
++
++		return nil, started, headersNotWritten{err: werr, resend: true}
+ 	}
+ 
+ 	var respHeaderTimer <-chan time.Time
+@@ -1287,7 +1981,6 @@
+ 
+ 	readLoopResCh := cs.resc
+ 	bodyWritten := false
+-	ctx := req.Context()
+ 
+ 	handleReadLoopResponse := func(re resAndError) (*http.Response, bool, error) {
+ 		res := re.res
+@@ -1301,10 +1994,26 @@
+ 			// doesn't, they'll RST_STREAM us soon enough. This is a
+ 			// heuristic to avoid adding knobs to Transport. Hopefully
+ 			// we can keep it.
+-			bodyWriter.cancel()
+-			cs.abortRequestBodyWrite(errStopReqBodyWrite)
+-			if hasBody && !bodyWritten {
+-				<-bodyWriter.resc
++			// tamamo: a response does not wait for the body's writer, which a
++			// write to a server that stopped reading holds until the connection
++			// is closed; it closes the body when it ends, as x/net's does, and a
++			// body that no writer took is closed here. An error waits, as the
++			// request may be retried with its body, until the request ends; a
++			// body that no writer took is left unread for that.
++			started := hasBody && cs.stopBodyWrite(bodyWriter)
++			if hasBody && !started && re.err == nil {
++				req.Body.Close()
++			}
++			if started && !bodyWritten && re.err != nil {
++				select {
++				case <-bodyWriter.resc:
++				case <-ctx.Done():
++					cc.forgetStreamID(cs.ID)
++					return nil, true, ctx.Err()
++				case <-req.Cancel:
++					cc.forgetStreamID(cs.ID)
++					return nil, true, errRequestCanceled
++				}
+ 			}
+ 		}
+ 		if re.err != nil {
+@@ -1323,40 +2032,38 @@
+ 		case re := <-readLoopResCh:
+ 			return handleReadLoopResponse(re)
+ 		case <-respHeaderTimer:
+-			if !hasBody || bodyWritten {
+-				cc.writeStreamReset(cs.ID, ErrCodeCancel, nil)
+-			} else {
+-				bodyWriter.cancel()
+-				cs.abortRequestBodyWrite(errStopReqBodyWriteAndCancel)
+-				<-bodyWriter.resc
+-			}
+-			cc.forgetStreamID(cs.ID)
+-			return nil, cs.getStartedWrite(), errTimeout
++			// tamamo: without waiting for the body's writer (resetRequest)
++			cc.noteStuck()
++			cs.resetRequest(hasBody, bodyWriter)
++			return nil, hasBody, errTimeout
+ 		case <-ctx.Done():
+-			if !hasBody || bodyWritten {
+-				cc.writeStreamReset(cs.ID, ErrCodeCancel, nil)
+-			} else {
+-				bodyWriter.cancel()
+-				cs.abortRequestBodyWrite(errStopReqBodyWriteAndCancel)
+-				<-bodyWriter.resc
+-			}
+-			cc.forgetStreamID(cs.ID)
+-			return nil, cs.getStartedWrite(), ctx.Err()
++			cc.noteStuck()
++			cs.resetRequest(hasBody, bodyWriter)
++			return nil, hasBody, ctx.Err()
+ 		case <-req.Cancel:
+-			if !hasBody || bodyWritten {
+-				cc.writeStreamReset(cs.ID, ErrCodeCancel, nil)
+-			} else {
+-				bodyWriter.cancel()
+-				cs.abortRequestBodyWrite(errStopReqBodyWriteAndCancel)
+-				<-bodyWriter.resc
+-			}
+-			cc.forgetStreamID(cs.ID)
+-			return nil, cs.getStartedWrite(), errRequestCanceled
++			cc.noteStuck()
++			cs.resetRequest(hasBody, bodyWriter)
++			return nil, hasBody, errRequestCanceled
+ 		case <-cs.peerReset:
++			select {
++			case re := <-readLoopResCh:
++				// tamamo: what the read loop gave the stream before its reset ends it:
++				// a response, or the refusal of a GOAWAY (setGoAway), as Chrome removes
++				// the stream at the GOAWAY and a later RST_STREAM finds none
++				return handleReadLoopResponse(re)
++			default:
++			}
+ 			// processResetStream already removed the
+ 			// stream from the streams map; no need for
+ 			// forgetStreamID.
+-			return nil, cs.getStartedWrite(), cs.resetErr
++			if cc.singleUse {
++				// tamamo: a single-use connection closes once its request is done:
++				// the read loop closes it only after a response
++				cc.closeIfIdle()
++			}
++			// tamamo: a body that no writer took is left unread, for a retry
++			started := hasBody && cs.stopBodyWrite(bodyWriter)
++			return nil, started, cs.resetErr
+ 		case err := <-bodyWriter.resc:
+ 			bodyWritten = true
+ 			// Prefer the read loop's response, if available. Issue 16102.
+@@ -1384,17 +2091,35 @@
+ func (cc *ClientConn) awaitOpenSlotForRequest(req *http.Request) error {
+ 	var waitingForConn chan struct{}
+ 	var waitingForConnErr error // guarded by cc.mu
++	// tamamo: a request waits behind the ones that came before it, as Chrome's and
++	// Firefox's queues of requests for a stream are served in order, not in the
++	// order their goroutines wake (a request that finds a free stream and no one
++	// waiting takes it at once)
++	var turn *slotTurn
++	defer func() {
++		if turn != nil {
++			cc.leaveSlotQueueLocked(turn)
++		}
++	}()
+ 	for {
+ 		cc.lastActive = time.Now()
+ 		if cc.closed || !cc.canTakeNewRequestLocked() {
+ 			if waitingForConn != nil {
+ 				close(waitingForConn)
+ 			}
++			if cc.goAway != nil {
++				// tamamo: the server's GOAWAY came after the request took the connection:
++				// a refusal (RoundTripOpt), as Chrome fails the requests that wait for a
++				// stream with the GOAWAY's error (StartGoingAway), and one that comes
++				// after it with the session's state (goAwayRefusalLocked)
++				return headersNotWritten{err: cc.goAwayRefusalLocked(waitingForConn != nil), resend: true}
++			}
+ 
+ 			return errClientConnUnusable
+ 		}
+ 		cc.lastIdle = time.Time{}
+-		if int64(len(cc.streams))+1 <= int64(cc.maxConcurrentStreams) {
++		if int64(len(cc.streams)+len(cc.unsent))+1 <= int64(cc.maxConcurrentStreams) &&
++			(len(cc.slotQueue) == 0 || cc.slotQueue[0] == turn) {
+ 			if waitingForConn != nil {
+ 				close(waitingForConn)
+ 			}
+@@ -1404,6 +2129,10 @@
+ 		// Unfortunately, we cannot wait on a condition variable and channel at
+ 		// the same time, so instead, we spin up a goroutine to check if the
+ 		// request is canceled while we wait for a slot to open in the connection.
++		if turn == nil {
++			turn = &slotTurn{req: req}
++			cc.slotQueue = append(cc.slotQueue, turn)
++		}
+ 		if waitingForConn == nil {
+ 			waitingForConn = make(chan struct{})
+ 			go func() {
+@@ -1424,6 +2153,25 @@
+ 	}
+ }
+ 
++// slotTurn (tamamo): a request's place in the queue for a stream. Not of size
++// zero, so that each one has its own address.
++type slotTurn struct{ req *http.Request }
++
++// leaveSlotQueueLocked (tamamo): the request waits for a stream no more; the
++// next one may take it. cc.mu is held.
++func (cc *ClientConn) leaveSlotQueueLocked(turn *slotTurn) {
++	for i, t := range cc.slotQueue {
++		if t == turn {
++			cc.slotQueue = append(cc.slotQueue[:i], cc.slotQueue[i+1:]...)
++			break
++		}
++	}
++	if len(cc.slotQueue) == 0 {
++		cc.slotQueue = nil
++	}
++	cc.cond.Broadcast()
++}
++
+ // requires cc.wmu be held
+ func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize int, hdrs []byte) error {
+ 	first := true // first frame written (HEADERS is first, then CONTINUATION)
+@@ -1468,7 +2216,10 @@
+ 
+ func (cc *ClientConn) requestGzip(req *http.Request) bool {
+ 	// TODO(bradfitz): this is a copy of the logic in net/http. Unify somewhere?
++	// tamamo: an Accept-Encoding key without values means "omit", no default either
++	_, omitAE := req.Header["Accept-Encoding"]
+ 	if !cc.t.disableCompression() &&
++		!omitAE &&
+ 		req.Header.Get("Accept-Encoding") == "" &&
+ 		req.Header.Get("Range") == "" &&
+ 		req.Method != "HEAD" {
+@@ -1494,10 +2245,8 @@
+ var (
+ 	errReqBodyTooLong = errors.New("http2: request body larger than specified content length")
+ 	// abort request body write; don't send cancel
++	// tamamo: the end of the request resets the stream itself (resetRequest)
+ 	errStopReqBodyWrite = errors.New("http2: aborting request body write")
+-
+-	// abort request body write, but send stream reset of cancel.
+-	errStopReqBodyWriteAndCancel = errors.New("http2: canceling request")
+ )
+ 
+ // frameScratchBufferLen returns the length of a buffer to use for
+@@ -1558,8 +2307,14 @@
+ 		defer bufPool.Put(bp)
+ 		buf = *bp
+ 	} else {
+-		buf = make([]byte, scratchLen)
+-		defer bufPool.Put(&buf)
++		b := make([]byte, scratchLen) // tamamo: pooled whole, not as cut below
++		buf = b
++		defer bufPool.Put(&b)
++	}
++	if read := cc.t.DataFrames.readSize(); read > 0 && len(buf) > read {
++		// tamamo: the body read as the browser reads it, and each read sent at
++		// once (DataFramePolicy)
++		buf = buf[:read]
+ 	}
+ 
+ 	var sawEOF bool
+@@ -1582,7 +2337,7 @@
+ 			}
+ 			if remainLen < 0 {
+ 				err = errReqBodyTooLong
+-				cc.writeStreamReset(cs.ID, ErrCodeCancel, err)
++				cs.resetStream(ErrCodeCancel, err)
+ 
+ 				return err
+ 			}
+@@ -1591,7 +2346,7 @@
+ 			sawEOF = true
+ 			err = nil
+ 		} else if err != nil {
+-			cc.writeStreamReset(cs.ID, ErrCodeCancel, err)
++			cs.resetStream(ErrCodeCancel, err)
+ 
+ 			return err
+ 		}
+@@ -1600,16 +2355,19 @@
+ 		for len(remain) > 0 && err == nil {
+ 			var allowed int32
+ 			allowed, err = cs.awaitFlowControl(len(remain))
+-			switch {
+-			case err == errStopReqBodyWrite:
++			if err != nil {
+ 				return err
+-			case err == errStopReqBodyWriteAndCancel:
+-				cc.writeStreamReset(cs.ID, ErrCodeCancel, nil)
++			}
++			cc.lockWrite() // tamamo: the queued frames first (frameQueue)
++			if err = cs.bodyStopped(); err != nil {
++				cc.wmu.Unlock()
++				// the window it took and does not use is the connection's again
++				cc.mu.Lock()
++				cc.flow.add(allowed)
++				cc.cond.Broadcast()
++				cc.mu.Unlock()
+ 				return err
+-			case err != nil:
+-				return err
+-			}
+-			cc.wmu.Lock()
++			}
+ 			data := remain[:allowed]
+ 			remain = remain[allowed:]
+ 			sentEnd = sawEOF && len(remain) == 0 && !hasTrailers
+@@ -1623,6 +2381,9 @@
+ 				// If we change this, see comment below.
+ 				err = cc.bw.Flush()
+ 			}
++			if err == nil && len(data) > 0 {
++				cc.maybePrefacePing() // tamamo: and after a DATA frame with data
++			}
+ 			cc.wmu.Unlock()
+ 		}
+ 		if err != nil {
+@@ -1637,20 +2398,27 @@
+ 		return nil
+ 	}
+ 
++	cc.lockWrite()
++	if err = cs.bodyStopped(); err != nil {
++		cc.wmu.Unlock()
++		return err
++	}
++	// tamamo: trailers are encoded as they go out, in the order of the HPACK
++	// state, as HEADERS are (openStream)
+ 	var trls []byte
+ 	if hasTrailers {
+ 		cc.mu.Lock()
+ 		trls, err = cc.encodeTrailers(req)
++		maxFrameSize = int(cc.maxFrameSize)
+ 		cc.mu.Unlock()
+ 		if err != nil {
+-			cc.writeStreamReset(cs.ID, ErrCodeInternal, err)
++			cc.wmu.Unlock()
++			cs.resetStream(ErrCodeInternal, err)
+ 			cc.forgetStreamID(cs.ID)
+ 
+ 			return err
+ 		}
+ 	}
+-
+-	cc.wmu.Lock()
+ 	defer cc.wmu.Unlock()
+ 
+ 	// Two ways to send END_STREAM: either with trailers, or
+@@ -1694,6 +2462,9 @@
+ 			if take > int32(cc.maxFrameSize) {
+ 				take = int32(cc.maxFrameSize)
+ 			}
++			if m := cc.t.DataFrames.Max; m > 0 && take > int32(m) {
++				take = int32(m) // tamamo: as the browser cuts the body
++			}
+ 			cs.flow.take(take)
+ 
+ 			return take, nil
+@@ -1707,9 +2478,61 @@
+ }
+ 
+ // requires cc.mu be held.
++// extraHeadersKey: see WithExtraHeaders (tamamo).
++type extraHeadersKey struct{}
++
++// WithExtraHeaders returns a context whose HTTP/2 requests also carry the given
++// lowercase header fields unless the request sets them, after the request's own
++// ("priority" in its slot when the request's header order names it).
++// HTTP/1.1 and HTTP/3 ignore it. (tamamo)
++func WithExtraHeaders(ctx context.Context, fields [][2]string) context.Context {
++	return context.WithValue(ctx, extraHeadersKey{}, fields)
++}
++
++// addExtraHeadersInOrder adds to hdrs an extra "priority" field that hdrs lacks and
++// that its header order names, so that sorting puts it in its slot (Safari sends it
++// before accept-encoding). The other extra fields keep going last: Firefox sends
++// "te: trailers" after every other field over HTTP/2. (tamamo)
++func addExtraHeadersInOrder(hdrs http.Header, extra [][2]string) {
++	order := hdrs[http.HeaderOrderKey]
++	for _, kv := range extra {
++		if !strings.EqualFold(kv[0], "priority") {
++			continue
++		}
++		named, present := false, false
++		for _, name := range order {
++			if strings.EqualFold(name, kv[0]) {
++				named = true
++				break
++			}
++		}
++		for k := range hdrs {
++			if strings.EqualFold(k, kv[0]) {
++				present = true
++				break
++			}
++		}
++		if named && !present {
++			hdrs[kv[0]] = []string{kv[1]}
++		}
++	}
++}
++
+ func (cc *ClientConn) encodeHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64) ([]byte, error) {
+-	cc.hbuf.Reset()
+-
++	return cc.encodeHeadersOpt(req, addGzipHeader, trailers, contentLength, false)
++}
++
++// checkHeaders (tamamo) tells whether encodeHeaders would encode the request's
++// headers, without encoding them: a request's HEADERS are encoded as they go
++// out (openStream), and a request that has invalid ones fails at once.
++func (cc *ClientConn) checkHeaders(req *http.Request, addGzipHeader bool, trailers string, contentLength int64) error {
++	_, err := cc.encodeHeadersOpt(req, addGzipHeader, trailers, contentLength, true)
++	return err
++}
++
++// encodeHeadersOpt encodes the request's headers into cc.hbuf with the HPACK
++// state, or, if dryRun (tamamo), checks them only and touches neither.
++func (cc *ClientConn) encodeHeadersOpt(req *http.Request, addGzipHeader bool, trailers string, contentLength int64, dryRun bool) ([]byte, error) {
+ 	host := req.Host
+ 	if host == "" {
+ 		host = req.URL.Host
+@@ -1746,11 +2569,11 @@
+ 				continue
+ 			}
+ 
+-			return nil, fmt.Errorf("invalid HTTP header name %q", k)
++			return nil, requestHeaderError("invalid HTTP header name %q", k)
+ 		}
+ 		for _, v := range vv {
+ 			if !httpguts.ValidHeaderFieldValue(v) {
+-				return nil, fmt.Errorf("invalid HTTP header value %q for header %q", v, k)
++				return nil, requestHeaderError("invalid HTTP header value %q for header %q", v, k)
+ 			}
+ 		}
+ 	}
+@@ -1823,6 +2646,13 @@
+ 			hdrs["accept-encoding"] = []string{"gzip, deflate, br"}
+ 		}
+ 
++		// tamamo: an extra field (WithExtraHeaders) that the header order names goes
++		// into its slot (Safari sends "priority" before accept-encoding); the others
++		// are appended below
++		if extra, ok := req.Context().Value(extraHeadersKey{}).([][2]string); ok {
++			addExtraHeadersInOrder(hdrs, extra)
++		}
++
+ 		// Formats and writes headers with f function
+ 		var didUA bool
+ 		var kvs []http.HeaderKeyValues
+@@ -1843,6 +2673,11 @@
+ 				// for skip auto headers
+ 				// header["User-Agent"] = make([]string, 0)
+ 				// header["User-Agent"] = []string{}
++				if strings.EqualFold(kv.Key, "user-agent") {
++					// tamamo: an empty User-Agent key means "send none", as in
++					// HTTP/1.1; without this the default below was still added
++					didUA = true
++				}
+ 				continue
+ 			} else if strings.EqualFold(kv.Key, "host") {
+ 				// Host is :authority, already sent.
+@@ -1899,6 +2734,23 @@
+ 			}
+ 		}
+ 
++		// tamamo: headers a browser sends only over HTTP/2 (Chrome's
++		// "priority"), appended unless the request already has them
++		if extra, ok := req.Context().Value(extraHeadersKey{}).([][2]string); ok {
++			for _, kv := range extra {
++				present := false
++				for k := range hdrs {
++					if strings.EqualFold(k, kv[0]) {
++						present = true
++						break
++					}
++				}
++				if !present {
++					f(kv[0], kv[1])
++				}
++			}
++		}
++
+ 		if !didUA {
+ 			f("user-agent", defaultUserAgent)
+ 		}
+@@ -1917,9 +2769,13 @@
+ 	if hlSize > cc.peerMaxHeaderListSize {
+ 		return nil, errRequestHeaderListSize
+ 	}
++	if dryRun {
++		return nil, nil
++	}
+ 
+ 	trace := httptrace.ContextClientTrace(req.Context())
+ 	traceHeaders := traceHasWroteHeaderField(trace)
++	cc.hbuf.Reset()
+ 
+ 	// Header list size is ok. Write the headers.
+ 	enumerateHeaders(func(name, value string) {
+@@ -1960,7 +2816,8 @@
+ 	}
+ }
+ 
+-// requires cc.mu be held.
++// requires cc.mu be held. tamamo: and cc.wmu, as the HPACK state is the
++// writer's (openStream)
+ func (cc *ClientConn) encodeTrailers(req *http.Request) ([]byte, error) {
+ 	cc.hbuf.Reset()
+ 
+@@ -2004,30 +2861,44 @@
+ func (cc *ClientConn) newStreamWithID(streamID uint32, incNext bool) *clientStream {
+ 	cs := &clientStream{
+ 		cc:        cc,
+-		ID:        streamID,
+ 		resc:      make(chan resAndError, 1),
+ 		peerReset: make(chan struct{}),
+ 		done:      make(chan struct{}),
+ 	}
++	cc.initStreamLocked(cs, streamID)
++
++	if incNext {
++		cc.nextStreamID += 2
++	}
++
++	return cs
++}
++
++func (cc *ClientConn) newStream() *clientStream {
++	return cc.newStreamWithID(cc.nextStreamID, true)
++}
++
++// initStreamLocked (tamamo): the stream takes its ID, and its flow control, and
++// is open. cc.mu is held.
++func (cc *ClientConn) initStreamLocked(cs *clientStream, streamID uint32) {
++	cs.ID = streamID
+ 	cs.flow.add(int32(cc.initialWindowSize))
+ 	cs.flow.setConnFlow(&cc.flow)
+ 	cs.inflow.add(int32(cc.streamFlow))
+ 	cs.inflow.setConnFlow(&cc.inflow)
+ 	cc.streams[cs.ID] = cs
+-
+-	if incNext {
+-		cc.nextStreamID += 2
+-	}
+-
+-	return cs
+-}
+-
+-func (cc *ClientConn) newStream() *clientStream {
+-	return cc.newStreamWithID(cc.nextStreamID, true)
+ }
+ 
+ func (cc *ClientConn) forgetStreamID(id uint32) {
+ 	cc.streamByID(id, true)
++	if cc.singleUse || cc.stuck.Load() {
++		// tamamo: a single-use connection closes once its request is done, also
++		// when the client ends the stream (a response closed early, a timeout):
++		// the read loop closes it only on a frame from the server, and it is not
++		// in the pool that CloseIdleConnections closes; a stuck one (noteStuck)
++		// as well
++		cc.closeIfIdle()
++	}
+ }
+ 
+ func (cc *ClientConn) streamByID(id uint32, andRemove bool) *clientStream {
+@@ -2037,14 +2908,11 @@
+ 	if andRemove && cs != nil && !cc.closed {
+ 		cc.lastActive = time.Now()
+ 		delete(cc.streams, id)
+-		if len(cc.streams) == 0 && cc.idleTimer != nil {
+-			cc.idleTimer.Reset(cc.idleTimeout)
+-			cc.lastIdle = time.Now()
+-		}
+ 		close(cs.done)
+ 		// Wake up checkResetOrDone via clientStream.awaitFlowControl and
+ 		// wake up RoundTrip if there is a pending request.
+-		cc.cond.Broadcast()
++		// tamamo: the idle timer starts once no queued stream is left either
++		cc.streamGoneLocked()
+ 	}
+ 
+ 	return cs
+@@ -2057,15 +2925,111 @@
+ 	closeWhenIdle bool
+ }
+ 
++// NotSentError (tamamo): the request did not go out, as the server ended the
++// new connection first, or the server did not process it (its GOAWAY or
++// REFUSED_STREAM); Err says how (a TLS alert, a reset, a GoAwayError, a
++// StreamError).
++type NotSentError struct{ Err error }
++
++// Resends (tamamo), carried by a request's context (WithResends): a request that
++// goes again on another connection after the server's GOAWAY or a failed PING
++// comes back to the caller as a ResendError, which sends it through its own
++// choice of protocol, as Chrome resends through the job controller (QUIC when
++// it fits) and Firefox through the connection manager. The count of resends
++// (maxAttempts) is kept here, for every connection the request takes. A request
++// that the server refused by a REFUSED_STREAM reset, whose connection still
++// serves, and one that a lost connection did not send stay here.
++type Resends struct{ attempts int }
++
++type resendsKey struct{}
++
++// WithResends returns ctx with a new Resends: the requests made with it share
++// its count, which a request and its resends do.
++func WithResends(ctx context.Context) context.Context {
++	return context.WithValue(ctx, resendsKey{}, new(Resends))
++}
++
++// ResendError (tamamo): Req, the request to send again on another connection,
++// at once, whatever its method: the server did not process it (Err: its
++// GoAwayError), or a failed PING ended it before its response (ErrPingFailed),
++// which the browsers resend too. Its body is the caller's.
++type ResendError struct {
++	Err error
++	Req *http.Request
++}
++
++func (e *ResendError) Error() string { return e.Err.Error() }
++func (e *ResendError) Unwrap() error { return e.Err }
++
++// http11Unprocessed (tamamo): a stream above the LastStreamID of a GOAWAY that
++// asks for HTTP/1.1, which the server did not process. The GOAWAY does not say
++// which request the server refuses, so RoundTripOpt sends it once more, on a
++// connection of its own: another request that the GOAWAY cut off goes through,
++// and the refused one meets the refusal again.
++type http11Unprocessed struct{ GoAwayError }
++
++// notProcessed: the refusal as the failure of a request that the server did not
++// process, as of one that did not go out.
++func (e http11Unprocessed) notProcessed() error { return &NotSentError{Err: e.GoAwayError} }
++
++// headersNotWritten (tamamo): roundTrip failed to write the request's HEADERS, so
++// the server has not got the request (a header block it got only in part is not
++// processed); RoundTripOpt and ClientConn.RoundTrip unwrap it. resend: the
++// connection refused the HEADERS before they went out, as it was lost (a GOAWAY,
++// its end, a write that failed): the request goes on another connection, as
++// Chrome resends a request of a connection that worked (ShouldResendRequest).
++type headersNotWritten struct {
++	err    error
++	resend bool
++}
++
++func (e headersNotWritten) Error() string { return e.err.Error() }
++
++func (e *NotSentError) Error() string { return e.Err.Error() }
++func (e *NotSentError) Unwrap() error { return e.Err }
++
++// deadReason: why the read loop of a closed connection ended, as the read loop's
++// cleanup tells its streams (a GoAwayError, io.ErrUnexpectedEOF for a plain EOF);
++// nil for a connection that is not closed, or when ctx ends first.
++func (cc *ClientConn) deadReason(ctx context.Context) error {
++	cc.mu.Lock()
++	closed := cc.closed
++	cc.mu.Unlock()
++	if !closed {
++		return nil
++	}
++	select {
++	case <-cc.readerDone: // its connection is closed: the loop ends now if not yet
++	case <-ctx.Done():
++		return nil
++	}
++	err := cc.readerErr
++	cc.mu.Lock()
++	defer cc.mu.Unlock()
++	if cc.goAway != nil && isEOFOrNetReadError(err) {
++		return GoAwayError{
++			LastStreamID: cc.goAway.LastStreamID,
++			ErrCode:      cc.goAway.ErrCode,
++			DebugData:    cc.goAwayDebug,
++		}
++	}
++	if err == io.EOF {
++		return io.ErrUnexpectedEOF
++	}
++	return err
++}
++
+ // readLoop runs in its own goroutine and reads and dispatches frames.
+ func (cc *ClientConn) readLoop() {
+ 	rl := &clientConnReadLoop{cc: cc}
+ 	defer rl.cleanup()
+ 	cc.readerErr = rl.run()
++	// tamamo: the GOAWAY goes out (upstream left it in the write buffer), with
++	// Chrome's reason where tamamo has it (goAwayConnError), as the browsers' do
+ 	if ce, ok := cc.readerErr.(ConnectionError); ok {
+-		cc.wmu.Lock()
+-		cc.fr.WriteGoAway(0, ErrCode(ce), nil)
+-		cc.wmu.Unlock()
++		cc.goAwayBeforeClose(ErrCode(ce), nil, ce)
++	} else if ge, ok := cc.readerErr.(goAwayConnError); ok {
++		cc.goAwayBeforeClose(ge.code, []byte(ge.reason), ge)
+ 	}
+ }
+ 
+@@ -2100,13 +3064,16 @@
+ 	if cc.idleTimer != nil {
+ 		cc.idleTimer.Stop()
+ 	}
++	cc.stopPings()
+ 
+ 	// Close any response bodies if the server closes prematurely.
+ 	// TODO: also do this if we've written the headers but not
+ 	// gotten a response yet.
+ 	err := cc.readerErr
+ 	cc.mu.Lock()
+-	if cc.goAway != nil && isEOFOrNetReadError(err) {
++	if cc.ping.lost.Load() {
++		err = ErrPingFailed // tamamo: closed by a PING that got no answer (pings.go)
++	} else if cc.goAway != nil && isEOFOrNetReadError(err) {
+ 		err = GoAwayError{
+ 			LastStreamID: cc.goAway.LastStreamID,
+ 			ErrCode:      cc.goAway.ErrCode,
+@@ -2124,6 +3091,14 @@
+ 		close(cs.done)
+ 	}
+ 	cc.closed = true
++	// tamamo: the requests whose HEADERS wait in the queue were not sent, and go
++	// on another connection when the connection was lost (headersNotWritten), not
++	// when it ended for an error that its GOAWAY told (goAwayBeforeClose)
++	resend := cc.ping.lost.Load() || cc.goAway != nil || isEOFOrNetReadError(cc.readerErr) ||
++		cc.readerErr == io.ErrUnexpectedEOF
++	for cs := range cc.unsent {
++		cc.refuseLocked(cs, headersNotWritten{err: err, resend: resend})
++	}
+ 	cc.cond.Broadcast()
+ 	cc.mu.Unlock()
+ }
+@@ -2139,9 +3114,31 @@
+ 		defer t.Stop()
+ 	}
+ 	for {
++		cc.waitQueueRoom() // tamamo: past maxQueuedWrites, nothing more is read
+ 		f, err := cc.fr.ReadFrame()
+ 		if t != nil {
+ 			t.Reset(readIdleTimeout)
++		}
++		if _, streamErr := err.(StreamError); (err == nil || streamErr) && cc.ping.lost.Load() {
++			// tamamo: a PING of the PingPolicy failed, and the connection closes once
++			// its GOAWAY went out (pingFailed): what the server sends meanwhile is not
++			// processed (a response, a GOAWAY that would refuse a request), as Chrome's
++			// draining session reads nothing more (SpdySession::PumpReadLoop)
++			continue
++		}
++		if !cc.answered.Load() {
++			// tamamo: a HEADERS, DATA or PUSH_PROMISE frame, also a header block that is
++			// refused as a stream error (an invalid field), as Chrome counts it before it
++			// decodes it (BufferedSpdyFramer::OnHeaders)
++			_, refused := err.(StreamError)
++			switch f.(type) {
++			case *MetaHeadersFrame, *DataFrame, *MetaPushPromiseFrame:
++				cc.answered.Store(true)
++			default:
++				if refused && cc.fr.headerBlock {
++					cc.answered.Store(true)
++				}
++			}
+ 		}
+ 		if err != nil {
+ 			cc.vlogf("http2: Transport readFrame error on conn %p: (%T) %v", cc, err, err)
+@@ -2498,15 +3495,16 @@
+ 	}
+ 
+ 	if connAdd != 0 || streamAdd != 0 {
+-		cc.wmu.Lock()
+-		defer cc.wmu.Unlock()
+-		if connAdd != 0 {
+-			cc.fr.WriteWindowUpdate(0, mustUint31(connAdd))
+-		}
+-		if streamAdd != 0 {
+-			cc.fr.WriteWindowUpdate(cs.ID, mustUint31(streamAdd))
+-		}
+-		cc.bw.Flush()
++		// tamamo: queued under mu, written without it (frameQueue)
++		cc.queueWrite(func() error {
++			if connAdd != 0 {
++				cc.fr.WriteWindowUpdate(0, mustUint31(connAdd))
++			}
++			if streamAdd != 0 {
++				cc.fr.WriteWindowUpdate(cs.ID, mustUint31(streamAdd))
++			}
++			return nil
++		}, false)
+ 	}
+ 
+ 	return
+@@ -2523,18 +3521,24 @@
+ 
+ 	if unread > 0 || !serverSentStreamEnd {
+ 		cc.mu.Lock()
+-		cc.wmu.Lock()
+ 		if !serverSentStreamEnd {
+-			cc.fr.WriteRSTStream(cs.ID, ErrCodeCancel)
+ 			cs.didReset = true
+ 		}
+ 		// Return connection-level flow control.
+ 		if unread > 0 {
+ 			cc.inflow.add(int32(unread))
+-			cc.fr.WriteWindowUpdate(0, uint32(unread))
+-		}
+-		cc.bw.Flush()
+-		cc.wmu.Unlock()
++		}
++		// tamamo: queued under mu, after the stream's WINDOW_UPDATEs, and written
++		// without it (frameQueue)
++		cc.queueWrite(func() error {
++			if !serverSentStreamEnd {
++				cc.fr.WriteRSTStream(cs.ID, ErrCodeCancel)
++			}
++			if unread > 0 {
++				cc.fr.WriteWindowUpdate(0, uint32(unread))
++			}
++			return nil
++		}, false)
+ 		cc.mu.Unlock()
+ 	}
+ 
+@@ -2571,10 +3575,8 @@
+ 			cc.inflow.add(int32(f.Length))
+ 			cc.mu.Unlock()
+ 
+-			cc.wmu.Lock()
+-			cc.fr.WriteWindowUpdate(0, uint32(f.Length))
+-			cc.bw.Flush()
+-			cc.wmu.Unlock()
++			// tamamo: the read loop waits for no write (frameQueue)
++			cc.queueWrite(func() error { return cc.fr.WriteWindowUpdate(0, uint32(f.Length)) }, false)
+ 		}
+ 
+ 		return nil
+@@ -2624,14 +3626,18 @@
+ 		}
+ 		if refund > 0 {
+ 			cc.inflow.add(int32(refund))
+-			cc.wmu.Lock()
+-			cc.fr.WriteWindowUpdate(0, uint32(refund))
+ 			if !didReset {
+ 				cs.inflow.add(int32(refund))
+-				cc.fr.WriteWindowUpdate(cs.ID, uint32(refund))
+-			}
+-			cc.bw.Flush()
+-			cc.wmu.Unlock()
++			}
++			// tamamo: the read loop waits for no write; queued under mu, before a
++			// RST_STREAM of the stream (frameQueue)
++			cc.queueWrite(func() error {
++				cc.fr.WriteWindowUpdate(0, uint32(refund))
++				if !didReset {
++					cc.fr.WriteWindowUpdate(cs.ID, uint32(refund))
++				}
++				return nil
++			}, false)
+ 		}
+ 		cc.mu.Unlock()
+ 
+@@ -2717,6 +3723,13 @@
+ 			cc.maxFrameSize = s.Val
+ 		case SettingMaxConcurrentStreams:
+ 			cc.maxConcurrentStreams = s.Val
++			// tamamo: at most the browser's cap, and the requests waiting for a
++			// stream take the ones it allows now, as Chrome's HandleSetting
++			// (ProcessPendingStreamRequests) and Firefox's ProcessPending
++			if m := cc.t.Streams.Max; m > 0 && s.Val > m {
++				cc.maxConcurrentStreams = m
++			}
++			cc.cond.Broadcast()
+ 		case SettingMaxHeaderListSize:
+ 			cc.peerMaxHeaderListSize = uint64(s.Val)
+ 		case SettingInitialWindowSize:
+@@ -2776,13 +3789,12 @@
+ 		return err
+ 	}
+ 
+-	cc.wmu.Lock()
+-	defer cc.wmu.Unlock()
+-
+-	cc.fr.WriteSettingsAck()
+-	cc.bw.Flush()
+-
+-	return cc.werr
++	// tamamo: the read loop waits for no write; queued under mu, after the HEADERS
++	// encoded before these settings and before those encoded after them
++	// (frameQueue). A write that fails closes the connection (writeQueued).
++	cc.queueWrite(cc.fr.WriteSettingsAck, false)
++
++	return nil
+ }
+ 
+ func (rl *clientConnReadLoop) processWindowUpdate(f *WindowUpdateFrame) error {
+@@ -2808,7 +3820,7 @@
+ }
+ 
+ func (rl *clientConnReadLoop) processResetStream(f *RSTStreamFrame) error {
+-	cs := rl.cc.streamByID(f.StreamID, true)
++	cs := rl.cc.streamByID(f.StreamID, false)
+ 	if cs == nil {
+ 		// TODO: return error if server tries to RST_STEAM an idle stream
+ 		return nil
+@@ -2824,7 +3836,18 @@
+ 		cs.resetErr = err
+ 		close(cs.peerReset)
+ 		cs.bufPipe.CloseWithError(err)
+-		cs.cc.cond.Broadcast() // wake up checkResetOrDone via clientStream.awaitFlowControl
++	}
++	// tamamo: the stream is done (cs.done) after its reset is told: the body's
++	// writer, which checks the reset first (checkResetOrDone), would otherwise
++	// report errStreamClosed between the two, and the request would end with it
++	// instead of the reset (a REFUSED_STREAM that goes again)
++	rl.cc.streamByID(f.StreamID, true)
++	cs.cc.cond.Broadcast() // wake up checkResetOrDone via clientStream.awaitFlowControl
++	if rl.cc.singleUse || rl.cc.stuck.Load() {
++		// tamamo: a single-use (or stuck) connection closes once its request is
++		// done: the request, woken by the reset above, may have looked before the
++		// stream was removed, and found it busy
++		rl.cc.closeIfIdle()
+ 	}
+ 
+ 	return nil
+@@ -2849,26 +3872,50 @@
+ 		}
+ 		cc.mu.Unlock()
+ 	}
+-	cc.wmu.Lock()
+-	if err := cc.fr.WritePing(false, p); err != nil {
+-		cc.wmu.Unlock()
+-
+-		return err
+-	}
+-	if err := cc.bw.Flush(); err != nil {
+-		cc.wmu.Unlock()
+-
+-		return err
+-	}
+-	cc.wmu.Unlock()
+-	select {
+-	case <-c:
+-		return nil
+-	case <-ctx.Done():
+-		return ctx.Err()
+-	case <-cc.readerDone:
+-		// connection closed
+-		return cc.readerErr
++	// tamamo: queued, and written without the caller, which waits for its context
++	// even when a write is stuck (frameQueue). A PING whose caller gave up before it
++	// went out is not sent, and is removed from cc.pings; one that went out stays
++	// there for its ACK, which would otherwise be unexpected (pingAcked).
++	sent := false // guarded by cc.mu
++	w := cc.queueWaited(func() error {
++		cc.mu.Lock()
++		_, wanted := cc.pings[p]
++		sent = wanted
++		cc.mu.Unlock()
++		if !wanted {
++			return nil
++		}
++		if err := cc.fr.WritePing(false, p); err != nil {
++			return err
++		}
++		return cc.bw.Flush()
++	})
++	forget := func(always bool) {
++		cc.mu.Lock()
++		if always || !sent {
++			delete(cc.pings, p)
++		}
++		cc.mu.Unlock()
++	}
++	written := w.done
++	for {
++		select {
++		case <-written:
++			if w.err != nil {
++				forget(true)
++				return w.err
++			}
++			written = nil
++		case <-c:
++			return nil
++		case <-ctx.Done():
++			forget(false)
++			return ctx.Err()
++		case <-cc.readerDone:
++			// connection closed
++			forget(true)
++			return cc.readerErr
++		}
+ 	}
+ }
+ 
+@@ -2881,18 +3928,19 @@
+ 		if c, ok := cc.pings[f.Data]; ok {
+ 			close(c)
+ 			delete(cc.pings, f.Data)
++		} else if err := cc.pingAcked(); err != nil { // tamamo: a PING of the PingPolicy
++			return err
+ 		}
+ 
+ 		return nil
+ 	}
++	// tamamo: the read loop waits for no write (frameQueue); a write that fails
++	// closes the connection (writeQueued)
+ 	cc := rl.cc
+-	cc.wmu.Lock()
+-	defer cc.wmu.Unlock()
+-	if err := cc.fr.WritePing(true, f.Data); err != nil {
+-		return err
+-	}
+-
+-	return cc.bw.Flush()
++	data := f.Data
++	cc.queueWrite(func() error { return cc.fr.WritePing(true, data) }, false)
++
++	return nil
+ }
+ 
+ func (rl *clientConnReadLoop) processPushPromise(f *MetaPushPromiseFrame) error {
+@@ -2979,10 +4027,8 @@
+ 	// HTTP community comes up with some. But currently for
+ 	// RST_STREAM there's no equivalent to GOAWAY frame's debug
+ 	// data, and the error codes are all pretty vague ("cancel").
+-	cc.wmu.Lock()
+-	cc.fr.WriteRSTStream(streamID, code)
+-	cc.bw.Flush()
+-	cc.wmu.Unlock()
++	// tamamo: the read loop, which sends some, waits for no write (frameQueue)
++	cc.queueWrite(func() error { return cc.fr.WriteRSTStream(streamID, code) }, false)
+ }
+ 
+ var (
+@@ -3046,10 +4092,19 @@
+ 	if body == nil {
+ 		return
+ 	}
+-	resc := make(chan error, 1)
++	// tamamo: room for cancel's nil and fn's result, as fn may still run once
++	// cancel stopped the timer (on100)
++	resc := make(chan error, 2)
+ 	s.resc = resc
+ 	s.fn = func() {
+ 		cs.cc.mu.Lock()
++		// tamamo: a request that stopped its body's writer before it started
++		// (stopBodyWrite) keeps its body unread, and closes it, or retries with it
++		if stop := cs.stopReqBody; stop != nil {
++			cs.cc.mu.Unlock()
++			resc <- stop
++			return
++		}
+ 		cs.startedWrite = true
+ 		cs.cc.mu.Unlock()
+ 		resc <- cs.writeRequestBody(body, cs.req.Body)
+@@ -3166,7 +4221,7 @@
+ 	ci := httptrace.GotConnInfo{Conn: cc.tconn}
+ 	ci.Reused = reused
+ 	cc.mu.Lock()
+-	ci.WasIdle = len(cc.streams) == 0 && reused
++	ci.WasIdle = len(cc.streams) == 0 && len(cc.unsent) == 0 && reused
+ 	if ci.WasIdle && !cc.lastActive.IsZero() {
+ 		ci.IdleTime = time.Now().Sub(cc.lastActive)
+ 	}
+diff --git a/http2/writequeue.go b/http2/writequeue.go
+new file mode 100644
+--- /dev/null
++++ b/http2/writequeue.go
+@@ -0,0 +1,216 @@
++package http2
++
++// tamamo: the frames that go out without the read loop, or a holder of cc.mu,
++// waiting for a write.
++
++import (
++	"sync"
++	"time"
++)
++
++// maxQueuedWrites bounds the queue: past it the read loop reads no more until
++// the queue is written (waitQueueRoom), as x/net's server takes no more control
++// frames past its maxQueuedControlFrames, 10000.
++const maxQueuedWrites = 10000
++
++// frameQueue (tamamo) holds the frames that the read loop sends, the
++// acknowledgements of SETTINGS and PING, WINDOW_UPDATEs and RST_STREAMs, and the
++// frames decided under cc.mu: a request's HEADERS, whose stream ID and HPACK
++// state are taken as they go out (openStream), a response body's WINDOW_UPDATE
++// and RST_STREAM, the GOAWAY of Shutdown. A write can take long: a request body written to a server
++// that reads slowly holds cc.wmu for as long as a DATA frame takes, and one that
++// stopped reading holds it until the connection is closed. A read loop waiting
++// for it reads nothing meanwhile, and a PING of the PingPolicy fails on a
++// connection that works; a holder of cc.mu waiting for it holds the read loop as
++// well. So these frames are queued, in the order of cc.mu where they are decided
++// under it, and written by a goroutine of their own, or by the next writer ahead
++// of its frames: Chrome's reads never wait for writes, and its write queue sends
++// such frames ahead of the requests' DATA (SpdyWriteQueue).
++//
++// Lock order: cc.wmu, cc.mu, mu: a queued write may take cc.mu (openStream),
++// and nothing holds cc.mu while it waits for cc.wmu. Nothing waits for another
++// lock, or writes, while it holds mu.
++type frameQueue struct {
++	mu      sync.Mutex
++	taken   sync.Cond // on mu: writes were taken from the queue
++	writes  []*queuedWrite
++	writing bool // writeQueued runs, and writes the queue until it is empty
++}
++
++// queuedWrite is a write of frames on the queue.
++type queuedWrite struct {
++	write func() error
++	err   error         // its result, once written; cc.wmu guards it, or done once closed
++	done  chan struct{} // closed once written (queueWaited)
++}
++
++// queueWrite puts a write of frames at the end of the queue and returns it.
++// Unless await, the queue is written on a goroutine of its own (writeQueued, one
++// at a time); with await, the caller writes it (awaitWrite). It waits for no lock
++// but the queue's.
++func (cc *ClientConn) queueWrite(write func() error, await bool) *queuedWrite {
++	w := &queuedWrite{write: write}
++	cc.enqueue(w, await)
++	return w
++}
++
++// queueWaited puts a write of frames at the end of the queue, has it written on
++// a goroutine of its own (writeQueued), and returns it: its done is closed once
++// it is written. Its caller waits for it, or for the end of its request: a
++// request's HEADERS wait for a frame being written to a server that stopped
++// reading, which ends only with the connection, and the request ends by its
++// context or timeout meanwhile (roundTrip), as Chrome's requests end with their
++// frames still queued. It waits for no lock but the queue's.
++func (cc *ClientConn) queueWaited(write func() error) *queuedWrite {
++	w := &queuedWrite{write: write, done: make(chan struct{})}
++	cc.enqueue(w, false)
++	return w
++}
++
++func (cc *ClientConn) enqueue(w *queuedWrite, await bool) {
++	q := &cc.wq
++	q.mu.Lock()
++	q.writes = append(q.writes, w)
++	start := !await && !q.writing
++	if start {
++		q.writing = true
++	}
++	q.mu.Unlock()
++	if start {
++		go cc.writeQueued()
++	}
++}
++
++// writeQueued writes the queue until it is empty. A connection whose writes
++// failed is closed, and its read loop ends (cleanup), as it did when it wrote an
++// acknowledgement itself and its write failed.
++func (cc *ClientConn) writeQueued() {
++	cc.wmu.Lock()
++	cc.writeQueueLocked(true)
++	cc.wmu.Unlock()
++	if cc.wfailed.Load() {
++		cc.closeConn()
++	}
++}
++
++// lockWrite takes cc.wmu and writes what the queue holds: a frame queued before
++// a write goes out before it.
++func (cc *ClientConn) lockWrite() {
++	cc.wmu.Lock()
++	cc.writeQueueLocked(false)
++}
++
++// awaitWrite writes w, queued with await, and the queue up to it, and returns
++// its result.
++func (cc *ClientConn) awaitWrite(w *queuedWrite) error {
++	cc.lockWrite()
++	defer cc.wmu.Unlock()
++	return w.err
++}
++
++// writeQueueLocked writes what the queue holds; if last, until the queue is
++// empty, and writeQueued ends. cc.wmu is held.
++func (cc *ClientConn) writeQueueLocked(last bool) {
++	if cc.werr != nil && !cc.wfailed.Load() {
++		// werr set other than by a write (tests)
++		werr := cc.werr
++		cc.wfailErr.Store(&werr)
++		cc.wfailed.Store(true)
++	}
++	q := &cc.wq
++	for {
++		q.mu.Lock()
++		ws := q.writes
++		q.writes = nil
++		if len(ws) == 0 {
++			if last {
++				q.writing = false
++			}
++			q.mu.Unlock()
++			return
++		}
++		q.taken.Broadcast()
++		q.mu.Unlock()
++		for _, w := range ws {
++			w.err = w.write()
++		}
++		cc.bw.Flush()
++		for _, w := range ws {
++			if w.done != nil {
++				close(w.done)
++			}
++		}
++		if !last {
++			return
++		}
++	}
++}
++
++// waitQueueRoom: the read loop, before it reads a frame, waits while the queue
++// is full.
++func (cc *ClientConn) waitQueueRoom() {
++	q := &cc.wq
++	q.mu.Lock()
++	for len(q.writes) >= maxQueuedWrites {
++		if q.taken.L == nil {
++			q.taken.L = &q.mu
++		}
++		q.taken.Wait()
++	}
++	q.mu.Unlock()
++}
++
++// failedWriter notes the first write error of a connection where it is read
++// without cc.wmu (cc.wfailed, writeErr), and when the write in progress began
++// or last moved on (cc.writingSince, noteStuck): it writes at most
++// progressChunk bytes at a time, so that a slow uplink moving a large write on
++// is told from a server that stopped reading.
++type failedWriter struct {
++	stickyErrWriter
++	cc *ClientConn
++}
++
++// progressChunk: the largest TLS record's data, so that the pieces go out in
++// the records of the whole write (full ones from the start, without Go's
++// dynamic record sizing, as tamamo's connections). An uplink slower than
++// progressChunk per stuckWriteAfter (16 KiB/s) looks like a server that stopped
++// reading: smaller pieces would cut the records short.
++const progressChunk = 16 << 10
++
++func (w failedWriter) Write(p []byte) (n int, err error) {
++	cc := w.cc
++	for len(p) > 0 && err == nil {
++		cc.writingSince.Store(monoNow())
++		chunk := p
++		if len(chunk) > progressChunk {
++			chunk = chunk[:progressChunk]
++		}
++		var m int
++		m, err = w.stickyErrWriter.Write(chunk)
++		n += m
++		p = p[m:]
++	}
++	cc.writingSince.Store(0)
++	if err != nil && !cc.wfailed.Load() {
++		cc.wfailErr.Store(&err)
++		cc.wfailed.Store(true)
++	}
++	return n, err
++}
++
++// writeErr: the error of the connection's failed write (cc.wfailed), read
++// without cc.wmu.
++func (cc *ClientConn) writeErr() error {
++	if p := cc.wfailErr.Load(); p != nil {
++		return *p
++	}
++	return errClientConnUnusable
++}
++
++// monoBase is the origin of monoNow.
++var monoBase = time.Now()
++
++// monoNow is the monotonic time in nanoseconds since monoBase, never 0.
++func monoNow() int64 {
++	return int64(time.Since(monoBase)) + 1
++}
+diff --git a/httptrace/trace.go b/httptrace/trace.go
+--- a/httptrace/trace.go
++++ b/httptrace/trace.go
+@@ -26,6 +26,14 @@
+ func ContextClientTrace(ctx context.Context) *ClientTrace {
+ 	trace, _ := ctx.Value(clientEventContextKey{}).(*ClientTrace)
+ 	return trace
++}
++
++// WithoutClientTrace returns a new context based on the provided parent ctx
++// with no ClientTrace: a request made with it, such as a proxy's CONNECT on
++// the way to the request's connection, reports nothing to the hooks of ctx.
++// (tamamo)
++func WithoutClientTrace(ctx context.Context) context.Context {
++	return context.WithValue(ctx, clientEventContextKey{}, (*ClientTrace)(nil))
+ }
+ 
+ // WithClientTrace returns a new context based on the provided parent
+diff --git a/request.go b/request.go
+--- a/request.go
++++ b/request.go
+@@ -14,6 +14,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"maps"
+ 	"mime"
+ 	"mime/multipart"
+ 	"net"
+@@ -544,6 +545,27 @@
+ // the Request.
+ var errMissingHost = errors.New("http: Request.Write on Request with no Host or URL set")
+ 
++// h1HeaderOrderKey: see WithH1HeaderOrder (tamamo).
++type h1HeaderOrderKey struct{}
++
++// WithH1HeaderOrder returns a context whose requests written over HTTP/1.1 take this
++// header order (lowercase names) in place of the one under HeaderOrderKey; HTTP/2 and
++// HTTP/3 keep that one. A nil order cancels an outer one. (tamamo)
++func WithH1HeaderOrder(ctx context.Context, order []string) context.Context {
++	return context.WithValue(ctx, h1HeaderOrderKey{}, order)
++}
++
++// headerFold: the values of the field of h named name in any spelling, and whether
++// there is one.
++func headerFold(h Header, name string) ([]string, bool) {
++	for k, v := range h {
++		if strings.EqualFold(k, name) {
++			return v, true
++		}
++	}
++	return nil, false
++}
++
+ // extraHeaders may be nil
+ // waitForContinue may be nil
+ // always closes body
+@@ -585,7 +607,13 @@
+ 
+ 	ruri := r.URL.RequestURI()
+ 	if usingProxy && r.URL.Scheme != "" && r.URL.Opaque == "" {
+-		ruri = r.URL.Scheme + "://" + host + ruri
++		// tamamo: the proxy connects to the host of the URL, as with curl and
++		// requests; the Host header (r.Host) may name another
++		target := host
++		if h := removeZone(cleanHost(r.URL.Host)); h != "" {
++			target = h
++		}
++		ruri = r.URL.Scheme + "://" + target + ruri
+ 	} else if r.Method == "CONNECT" && r.URL.Path == "" {
+ 		// CONNECT requests normally give just the host and port, not a full URL.
+ 		ruri = host
+@@ -622,14 +650,13 @@
+ 		r.Header = make(Header)
+ 	}
+ 
+-	if _, ok := r.Header["Host"]; !ok {
+-		if _, ok := r.Header["host"]; !ok {
+-			r.Header.Set("Host", host)
+-		}
++	// in any spelling ("HOST" too): a second one would be sent otherwise
++	if _, ok := headerFold(r.Header, "Host"); !ok {
++		r.Header.Set("Host", host)
+ 	}
+ 
+ 	// if user agent field is not present, add it
+-	if uaCap, uaLow := r.Header["User-Agent"], r.Header["user-agent"]; uaCap == nil && uaLow == nil {
++	if ua, _ := headerFold(r.Header, "User-Agent"); ua == nil {
+ 		r.Header.Set("User-Agent", "Go-http-client/1.1")
+ 	}
+ 
+@@ -643,7 +670,14 @@
+ 		return err
+ 	}
+ 
+-	err = r.Header.write(w, trace)
++	// tamamo: the HTTP/1.1 order of the request (WithH1HeaderOrder), on a copy of the map
++	hdr := r.Header
++	if order, _ := r.Context().Value(h1HeaderOrderKey{}).([]string); len(order) > 0 {
++		hdr = make(Header, len(r.Header))
++		maps.Copy(hdr, r.Header)
++		hdr[HeaderOrderKey] = order
++	}
++	err = hdr.write(w, trace)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -692,7 +726,9 @@
+ 	closed = true
+ 	err = tw.writeBody(w)
+ 	if err != nil {
+-		if tw.bodyReadError == err {
++		// tamamo: errors.Is, as bodyReader saves the reader's own error and a plain TCP
++		// connection's ReadFrom wraps it in an OpError
++		if tw.bodyReadError != nil && errors.Is(err, tw.bodyReadError) {
+ 			err = requestBodyReadError{err}
+ 		}
+ 		return err
+diff --git a/transfer.go b/transfer.go
+--- a/transfer.go
++++ b/transfer.go
+@@ -451,16 +451,29 @@
+ 	return err
+ }
+ 
+-// doBodyCopy wraps a copy operation, with any resulting error also
+-// being saved in bodyReadError.
++// doBodyCopy wraps a copy operation, with any error from reading src
++// saved in bodyReadError.
+ //
+ // This function is only intended for use in writeBody.
+ func (t *transferWriter) doBodyCopy(dst io.Writer, src io.Reader) (n int64, err error) {
+-	n, err = io.Copy(dst, src)
++	return io.Copy(dst, bodyReader{src, t})
++}
++
++// bodyReader (tamamo) saves the errors of reading the body in bodyReadError. Before,
++// doBodyCopy saved any error of the copy, so a write to a connection that the read
++// loop had closed (a TLS 1.3 proxy refusing the client certificate) counted as the
++// body's error and hid the read loop's reason.
++type bodyReader struct {
++	r io.Reader
++	t *transferWriter
++}
++
++func (b bodyReader) Read(p []byte) (int, error) {
++	n, err := b.r.Read(p)
+ 	if err != nil && err != io.EOF {
+-		t.bodyReadError = err
+-	}
+-	return
++		b.t.bodyReadError = err
++	}
++	return n, err
+ }
+ 
+ // unwrapBodyReader unwraps the body's inner reader if it's a
+diff --git a/transport.go b/transport.go
+--- a/transport.go
++++ b/transport.go
+@@ -11,7 +11,6 @@
+ 
+ import (
+ 	"bufio"
+-	"bytes"
+ 	"compress/zlib"
+ 	"container/list"
+ 	"context"
+@@ -2038,7 +2037,7 @@
+ 		if pc.nwrite == startBytesWritten {
+ 			return nothingWrittenError{err}
+ 		}
+-		return fmt.Errorf("net/http: HTTP/1.x transport connection broken: %v", err)
++		return fmt.Errorf("net/http: HTTP/1.x transport connection broken: %w", err)
+ 	}
+ 	return err
+ }
+@@ -2188,11 +2187,10 @@
+ 		resp.Body = body
+ 
+ 		if rc.addedGzip {
++			// tamamo: the headers stay as the server sent them (Content-Encoding,
++			// Content-Length of the encoded body), like HTTP/2 here and requests; the
++			// body is decoded (resp.Uncompressed)
+ 			resp.Body = DecompressBody(resp)
+-			resp.Header.Del("Content-Encoding")
+-			resp.Header.Del("Content-Length")
+-			resp.ContentLength = -1
+-			resp.Uncompressed = true
+ 		}
+ 
+ 		select {
+@@ -2247,8 +2245,34 @@
+ 		// common case.
+ 		pc.closeLocked(errServerClosedIdle)
+ 	} else {
+-		pc.closeLocked(fmt.Errorf("readLoopPeekFailLocked: %v", peekErr))
+-	}
++		pc.closeLocked(&peekFailure{peekErr})
++	}
++}
++
++// peekFailure (tamamo): the read loop's error that closed an idle connection, such
++// as the TLS alert of an https:// proxy that refuses the client certificate.
++type peekFailure struct{ err error }
++
++func (e *peekFailure) Error() string { return e.err.Error() }
++func (e *peekFailure) Unwrap() error { return e.err }
++
++// withPeekFailure (tamamo): a write that failed as the read loop had closed the
++// connection (net.ErrClosed) as the read loop's error, which says why.
++func (pc *persistConn) withPeekFailure(err error) error {
++	if !errors.Is(err, net.ErrClosed) {
++		return err
++	}
++	pc.mu.Lock()
++	closed := pc.closed
++	pc.mu.Unlock()
++	var peek *peekFailure
++	if !errors.As(closed, &peek) {
++		return err
++	}
++	if _, ok := err.(nothingWrittenError); ok {
++		return nothingWrittenError{peek}
++	}
++	return peek
+ }
+ 
+ // is408Message reports whether buf has the prefix of an
+@@ -2379,6 +2403,10 @@
+ // nothingWrittenError wraps a write errors which ended up writing zero bytes.
+ type nothingWrittenError struct {
+ 	error
++}
++
++func (nwe nothingWrittenError) Unwrap() error {
++	return nwe.error
+ }
+ 
+ func (pc *persistConn) writeLoop() {
+@@ -2547,7 +2575,10 @@
+ 	// requested it.
+ 
+ 	requestedGzip := false
++	// tamamo: an Accept-Encoding key without values means "omit", no default either
++	_, omitAE := req.Header["Accept-Encoding"]
+ 	if !pc.t.DisableCompression &&
++		!omitAE &&
+ 		req.Header.Get("Accept-Encoding") == "" &&
+ 		req.Header.get("accept-encoding") == "" &&
+ 		req.Header.Get("Range") == "" &&
+@@ -2624,7 +2655,8 @@
+ 				req.logf("writeErrCh resv: %T/%#v", err, err)
+ 			}
+ 			if err != nil {
+-				pc.close(fmt.Errorf("write error: %v", err))
++				err = pc.withPeekFailure(err)
++				pc.close(fmt.Errorf("write error: %w", err))
+ 				return nil, pc.mapRoundTripError(req, startBytesWritten, err)
+ 			}
+ 			if d := pc.t.ResponseHeaderTimeout; d > 0 {
+@@ -2880,6 +2912,36 @@
+ 	return DecompressBodyByType(res.Body, ce)
+ }
+ 
++// ReplaceCompressedBody (tamamo): if rc is a decompressing reader returned by
++// DecompressBodyByType and not read yet, it reads from f(body) instead of body, and
++// the result is true. A caller can then close the transport body itself, which is
++// safe during a Read (closing a zstd decoder during a Read is not).
++func ReplaceCompressedBody(rc io.ReadCloser, f func(io.ReadCloser) io.ReadCloser) bool {
++	switch r := rc.(type) {
++	case *gzipReader:
++		if r.zr == nil && r.zerr == nil {
++			r.body = f(r.body)
++			return true
++		}
++	case *brReader:
++		if r.zr == nil && r.zerr == nil {
++			r.body = f(r.body)
++			return true
++		}
++	case *zstdReader:
++		if r.zr == nil && r.zerr == nil {
++			r.body = f(r.body)
++			return true
++		}
++	case *deflateReader:
++		if r.r == nil && r.err == nil {
++			r.body = f(r.body)
++			return true
++		}
++	}
++	return false
++}
++
+ func DecompressBodyByType(body io.ReadCloser, contentType string) io.ReadCloser {
+ 	switch contentType {
+ 	case "gzip":
+@@ -2891,7 +2953,7 @@
+ 			body: body,
+ 		}
+ 	case "deflate":
+-		return identifyDeflate(body)
++		return &deflateReader{body: body}
+ 	case "zstd":
+ 		return &zstdReader{
+ 			body: body,
+@@ -2999,50 +3061,60 @@
+ 	return br.body.Close()
+ }
+ 
+-type zlibDeflateReader struct {
+-	_    incomparable
+-	body io.ReadCloser
+-	zr   io.ReadCloser
+-	err  error
+-}
+-
+-func (z *zlibDeflateReader) Read(p []byte) (n int, err error) {
+-	if z.err != nil {
+-		return 0, z.err
+-	}
+-	if z.zr == nil {
+-		z.zr, err = zlib.NewReader(z.body)
+-		if err != nil {
+-			z.err = err
+-			return 0, z.err
+-		}
+-	}
+-	return z.zr.Read(p)
+-}
+-
+-func (z *zlibDeflateReader) Close() error {
+-	return z.zr.Close()
+-}
+-
++// deflateReader (tamamo): Content-Encoding deflate, zlib-wrapped (RFC 1950) or
++// raw (RFC 1951, sent by some servers), told apart on the first Read. Upstream read
++// the whole body as soon as the response arrived: inside the HTTP/1.1 read loop that
++// deadlocked (the body's EOF waits for that loop), and it bypassed size limits.
+ type deflateReader struct {
+ 	_    incomparable
+ 	body io.ReadCloser
+-	r    io.ReadCloser
++	r    io.Reader // zlib or flate reader, set on the first Read
++	src  *bufio.Reader
+ 	err  error
+ }
++
++// maxDeflateTail bounds what is read after the end of a deflate stream.
++const maxDeflateTail = 64 << 10
+ 
+ func (dr *deflateReader) Read(p []byte) (n int, err error) {
+ 	if dr.err != nil {
+ 		return 0, dr.err
+ 	}
+ 	if dr.r == nil {
+-		dr.r = flate.NewReader(dr.body)
+-	}
+-	return dr.r.Read(p)
++		br := bufio.NewReader(dr.body)
++		dr.src = br
++		head, _ := br.Peek(2)
++		switch {
++		case len(head) < 2:
++			dr.r = br // empty or truncated: as received
++		case head[0]&0x0f == 8 && (uint16(head[0])<<8|uint16(head[1]))%31 == 0:
++			zr, err := zlib.NewReader(br)
++			if err != nil {
++				dr.err = err
++				return 0, err
++			}
++			dr.r = zr
++		default:
++			dr.r = flate.NewReader(br)
++		}
++	}
++	n, err = dr.r.Read(p)
++	if err == io.EOF && dr.src != nil {
++		// the deflate stream ended: read the body to its end as gzip's multistream
++		// reader does, so a fully read response is not cut short on Close (an
++		// HTTP/3 STOP_SENDING, a dropped HTTP/1.1 connection) when the end of the
++		// stream arrives after the data (tamamo)
++		_, _ = io.Copy(io.Discard, io.LimitReader(dr.src, maxDeflateTail))
++		dr.src = nil
++	}
++	return n, err
+ }
+ 
+ func (dr *deflateReader) Close() error {
+-	return dr.r.Close()
++	if c, ok := dr.r.(io.Closer); ok {
++		_ = c.Close() // the decompressor only; it does not close the body
++	}
++	return dr.body.Close()
+ }
+ 
+ // zstdReader wraps a response body so it can lazily
+@@ -3068,47 +3140,12 @@
+ }
+ 
+ func (zs *zstdReader) Close() error {
++	// tamamo: the body first. The decoder's goroutine may be blocked reading it,
++	// and zstd.Decoder.Close waits for that goroutine (upstream closed it second: a
++	// close during a stalled body hung)
++	err := zs.body.Close()
+ 	if zs.zr != nil {
+ 		zs.zr.Close() // zs.zr.Close() does not return a value, hence it's not checked for an error
+ 	}
+-
+-	// Close body and return error
+-	return zs.body.Close()
+-}
+-
+-const (
+-	zlibMethodDeflate = 0x78
+-	zlibLevelDefault  = 0x9C
+-	zlibLevelLow      = 0x01
+-	zlibLevelMedium   = 0x5E
+-	zlibLevelBest     = 0xDA
+-)
+-
+-func identifyDeflate(body io.ReadCloser) io.ReadCloser {
+-	var header [2]byte
+-	_, err := io.ReadFull(body, header[:])
+-	if err != nil {
+-		return body
+-	}
+-
+-	if header[0] == zlibMethodDeflate &&
+-		(header[1] == zlibLevelDefault || header[1] == zlibLevelLow || header[1] == zlibLevelMedium || header[1] == zlibLevelBest) {
+-		return &zlibDeflateReader{
+-			body: prependBytesToReadCloser(header[:], body),
+-		}
+-	} else if header[0] == zlibMethodDeflate {
+-		return &deflateReader{
+-			body: prependBytesToReadCloser(header[:], body),
+-		}
+-	}
+-	return body
+-}
+-
+-func prependBytesToReadCloser(b []byte, r io.ReadCloser) io.ReadCloser {
+-	w := new(bytes.Buffer)
+-	w.Write(b)
+-	io.Copy(w, r)
+-	defer r.Close()
+-
+-	return io.NopCloser(w)
+-}
++	return err
++}

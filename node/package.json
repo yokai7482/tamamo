@@ -1,0 +1,36 @@
+{
+  "name": "tamamo",
+  "version": "0.6.1",
+  "description": "HTTP client for Node.js that sends requests with the TLS, HTTP/2, HTTP/3 and header fingerprints of real browsers and apps (the tamamo native library).",
+  "license": "MIT",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "require": "./index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "index.mjs",
+    "index.d.ts",
+    "lib/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "scripts": {
+    "test": "node --test --test-concurrency=1"
+  },
+  "dependencies": {
+    "koffi": "^3.5.1"
+  }
+}

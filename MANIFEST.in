@@ -1,0 +1,7 @@
+include go.mod go.sum *.go
+recursive-include native *.go *.json *.patch
+recursive-include scripts *.py *.ps1 *.sh
+recursive-include tamamo *.py *.typed *.so *.dylib *.dll
+recursive-include docs *.md
+recursive-include examples *.py *.md *.go go.mod go.sum
+include *.md LICENSE UPSTREAM-LICENSE

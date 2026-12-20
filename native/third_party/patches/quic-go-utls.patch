@@ -1,0 +1,2934 @@
+# github.com/bogdanfinn/quic-go-utls v1.0.10-utls
+diff --git a/buffer_pool.go b/buffer_pool.go
+--- a/buffer_pool.go
++++ b/buffer_pool.go
+@@ -55,7 +55,7 @@
+ func (b *packetBuffer) Cap() protocol.ByteCount { return protocol.ByteCount(cap(b.Data)) }
+ 
+ func (b *packetBuffer) putBack() {
+-	if cap(b.Data) == protocol.MaxPacketBufferSize {
++	if cap(b.Data) == protocol.MaxReceivePacketSize {
+ 		bufferPool.Put(b)
+ 		return
+ 	}
+@@ -84,7 +84,7 @@
+ 
+ func init() {
+ 	bufferPool.New = func() any {
+-		return &packetBuffer{Data: make([]byte, 0, protocol.MaxPacketBufferSize)}
++		return &packetBuffer{Data: make([]byte, 0, protocol.MaxReceivePacketSize)}
+ 	}
+ 	largeBufferPool.New = func() any {
+ 		return &packetBuffer{Data: make([]byte, 0, protocol.MaxLargePacketBufferSize)}
+diff --git a/chaos.go b/chaos.go
+new file mode 100644
+--- /dev/null
++++ b/chaos.go
+@@ -0,0 +1,275 @@
++package quic
++
++import (
++	"math/rand/v2"
++
++	"github.com/bogdanfinn/quic-go-utls/internal/ackhandler"
++	"github.com/bogdanfinn/quic-go-utls/internal/protocol"
++	"github.com/bogdanfinn/quic-go-utls/internal/wire"
++)
++
++// Chromium's "chaos protection" of the first flight: the ClientHello goes out in
++// CRYPTO frames of random sizes and order, mixed with PING frames and runs of
++// PADDING. The layout is planned once the whole ClientHello is known.
++
++// chaosReserve is the room a scrambled packet keeps for extra CRYPTO frame headers
++// and PING frames.
++const chaosReserve = 80
++
++type chaosRange struct{ start, end protocol.ByteCount }
++
++type chaosPacket struct {
++	ranges   []chaosRange
++	scramble bool
++}
++
++// setChaos makes the stream hold back the ClientHello until it is complete, and
++// leaves its layout to the packer.
++func (s *initialCryptoStream) setChaos() {
++	s.chaos = true
++	s.scramble = false
++}
++
++// helloComplete says whether the whole first handshake message is buffered.
++func helloComplete(b []byte) bool {
++	if len(b) < 4 {
++		return false
++	}
++	n := int(b[1])<<16 | int(b[2])<<8 | int(b[3])
++	return len(b) >= 4+n
++}
++
++func (s *initialCryptoStream) chaosPending() bool {
++	if !s.chaos {
++		return false
++	}
++	if !s.chaosPlanned {
++		return s.writeOffset == 0 && helloComplete(s.writeBuf)
++	}
++	return len(s.chaosPlan) > 0
++}
++
++// chaosPadding is a run of PADDING frames.
++type chaosPadding struct{ n protocol.ByteCount }
++
++func (f *chaosPadding) Append(b []byte, _ protocol.Version) ([]byte, error) {
++	return append(b, make([]byte, f.n)...), nil
++}
++
++func (f *chaosPadding) Length(protocol.Version) protocol.ByteCount { return f.n }
++
++// planChaos lays the ClientHello of length l out over packets with room bytes of
++// frames each.
++func planChaos(mode ChaosMode, l, room protocol.ByteCount, r *rand.Rand) []chaosPacket {
++	if mode != ChaosOff && l+chaosReserve <= room {
++		return []chaosPacket{{ranges: []chaosRange{{0, l}}, scramble: true}}
++	}
++	inOrder := func(from protocol.ByteCount, scrambleLast bool) []chaosPacket {
++		var out []chaosPacket
++		for from < l {
++			f := &wire.CryptoFrame{Offset: from}
++			n := min(f.MaxDataLen(room), l-from)
++			last := from+n == l
++			if last && scrambleLast && n+chaosReserve > room {
++				// the last packet needs room to scramble: leave part of it for one more
++				n = max(n-chaosReserve, 1)
++				last = false
++			}
++			out = append(out, chaosPacket{ranges: []chaosRange{{from, from + n}}, scramble: last && scrambleLast})
++			from += n
++		}
++		return out
++	}
++	switch mode {
++	case ChaosSNISlice:
++		return nil // planned by planSNISlice
++	case ChaosLastPacket:
++		return inOrder(0, true)
++	case ChaosMultiPacket:
++		usable := room - chaosReserve
++		if l <= 2*usable {
++			// the second packet carries the middle, the first one both ends
++			second := min((l+1)/2+2, usable)
++			rest := l - second
++			x := protocol.ByteCount(1)
++			if rest > 1 {
++				x += protocol.ByteCount(r.IntN(int(min(rest, 80))))
++			}
++			first := []chaosRange{{0, x}}
++			if x+second < l {
++				first = append(first, chaosRange{x + second, l})
++			}
++			return []chaosPacket{
++				{ranges: first, scramble: true},
++				{ranges: []chaosRange{{x, x + second}}, scramble: true},
++			}
++		}
++		var out []chaosPacket
++		for from := protocol.ByteCount(0); from < l; from += usable {
++			out = append(out, chaosPacket{ranges: []chaosRange{{from, min(from+usable, l)}}, scramble: true})
++		}
++		return out
++	default:
++		return inOrder(0, false)
++	}
++}
++
++// chaosFrames returns the frames of the next packet of the planned first flight.
++func (p *packetPacker) chaosFrames(room protocol.ByteCount, v protocol.Version) []wire.Frame {
++	s := p.initialStream
++	if !s.chaosPlanned {
++		l := 4 + (protocol.ByteCount(s.writeBuf[1])<<16 | protocol.ByteCount(s.writeBuf[2])<<8 | protocol.ByteCount(s.writeBuf[3]))
++		s.chaosHello = s.writeBuf[:l:l]
++		s.writeBuf = s.writeBuf[l:]
++		s.writeOffset = l
++		if p.chaos == ChaosSNISlice {
++			s.chaosPlan = planSNISlice(s.chaosHello, room)
++		} else {
++			s.chaosPlan = planChaos(p.chaos, l, room, &p.rand)
++		}
++		s.chaosPlanned = true
++	}
++	if len(s.chaosPlan) == 0 {
++		return nil
++	}
++	pkt := s.chaosPlan[0]
++	s.chaosPlan = s.chaosPlan[1:]
++	var frames []*wire.CryptoFrame
++	for _, r := range pkt.ranges {
++		frames = append(frames, &wire.CryptoFrame{Offset: r.start, Data: s.chaosHello[r.start:r.end]})
++	}
++	if !pkt.scramble {
++		out := make([]wire.Frame, len(frames))
++		for i, f := range frames {
++			out[i] = f
++		}
++		return out
++	}
++	return scramble(frames, room, v, &p.rand)
++}
++
++func scramble(crypto []*wire.CryptoFrame, room protocol.ByteCount, v protocol.Version, r *rand.Rand) []wire.Frame {
++	var used protocol.ByteCount
++	for _, f := range crypto {
++		used += f.Length(v)
++	}
++	left := room - min(room, used)
++	// split CRYPTO frames at random points
++	for range r.IntN(11) {
++		var candidates []int
++		for i, f := range crypto {
++			if len(f.Data) >= 2 {
++				candidates = append(candidates, i)
++			}
++		}
++		if len(candidates) == 0 {
++			break
++		}
++		i := candidates[r.IntN(len(candidates))]
++		f := crypto[i]
++		cut := 1 + r.IntN(len(f.Data)-1)
++		a := &wire.CryptoFrame{Offset: f.Offset, Data: f.Data[:cut]}
++		b := &wire.CryptoFrame{Offset: f.Offset + protocol.ByteCount(cut), Data: f.Data[cut:]}
++		extra := a.Length(v) + b.Length(v) - f.Length(v)
++		if extra > left {
++			break
++		}
++		left -= extra
++		crypto = append(crypto[:i], append([]*wire.CryptoFrame{a, b}, crypto[i+1:]...)...)
++	}
++	frames := make([]wire.Frame, 0, len(crypto)+12)
++	for _, f := range crypto {
++		frames = append(frames, f)
++	}
++	pings := min(protocol.ByteCount(r.IntN(11)), left)
++	for range pings {
++		frames = append(frames, &wire.PingFrame{})
++	}
++	left -= pings
++	r.Shuffle(len(frames), func(i, j int) { frames[i], frames[j] = frames[j], frames[i] })
++	if left == 0 {
++		return frames
++	}
++	// spread the remaining room over runs of PADDING between the frames
++	runs := 1 + r.IntN(min(len(frames)+1, 8))
++	sizes := make([]protocol.ByteCount, runs)
++	for i := range sizes {
++		sizes[i] = 1
++	}
++	for rest := left - protocol.ByteCount(runs); rest > 0; {
++		if rest < protocol.ByteCount(runs) || runs == 1 {
++			sizes[r.IntN(runs)] += rest
++			break
++		}
++		n := protocol.ByteCount(r.IntN(int(rest)) + 1)
++		sizes[r.IntN(runs)] += n
++		rest -= n
++	}
++	if protocol.ByteCount(runs) > left { // not even one byte per run
++		runs = int(left)
++		sizes = sizes[:runs]
++		for i := range sizes {
++			sizes[i] = 1
++		}
++	}
++	gaps := r.Perm(len(frames) + 1)[:runs]
++	at := make(map[int]protocol.ByteCount, runs)
++	for i, g := range gaps {
++		at[g] = sizes[i]
++	}
++	out := make([]wire.Frame, 0, len(frames)+runs)
++	for i := 0; i <= len(frames); i++ {
++		if n, ok := at[i]; ok {
++			out = append(out, &chaosPadding{n: n})
++		}
++		if i < len(frames) {
++			out = append(out, frames[i])
++		}
++	}
++	return out
++}
++
++// chaosHandler: PINGs and PADDING are not retransmitted.
++var _ ackhandler.FrameHandler = emptyHandler{}
++
++// planSNISlice follows neqo's SNI slicing: the ClientHello is cut at the middle of
++// the SNI, the part after the cut goes first, and the chunks are trimmed so the
++// packets carry about the same amount of data.
++func planSNISlice(hello []byte, room protocol.ByteCount) []chaosPacket {
++	l := protocol.ByteCount(len(hello))
++	sniPos, sniLen, _, err := findSNIAndECH(hello)
++	if err != nil || sniPos <= 0 {
++		return planChaos(ChaosOff, l, room, nil)
++	}
++	mid := protocol.ByteCount(sniPos + sniLen/2)
++	usable := room - 10 // two CRYPTO frame headers
++	packets := (l + usable - 1) / usable
++	limit := l / packets
++	left, right := mid, l-mid
++	var first []chaosRange
++	var rest []chaosRange
++	switch {
++	case left+right <= limit:
++		first = []chaosRange{{mid, l}, {0, mid}}
++	case left <= limit:
++		rightLen := right + left - limit
++		first = []chaosRange{{mid + rightLen, l}, {0, mid}}
++		rest = []chaosRange{{mid, mid + rightLen}}
++	case right <= limit:
++		first = []chaosRange{{mid, l}, {0, limit - right}}
++		rest = []chaosRange{{limit - right, mid}}
++	default:
++		first = []chaosRange{{mid, mid + limit/2}, {0, limit / 2}}
++		rest = []chaosRange{{limit / 2, mid}, {mid + limit/2, l}}
++	}
++	out := []chaosPacket{{ranges: first}}
++	for _, r := range rest {
++		for from := r.start; from < r.end; {
++			f := &wire.CryptoFrame{Offset: from}
++			n := min(f.MaxDataLen(room), r.end-from)
++			out = append(out, chaosPacket{ranges: []chaosRange{{from, from + n}}})
++			from += n
++		}
++	}
++	return out
++}
+diff --git a/config.go b/config.go
+--- a/config.go
++++ b/config.go
+@@ -125,5 +125,6 @@
+ 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,
+ 		Allow0RTT:                        config.Allow0RTT,
+ 		Tracer:                           config.Tracer,
++		Fingerprint:                      config.Fingerprint,
+ 	}
+ }
+diff --git a/conn_id_manager.go b/conn_id_manager.go
+--- a/conn_id_manager.go
++++ b/conn_id_manager.go
+@@ -40,6 +40,9 @@
+ 	queueControlFrame         func(wire.Frame)
+ 
+ 	closed bool
++
++	// limit is the active_connection_id_limit announced to the peer
++	limit int
+ }
+ 
+ func newConnIDManager(
+@@ -54,6 +57,7 @@
+ 		removeStatelessResetToken: removeStatelessResetToken,
+ 		queueControlFrame:         queueControlFrame,
+ 		queue:                     make([]newConnID, 0, protocol.MaxActiveConnectionIDs),
++		limit:                     protocol.MaxActiveConnectionIDs,
+ 	}
+ }
+ 
+@@ -65,7 +69,7 @@
+ 	if err := h.add(f); err != nil {
+ 		return err
+ 	}
+-	if len(h.queue) >= protocol.MaxActiveConnectionIDs {
++	if len(h.queue) >= h.limit {
+ 		return &qerr.TransportError{ErrorCode: qerr.ConnectionIDLimitError}
+ 	}
+ 	return nil
+@@ -231,7 +235,7 @@
+ 	// For later changes, only change if
+ 	// 1. The queue of connection IDs is filled more than 50%.
+ 	// 2. We sent at least PacketsPerConnectionID packets
+-	return 2*len(h.queue) >= protocol.MaxActiveConnectionIDs &&
++	return 2*len(h.queue) >= h.limit &&
+ 		h.packetsSinceLastChange >= h.packetsPerConnectionID
+ }
+ 
+diff --git a/connection.go b/connection.go
+--- a/connection.go
++++ b/connection.go
+@@ -482,6 +482,22 @@
+ 	} else {
+ 		params.MaxDatagramFrameSize = protocol.InvalidByteCount
+ 	}
++	var hello *handshake.ClientHelloFingerprint
++	if fp := conf.Fingerprint; fp != nil {
++		applyFingerprintParameters(params, fp)
++		s.connIDManager.limit = int(params.ActiveConnectionIDLimit)
++		tps, shuffle, rotate := fp.TransportParameters, fp.ShuffleTransportParameters, fp.RotateTransportParameters
++		hello = &handshake.ClientHelloFingerprint{Spec: fp.ClientHello}
++		if len(tps) > 0 {
++			hello.MarshalParams = func(p *wire.TransportParameters) []byte { return p.MarshalFingerprint(tps, shuffle, rotate) }
++		}
++		s.initialStream.maxFrameData = protocol.ByteCount(fp.MaxInitialCryptoData)
++		if fp.Chaos != ChaosOff {
++			s.initialStream.setChaos()
++		} else {
++			s.initialStream.scramble = false // quic-go's own ClientHello split is not a browser's
++		}
++	}
+ 	if s.qlogger != nil {
+ 		s.qlogTransportParameters(params, protocol.PerspectiveClient, false)
+ 	}
+@@ -489,16 +505,23 @@
+ 		destConnID,
+ 		params,
+ 		tlsConf,
+-		enable0RTT,
++		enable0RTT, // tamamo: a fingerprinted hello offers 0-RTT when its spec has early_data
+ 		s.rttStats,
+ 		s.qlogger,
+ 		logger,
+ 		s.version,
++		hello,
+ 	)
+ 	s.cryptoStreamHandler = cs
+ 	s.cryptoStreamManager = newCryptoStreamManager(s.initialStream, s.handshakeStream, oneRTTStream)
+ 	s.unpacker = newPacketUnpacker(cs, s.srcConnIDLen)
+ 	s.packer = newPacketPacker(srcConnID, s.connIDManager.Get, s.initialStream, s.handshakeStream, s.sentPacketHandler, s.retransmissionQueue, cs, s.framer, &s.receivedPacketHandler, s.datagramQueue, s.perspective)
++	if conf.Fingerprint != nil {
++		s.packer.(*packetPacker).chaos = conf.Fingerprint.Chaos
++		s.packer.(*packetPacker).zeroPad = conf.Fingerprint.PadWithZeros
++		s.packer.(*packetPacker).initialPNLen1 = conf.Fingerprint.InitialPacketNumberLen1
++		s.packer.(*packetPacker).initialPadLast = conf.Fingerprint.InitialPaddingLast
++	}
+ 	if len(tlsConf.ServerName) > 0 {
+ 		s.tokenStoreKey = tlsConf.ServerName
+ 	} else {
+@@ -854,7 +877,16 @@
+ 		return 0
+ 	}
+ 	keepAliveInterval := max(c.keepAliveInterval, c.rttStats.PTO(true)*3/2)
+-	return c.lastPacketReceivedTime.Add(keepAliveInterval)
++	t := c.lastPacketReceivedTime.Add(keepAliveInterval)
++	// tamamo: the 1 s floor (applyTransportParameters) can put the keep-alive after
++	// the idle timeout; the connection then times out, it does not wait for the
++	// keep-alive (maybeResetTimer) and PING a peer that has dropped it. Nor does it
++	// send one that would reach the peer after the peer's idle timeout, which runs
++	// from about half an RTT before ours, the PING taking another half
++	if !t.Add(c.rttStats.SmoothedRTT()).Before(c.nextIdleTimeoutTime()) {
++		return 0
++	}
++	return t
+ }
+ 
+ func (c *Conn) maybeResetTimer() {
+@@ -2424,6 +2456,8 @@
+ 		c.idleTimeout = min(c.idleTimeout, params.MaxIdleTimeout)
+ 	}
+ 	c.keepAliveInterval = min(c.config.KeepAlivePeriod, c.idleTimeout/2)
++	// tamamo: a tiny announced idle timeout turned this into a PING stream
++	c.keepAliveInterval = max(c.keepAliveInterval, min(c.config.KeepAlivePeriod, time.Second))
+ 	c.streamsMap.HandleTransportParameters(params)
+ 	c.frameParser.SetAckDelayExponent(params.AckDelayExponent)
+ 	c.connFlowController.UpdateSendWindow(params.InitialMaxData)
+diff --git a/crypto_stream.go b/crypto_stream.go
+--- a/crypto_stream.go
++++ b/crypto_stream.go
+@@ -94,6 +94,19 @@
+ 	return f
+ }
+ 
++// popCryptoFrameCapped is PopCryptoFrame with at most maxData bytes of data. (tamamo)
++func (s *baseCryptoStream) popCryptoFrameCapped(maxLen, maxData protocol.ByteCount) *wire.CryptoFrame {
++	f := &wire.CryptoFrame{Offset: s.writeOffset}
++	n := min(f.MaxDataLen(maxLen), maxData, protocol.ByteCount(len(s.writeBuf)))
++	if n <= 0 {
++		return nil
++	}
++	f.Data = s.writeBuf[:n]
++	s.writeBuf = s.writeBuf[n:]
++	s.writeOffset += n
++	return f
++}
++
+ type cryptoStream struct {
+ 	baseCryptoStream
+ }
+@@ -108,7 +121,15 @@
+ 
+ 	scramble bool
+ 	end      protocol.ByteCount
+-	cuts     [2]clientHelloCut
++	// maxFrameData caps the data of a CRYPTO frame in order (0: no cap, tamamo)
++	maxFrameData protocol.ByteCount
++	cuts         [2]clientHelloCut
++
++	// chaos protection (see chaos.go)
++	chaos        bool
++	chaosPlanned bool
++	chaosPlan    []chaosPacket
++	chaosHello   []byte
+ }
+ 
+ func newInitialCryptoStream(isClient bool) *initialCryptoStream {
+@@ -129,6 +150,9 @@
+ }
+ 
+ func (s *initialCryptoStream) HasData() bool {
++	if s.chaos && (!s.chaosPlanned || len(s.chaosPlan) > 0) {
++		return s.chaosPending()
++	}
+ 	// The ClientHello might be written in multiple parts.
+ 	// In order to correctly split the ClientHello, we need the entire ClientHello has been queued.
+ 	if s.scramble && s.writeOffset == 0 && s.cuts[0].start == protocol.InvalidByteCount {
+@@ -181,6 +205,9 @@
+ 
+ func (s *initialCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.CryptoFrame {
+ 	if !s.scramble {
++		if s.maxFrameData > 0 {
++			return s.popCryptoFrameCapped(maxLen, s.maxFrameData)
++		}
+ 		return s.baseCryptoStream.PopCryptoFrame(maxLen)
+ 	}
+ 
+diff --git a/fingerprint.go b/fingerprint.go
+new file mode 100644
+--- /dev/null
++++ b/fingerprint.go
+@@ -0,0 +1,128 @@
++package quic
++
++import (
++	crand "crypto/rand"
++	"time"
++
++	tls "github.com/bogdanfinn/utls"
++
++	"github.com/bogdanfinn/quic-go-utls/internal/protocol"
++	"github.com/bogdanfinn/quic-go-utls/internal/wire"
++)
++
++// Fingerprint makes a client's handshake look like a particular QUIC client on
++// the wire: its ClientHello, transport parameters, connection ID length, first
++// packet number and the layout of its first Initial packets.
++type Fingerprint struct {
++	// ClientHello returns a fresh uTLS spec of the ClientHello for every connection.
++	// Its quic_transport_parameters extension (57) carries the TransportParameters.
++	ClientHello func() (*tls.ClientHelloSpec, error)
++	// TransportParameters are the client's transport parameters in wire order. The
++	// values that drive behaviour (flow control windows, stream limits, idle
++	// timeout, datagram support) must agree with the Config.
++	TransportParameters []TransportParameter
++	// ShuffleTransportParameters sends them in a random order on every connection.
++	ShuffleTransportParameters bool
++	// RotateTransportParameters sends them in the listed cyclic order, starting
++	// at a random one on every connection (Apple's Network.framework).
++	RotateTransportParameters bool
++	// MaxInitialCryptoData caps the ClientHello bytes of one Initial packet, one
++	// CRYPTO frame per packet (Network.framework: 999); 0 fills the packets.
++	MaxInitialCryptoData int
++	// InitialPacketNumberLen1 encodes the packet numbers of Initial packets in
++	// one byte while they fit (Network.framework) instead of quic-go's two.
++	InitialPacketNumberLen1 bool
++	// InitialPaddingLast puts the PADDING of client Initial packets after their
++	// frames (Network.framework) instead of before them.
++	InitialPaddingLast bool
++	// DestConnIDLen is the length of the Initial Destination Connection ID
++	// (0: random between 8 and 20 bytes).
++	DestConnIDLen int
++	// FirstPacketNumber is the packet number of the first Initial packet; -1 picks
++	// it at random like neqo (Firefox).
++	FirstPacketNumber int64
++	// PadWithZeros pads datagrams carrying Initial packets with zero bytes after
++	// the packets instead of PADDING frames (neqo).
++	PadWithZeros bool
++	// Chaos is how the first flight of Initial packets is laid out.
++	Chaos ChaosMode
++}
++
++// A TransportParameter is one transport parameter of a Fingerprint.
++type TransportParameter = wire.FingerprintParameter
++
++// Transport parameter value kinds.
++const (
++	TransportParameterVarint             = wire.FingerprintVarint
++	TransportParameterBytes              = wire.FingerprintBytes
++	TransportParameterSourceConnectionID = wire.FingerprintSourceConnectionID
++	TransportParameterGrease             = wire.FingerprintGrease
++	TransportParameterVersionInformation = wire.FingerprintVersionInformation
++)
++
++// ChaosMode selects how the ClientHello is spread over the first Initial packets
++// (Chromium's "chaos protection").
++type ChaosMode uint8
++
++const (
++	// ChaosOff sends the ClientHello in order (quic-go's own SNI split aside).
++	ChaosOff ChaosMode = iota
++	// ChaosSinglePacket splits the ClientHello into CRYPTO frames in random order,
++	// mixed with PING and PADDING frames, when it fits one packet; a larger one is
++	// sent in order (Chromium before M124).
++	ChaosSinglePacket
++	// ChaosLastPacket fills the first packets in order and scrambles the last one
++	// (Chromium M124 to M131).
++	ChaosLastPacket
++	// ChaosMultiPacket spreads the ClientHello evenly over the packets — the
++	// first one gets its beginning and its end — and scrambles every packet
++	// (Chromium M133 on).
++	ChaosMultiPacket
++	// ChaosSNISlice cuts the ClientHello at the middle of the SNI and sends the
++	// second part first, filling the packets evenly (neqo's SNI slicing, Firefox
++	// 146 on). No PING or PADDING frames.
++	ChaosSNISlice
++)
++
++// firstPacketNumber picks the first Initial packet number.
++func (fp *Fingerprint) firstPacketNumber() protocol.PacketNumber {
++	if fp.FirstPacketNumber >= 0 {
++		return protocol.PacketNumber(fp.FirstPacketNumber)
++	}
++	// neqo: mostly below 32, but up to 1024 one time in eight, never 0
++	var r [2]byte
++	_, _ = crand.Read(r[:])
++	high := int(r[1]) - 224
++	if high < 0 {
++		high = 0
++	}
++	return protocol.PacketNumber(int(r[0]&0x1f) + high<<5 + 1)
++}
++
++// applyFingerprintParameters makes the parameters this endpoint enforces agree
++// with the ones a fingerprint announces.
++func applyFingerprintParameters(p *wire.TransportParameters, fp *Fingerprint) {
++	if len(fp.TransportParameters) == 0 {
++		return
++	}
++	// what is not announced takes the RFC 9000 default
++	p.MaxUDPPayloadSize = protocol.MaxReceivePacketSize
++	p.ActiveConnectionIDLimit = protocol.DefaultActiveConnectionIDLimit
++	p.MaxAckDelay = protocol.DefaultMaxAckDelay
++	p.MaxDatagramFrameSize = protocol.InvalidByteCount
++	for _, tp := range fp.TransportParameters {
++		if tp.Kind != TransportParameterVarint {
++			continue
++		}
++		switch tp.ID {
++		case 0x03: // max_udp_payload_size
++			p.MaxUDPPayloadSize = protocol.ByteCount(min(tp.Value, protocol.MaxReceivePacketSize))
++		case 0x0b: // max_ack_delay
++			p.MaxAckDelay = time.Duration(tp.Value) * time.Millisecond
++		case 0x0e: // active_connection_id_limit
++			p.ActiveConnectionIDLimit = tp.Value
++		case 0x20: // max_datagram_frame_size
++			p.MaxDatagramFrameSize = protocol.ByteCount(tp.Value)
++		}
++	}
++}
+diff --git a/framer.go b/framer.go
+--- a/framer.go
++++ b/framer.go
+@@ -280,6 +280,9 @@
+ 	for id := range f.activeStreams {
+ 		delete(f.activeStreams, id)
+ 	}
++	// tamamo: the RESET_STREAM, STOP_SENDING and MAX_STREAM_DATA of the dropped streams
++	// would go out for the new streams with their IDs
++	clear(f.streamsWithControlFrames)
+ 	var j int
+ 	for i, frame := range f.controlFrames {
+ 		switch frame.(type) {
+diff --git a/http3/body.go b/http3/body.go
+--- a/http3/body.go
++++ b/http3/body.go
+@@ -5,6 +5,7 @@
+ 	"errors"
+ 	"io"
+ 	"sync"
++	"sync/atomic"
+ 
+ 	"github.com/bogdanfinn/quic-go-utls"
+ )
+@@ -20,6 +21,10 @@
+ // The body is used in the requestBody (for a http.Request) and the responseBody (for a http.Response).
+ type body struct {
+ 	str *Stream
++	// eof: the stream was read to its end (tamamo); abandon runs when the
++	// body is closed before that: QPACK Stream Cancellation (RFC 9204 4.4.2)
++	eof     atomic.Bool // set by Read, checked by Close (which may run on a timer)
++	abandon func()
+ 
+ 	remainingContentLength int64
+ 	violatedContentLength  bool
+@@ -60,6 +65,9 @@
+ 		b = b[:min(int64(len(b)), r.remainingContentLength)]
+ 	}
+ 	n, err := r.str.Read(b)
++	if err == io.EOF {
++		r.eof.Store(true)
++	}
+ 	r.remainingContentLength -= int64(n)
+ 	if err := r.checkContentLengthViolation(); err != nil {
+ 		return n, err
+@@ -126,6 +134,10 @@
+ }
+ 
+ func (r *hijackableBody) Close() error {
++	if !r.body.eof.Load() && r.body.abandon != nil {
++		r.body.abandon()
++		r.body.abandon = nil
++	}
+ 	r.requestDone()
+ 	// If the EOF was read, CancelRead() is a no-op.
+ 	r.body.str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+diff --git a/http3/client.go b/http3/client.go
+--- a/http3/client.go
++++ b/http3/client.go
+@@ -8,6 +8,7 @@
+ 	"log/slog"
+ 	"maps"
+ 	"net/textproto"
++	"sync"
+ 	"time"
+ 
+ 	http "github.com/bogdanfinn/fhttp"
+@@ -39,6 +40,13 @@
+ func (e *errConnUnusable) Unwrap() error { return e.e }
+ func (e *errConnUnusable) Error() string { return fmt.Sprintf("http3: conn unusable: %s", e.e.Error()) }
+ 
++// errUnprocessed (tamamo): the server did not process the request, but its body
++// may have gone out. The transport sends it again on a new connection.
++type errUnprocessed struct{ e error }
++
++func (e *errUnprocessed) Unwrap() error { return e.e }
++func (e *errUnprocessed) Error() string { return e.e.Error() }
++
+ const max1xxResponses = 5 // arbitrary bound on number of informational responses
+ 
+ var defaultQuicConfig = &quic.Config{
+@@ -73,8 +81,12 @@
+ 	priorityParam uint32
+ 
+ 	// maxResponseHeaderBytes specifies a limit on how many response bytes are
+-	// allowed in the server's response header.
++	// allowed in the server's response header (always enforced).
+ 	maxResponseHeaderBytes int
++	// announcedMaxFieldSection: the SETTINGS_MAX_FIELD_SECTION_SIZE this client
++	// sends itself, -1 for none (tamamo: a fingerprint carries its own in
++	// additionalSettings)
++	announcedMaxFieldSection int64
+ 
+ 	// disableCompression, if true, prevents the Transport from requesting compression with an
+ 	// "Accept-Encoding: gzip" request header when the Request contains no existing Accept-Encoding value.
+@@ -87,9 +99,90 @@
+ 
+ 	requestWriter *requestWriter
+ 	decoder       *qpack.Decoder
++	qpack         *qpackStreams
++
++	fingerprint  *ClientFingerprint
++	controlReady chan struct{} // closed once setupConn has opened the control stream
++	controlOnce  sync.Once     // closes controlReady
++	controlMu    sync.Mutex
++	controlStr   *quic.SendStream
++	controlW     *queuedWriter // later control stream frames (PRIORITY_UPDATE)
++
++	// earlyData: requests of a safe method go out as 0-RTT data on a connection
++	// that resumes with early data, before the handshake completes (tamamo; Chrome and
++	// Firefox send GET, HEAD, OPTIONS and TRACE early, other methods wait)
++	earlyData bool
++	// redone: for a connection created during its handshake, closed once the fate of
++	// its 0-RTT data is known: accepted, or rejected and the streams open again (tamamo)
++	redone chan struct{}
++	// earlyMu: a request that goes early opens its stream under the read lock, and
++	// afterEarlyData opens the streams again under the write lock, so that no early
++	// request gets a stream of the new numbering before the control stream (tamamo)
++	earlyMu sync.RWMutex
+ }
+ 
+ var _ http.RoundTripper = &ClientConn{}
++
++// safeForEarlyData: a request a browser sends as early data, of a safe method (RFC
++// 9110, 9.2.1) and with a body that can be sent again (tamamo).
++func safeForEarlyData(req *http.Request) bool {
++	switch req.Method {
++	case "", http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
++	default:
++		return false
++	}
++	return req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
++}
++
++// earlyDataRejected waits for the handshake of a connection that sent early data and
++// reports whether the server rejected it (tamamo).
++func (c *ClientConn) earlyDataRejected(ctx context.Context) bool {
++	select {
++	case <-c.conn.HandshakeComplete():
++	case <-c.conn.Context().Done():
++		return false // the handshake failed
++	case <-ctx.Done():
++		return false
++	}
++	return !c.conn.ConnectionState().Used0RTT
++}
++
++// afterEarlyData waits for the handshake of a connection that sent 0-RTT data (its
++// control and QPACK streams, safe requests). When the server rejects the data, quic-go
++// drops every stream opened in it and numbers streams from 0 again; like Chrome and
++// Firefox, the connection carries on: the streams are opened again in the same order,
++// and the requests that went early are sent again on it (roundTrip) (tamamo).
++func (c *ClientConn) afterEarlyData(
++	setupErr error,
++	streamHijacker func(FrameType, quic.ConnectionTracingID, *quic.Stream, error) (hijacked bool, err error),
++	uniStreamHijacker func(StreamType, quic.ConnectionTracingID, *quic.ReceiveStream, error) (hijacked bool),
++) error {
++	defer close(c.redone)
++	select {
++	case <-c.conn.HandshakeComplete():
++	case <-c.conn.Context().Done():
++		return setupErr
++	}
++	if c.conn.ConnectionState().Used0RTT {
++		return setupErr
++	}
++	c.earlyMu.Lock()
++	defer c.earlyMu.Unlock()
++	if _, err := c.conn.conn.NextConnection(c.conn.Context()); err != nil {
++		return err
++	}
++	c.conn.forgetEarlyStreams()
++	c.decoder.ForgetCancelled()
++	err := c.setupConn()
++	// the stream accept loops ended with the rejection. They start again once the
++	// control and QPACK streams are open: the server's SETTINGS make the QPACK encoder
++	// stream send its instructions.
++	if streamHijacker != nil {
++		go c.handleBidirectionalStreams(streamHijacker)
++	}
++	go c.conn.handleUnidirectionalStreams(uniStreamHijacker)
++	return err
++}
+ 
+ func newClientConn(
+ 	conn *quic.Conn,
+@@ -104,6 +197,8 @@
+ 	maxResponseHeaderBytes int,
+ 	disableCompression bool,
+ 	logger *slog.Logger,
++	qpackStreams *QPACKStreams,
++	fingerprint *ClientFingerprint,
+ ) *ClientConn {
+ 	c := &ClientConn{
+ 		enableDatagrams:         enableDatagrams,
+@@ -114,19 +209,47 @@
+ 		priorityParam:           priorityParam,
+ 		disableCompression:      disableCompression,
+ 		logger:                  logger,
++		fingerprint:             fingerprint,
++		controlReady:            make(chan struct{}),
++	}
++	if fingerprint != nil {
++		// the fingerprint replaces the legacy Chrome emulation
++		c.priorityParam = 0
++		c.sendGreaseFrames = false
+ 	}
+ 	if maxResponseHeaderBytes < 0 {
+-		// Negative value means don't send SETTINGS_MAX_FIELD_SECTION_SIZE
+-		// But use default for receiving (to avoid abortion)
+-		c.maxResponseHeaderBytes = -1
++		// Negative value means don't send SETTINGS_MAX_FIELD_SECTION_SIZE. The limit
++		// is still enforced (tamamo: upstream turned it off, and a server could
++		// make the client allocate any size): the value the additional SETTINGS
++		// announce, else the default.
++		c.announcedMaxFieldSection = -1
++		c.maxResponseHeaderBytes = defaultMaxResponseHeaderBytes
++		if v := additionalSettings[settingMaxFieldSectionSize]; v > 0 && v < uint64(defaultMaxResponseHeaderBytes) {
++			c.maxResponseHeaderBytes = int(v)
++		}
+ 	} else if maxResponseHeaderBytes == 0 {
+ 		// Zero means use default
+ 		c.maxResponseHeaderBytes = defaultMaxResponseHeaderBytes
++		c.announcedMaxFieldSection = int64(c.maxResponseHeaderBytes)
+ 	} else {
+ 		c.maxResponseHeaderBytes = maxResponseHeaderBytes
++		c.announcedMaxFieldSection = int64(c.maxResponseHeaderBytes)
+ 	}
+ 	c.decoder = qpack.NewDecoder()
++	// The dynamic table the SETTINGS allow the server to use must actually work:
++	// a static-only decoder fails every field section that refers to it.
++	if capacity := additionalSettings[settingQPACKMaxTableCapacity]; capacity > 0 {
++		c.qpack = newQPACKStreams(qpackStreams)
++		c.decoder = qpack.NewDynamicDecoder(capacity, additionalSettings[settingQPACKBlockedStreams], c.qpack.sendDecoder)
++	}
+ 	c.requestWriter = newRequestWriterWithPseudoHeaderOrder(c.pseudoHeaderOrder, c.priorityParam)
++	if fingerprint != nil {
++		c.requestWriter.priorityAfter = fingerprint.PriorityAfter
++		c.requestWriter.headerOrders = fingerprint.HeaderOrders
++	}
++	if fingerprint != nil && fingerprint.PriorityHeader {
++		c.requestWriter.priorityValue = fingerprint.DefaultPriority
++	}
+ 	c.conn = newConnection(
+ 		conn.Context(),
+ 		conn,
+@@ -135,9 +258,37 @@
+ 		c.logger,
+ 		0,
+ 	)
++	c.conn.decoder = c.decoder
++	c.conn.refusePushes = fingerprint != nil && fingerprint.SendMaxPushID
++	if c.qpack != nil {
++		go func() {
++			select {
++			case <-c.conn.ReceivedSettings():
++				c.qpack.onSettings(c.conn.Settings())
++			case <-conn.Context().Done():
++			}
++		}()
++		go func() {
++			<-conn.Context().Done()
++			c.decoder.Fail(errors.New("http3: connection closed"))
++		}()
++	}
++	// tamamo: a connection still in its handshake sends early data
++	select {
++	case <-conn.HandshakeComplete():
++		// a connection dialed with DialEarly may have had its 0-RTT rejected before:
++		// no stream was opened in it, and the new stream numbering starts now
++		conn.NextConnection(conn.Context())
++	default:
++		c.redone = make(chan struct{})
++	}
+ 	// send the SETTINGs frame, using 0-RTT data, if possible
+ 	go func() {
+-		if err := c.setupConn(); err != nil {
++		err := c.setupConn()
++		if c.redone != nil {
++			err = c.afterEarlyData(err, streamHijacker, uniStreamHijacker)
++		}
++		if err != nil {
+ 			if c.logger != nil {
+ 				c.logger.Debug("Setting up connection failed", "error", err)
+ 			}
+@@ -157,10 +308,23 @@
+ }
+ 
+ func (c *ClientConn) setupConn() error {
++	defer c.controlOnce.Do(func() { close(c.controlReady) })
++	if c.qpack != nil {
++		defer c.qpack.abandon() // no-op once open ran
++	}
+ 	// open the control stream
+ 	str, err := c.conn.OpenUniStream()
+ 	if err != nil {
+ 		return err
++	}
++	c.controlMu.Lock()
++	defer c.controlMu.Unlock()
++	c.controlStr = str
++	c.controlW = nil // after a 0-RTT rejection: bound to the dropped control stream
++	if c.qpack != nil {
++		c.qpack.open(c.conn)
++		// eager QPACK stream types go out before the SETTINGS, as neqo sends them
++		c.qpack.awaitTypes(c.conn.Context())
+ 	}
+ 	b := make([]byte, 0, 64)
+ 	b = quicvarint.Append(b, streamTypeControlStream)
+@@ -169,11 +333,17 @@
+ 		Datagram:            c.enableDatagrams,
+ 		Other:               c.additionalSettings,
+ 		OtherOrder:          c.additionalSettingsOrder,
+-		MaxFieldSectionSize: int64(c.maxResponseHeaderBytes),
++		MaxFieldSectionSize: c.announcedMaxFieldSection,
+ 	}).Append(b)
++	if c.fingerprint != nil && c.fingerprint.SendMaxPushID {
++		// MAX_PUSH_ID (RFC 9114, 7.2.7) right after SETTINGS, as Apple's stack sends it
++		b = quicvarint.Append(b, 0xd)
++		b = quicvarint.Append(b, uint64(quicvarint.Len(c.fingerprint.MaxPushID)))
++		b = quicvarint.Append(b, c.fingerprint.MaxPushID)
++	}
+ 	if c.conn.qlogger != nil {
+ 		sf := qlog.SettingsFrame{
+-			MaxFieldSectionSize: int64(c.maxResponseHeaderBytes),
++			MaxFieldSectionSize: c.announcedMaxFieldSection,
+ 			Other:               maps.Clone(c.additionalSettings),
+ 		}
+ 		if c.enableDatagrams {
+@@ -201,6 +371,9 @@
+ 	// Send GREASE frames if enabled (Chrome behavior)
+ 	if c.sendGreaseFrames {
+ 		b = appendGreaseFrame(b)
++	}
++	if c.fingerprint != nil && c.fingerprint.GreaseFrame {
++		b = appendFingerprintGreaseFrame(b, c.fingerprint.GreaseFrameMaxLen)
+ 	}
+ 
+ 	_, err = str.Write(b)
+@@ -304,6 +477,35 @@
+ }
+ 
+ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
++	early := false
++	rsp, err := c.roundTripEarly(req, &early)
++	if err != nil && early && errors.Is(err, quic.Err0RTTRejected) && req.Context().Err() == nil &&
++		c.earlyDataRejected(req.Context()) {
++		// tamamo: the server dropped the request with the rest of the 0-RTT data; it
++		// goes again on this connection, after its control stream (afterEarlyData)
++		if req, err = rewindRequest(err, req); err != nil {
++			return nil, err
++		}
++		rsp, err = c.roundTripEarly(req, &early)
++		var unusable *errConnUnusable
++		if errors.As(err, &unusable) {
++			// the body went out with the 0-RTT data: the transport reads it again
++			err = &errUnprocessed{e: err}
++		}
++	}
++	return rsp, err
++}
++
++func (c *ClientConn) roundTripEarly(req *http.Request, earlyOut *bool) (*http.Response, error) {
++	early, earlyLocked := false, false
++	defer func() { *earlyOut = early }()
++	unlockEarly := func() {
++		if earlyLocked {
++			earlyLocked = false
++			c.earlyMu.RUnlock()
++		}
++	}
++	defer unlockEarly()
+ 	// Immediately send out this request, if this is a 0-RTT request.
+ 	switch req.Method {
+ 	case MethodGet0RTT:
+@@ -317,9 +519,40 @@
+ 		req = &reqCopy
+ 		req.Method = http.MethodHead
+ 	default:
++		// tamamo: a resumed connection carries safe requests as early data, until its
++		// stream is open under earlyMu
++		if c.redone != nil && c.earlyData && safeForEarlyData(req) {
++			c.earlyMu.RLock()
++			select {
++			case <-c.conn.HandshakeComplete():
++				c.earlyMu.RUnlock()
++			default:
++				early, earlyLocked = true, true
++			}
++		}
++		if early {
++			break
++		}
+ 		// wait for the handshake to complete
+ 		select {
+ 		case <-c.conn.HandshakeComplete():
++		case <-req.Context().Done():
++			return nil, req.Context().Err()
++		}
++		if c.redone != nil {
++			// tamamo: after a 0-RTT rejection, the control stream goes first again
++			select {
++			case <-c.redone:
++			case <-req.Context().Done():
++				return nil, req.Context().Err()
++			}
++		}
++	}
++	if c.fingerprint != nil {
++		// tamamo: like a browser, SETTINGS (and the QPACK streams) go out before
++		// the first request, not in whatever order the two goroutines get there
++		select {
++		case <-c.controlReady:
+ 		case <-req.Context().Done():
+ 			return nil, req.Context().Err()
+ 		}
+@@ -362,15 +595,32 @@
+ 		case <-req.Context().Done():
+ 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+ 			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
++			// abandoned before the end: trailers (or the headers) may still refer to
++			// the dynamic table (RFC 9204 4.4.2; tamamo)
++			c.decoder.CancelStream(int64(str.StreamID()))
+ 		case <-reqDone:
+ 		}
+ 	}()
++
++	if fp := c.fingerprint; fp != nil && fp.PriorityUpdates {
++		value := req.Header.Get("Priority")
++		if value == "" {
++			value = fp.DefaultPriority
++		}
++		c.sendPriorityUpdate(req.Context(), str.StreamID(), value)
++	}
++	// the stream and its PRIORITY_UPDATE belong to the 0-RTT data now (tamamo)
++	unlockEarly()
+ 
+ 	rsp, err := c.doRequest(req, str)
+ 	if err != nil { // if any error occurred
+ 		close(reqDone)
+ 		<-done
+-		return nil, maybeReplaceError(err)
++		err = maybeReplaceError(err)
++		if c.conn.unprocessed(str.StreamID()) {
++			err = &errUnprocessed{e: err} // tamamo
++		}
++		return nil, err
+ 	}
+ 	return rsp, maybeReplaceError(err)
+ }
+@@ -439,11 +689,23 @@
+ 
+ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Response, error) {
+ 	trace := httptrace.ContextClientTrace(req.Context())
++	str.ctx = req.Context()
+ 	var sendingReqFailed bool
+ 	if err := str.sendRequestHeader(req); err != nil {
+ 		traceWroteRequest(trace, err)
+ 		if c.logger != nil {
+ 			c.logger.Debug("error writing request", "error", err)
++		}
++		// tamamo: a header that cannot be encoded (an invalid Host) fails the
++		// request, which was not sent; upstream waited for its response until the
++		// timeout. A failed write still reads the response (0-RTT rejections).
++		// Defence in depth: tamamo refuses an invalid Host before the request gets
++		// here (asciiRequest in native/route.go).
++		var invalid *invalidHeaderError
++		if errors.As(err, &invalid) {
++			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
++			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
++			return nil, invalid.err
+ 		}
+ 		sendingReqFailed = true
+ 	}
+diff --git a/http3/client_fingerprint.go b/http3/client_fingerprint.go
+new file mode 100644
+--- /dev/null
++++ b/http3/client_fingerprint.go
+@@ -0,0 +1,120 @@
++package http3
++
++import (
++	"context"
++	"crypto/rand"
++	"math/big"
++	mrand "math/rand/v2"
++
++	"github.com/bogdanfinn/quic-go-utls"
++	"github.com/bogdanfinn/quic-go-utls/quicvarint"
++)
++
++// ClientFingerprint makes a client's HTTP/3 control stream look like a particular
++// browser's. With it, the legacy PriorityParam / SendGreaseFrames behaviour is off.
++type ClientFingerprint struct {
++	// GreaseFrame sends a reserved frame type right after SETTINGS, with a random
++	// payload of up to GreaseFrameMaxLen bytes.
++	GreaseFrame       bool
++	GreaseFrameMaxLen int
++	// PriorityUpdates sends a PRIORITY_UPDATE frame for every request stream, with
++	// the request's priority header value, or DefaultPriority without one (Chrome).
++	PriorityUpdates bool
++	DefaultPriority string
++	// PriorityHeader adds "priority: DefaultPriority" to requests without one.
++	PriorityHeader bool
++	// PriorityAfter puts the priority header right after this (lowercase) header
++	// when the request's header order names it (CFNetwork: after accept on HTTP/3,
++	// after user-agent on HTTP/2). (tamamo)
++	PriorityAfter string
++	// SendMaxPushID sends a MAX_PUSH_ID frame with MaxPushID right after SETTINGS
++	// (Apple's stack before iOS 26). Pushes it allows are refused: their streams
++	// are cancelled, their PUSH_PROMISE frames skipped. (tamamo)
++	SendMaxPushID bool
++	MaxPushID     uint64
++	// HeaderOrders: the header orders a client sends, when they depend on the set
++	// of headers (Apple's stack before iOS 17 iterates a hash table). A request
++	// takes the order whose names are exactly its own, else the shortest one that
++	// has them all (their order in it); unlisted headers follow in the request's
++	// order. Requests with their own order (WithOwnHeaderOrder) keep it. (tamamo)
++	HeaderOrders [][]string
++}
++
++// pickHeaderOrder returns the order for a request with these (lowercase) header
++// names, nil if none of the orders has them all. (tamamo)
++func pickHeaderOrder(orders [][]string, names []string) []string {
++	known := map[string]bool{}
++	for _, o := range orders {
++		for _, n := range o {
++			known[n] = true
++		}
++	}
++	have := map[string]bool{}
++	for _, n := range names {
++		if known[n] {
++			have[n] = true
++		}
++	}
++	var best []string
++	for _, o := range orders {
++		hits := 0
++		for _, n := range o {
++			if have[n] {
++				hits++
++			}
++		}
++		if hits != len(have) {
++			continue
++		}
++		if len(o) == len(have) {
++			return o
++		}
++		if best == nil || len(o) < len(best) {
++			best = o
++		}
++	}
++	return best
++}
++
++const framePriorityUpdate = 0xf0700
++
++func appendFingerprintGreaseFrame(b []byte, maxLen int) []byte {
++	n, _ := rand.Int(rand.Reader, big.NewInt(1<<32))
++	b = quicvarint.Append(b, 0x1f*n.Uint64()+0x21)
++	l := 0
++	if maxLen > 0 {
++		l = mrand.IntN(maxLen + 1)
++	}
++	payload := make([]byte, l)
++	rand.Read(payload)
++	b = quicvarint.Append(b, uint64(l))
++	return append(b, payload...)
++}
++
++// sendPriorityUpdate writes a PRIORITY_UPDATE for a request stream on the control
++// stream (RFC 9218, 7.1).
++// The frame is queued (tamamo): a peer withholding the control stream's credit
++// held every request here, past its timeout.
++func (c *ClientConn) sendPriorityUpdate(ctx context.Context, id quic.StreamID, value string) {
++	<-c.controlReady // already closed: roundTrip waits for it with fingerprints
++	c.controlMu.Lock()
++	if c.controlStr == nil {
++		c.controlMu.Unlock()
++		return
++	}
++	if c.controlW == nil {
++		conn := c.conn
++		c.controlW = newQueuedWriter(c.controlStr, func() {
++			go conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeExcessiveLoad), "control stream blocked")
++		})
++	}
++	w := c.controlW
++	c.controlMu.Unlock()
++	payload := quicvarint.Append(nil, uint64(id))
++	payload = append(payload, value...)
++	b := quicvarint.Append(nil, framePriorityUpdate)
++	b = quicvarint.Append(b, uint64(len(payload)))
++	b = append(b, payload...)
++	// the PRIORITY_UPDATE goes out before the request's HEADERS, as Chromium sends it
++	w.awaitOrder(ctx, w.enqueue(b))
++}
+diff --git a/http3/conn.go b/http3/conn.go
+--- a/http3/conn.go
++++ b/http3/conn.go
+@@ -56,6 +56,10 @@
+ 	idleTimer   *time.Timer
+ 
+ 	qlogger qlogwriter.Recorder
++
++	// refusePushes: the client sent MAX_PUSH_ID, so push streams are cancelled
++	// rather than a connection error (tamamo)
++	refusePushes bool
+ }
+ 
+ func newConnection(
+@@ -126,21 +130,39 @@
+ 	c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "idle timeout")
+ }
+ 
+-func (c *Conn) clearStream(id quic.StreamID) {
++func (c *Conn) clearStream(str *stateTrackingStream) {
+ 	c.streamMx.Lock()
+ 	defer c.streamMx.Unlock()
+ 
+-	delete(c.streams, id)
++	// tamamo: a stream of rejected 0-RTT data leaves the new stream with its ID alone
++	if c.streams[str.StreamID()] != str {
++		return
++	}
++	delete(c.streams, str.StreamID())
+ 	if c.idleTimeout > 0 && len(c.streams) == 0 {
+ 		c.idleTimer.Reset(c.idleTimeout)
+ 	}
+-	// The server is performing a graceful shutdown.
+-	// If no more streams are remaining, close the connection.
+-	if c.maxStreamID != invalidStreamID {
+-		if len(c.streams) == 0 {
+-			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+-		}
+-	}
++	// tamamo: as in Chrome, a connection that the server is shutting down (GOAWAY)
++	// stays open after its last stream, until the server closes it or it times out.
++	// Upstream closed it with H3_NO_ERROR, which no browser sends.
++}
++
++// unprocessed tells whether a GOAWAY of the server says that it did not process the
++// request on the stream: the stream is at or above the GOAWAY's ID (RFC 9114 5.2;
++// tamamo).
++func (c *Conn) unprocessed(id quic.StreamID) bool {
++	c.streamMx.Lock()
++	defer c.streamMx.Unlock()
++	return c.maxStreamID != invalidStreamID && id >= c.maxStreamID
++}
++
++// forgetEarlyStreams drops the request streams of 0-RTT data the server rejected:
++// quic-go numbers the streams from 0 again (tamamo).
++func (c *Conn) forgetEarlyStreams() {
++	c.streamMx.Lock()
++	defer c.streamMx.Unlock()
++	clear(c.streams)
++	c.lastStreamID = invalidStreamID
+ }
+ 
+ func (c *Conn) openRequestStream(
+@@ -152,16 +174,10 @@
+ ) (*RequestStream, error) {
+ 	c.streamMx.Lock()
+ 	maxStreamID := c.maxStreamID
+-	var nextStreamID quic.StreamID
+-	if c.lastStreamID == invalidStreamID {
+-		nextStreamID = 0
+-	} else {
+-		nextStreamID = c.lastStreamID + 4
+-	}
+ 	c.streamMx.Unlock()
+-	// Streams with stream ID equal to or greater than the stream ID carried in the GOAWAY frame
+-	// will be rejected, see section 5.2 of RFC 9114.
+-	if maxStreamID != invalidStreamID && nextStreamID >= maxStreamID {
++	// tamamo: as in Chrome, a connection takes no new request after a GOAWAY, even
++	// on a stream below its ID (upstream took those)
++	if maxStreamID != invalidStreamID {
+ 		return nil, errGoAway
+ 	}
+ 
+@@ -173,12 +189,20 @@
+ 	c.streamMx.Lock()
+ 	c.streams[str.StreamID()] = hstr
+ 	c.lastStreamID = str.StreamID()
++	goneAway := c.maxStreamID != invalidStreamID && str.StreamID() >= c.maxStreamID
+ 	c.streamMx.Unlock()
++	if goneAway {
++		// tamamo: a GOAWAY came while the stream opened, and the server will not
++		// process it. Nothing was sent on it yet.
++		hstr.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
++		hstr.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
++		return nil, errGoAway
++	}
+ 	rsp := &http.Response{}
+ 	trace := httptrace.ContextClientTrace(ctx)
+ 	return newRequestStream(
+ 		newStream(hstr, c, trace, func(r io.Reader, hf *headersFrame) error {
+-			hdr, err := c.decodeTrailers(r, str.StreamID(), hf, maxHeaderBytes)
++			hdr, err := c.decodeTrailers(ctx, r, str.StreamID(), hf, maxHeaderBytes)
+ 			if err != nil {
+ 				return err
+ 			}
+@@ -194,24 +218,32 @@
+ 	), nil
+ }
+ 
+-func (c *Conn) decodeTrailers(r io.Reader, streamID quic.StreamID, hf *headersFrame, maxHeaderBytes int) (http.Header, error) {
++// ctx: the request's (tamamo): trailers blocked on the QPACK dynamic table
++// waited for the entry or the end of the connection, past every timeout.
++func (c *Conn) decodeTrailers(ctx context.Context, r io.Reader, streamID quic.StreamID, hf *headersFrame, maxHeaderBytes int) (http.Header, error) {
+ 	// If maxHeaderBytes is negative, don't enforce limit (used when not sending SETTINGS_MAX_FIELD_SECTION_SIZE)
+ 	if maxHeaderBytes >= 0 && hf.Length > uint64(maxHeaderBytes) {
+ 		maybeQlogInvalidHeadersFrame(c.qlogger, streamID, hf.Length)
++		c.decoder.CancelStream(int64(streamID)) // section abandoned (RFC 9204 4.4.2)
+ 		return nil, fmt.Errorf("http3: HEADERS frame too large: %d bytes (max: %d)", hf.Length, maxHeaderBytes)
+ 	}
+ 
+ 	b := make([]byte, hf.Length)
+ 	if _, err := io.ReadFull(r, b); err != nil {
++		c.decoder.CancelStream(int64(streamID))
+ 		return nil, err
+ 	}
+-	decodeFn := c.decoder.Decode(b)
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	decodeFn := c.decoder.DecodeStream(ctx, int64(streamID), b)
+ 	var fields []qpack.HeaderField
+ 	if c.qlogger != nil {
+ 		fields = make([]qpack.HeaderField, 0, 16)
+ 	}
+-	trailers, err := parseTrailers(decodeFn, &fields)
++	trailers, err := parseTrailers(decodeFn, maxHeaderBytes, &fields)
+ 	if err != nil {
++		c.decoder.CancelStream(int64(streamID))
+ 		maybeQlogInvalidHeadersFrame(c.qlogger, streamID, hf.Length)
+ 		return nil, err
+ 	}
+@@ -281,8 +313,11 @@
+ 			case streamTypeQPACKEncoderStream:
+ 				if isFirst := rcvdQPACKEncoderStr.CompareAndSwap(false, true); !isFirst {
+ 					c.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "duplicate QPACK encoder stream")
+-				}
+-				// Our QPACK implementation doesn't use the dynamic table yet.
++					return
++				}
++				if c.decoder.MaxCapacity() > 0 {
++					c.readEncoderStream(str)
++				}
+ 				return
+ 			case streamTypeQPACKDecoderStream:
+ 				if isFirst := rcvdQPACKDecoderStr.CompareAndSwap(false, true); !isFirst {
+@@ -294,6 +329,9 @@
+ 				if c.isServer {
+ 					// only the server can push
+ 					c.CloseWithError(quic.ApplicationErrorCode(ErrCodeStreamCreationError), "")
++				} else if c.refusePushes {
++					// a push the MAX_PUSH_ID allowed: not wanted (tamamo)
++					str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+ 				} else {
+ 					// we never increased the Push ID, so we don't expect any push streams
+ 					c.CloseWithError(quic.ApplicationErrorCode(ErrCodeIDError), "")
+@@ -398,13 +436,20 @@
+ 			return
+ 		}
+ 		c.maxStreamID = goaway.StreamID
+-		hasActiveStreams := len(c.streams) > 0
++		var unprocessed []*stateTrackingStream
++		for id, s := range c.streams {
++			if id >= goaway.StreamID {
++				unprocessed = append(unprocessed, s)
++			}
++		}
+ 		c.streamMx.Unlock()
+-
+-		// immediately close the connection if there are currently no active requests
+-		if !hasActiveStreams {
+-			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+-			return
++		// tamamo: the requests that the server will not process fail at once, and the
++		// transport sends them again on a new connection, as Chrome does
++		// (ERR_QUIC_GOAWAY_REQUEST_CAN_BE_RETRIED). Upstream left them to the server.
++		for _, s := range unprocessed {
++			s.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
++			s.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
++			c.decoder.CancelStream(int64(s.StreamID()))
+ 		}
+ 	}
+ }
+diff --git a/http3/error.go b/http3/error.go
+--- a/http3/error.go
++++ b/http3/error.go
+@@ -14,6 +14,9 @@
+ 	Remote       bool
+ 	ErrorCode    ErrCode
+ 	ErrorMessage string
++	// Connection: the whole connection was closed with this error, not just the
++	// request stream reset (tamamo)
++	Connection bool
+ }
+ 
+ var _ error = &Error{}
+@@ -58,6 +61,7 @@
+ 		e.Remote = appErr.Remote
+ 		e.ErrorCode = ErrCode(appErr.ErrorCode)
+ 		e.ErrorMessage = appErr.ErrorMessage
++		e.Connection = true
+ 	}
+ 	return &e
+ }
+diff --git a/http3/headers.go b/http3/headers.go
+--- a/http3/headers.go
++++ b/http3/headers.go
+@@ -78,16 +78,18 @@
+ 			}
+ 		}
+ 		// field names need to be lowercase, see section 4.2 of RFC 9114
++		// (tamamo: the peer's names and values quoted, %q, as fhttp's HTTP/2 does: tamamo
++		// tells a failure by the words outside quotes, and these are the peer's)
+ 		if strings.ToLower(h.Name) != h.Name {
+-			return header{}, fmt.Errorf("header field is not lower-case: %s", h.Name)
++			return header{}, fmt.Errorf("header field is not lower-case: %q", h.Name)
+ 		}
+ 		if !httpguts.ValidHeaderFieldValue(h.Value) {
+-			return header{}, fmt.Errorf("invalid header field value for %s: %q", h.Name, h.Value)
++			return header{}, fmt.Errorf("invalid header field value for %q: %q", h.Name, h.Value)
+ 		}
+ 		if h.IsPseudo() {
+ 			if readFirstRegularHeader {
+ 				// all pseudo headers must appear before regular header fields, see section 4.3 of RFC 9114
+-				return header{}, fmt.Errorf("received pseudo header %s after a regular header field", h.Name)
++				return header{}, fmt.Errorf("received pseudo header %q after a regular header field", h.Name)
+ 			}
+ 			var isResponsePseudoHeader bool  // pseudo headers are either valid for requests or for responses
+ 			var isDuplicatePseudoHeader bool // pseudo headers are allowed to appear exactly once
+@@ -112,16 +114,16 @@
+ 				hdr.Status = h.Value
+ 				isResponsePseudoHeader = true
+ 			default:
+-				return header{}, fmt.Errorf("unknown pseudo header: %s", h.Name)
++				return header{}, fmt.Errorf("unknown pseudo header: %q", h.Name)
+ 			}
+ 			if isDuplicatePseudoHeader {
+-				return header{}, fmt.Errorf("duplicate pseudo header: %s", h.Name)
++				return header{}, fmt.Errorf("duplicate pseudo header: %q", h.Name)
+ 			}
+ 			if isRequest && isResponsePseudoHeader {
+-				return header{}, fmt.Errorf("invalid request pseudo header: %s", h.Name)
++				return header{}, fmt.Errorf("invalid request pseudo header: %q", h.Name)
+ 			}
+ 			if !isRequest && !isResponsePseudoHeader {
+-				return header{}, fmt.Errorf("invalid response pseudo header: %s", h.Name)
++				return header{}, fmt.Errorf("invalid response pseudo header: %q", h.Name)
+ 			}
+ 		} else {
+ 			if !httpguts.ValidHeaderFieldName(h.Name) {
+@@ -144,7 +146,7 @@
+ 					readContentLength = true
+ 					contentLengthStr = h.Value
+ 				} else if contentLengthStr != h.Value {
+-					return header{}, fmt.Errorf("contradicting content lengths (%s and %s)", contentLengthStr, h.Value)
++					return header{}, fmt.Errorf("contradicting content lengths (%q and %q)", contentLengthStr, h.Value)
+ 				}
+ 			default:
+ 				hdr.Headers.Add(h.Name, h.Value)
+@@ -164,7 +166,7 @@
+ 	return hdr, nil
+ }
+ 
+-func parseTrailers(decodeFn qpack.DecodeFunc, headerFields *[]qpack.HeaderField) (http.Header, error) {
++func parseTrailers(decodeFn qpack.DecodeFunc, sizeLimit int, headerFields *[]qpack.HeaderField) (http.Header, error) {
+ 	h := make(http.Header)
+ 	for {
+ 		hf, err := decodeFn()
+@@ -177,8 +179,15 @@
+ 		if headerFields != nil {
+ 			*headerFields = append(*headerFields, hf)
+ 		}
++		// the same field section size limit as the headers (tamamo)
++		if sizeLimit >= 0 {
++			sizeLimit -= len(hf.Name) + len(hf.Value) + 32
++			if sizeLimit < 0 {
++				return nil, errHeaderTooLarge
++			}
++		}
+ 		if hf.IsPseudo() {
+-			return nil, fmt.Errorf("http3: received pseudo header in trailer: %s", hf.Name)
++			return nil, fmt.Errorf("http3: received pseudo header in trailer: %q", hf.Name) // %q (tamamo)
+ 		}
+ 		h.Add(hf.Name, hf.Value)
+ 	}
+diff --git a/http3/qpack_streams.go b/http3/qpack_streams.go
+new file mode 100644
+--- /dev/null
++++ b/http3/qpack_streams.go
+@@ -0,0 +1,213 @@
++package http3
++
++import (
++	"context"
++	"errors"
++	"sync"
++
++	"github.com/bogdanfinn/quic-go-utls"
++	"github.com/bogdanfinn/quic-go-utls/quicvarint"
++	"github.com/quic-go/qpack"
++)
++
++const (
++	settingQPACKMaxTableCapacity = 0x1
++	settingQPACKBlockedStreams   = 0x7
++
++	// ErrCodeQPACKEncoderStreamError is QPACK_ENCODER_STREAM_ERROR (RFC 9204).
++	ErrCodeQPACKEncoderStreamError ErrCode = 0x201
++)
++
++// QPACKStreams describes how a client opens its QPACK encoder and decoder streams.
++// The decoder stream exists whenever SETTINGS_QPACK_MAX_TABLE_CAPACITY is sent;
++// without a QPACKStreams it is opened when the first instruction is due.
++type QPACKStreams struct {
++	// Open allocates both streams right after the control stream, before
++	// anything is written on them (Chromium allocates control, decoder, encoder).
++	Open bool
++	// DecoderFirst allocates the decoder stream before the encoder stream.
++	DecoderFirst bool
++	// Eager writes both stream types at once (Firefox); otherwise a stream's type
++	// goes out with its first instruction (Chromium).
++	Eager bool
++	// ZeroCapacity answers a peer SETTINGS_QPACK_MAX_TABLE_CAPACITY with Set
++	// Dynamic Table Capacity 0 on the encoder stream (Chromium).
++	ZeroCapacity bool
++}
++
++type qpackStreams struct {
++	conn  *Conn
++	cfg   QPACKStreams
++	ready chan struct{} // closed once the streams (if any) are allocated
++	once  sync.Once     // closes ready
++
++	mu       sync.Mutex
++	encoder  *quic.SendStream
++	decoder  *quic.SendStream
++	encW     *queuedWriter // writes to encoder (never blocking the caller)
++	decW     *queuedWriter // writes to decoder
++	encTyped bool
++	decTyped bool
++	failed   bool
++	typed    <-chan struct{} // the second eager stream type was written (tamamo)
++	typedW   *queuedWriter
++}
++
++func newQPACKStreams(cfg *QPACKStreams) *qpackStreams {
++	q := &qpackStreams{ready: make(chan struct{})}
++	if cfg != nil {
++		q.cfg = *cfg
++	}
++	return q
++}
++
++// open runs right after the control stream was opened.
++// abandon: the control stream could not be opened, nothing will be sent (writers
++// waiting for ready return instead of blocking forever).
++func (q *qpackStreams) abandon() {
++	q.mu.Lock()
++	if q.conn == nil {
++		q.failed = true
++	}
++	q.mu.Unlock()
++	q.once.Do(func() { close(q.ready) })
++}
++
++func (q *qpackStreams) open(conn *Conn) {
++	defer q.once.Do(func() { close(q.ready) })
++	q.mu.Lock()
++	defer q.mu.Unlock()
++	q.conn = conn
++	// a second open follows a 0-RTT rejection, which dropped the streams (tamamo)
++	q.encoder, q.decoder, q.encW, q.decW = nil, nil, nil, nil
++	q.encTyped, q.decTyped, q.failed = false, false, false
++	q.typed, q.typedW = nil, nil
++	if !q.cfg.Open && !q.cfg.Eager {
++		return
++	}
++	var err error
++	if q.cfg.DecoderFirst {
++		if q.decoder, err = conn.OpenUniStream(); err == nil {
++			q.encoder, err = conn.OpenUniStream()
++		}
++	} else {
++		if q.encoder, err = conn.OpenUniStream(); err == nil {
++			q.decoder, err = conn.OpenUniStream()
++		}
++	}
++	if err != nil {
++		q.failed = true
++		return
++	}
++	if q.cfg.Eager {
++		first, second := q.encoder, q.decoder
++		firstType, secondType := uint64(streamTypeQPACKEncoderStream), uint64(streamTypeQPACKDecoderStream)
++		if q.cfg.DecoderFirst {
++			first, second, firstType, secondType = second, first, secondType, firstType
++		}
++		// two writers: the second type waits for the first, keeping their order
++		done, w := q.write(first, quicvarint.Append(nil, firstType))
++		w.awaitOrder(conn.Context(), done)
++		q.typed, q.typedW = q.write(second, quicvarint.Append(nil, secondType))
++		q.encTyped, q.decTyped = true, true
++	}
++}
++
++// write must be called with q.mu held. The bytes are queued: decoder instructions
++// are due while a response is decoded, and a peer withholding stream credit must not
++// hold the request (tamamo).
++func (q *qpackStreams) write(str *quic.SendStream, b []byte) (<-chan struct{}, *queuedWriter) {
++	w := &q.encW
++	if str == q.decoder {
++		w = &q.decW
++	}
++	if *w == nil {
++		conn := q.conn
++		*w = newQueuedWriter(str, func() {
++			go conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeExcessiveLoad), "QPACK stream blocked")
++		})
++	}
++	return (*w).enqueue(b), *w
++}
++
++// awaitTypes waits until the stream types of eagerly opened QPACK streams were
++// written: neqo sends them before the control stream's SETTINGS.
++func (q *qpackStreams) awaitTypes(ctx context.Context) {
++	q.mu.Lock()
++	done, w := q.typed, q.typedW
++	q.mu.Unlock()
++	if done != nil {
++		w.awaitOrder(ctx, done)
++	}
++}
++
++// sendDecoder writes decoder instructions (Section Acknowledgment, Insert Count
++// Increment, Stream Cancellation).
++func (q *qpackStreams) sendDecoder(b []byte) {
++	<-q.ready
++	q.mu.Lock()
++	defer q.mu.Unlock()
++	if q.failed || q.conn == nil {
++		return
++	}
++	if q.decoder == nil {
++		str, err := q.conn.OpenUniStream()
++		if err != nil {
++			q.failed = true
++			return
++		}
++		q.decoder = str
++	}
++	if !q.decTyped {
++		b = append(quicvarint.Append(nil, streamTypeQPACKDecoderStream), b...)
++		q.decTyped = true
++	}
++	q.write(q.decoder, b)
++}
++
++// sendEncoder writes encoder instructions.
++func (q *qpackStreams) sendEncoder(b []byte) {
++	<-q.ready
++	q.mu.Lock()
++	defer q.mu.Unlock()
++	if q.failed || q.conn == nil {
++		return
++	}
++	if q.encoder == nil {
++		str, err := q.conn.OpenUniStream()
++		if err != nil {
++			q.failed = true
++			return
++		}
++		q.encoder = str
++	}
++	if !q.encTyped {
++		b = append(quicvarint.Append(nil, streamTypeQPACKEncoderStream), b...)
++		q.encTyped = true
++	}
++	q.write(q.encoder, b)
++}
++
++// onSettings reacts to the peer's SETTINGS.
++func (q *qpackStreams) onSettings(s *Settings) {
++	if s == nil || !q.cfg.ZeroCapacity {
++		return
++	}
++	if _, ok := s.Other[settingQPACKMaxTableCapacity]; ok {
++		q.sendEncoder([]byte{0x20}) // Set Dynamic Table Capacity 0: the encoder never uses the table
++	}
++}
++
++// readEncoderStream feeds the peer's encoder stream to the decoder.
++func (c *Conn) readEncoderStream(str *quic.ReceiveStream) {
++	err := c.decoder.ReadEncoderStream(str)
++	var ee *qpack.EncoderStreamError
++	switch {
++	case errors.As(err, &ee):
++		c.CloseWithError(quic.ApplicationErrorCode(ErrCodeQPACKEncoderStreamError), ee.Error())
++	case err != nil:
++		// closed, reset or cut off: a critical stream (RFC 9204 4.2); a no-op when
++		// the connection is already gone
++		c.CloseWithError(quic.ApplicationErrorCode(ErrCodeClosedCriticalStream), "QPACK encoder stream closed")
++	}
++}
+diff --git a/http3/queued_writer.go b/http3/queued_writer.go
+new file mode 100644
+--- /dev/null
++++ b/http3/queued_writer.go
+@@ -0,0 +1,135 @@
++package http3
++
++import (
++	"context"
++	"sync"
++	"time"
++
++	"github.com/bogdanfinn/quic-go-utls"
++)
++
++// maxQueuedStreamBytes bounds what waits for a peer's stream credit on one of our
++// unidirectional streams; past it the connection is closed.
++const maxQueuedStreamBytes = 64 << 10
++
++// queuedWriter writes to one of our unidirectional streams (QPACK encoder and
++// decoder, control) from its own goroutine (tamamo). The writes are due on the
++// request path - Section Acknowledgments while a response is decoded, a
++// PRIORITY_UPDATE before every request - and a peer that withholds stream credit
++// blocked them, and the request with them, past every timeout. The goroutine ends
++// when the queue is empty or the stream fails (the connection closing).
++type queuedWriter struct {
++	str     *quic.SendStream
++	onStuck func() // the queue overflowed: the peer stopped reading the stream
++
++	mu      sync.Mutex
++	queue   []byte
++	waiters []chan struct{} // closed once the queued bytes were written (or failed)
++	running bool
++	failed  bool
++	stalled bool // a write did not go through in orderWait: the peer withholds credit
++}
++
++// orderWait bounds how long a request waits for a frame it must follow (its
++// PRIORITY_UPDATE): a write normally goes through at once, as the stream buffers it.
++const orderWait = 50 * time.Millisecond
++
++// awaitOrder waits until done (a frame queued on w was written) so that what follows
++// on another stream goes out after it. A peer withholding the stream's credit holds
++// the write: then the wait ends after orderWait (or with ctx) and later frames do not
++// wait until a write goes through again - Chromium's HEADERS do not wait for a
++// blocked control stream either.
++func (w *queuedWriter) awaitOrder(ctx context.Context, done <-chan struct{}) {
++	if w == nil {
++		return
++	}
++	w.mu.Lock()
++	stalled := w.stalled
++	w.mu.Unlock()
++	if stalled {
++		return
++	}
++	t := time.NewTimer(orderWait)
++	defer t.Stop()
++	select {
++	case <-done:
++	case <-ctx.Done():
++	case <-t.C:
++		w.mu.Lock()
++		w.stalled = true
++		w.mu.Unlock()
++	}
++}
++
++var closedChan = func() chan struct{} { c := make(chan struct{}); close(c); return c }()
++
++func newQueuedWriter(str *quic.SendStream, onStuck func()) *queuedWriter {
++	return &queuedWriter{str: str, onStuck: onStuck}
++}
++
++// enqueue queues b; the returned channel is closed once b was handed to the stream
++// (or the writer failed), so a caller that must keep the order across streams -
++// PRIORITY_UPDATE before its request's HEADERS - can wait for it with a deadline.
++func (w *queuedWriter) enqueue(b []byte) <-chan struct{} {
++	if w == nil || len(b) == 0 {
++		return closedChan
++	}
++	w.mu.Lock()
++	if w.failed {
++		w.mu.Unlock()
++		return closedChan
++	}
++	if len(w.queue)+len(b) > maxQueuedStreamBytes {
++		waiters := w.waiters
++		w.failed, w.queue, w.waiters = true, nil, nil
++		w.mu.Unlock()
++		release(waiters)
++		if w.onStuck != nil {
++			w.onStuck()
++		}
++		return closedChan
++	}
++	done := make(chan struct{})
++	w.queue = append(w.queue, b...)
++	w.waiters = append(w.waiters, done)
++	if !w.running {
++		w.running = true
++		go w.run()
++	}
++	w.mu.Unlock()
++	return done
++}
++
++func release(waiters []chan struct{}) {
++	for _, c := range waiters {
++		close(c)
++	}
++}
++
++func (w *queuedWriter) run() {
++	for {
++		w.mu.Lock()
++		b, waiters := w.queue, w.waiters
++		w.queue, w.waiters = nil, nil
++		if len(b) == 0 || w.failed {
++			w.running = false
++			w.mu.Unlock()
++			release(waiters)
++			return
++		}
++		w.mu.Unlock()
++		_, err := w.str.Write(b)
++		w.mu.Lock()
++		w.stalled = false
++		w.mu.Unlock()
++		release(waiters)
++		if err != nil {
++			w.mu.Lock()
++			rest := w.waiters
++			w.failed, w.queue, w.waiters, w.running = true, nil, nil, false
++			w.mu.Unlock()
++			release(rest)
++			return
++		}
++	}
++}
+diff --git a/http3/request_writer.go b/http3/request_writer.go
+--- a/http3/request_writer.go
++++ b/http3/request_writer.go
+@@ -2,6 +2,7 @@
+ 
+ import (
+ 	"bytes"
++	"context"
+ 	"errors"
+ 	"fmt"
+ 	"io"
+@@ -30,6 +31,9 @@
+ 	headerBuf         *bytes.Buffer
+ 	pseudoHeaderOrder []string
+ 	priorityParam     uint32
++	priorityValue     string     // added as the priority header when the request has none
++	priorityAfter     string     // the header the priority header follows (tamamo)
++	headerOrders      [][]string // ClientFingerprint.HeaderOrders (tamamo)
+ }
+ 
+ func newRequestWriter() *requestWriter {
+@@ -63,7 +67,7 @@
+ 	// TODO: figure out how to add support for trailers
+ 	buf := &bytes.Buffer{}
+ 	if err := w.writeHeaders(buf, req, gzip, streamID, qlogger); err != nil {
+-		return err
++		return &invalidHeaderError{err} // tamamo
+ 	}
+ 	if _, err := wr.Write(buf.Bytes()); err != nil {
+ 		return err
+@@ -71,6 +75,38 @@
+ 	trace := httptrace.ContextClientTrace(req.Context())
+ 	traceWroteHeaders(trace)
+ 	return nil
++}
++
++// invalidHeaderError: the request header could not be encoded, so nothing was sent
++// (tamamo; ClientConn.doRequest).
++type invalidHeaderError struct{ err error }
++
++func (e *invalidHeaderError) Error() string { return e.err.Error() }
++func (e *invalidHeaderError) Unwrap() error { return e.err }
++
++// ownHeaderOrderKey: see WithOwnHeaderOrder (tamamo).
++type ownHeaderOrderKey struct{}
++
++// WithOwnHeaderOrder returns a context whose requests' header order comes from the
++// caller: a "priority" the order names keeps its slot instead of the one the
++// fingerprint puts it in (ClientFingerprint.PriorityAfter). tamamo.
++func WithOwnHeaderOrder(ctx context.Context) context.Context {
++	return context.WithValue(ctx, ownHeaderOrderKey{}, true)
++}
++
++func ownHeaderOrder(ctx context.Context) bool {
++	own, _ := ctx.Value(ownHeaderOrderKey{}).(bool)
++	return own
++}
++
++// priorityKey: see WithPriority (tamamo).
++type priorityKey struct{}
++
++// WithPriority returns a context whose requests without a "priority" header send
++// this value where the fingerprint would send its own (Safari 16 and 17 set it by
++// the request's destination, over HTTP/3 only). tamamo.
++func WithPriority(ctx context.Context, value string) context.Context {
++	return context.WithValue(ctx, priorityKey{}, value)
+ }
+ 
+ func (w *requestWriter) writeHeaders(wr io.Writer, req *http.Request, gzip bool, streamID quic.StreamID, qlogger qlogwriter.Recorder) error {
+@@ -202,9 +238,18 @@
+ 		if _, ok := headers["accept-encoding"]; !ok && addGzipHeader {
+ 			headers["accept-encoding"] = []string{"gzip"}
+ 		}
+-		if _, ok := headers["priority"]; !ok && w.priorityParam > 0 {
++		ownPriority, _ := req.Context().Value(priorityKey{}).(string)
++		if _, ok := headers["priority"]; !ok && w.priorityValue != "" {
++			headers["priority"] = []string{w.priorityValue}
++			if ownPriority != "" {
++				headers["priority"] = []string{ownPriority}
++			}
++		} else if _, ok := headers["priority"]; !ok && w.priorityParam > 0 {
+ 			// Send standard Chrome priority format if priorityParam is set (RFC 9218).
+ 			headers["priority"] = []string{"u=0, i"}
++			if ownPriority != "" {
++				headers["priority"] = []string{ownPriority}
++			}
+ 		}
+ 		if _, ok := headers["trailer"]; !ok && trailers != "" {
+ 			headers["trailer"] = []string{trailers}
+@@ -228,6 +273,32 @@
+ 			order = make(map[string]int, len(headerOrder))
+ 			for i, name := range headerOrder {
+ 				order[strings.ToLower(name)] = i
++			}
++			_, placed := order["priority"]
++			if i, ok := order[w.priorityAfter]; ok && w.priorityAfter != "" && !(placed && ownHeaderOrder(req.Context())) {
++				for k, v := range order {
++					order[k] = 2 * v
++				}
++				order["priority"] = 2*i + 1
++			}
++		}
++		if len(w.headerOrders) > 0 && !ownHeaderOrder(req.Context()) {
++			names := make([]string, 0, len(headers))
++			for k := range headers {
++				names = append(names, k)
++			}
++			if o := pickHeaderOrder(w.headerOrders, names); o != nil {
++				fixed := make(map[string]int, len(o)+len(order))
++				for i, n := range o {
++					fixed[n] = i
++				}
++				// the rest after them, in the request's order
++				for n, i := range order {
++					if _, ok := fixed[n]; !ok {
++						fixed[n] = len(o) + i
++					}
++				}
++				order = fixed
+ 			}
+ 		}
+ 		sortedHeaders, _ := headers.SortedKeyValuesBy(order, nil)
+diff --git a/http3/state_tracking_stream.go b/http3/state_tracking_stream.go
+--- a/http3/state_tracking_stream.go
++++ b/http3/state_tracking_stream.go
+@@ -35,7 +35,7 @@
+ var _ datagramStream = &stateTrackingStream{}
+ 
+ type streamClearer interface {
+-	clearStream(quic.StreamID)
++	clearStream(*stateTrackingStream)
+ }
+ 
+ func newStateTrackingStream(s *quic.Stream, clearer streamClearer, sendDatagram func([]byte) error) *stateTrackingStream {
+@@ -61,7 +61,7 @@
+ 	// and receive are finished
+ 	if s.sendErr == nil {
+ 		if s.recvErr != nil {
+-			s.clearer.clearStream(s.StreamID())
++			s.clearer.clearStream(s)
+ 		}
+ 		s.sendErr = e
+ 	}
+@@ -75,7 +75,7 @@
+ 	// and receive are finished
+ 	if s.recvErr == nil {
+ 		if s.sendErr != nil {
+-			s.clearer.clearStream(s.StreamID())
++			s.clearer.clearStream(s)
+ 		}
+ 		s.recvErr = e
+ 		s.signalHasDatagram()
+diff --git a/http3/stream.go b/http3/stream.go
+--- a/http3/stream.go
++++ b/http3/stream.go
+@@ -179,6 +179,8 @@
+ 	sentRequest   bool
+ 	requestedGzip bool
+ 	isConnect     bool
++
++	ctx context.Context // the request's: ends a wait for QPACK dynamic table entries
+ }
+ 
+ func newRequestStream(
+@@ -333,6 +335,7 @@
+ 	// If maxHeaderBytes is negative, don't enforce limit (used when not sending SETTINGS_MAX_FIELD_SECTION_SIZE)
+ 	if s.maxHeaderBytes >= 0 && hf.Length > uint64(s.maxHeaderBytes) {
+ 		maybeQlogInvalidHeadersFrame(s.str.qlogger, s.str.StreamID(), hf.Length)
++		s.decoder.CancelStream(int64(s.str.StreamID())) // RFC 9204 4.4.2: section abandoned
+ 		s.str.CancelRead(quic.StreamErrorCode(ErrCodeFrameError))
+ 		s.str.CancelWrite(quic.StreamErrorCode(ErrCodeFrameError))
+ 		return nil, fmt.Errorf("http3: HEADERS frame too large: %d bytes (max: %d)", hf.Length, s.maxHeaderBytes)
+@@ -340,11 +343,16 @@
+ 	headerBlock := make([]byte, hf.Length)
+ 	if _, err := io.ReadFull(s.str.datagramStream, headerBlock); err != nil {
+ 		maybeQlogInvalidHeadersFrame(s.str.qlogger, s.str.StreamID(), hf.Length)
++		s.decoder.CancelStream(int64(s.str.StreamID()))
+ 		s.str.CancelRead(quic.StreamErrorCode(ErrCodeRequestIncomplete))
+ 		s.str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestIncomplete))
+ 		return nil, fmt.Errorf("http3: failed to read response headers: %w", err)
+ 	}
+-	decodeFn := s.decoder.Decode(headerBlock)
++	ctx := s.ctx
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	decodeFn := s.decoder.DecodeStream(ctx, int64(s.str.StreamID()), headerBlock)
+ 	var hfs []qpack.HeaderField
+ 	if s.str.qlogger != nil {
+ 		hfs = make([]qpack.HeaderField, 0, 16)
+@@ -360,6 +368,16 @@
+ 		if errors.As(err, &qpackErr) {
+ 			errCode = ErrCodeQPACKDecompressionFailed
+ 		}
++		var de *qpack.DecompressionError
++		if !errors.As(err, &de) {
++			// abandoned (timeout, cancellation, invalid or too large fields): the
++			// encoder must not keep entries pinned for it (RFC 9204 4.4.2)
++			s.decoder.CancelStream(int64(s.str.StreamID()))
++		}
++		if errors.As(err, &de) {
++			// RFC 9204, 2.2.3: a connection error
++			s.str.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeQPACKDecompressionFailed), de.Error())
++		}
+ 		s.str.CancelRead(quic.StreamErrorCode(errCode))
+ 		s.str.CancelWrite(quic.StreamErrorCode(errCode))
+ 		return nil, fmt.Errorf("http3: invalid response: %w", err)
+@@ -368,6 +386,9 @@
+ 	// Check that the server doesn't send more data in DATA frames than indicated by the Content-Length header (if set).
+ 	// See section 4.1.2 of RFC 9114.
+ 	respBody := newResponseBody(s.str, res.ContentLength, s.reqDone)
++	if decoder, id := s.decoder, int64(s.str.StreamID()); decoder != nil {
++		respBody.body.abandon = func() { decoder.CancelStream(id) }
++	}
+ 
+ 	// Rules for when to set Content-Length are defined in https://tools.ietf.org/html/rfc7230#section-3.3.2.
+ 	isInformational := res.StatusCode >= 100 && res.StatusCode < 200
+@@ -377,8 +398,7 @@
+ 		res.ContentLength = 0
+ 	}
+ 	if s.requestedGzip && res.Header.Get("Content-Encoding") == "gzip" {
+-		res.Header.Del("Content-Encoding")
+-		res.Header.Del("Content-Length")
++		// tamamo: headers kept as sent, like HTTP/1.1 and HTTP/2
+ 		res.ContentLength = -1
+ 		s.responseBody = newGzipReader(respBody)
+ 		res.Uncompressed = true
+diff --git a/http3/trace.go b/http3/trace.go
+--- a/http3/trace.go
++++ b/http3/trace.go
+@@ -31,6 +31,10 @@
+ func (c *fakeConn) SetWriteDeadline(t time.Time) error { panic("connection operation prohibited") }
+ func (c *fakeConn) RemoteAddr() net.Addr               { return c.conn.RemoteAddr() }
+ func (c *fakeConn) LocalAddr() net.Addr                { return c.conn.LocalAddr() }
++
++// ConnectionState and Used0RTT report the TLS state of the connection (tamamo).
++func (c *fakeConn) ConnectionState() tls.ConnectionState { return c.conn.ConnectionState().TLS }
++func (c *fakeConn) Used0RTT() bool                       { return c.conn.ConnectionState().Used0RTT }
+ 
+ func traceGotConn(trace *httptrace.ClientTrace, conn *quic.Conn, reused bool) {
+ 	if trace != nil && trace.GotConn != nil {
+diff --git a/http3/transport.go b/http3/transport.go
+--- a/http3/transport.go
++++ b/http3/transport.go
+@@ -97,6 +97,18 @@
+ 	// Chrome sends GREASE frames to maintain protocol extensibility.
+ 	SendGreaseFrames bool
+ 
++	// QPACKStreams shapes the QPACK encoder and decoder streams (see QPACKStreams).
++	QPACKStreams *QPACKStreams
++
++	// Fingerprint shapes the control stream and request priorities (see ClientFingerprint).
++	Fingerprint *ClientFingerprint
++
++	// EarlyData sends requests of a safe method as 0-RTT data when a connection resumes
++	// a session whose ticket allows it, as browsers do. Other methods wait for the
++	// handshake. When the server rejects the early data, the connection opens its
++	// streams again and sends the requests again on it, as Chrome and Firefox do (tamamo).
++	EarlyData bool
++
+ 	// PriorityParam specifies the PRIORITY header field value to send with requests.
+ 	// Chrome sends this value in HTTP/3 requests to indicate request priority.
+ 	// If 0, no PRIORITY header is sent.
+@@ -128,7 +140,10 @@
+ 
+ 	newClientConn func(*quic.Conn) clientConn
+ 
+-	clients   map[string]*roundTripperWithCount
++	clients map[string]*roundTripperWithCount
++	// tamamo: connections out of clients that may still be open (a GOAWAY), closed
++	// with the transport
++	retired   map[*roundTripperWithCount]struct{}
+ 	transport *quic.Transport
+ 	closed    bool
+ }
+@@ -148,7 +163,7 @@
+ func (t *Transport) init() error {
+ 	if t.newClientConn == nil {
+ 		t.newClientConn = func(conn *quic.Conn) clientConn {
+-			return newClientConn(
++			c := newClientConn(
+ 				conn,
+ 				t.EnableDatagrams,
+ 				t.AdditionalSettings,
+@@ -161,7 +176,11 @@
+ 				t.MaxResponseHeaderBytes,
+ 				t.DisableCompression,
+ 				t.Logger,
++				t.QPACKStreams,
++				t.Fingerprint,
+ 			)
++			c.earlyData = t.EarlyData
++			return c
+ 		}
+ 	}
+ 	if t.QUICConfig == nil {
+@@ -243,10 +262,11 @@
+ 		}
+ 	}
+ 
+-	return t.doRoundTripOpt(req, opt, false)
+-}
+-
+-func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetried bool) (*http.Response, error) {
++	return t.doRoundTripOpt(req, opt, 0, nil)
++}
++
++// tamamo: rejectedOn is the connection that rejected the previous try, if it did
++func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, retry int, rejectedOn *roundTripperWithCount) (*http.Response, error) {
+ 	hostname := authorityAddr(hostnameFromURL(req.URL))
+ 	trace := httptrace.ContextClientTrace(req.Context())
+ 	traceGetConn(trace, hostname)
+@@ -262,7 +282,7 @@
+ 	}
+ 
+ 	if cl.dialErr != nil {
+-		t.removeClient(hostname)
++		t.removeClient(hostname, cl)
+ 		return nil, cl.dialErr
+ 	}
+ 	defer cl.useCount.Add(-1)
+@@ -275,21 +295,54 @@
+ 			return nil, err
+ 		default:
+ 		}
+-		if isRetried {
++		// tamamo: only a connection that takes no more requests leaves the pool, as in
++		// Chrome. Upstream dropped it after any error, a stream reset too, and kept it
++		// open, out of reach of Close, until the server closed it; the next request
++		// opened a new connection
++		var unusable *errConnUnusable
++		var unprocessed *errUnprocessed
++		// tamamo: a request rejected again on its connection (H3_REQUEST_REJECTED: not
++		// processed, RFC 9114 4.1.1) leaves it too. The server is likely shutting it
++		// down, and its GOAWAY, which would have said so, may come later than the
++		// second rejection (a lost packet)
++		var reset *Error
++		rejected := errors.As(err, &reset) && reset.ErrorCode == ErrCodeRequestRejected
++		rejectedAgain := rejected && rejectedOn == cl
++		if errors.As(err, &unusable) || errors.As(err, &unprocessed) || rejectedAgain || cl.conn.Context().Err() != nil {
++			t.retireClient(hostname, cl)
++		}
++		// tamamo: a rejected request is sent again on its connection. If the server is
++		// shutting that connection down (a GOAWAY came with the rejection), opening the
++		// stream fails, nothing is sent, the connection has just left the pool, and the
++		// request gets a third try, on a new connection. So does a request whose stream
++		// failed to open twice (errConnUnusable): nothing was sent either time. And so
++		// does a request that the server's GOAWAY says it did not process
++		// (errUnprocessed): the resend may have gone out before the client read the
++		// GOAWAY, which came with the rejection; and a request rejected on its second
++		// try, on a new connection if its connection rejected it twice
++		if retry == 2 || retry == 1 && unusable == nil && unprocessed == nil && !rejected {
+ 			return nil, err
+ 		}
+ 
+-		t.removeClient(hostname)
+ 		req, err = canRetryRequest(err, req)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		return t.doRoundTripOpt(req, opt, true)
++		var rejecting *roundTripperWithCount
++		if rejected {
++			rejecting = cl
++		}
++		return t.doRoundTripOpt(req, opt, retry+1, rejecting)
+ 	}
+ 	return rsp, nil
+ }
+ 
+ func canRetryRequest(err error, req *http.Request) (*http.Request, error) {
++	// tamamo: not processed, but the body may have gone out
++	var unprocessed *errUnprocessed
++	if errors.As(err, &unprocessed) {
++		return rewindRequest(err, req)
++	}
+ 	// error occurred while opening the stream, we can be sure that the request wasn't sent out
+ 	var connErr *errConnUnusable
+ 	if errors.As(err, &connErr) {
+@@ -302,6 +355,11 @@
+ 	if !errors.As(err, &e) || e.ErrorCode != ErrCodeRequestRejected {
+ 		return nil, err
+ 	}
++	return rewindRequest(err, req)
++}
++
++// rewindRequest returns the request with its body ready to be sent again.
++func rewindRequest(err error, req *http.Request) (*http.Request, error) {
+ 	// if the body is nil (or http.NoBody), it's safe to reuse this request and its body
+ 	if req.Body == nil || req.Body == http.NoBody {
+ 		return req, nil
+@@ -393,6 +451,16 @@
+ 	}
+ 	// Replace existing ALPNs by H3
+ 	tlsConf.NextProtos = []string{NextProtoH3}
++	// tamamo: QUIC sessions apart from TCP ones, per port (tls-client's SessionCache)
++	if s, ok := tlsConf.ClientSessionCache.(interface {
++		Scope(string) tls.ClientSessionCache
++	}); ok {
++		port := "443"
++		if _, p, err := net.SplitHostPort(hostname); err == nil && p != "" {
++			port = p
++		}
++		tlsConf.ClientSessionCache = s.Scope("quic/" + port)
++	}
+ 
+ 	dial := t.Dial
+ 	if dial == nil {
+@@ -446,13 +514,39 @@
+ 	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
+ }
+ 
+-func (t *Transport) removeClient(hostname string) {
++// removeClient (tamamo: only cl, not a connection dialed since) forgets the client.
++func (t *Transport) removeClient(hostname string, cl *roundTripperWithCount) {
+ 	t.mutex.Lock()
+ 	defer t.mutex.Unlock()
+-	if t.clients == nil {
++	if t.clients[hostname] == cl {
++		delete(t.clients, hostname)
++	}
++}
++
++// retireClient (tamamo) takes a connection that takes no more requests out of the
++// pool. A closed one is gone; one in graceful shutdown keeps serving its requests
++// until the server closes it, and is closed with the transport otherwise.
++func (t *Transport) retireClient(hostname string, cl *roundTripperWithCount) {
++	t.mutex.Lock()
++	defer t.mutex.Unlock()
++	if t.clients[hostname] == cl {
++		delete(t.clients, hostname)
++	}
++	if t.closed || cl.conn.Context().Err() != nil {
+ 		return
+ 	}
+-	delete(t.clients, hostname)
++	if _, ok := t.retired[cl]; ok {
++		return
++	}
++	if t.retired == nil {
++		t.retired = make(map[*roundTripperWithCount]struct{})
++	}
++	t.retired[cl] = struct{}{}
++	context.AfterFunc(cl.conn.Context(), func() {
++		t.mutex.Lock()
++		delete(t.retired, cl)
++		t.mutex.Unlock()
++	})
+ }
+ 
+ // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.
+@@ -475,6 +569,8 @@
+ 		t.MaxResponseHeaderBytes,
+ 		t.DisableCompression,
+ 		t.Logger,
++		t.QPACKStreams,
++		t.Fingerprint,
+ 	)
+ }
+ 
+@@ -489,6 +585,10 @@
+ 		}
+ 	}
+ 	t.clients = nil
++	for cl := range t.retired {
++		_ = cl.Close()
++	}
++	t.retired = nil
+ 	if t.transport != nil {
+ 		if err := t.transport.Close(); err != nil {
+ 			return err
+@@ -544,4 +644,10 @@
+ 			delete(t.clients, hostname)
+ 		}
+ 	}
+-}
++	for cl := range t.retired {
++		if cl.useCount.Load() == 0 {
++			cl.Close()
++			delete(t.retired, cl)
++		}
++	}
++}
+diff --git a/interface.go b/interface.go
+--- a/interface.go
++++ b/interface.go
+@@ -192,6 +192,9 @@
+ 	EnableStreamResetPartialDelivery bool
+ 
+ 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
++
++	// Fingerprint, for a client, shapes its handshake like a particular QUIC client's.
++	Fingerprint *Fingerprint
+ }
+ 
+ // ClientHelloInfo contains information about an incoming connection attempt.
+diff --git a/internal/handshake/crypto_setup.go b/internal/handshake/crypto_setup.go
+--- a/internal/handshake/crypto_setup.go
++++ b/internal/handshake/crypto_setup.go
+@@ -26,9 +26,34 @@
+ 
+ const clientSessionStateRevision = 5
+ 
++// quicTLSConn is what the crypto setup needs from crypto/tls's QUICConn; uTLS's
++// UQUICConn sends a ClientHello following a spec.
++type quicTLSConn interface {
++	Start(ctx context.Context) error
++	NextEvent() tls.QUICEvent
++	Close() error
++	HandleData(level tls.QUICEncryptionLevel, data []byte) error
++	SendSessionTicket(opts tls.QUICSessionTicketOptions) error
++	StoreSession(session *tls.SessionState) error
++	ConnectionState() tls.ConnectionState
++	SetTransportParameters(params []byte)
++}
++
++// ClientHelloFingerprint replaces the client's ClientHello and the encoding of its
++// transport parameters.
++type ClientHelloFingerprint struct {
++	// Spec returns the ClientHello spec; its quic_transport_parameters extension
++	// carries the transport parameters. Nil keeps crypto/tls's ClientHello.
++	Spec func() (*tls.ClientHelloSpec, error)
++	// MarshalParams encodes the transport parameters. Nil uses the default.
++	MarshalParams func(*wire.TransportParameters) []byte
++}
++
+ type cryptoSetup struct {
+-	tlsConf *tls.Config
+-	conn    *tls.QUICConn
++	tlsConf       *tls.Config
++	conn          quicTLSConn
++	specErr       error // building the ClientHello spec failed: Start returns it
++	marshalParams func(*wire.TransportParameters) []byte
+ 
+ 	events []Event
+ 
+@@ -77,6 +102,7 @@
+ 	qlogger qlogwriter.Recorder,
+ 	logger utils.Logger,
+ 	version protocol.Version,
++	hello *ClientHelloFingerprint,
+ ) CryptoSetup {
+ 	cs := newCryptoSetup(
+ 		connID,
+@@ -92,14 +118,58 @@
+ 	tlsConf.MinVersion = tls.VersionTLS13
+ 	cs.tlsConf = tlsConf
+ 	cs.allow0RTT = enable0RTT
+-
+-	cs.conn = tls.QUICClient(&tls.QUICConfig{
+-		TLSConfig:           tlsConf,
+-		EnableSessionEvents: true,
+-	})
+-	cs.conn.SetTransportParameters(cs.ourParams.Marshal(protocol.PerspectiveClient))
++	if hello != nil {
++		cs.marshalParams = hello.MarshalParams
++	}
++	params := cs.marshalOurParams()
++
++	if hello != nil && hello.Spec != nil {
++		uconn := tls.UQUICClient(&tls.QUICConfig{
++			TLSConfig:           tlsConf,
++			EnableSessionEvents: true,
++		}, tls.HelloCustom)
++		spec, err := hello.Spec()
++		if err == nil {
++			setTransportParametersExtension(spec, params)
++			err = uconn.ApplyPreset(spec)
++		}
++		cs.specErr = err
++		cs.conn = uconn
++	} else {
++		cs.conn = tls.QUICClient(&tls.QUICConfig{
++			TLSConfig:           tlsConf,
++			EnableSessionEvents: true,
++		})
++	}
++	cs.conn.SetTransportParameters(params)
+ 
+ 	return cs
++}
++
++func (h *cryptoSetup) marshalOurParams() []byte {
++	if h.marshalParams != nil {
++		return h.marshalParams(h.ourParams)
++	}
++	return h.ourParams.Marshal(h.perspective)
++}
++
++// setTransportParametersExtension puts the encoded transport parameters into the
++// spec's quic_transport_parameters extension (adding one if it has none).
++func setTransportParametersExtension(spec *tls.ClientHelloSpec, params []byte) {
++	ext := &tls.GenericExtension{Id: tls.ExtensionQUICTransportParameters, Data: params}
++	for i, e := range spec.Extensions {
++		switch x := e.(type) {
++		case *tls.QUICTransportParametersExtension:
++			spec.Extensions[i] = ext
++			return
++		case *tls.GenericExtension:
++			if x.Id == tls.ExtensionQUICTransportParameters {
++				spec.Extensions[i] = ext
++				return
++			}
++		}
++	}
++	spec.Extensions = append(spec.Extensions, ext)
+ }
+ 
+ // NewCryptoSetupServer creates a new crypto setup for the server
+@@ -190,6 +260,9 @@
+ }
+ 
+ func (h *cryptoSetup) StartHandshake(ctx context.Context) error {
++	if h.specErr != nil {
++		return h.specErr
++	}
+ 	err := h.conn.Start(context.WithValue(ctx, QUICVersionContextKey, h.version))
+ 	if err != nil {
+ 		return wrapError(err)
+@@ -257,7 +330,7 @@
+ 	case tls.QUICTransportParameters:
+ 		return h.handleTransportParameters(ev.Data)
+ 	case tls.QUICTransportParametersRequired:
+-		h.conn.SetTransportParameters(h.ourParams.Marshal(h.perspective))
++		h.conn.SetTransportParameters(h.marshalOurParams())
+ 		return nil
+ 	case tls.QUICRejectedEarlyData:
+ 		h.rejected0RTT()
+diff --git a/internal/protocol/protocol.go b/internal/protocol/protocol.go
+--- a/internal/protocol/protocol.go
++++ b/internal/protocol/protocol.go
+@@ -113,6 +113,11 @@
+ // Ethernet's max packet size is 1500 bytes,  1500 - 48 = 1452.
+ const MaxPacketBufferSize = 1452
+ 
++// MaxReceivePacketSize is the largest UDP payload read: fingerprints announce a
++// max_udp_payload_size above MaxPacketBufferSize (Chrome: 1472), and a longer
++// datagram would be truncated.
++const MaxReceivePacketSize = 1500
++
+ // MaxLargePacketBufferSize is used when using GSO
+ const MaxLargePacketBufferSize = 20 * 1024
+ 
+diff --git a/internal/wire/transport_parameters.go b/internal/wire/transport_parameters.go
+--- a/internal/wire/transport_parameters.go
++++ b/internal/wire/transport_parameters.go
+@@ -315,7 +315,11 @@
+ 			return fmt.Errorf("initial_max_streams_uni too large: %d (maximum %d)", p.MaxUniStreamNum, protocol.MaxStreamCount)
+ 		}
+ 	case maxIdleTimeoutParameterID:
+-		p.MaxIdleTimeout = max(protocol.MinRemoteIdleTimeout, time.Duration(val)*time.Millisecond)
++		// as announced, like Chrome and Firefox (tamamo): the 5 s floor kept a
++		// connection the server had already dropped for up to 5 s, so the next request
++		// stalled until it timed out; 0 (no idle timeout) became 5 s instead of ours.
++		// The idle timer still waits at least 3 PTO (Conn.nextIdleTimeoutTime).
++		p.MaxIdleTimeout = time.Duration(val) * time.Millisecond
+ 	case maxUDPPayloadSizeParameterID:
+ 		if val < 1200 {
+ 			return fmt.Errorf("invalid value for max_udp_payload_size: %d (minimum 1200)", val)
+diff --git a/internal/wire/transport_parameters_fingerprint.go b/internal/wire/transport_parameters_fingerprint.go
+new file mode 100644
+--- /dev/null
++++ b/internal/wire/transport_parameters_fingerprint.go
+@@ -0,0 +1,127 @@
++package wire
++
++import (
++	"crypto/rand"
++	"encoding/binary"
++	mrand "math/rand/v2"
++
++	"github.com/bogdanfinn/quic-go-utls/quicvarint"
++)
++
++// FingerprintParameterKind says how a FingerprintParameter's value is produced.
++type FingerprintParameterKind uint8
++
++const (
++	// FingerprintVarint is a variable-length integer (Value).
++	FingerprintVarint FingerprintParameterKind = iota
++	// FingerprintBytes is a fixed value (Bytes, possibly empty).
++	FingerprintBytes
++	// FingerprintSourceConnectionID is initial_source_connection_id: the connection's
++	// own source connection ID.
++	FingerprintSourceConnectionID
++	// FingerprintGrease is a reserved parameter (ID 31 * N + 27) with Len random bytes
++	// (a negative Len: a random length up to -Len).
++	FingerprintGrease
++	// FingerprintVersionInformation is a version_information value: Bytes holds the
++	// versions (4 bytes each); every reserved version (0x?a?a?a?a) in it is replaced
++	// by a random one, and with Shuffle the available versions (all but the first,
++	// chosen, one) are sent in a random order.
++	FingerprintVersionInformation
++)
++
++// A FingerprintParameter is one transport parameter of a client fingerprint.
++type FingerprintParameter struct {
++	ID      uint64
++	Kind    FingerprintParameterKind
++	Value   uint64
++	Bytes   []byte
++	Len     int
++	Shuffle bool
++	// Optional leaves a FingerprintVarint out while its Value is 0.
++	Optional bool
++	// Pinned keeps the parameter at its place in the list while the others rotate.
++	Pinned bool
++}
++
++// MarshalFingerprint marshals the client's transport parameters as listed, in
++// order (or in a random order with shuffle, or starting at a random one of them
++// and wrapping around with rotate). Values that drive this endpoint's
++// behaviour (flow control windows, stream limits, idle timeout) are expected to
++// match p: the caller configures both from the same fingerprint.
++func (p *TransportParameters) MarshalFingerprint(params []FingerprintParameter, shuffle, rotate bool) []byte {
++	if shuffle {
++		params = append([]FingerprintParameter(nil), params...)
++		mrand.Shuffle(len(params), func(i, j int) { params[i], params[j] = params[j], params[i] })
++	} else if rotate && len(params) > 1 {
++		// Apple's Network.framework: a fixed cycle entered at a random point, the
++		// pinned parameters left in place (tamamo)
++		slots := make([]int, 0, len(params))
++		for i, tp := range params {
++			if !tp.Pinned {
++				slots = append(slots, i)
++			}
++		}
++		if len(slots) > 1 {
++			start := mrand.IntN(len(slots))
++			rotated := append([]FingerprintParameter(nil), params...)
++			for j, i := range slots {
++				rotated[i] = params[slots[(start+j)%len(slots)]]
++			}
++			params = rotated
++		}
++	}
++	b := make([]byte, 0, 256)
++	for _, tp := range params {
++		switch tp.Kind {
++		case FingerprintVarint:
++			if tp.Optional && tp.Value == 0 {
++				continue
++			}
++			b = quicvarint.Append(b, tp.ID)
++			b = quicvarint.Append(b, uint64(quicvarint.Len(tp.Value)))
++			b = quicvarint.Append(b, tp.Value)
++		case FingerprintBytes:
++			b = appendRawParam(b, tp.ID, tp.Bytes)
++		case FingerprintSourceConnectionID:
++			b = appendRawParam(b, tp.ID, p.InitialSourceConnectionID.Bytes())
++		case FingerprintGrease:
++			n := tp.Len
++			if n < 0 {
++				n = mrand.IntN(-n + 1)
++			}
++			data := make([]byte, n)
++			rand.Read(data)
++			b = appendRawParam(b, 27+31*uint64(mrand.Uint32N(1<<16)), data)
++		case FingerprintVersionInformation:
++			data := append([]byte(nil), tp.Bytes...)
++			for i := 0; i+4 <= len(data); i += 4 {
++				if v := binary.BigEndian.Uint32(data[i:]); v&0x0f0f0f0f == 0x0a0a0a0a {
++					binary.BigEndian.PutUint32(data[i:], greaseVersion())
++				}
++			}
++			if tp.Shuffle && len(data) > 8 {
++				n := len(data)/4 - 1
++				mrand.Shuffle(n, func(i, j int) {
++					a, c := data[4+4*i:8+4*i], data[4+4*j:8+4*j]
++					var tmp [4]byte
++					copy(tmp[:], a)
++					copy(a, c)
++					copy(c, tmp[:])
++				})
++			}
++			b = appendRawParam(b, tp.ID, data)
++		}
++	}
++	return b
++}
++
++func appendRawParam(b []byte, id uint64, data []byte) []byte {
++	b = quicvarint.Append(b, id)
++	b = quicvarint.Append(b, uint64(len(data)))
++	return append(b, data...)
++}
++
++// greaseVersion returns a reserved version 0x?a?a?a?a (RFC 9000, 15).
++func greaseVersion() uint32 {
++	return mrand.Uint32()&0xf0f0f0f0 | 0x0a0a0a0a
++}
+diff --git a/packet_packer.go b/packet_packer.go
+--- a/packet_packer.go
++++ b/packet_packer.go
+@@ -39,6 +39,7 @@
+ 	frames       []ackhandler.Frame
+ 	ack          *wire.AckFrame
+ 	length       protocol.ByteCount
++	ordered      bool // a planned first flight (chaos.go): keep the frame order
+ }
+ 
+ type longHeaderPacket struct {
+@@ -135,6 +136,21 @@
+ 	rand                rand.Rand
+ 
+ 	numNonAckElicitingAcks int
++
++	chaos   ChaosMode // layout of the client's first flight
++	zeroPad bool      // pad datagrams with Initial packets with zeros after the packets
++	// one-byte packet numbers in Initial packets while they fit (Network.framework, neqo; tamamo)
++	initialPNLen1 bool
++	// PADDING after the frames of Initial packets (Network.framework, tamamo)
++	initialPadLast bool
++}
++
++// zeroFill pads a datagram that ends in a long header packet with zero bytes,
++// instead of PADDING frames inside its Initial packet (neqo, Firefox).
++func zeroFill(buffer *packetBuffer, size protocol.ByteCount) {
++	if n := int(size) - len(buffer.Data); n > 0 && len(buffer.Data)+n <= cap(buffer.Data) {
++		buffer.Data = append(buffer.Data, make([]byte, n)...)
++	}
+ }
+ 
+ var _ packer = &packetPacker{}
+@@ -357,6 +373,11 @@
+ 		}
+ 	}
+ 
++	// Network.framework sends its Initial packets alone, padded to the datagram (tamamo)
++	if p.initialPadLast && p.perspective == protocol.PerspectiveClient && initialPayload.length > 0 {
++		size = maxSize
++	}
++
+ 	// Add a Handshake packet.
+ 	var handshakeSealer sealer
+ 	if (onlyAck && size == 0) || (!onlyAck && size < maxSize-protocol.MinCoalescedPacketSize) {
+@@ -425,8 +446,15 @@
+ 		buffer:         buffer,
+ 		longHdrPackets: make([]*longHeaderPacket, 0, 3),
+ 	}
++	var fill bool
+ 	if initialPayload.length > 0 {
+ 		padding := p.initialPaddingLen(initialPayload.frames, size, maxSize)
++		if p.initialPadLast && p.perspective == protocol.PerspectiveClient {
++			padding = maxSize - p.longHeaderPacketLength(initialHdr, initialPayload, v) - protocol.ByteCount(initialSealer.Overhead())
++		}
++		if p.zeroPad && p.perspective == protocol.PerspectiveClient && oneRTTPayload.length == 0 {
++			padding, fill = 0, true
++		}
+ 		cont, err := p.appendLongHeaderPacket(buffer, initialHdr, initialPayload, padding, protocol.EncryptionInitial, initialSealer, v)
+ 		if err != nil {
+ 			return nil, err
+@@ -452,6 +480,9 @@
+ 			return nil, err
+ 		}
+ 		packet.shortHdrPacket = &shp
++	}
++	if fill && packet.shortHdrPacket == nil {
++		zeroFill(buffer, maxSize)
+ 	}
+ 	return packet, nil
+ }
+@@ -561,6 +592,17 @@
+ 			maxPacketSize -= frameLen
+ 		}
+ 		return hdr, pl
++	} else if encLevel == protocol.EncryptionInitial && p.chaos != ChaosOff && p.initialStream.chaosPending() {
++		// (see chaos.go)
++		pl.ordered = true
++		for _, f := range p.chaosFrames(maxPacketSize, v) {
++			var h ackhandler.FrameHandler = emptyHandler{}
++			if _, ok := f.(*wire.CryptoFrame); ok {
++				h = handler
++			}
++			pl.frames = append(pl.frames, ackhandler.Frame{Frame: f, Handler: h})
++			pl.length += f.Length(v)
++		}
+ 	} else {
+ 		for hasCryptoData() {
+ 			cf := popCryptoFrame(maxPacketSize)
+@@ -570,6 +612,9 @@
+ 			pl.frames = append(pl.frames, ackhandler.Frame{Frame: cf, Handler: handler})
+ 			pl.length += cf.Length(v)
+ 			maxPacketSize -= cf.Length(v)
++			if encLevel == protocol.EncryptionInitial && p.initialStream.maxFrameData > 0 {
++				break // one capped CRYPTO frame per packet (tamamo)
++			}
+ 		}
+ 	}
+ 	return hdr, pl
+@@ -753,8 +798,12 @@
+ 	packet := &coalescedPacket{buffer: buffer}
+ 	size := p.longHeaderPacketLength(hdr, pl, v) + protocol.ByteCount(sealer.Overhead())
+ 	var padding protocol.ByteCount
++	fill := false
+ 	if encLevel == protocol.EncryptionInitial {
+ 		padding = p.initialPaddingLen(pl.frames, size, maxPacketSize)
++		if p.zeroPad && p.perspective == protocol.PerspectiveClient {
++			padding, fill = 0, true
++		}
+ 	}
+ 
+ 	longHdrPacket, err := p.appendLongHeaderPacket(buffer, hdr, pl, padding, encLevel, sealer, v)
+@@ -762,6 +811,9 @@
+ 		return nil, err
+ 	}
+ 	packet.longHdrPackets = []*longHeaderPacket{longHdrPacket}
++	if fill {
++		zeroFill(buffer, maxPacketSize)
++	}
+ 	return packet, nil
+ }
+ 
+@@ -837,6 +889,12 @@
+ 
+ func (p *packetPacker) getLongHeader(encLevel protocol.EncryptionLevel, v protocol.Version) *wire.ExtendedHeader {
+ 	pn, pnLen := p.pnManager.PeekPacketNumber(encLevel)
++	if p.initialPNLen1 && encLevel == protocol.EncryptionInitial && pn < 255 {
++		// as neqo before an ACK: as many bytes as pn+1 needs, so one byte up to 254,
++		// also for its random first packet numbers above 64 (Firefox 162: 224, one
++		// byte); unambiguous for a peer that has seen no packet yet (tamamo)
++		pnLen = protocol.PacketNumberLen1
++	}
+ 	hdr := &wire.ExtendedHeader{
+ 		PacketNumber:    pn,
+ 		PacketNumberLen: pnLen,
+@@ -875,7 +933,8 @@
+ 	}
+ 	payloadOffset := protocol.ByteCount(len(raw))
+ 
+-	raw, err = p.appendPacketPayload(raw, pl, paddingLen, v)
++	padLast := p.initialPadLast && encLevel == protocol.EncryptionInitial && p.perspective == protocol.PerspectiveClient
++	raw, err = p.appendPacketPayloadPad(raw, pl, paddingLen, padLast, v)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -951,6 +1010,12 @@
+ // appendPacketPayload serializes the payload of a packet into the raw byte slice.
+ // It modifies the order of payload.frames.
+ func (p *packetPacker) appendPacketPayload(raw []byte, pl payload, paddingLen protocol.ByteCount, v protocol.Version) ([]byte, error) {
++	return p.appendPacketPayloadPad(raw, pl, paddingLen, false, v)
++}
++
++// appendPacketPayloadPad is appendPacketPayload with the padding optionally after
++// the frames. (tamamo)
++func (p *packetPacker) appendPacketPayloadPad(raw []byte, pl payload, paddingLen protocol.ByteCount, padLast bool, v protocol.Version) ([]byte, error) {
+ 	payloadOffset := len(raw)
+ 	if pl.ack != nil {
+ 		var err error
+@@ -959,12 +1024,12 @@
+ 			return nil, err
+ 		}
+ 	}
+-	if paddingLen > 0 {
++	if paddingLen > 0 && !padLast {
+ 		raw = append(raw, make([]byte, paddingLen)...)
+ 	}
+ 	// Randomize the order of the control frames.
+ 	// This makes sure that the receiver doesn't rely on the order in which frames are packed.
+-	if len(pl.frames) > 1 {
++	if len(pl.frames) > 1 && !pl.ordered {
+ 		p.rand.Shuffle(len(pl.frames), func(i, j int) { pl.frames[i], pl.frames[j] = pl.frames[j], pl.frames[i] })
+ 	}
+ 	for _, f := range pl.frames {
+@@ -982,6 +1047,9 @@
+ 		}
+ 	}
+ 
++	if paddingLen > 0 && padLast {
++		raw = append(raw, make([]byte, paddingLen)...)
++	}
+ 	if payloadSize := protocol.ByteCount(len(raw)-payloadOffset) - paddingLen; payloadSize != pl.length {
+ 		return nil, fmt.Errorf("PacketPacker BUG: payload size inconsistent (expected %d, got %d bytes)", pl.length, payloadSize)
+ 	}
+diff --git a/receive_stream.go b/receive_stream.go
+--- a/receive_stream.go
++++ b/receive_stream.go
+@@ -398,6 +398,10 @@
+ func (s *ReceiveStream) closeForShutdown(err error) {
+ 	s.mutex.Lock()
+ 	s.closeForShutdownErr = err
++	if err == Err0RTTRejected {
++		// tamamo: its ID belongs to a new stream (see SendStream.closeForShutdown)
++		s.queuedStopSending, s.queuedMaxStreamData = false, false
++	}
+ 	s.mutex.Unlock()
+ 	s.signalRead()
+ }
+diff --git a/send_stream.go b/send_stream.go
+--- a/send_stream.go
++++ b/send_stream.go
+@@ -640,9 +640,14 @@
+ // The peer will NOT be informed about this: the stream is closed without sending a FIN or RST.
+ func (s *SendStream) closeForShutdown(err error) {
+ 	s.mutex.Lock()
+-	if s.shutdownErr == nil && !s.finishedWriting {
++	// tamamo: a stream of rejected 0-RTT data is dead even when it was finished: its
++	// ID belongs to a new stream, which a later CancelWrite must not reset
++	if s.shutdownErr == nil && (!s.finishedWriting || err == Err0RTTRejected) {
+ 		s.shutdownErr = err
+ 		s.returnFramesToPool()
++	}
++	if err == Err0RTTRejected {
++		s.queuedResetStreamFrame = nil
+ 	}
+ 	s.mutex.Unlock()
+ 	s.signalWrite()
+diff --git a/sys_conn.go b/sys_conn.go
+--- a/sys_conn.go
++++ b/sys_conn.go
+@@ -117,7 +117,7 @@
+ 	buffer := getPacketBuffer()
+ 	// The packet size should not exceed protocol.MaxPacketBufferSize bytes
+ 	// If it does, we only read a truncated packet, which will then end up undecryptable
+-	buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
++	buffer.Data = buffer.Data[:protocol.MaxReceivePacketSize]
+ 	n, addr, err := c.ReadFrom(buffer.Data)
+ 	if err != nil {
+ 		return receivedPacket{}, err
+diff --git a/sys_conn_oob.go b/sys_conn_oob.go
+--- a/sys_conn_oob.go
++++ b/sys_conn_oob.go
+@@ -165,7 +165,7 @@
+ 		// replace buffers data buffers up to the packet that has been consumed during the last ReadBatch call
+ 		for i := uint8(0); i < c.readPos; i++ {
+ 			buffer := getPacketBuffer()
+-			buffer.Data = buffer.Data[:protocol.MaxPacketBufferSize]
++			buffer.Data = buffer.Data[:protocol.MaxReceivePacketSize]
+ 			c.buffers[i] = buffer
+ 			c.messages[i].Buffers[0] = c.buffers[i].Data
+ 		}
+diff --git a/transport.go b/transport.go
+--- a/transport.go
++++ b/transport.go
+@@ -254,11 +254,15 @@
+ 	conf = populateConfig(conf)
+ 	tlsConf = tlsConf.Clone()
+ 	setTLSConfigServerName(tlsConf, addr, host)
++	var firstPN protocol.PacketNumber
++	if conf.Fingerprint != nil {
++		firstPN = conf.Fingerprint.firstPacketNumber()
++	}
+ 	return t.doDial(ctx,
+ 		newSendConn(t.conn, addr, packetInfo{}, utils.DefaultLogger),
+ 		tlsConf,
+ 		conf,
+-		0,
++		firstPN,
+ 		false,
+ 		use0RTT,
+ 		conf.Versions[0],
+@@ -280,6 +284,9 @@
+ 		return nil, err
+ 	}
+ 	destConnID, err := generateConnectionIDForInitial()
++	if fp := config.Fingerprint; fp != nil && fp.DestConnIDLen > 0 {
++		destConnID, err = protocol.GenerateConnectionID(fp.DestConnIDLen)
++	}
+ 	if err != nil {
+ 		return nil, err
+ 	}

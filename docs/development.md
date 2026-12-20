@@ -1,0 +1,426 @@
+# Developing tamamo
+
+This page helps you work on tamamo itself. It covers the repository layout, building the native library, running the tests, updating the upstream modules and the profile fingerprints, and making a release.
+
+## About the repository layout
+
+tamamo is a Python package on top of a Go library. Python calls the native library through `ctypes`: a request is a JSON string, and the response is JSON with the body in base64. The library exports `tamamo_call`, `tamamo_cancel`, `tamamo_stream_read`, `tamamo_stream_close`, `tamamo_close`, `tamamo_free`, and `tamamo_debug_stats`.
+
+```text
+tamamo/                Python package
+  __init__.py          Session classes, Response, exceptions, request building
+  _headers.py          Headers, a case-insensitive ordered dict
+  cookies.py           CookieJar (RFC 6265, public suffix list), JarCookie
+  profiles.py          profiles, default headers, HTTP3_FINGERPRINTS, NO_HTTP3
+  diagnostics.py       export_profile / from_profile, fingerprint_diff, describe, trace
+  multipart.py         encode_multipart
+go.mod, go.sum         Go module github.com/yokai7482/tamamo
+native/                Go package native, the engine
+  api.go               entry points with Go types, one per C export
+  cshared/             the C library (tamamo.dll, .so, or .dylib): exports, async completions
+  main.go              client creation, profiles, custom JA3, sessions
+  customja3.go         Chrome defaults for custom JA3 sessions
+  call.go              Call: request, body, streaming, JSON response
+  describe.go          local TLS server for tamamo.describe()
+  control.go           cancellation, stage timeouts, redirects, error kinds
+  cookiejar.go         per-request RFC 6265 jar (Python snapshot + changes)
+  plain.go             http://: HTTP/1.1 and h2c through the session transport
+  okhttp.go            okhttp4 HTTP layer (header_style="okhttp")
+  urlconnection.go     Android HttpURLConnection: TLS profiles and HTTP layer (header_style="urlconnection")
+  wire.go              ClientHello recording for r.fingerprint, JA3/JA4/Akamai
+  firefox.go           firefox_* ClientHellos from firefox_hellos.json
+  firefox_hellos.json  ClientHellos captured from stock Firefox builds
+  h3profiles.go/.json  HTTP/3 fingerprints captured from browsers
+  third_party/         patched copies of upstream modules (packages of the tamamo module)
+    versions.json      their upstream versions
+    patches/           their changes to upstream
+    upstream-tests/    changes and skips for the upstream tests
+scripts/               build, wheel checks, fingerprint capture tools
+tests/                 pytest tests (local servers, no network needed)
+docs/                  documentation
+examples/              runnable example scripts
+```
+
+## Set up a development environment
+
+You need these tools:
+
+* Python 3.11 or later.
+* Go 1.26 or later. CI builds with Go 1.26.x.
+* A C compiler for cgo: MinGW-w64 on Windows (`gcc` in `PATH`), gcc on Linux, or the Xcode Command Line Tools on macOS.
+
+To set up the repository:
+
+1. Build the native library. For more information, see [Build the native library](#build-the-native-library).
+1. Install the package in editable mode with the test dependencies (pytest, pytest-asyncio, aioquic, h2, and pyOpenSSL):
+
+   ```shell
+   pip install -e ".[test]"
+   ```
+
+## Build the native library
+
+The build script writes the library into the `tamamo/` package directory.
+
+On Windows, run the PowerShell script. It uses the compiler in the `CC` environment variable, or `gcc` if `CC` is not set.
+
+```powershell
+./scripts/build-native.ps1            # writes tamamo/tamamo.dll
+```
+
+On Linux or macOS, run the shell script:
+
+```shell
+sh ./scripts/build-native.sh          # writes tamamo/tamamo.so or .dylib
+```
+
+On macOS, the script builds a universal2 library by default (`TAMAMO_MAC_ARCHS="arm64 amd64"`) with `MACOSX_DEPLOYMENT_TARGET=12.0`. For development, a single architecture builds faster:
+
+```shell
+TAMAMO_MAC_ARCHS=arm64 sh ./scripts/build-native.sh
+```
+
+After the build, use the package straight from the repository, or point tamamo at another library with the `TAMAMO_LIBRARY` environment variable:
+
+```shell
+TAMAMO_LIBRARY=/path/to/tamamo.so python -m pytest -q
+```
+
+## Run the tests
+
+The Python tests start their own servers on `127.0.0.1` and need no network access.
+
+```shell
+python -m pytest -q                  # the full suite, local servers only
+python -m pytest -q --run-online     # also the tests against httpbin.org
+go test ./...                        # Go tests: QPACK, HTTP/3 fingerprints, ECH
+```
+
+The test servers cover every protocol and proxy type:
+
+* HTTP/1.1 servers and a TLS ClientHello sniffer.
+* HTTP/2 on raw frames: `tests/test_protocol.py::H2Server`.
+* HTTP/3 on aioquic: `tests/h3raw.py` and `tests/test_http3.py::H3Server`. The HTTP/3 tests are skipped if aioquic is not installed.
+* Proxies: HTTP CONNECT, and SOCKS5 with UDP ASSOCIATE in `tests/socks5udp.py`.
+* A local httpbin for the examples: `tests/httpbin_local.py`.
+
+## Check that a test catches a bug
+
+A test for a bug fix must fail on the previous release and pass with the fix. To check this:
+
+1. Create a worktree of the previous release:
+
+   ```shell
+   git worktree add ../old vVERSION
+   ```
+
+   Replace `VERSION` with the previous release number, such as `0.1.0`.
+1. Build the native library in `../old`.
+1. Run the new test against the old library. On Linux or macOS, run this command, with `tamamo.dylib` instead of `tamamo.so` on macOS:
+
+   ```shell
+   TAMAMO_LIBRARY=../old/tamamo/tamamo.so python -m pytest -q tests/TEST-FILE.py
+   ```
+
+   On Windows, run these commands in PowerShell:
+
+   ```powershell
+   $env:TAMAMO_LIBRARY = "..\old\tamamo\tamamo.dll"
+   python -m pytest -q tests/TEST-FILE.py
+   Remove-Item Env:TAMAMO_LIBRARY
+   ```
+
+   Replace `TEST-FILE` with the file that holds the test.
+
+## Check the documentation
+
+The documentation is English only. Two test files check it:
+
+```shell
+python -m pytest -q tests/test_docs.py tests/test_examples.py
+```
+
+* `tests/test_docs.py` checks that every relative link and every `#anchor` in a link exists, and that no tracked text file contains letters of a non-Latin script (the project is English only).
+* `tests/test_examples.py` runs the scripts from `examples/` against a local httpbin, compiles every `python` block in the Markdown files, and checks relative links.
+
+`README.md` is also the project description on PyPI, so its links are absolute (`https://github.com/yokai7482/tamamo/blob/main/...`). Other pages use relative links.
+
+## Update the upstream modules
+
+`fhttp`, `tls-client`, `utls`, `quic-go-utls`, `qpack`, and `websocket` are local copies in `native/third_party/<name>`. They are ordinary packages of the module `github.com/yokai7482/tamamo`, not modules with `replace` lines, because `replace` does not apply when another module imports tamamo. Their imports of each other use the local paths: `github.com/bogdanfinn/fhttp/http2` becomes `github.com/yokai7482/tamamo/native/third_party/fhttp/http2`. Each copy is the upstream module at the version given in `native/third_party/versions.json`, without `go.mod`, tests, and examples, with the import paths rewritten, plus the patch in `native/third_party/patches/<name>.patch`. A patch is a unified diff in upstream's import paths, and it also serves as the record for review. `websocket` has no changes: it is copied only because it imports `fhttp` and `utls`. `fhttp/http2/h2i` and `quic-go-utls/internal/mocks` are left out, because tamamo does not use them and they need extra modules.
+
+```shell
+python scripts/third_party.py check   # upstream + patch, no extra files (CI)
+python scripts/third_party.py diff    # rebuild the patches from the copies
+python scripts/third_party.py sync    # fresh upstream copies + the patches
+```
+
+To change upstream code:
+
+1. Edit the file in `native/third_party/<name>/`.
+1. Mark the change with a `// tamamo: ...` comment that gives the reason.
+1. Run `python scripts/third_party.py diff` to rebuild the patch.
+1. Run the upstream tests of the module (see below).
+1. Commit both the copy and the patch.
+
+The copies have no tests. `scripts/upstream_tests.py` runs the upstream test suites against them: for each module it builds a tree in a temporary directory from the upstream module with its tests, the patched copy, and `native/third_party/upstream-tests/<name>.patch`, the changes to upstream tests that follow tamamo's changes and tests of its own for the patched code, and runs `go test` on the packages that the patches touch. The tests in `native/third_party/upstream-tests/skips.json` are skipped, each with its reason: most fail on the upstream code too, a few are flaky on Windows and skipped only there, and a few race only under `--race`. tls-client runs only its tests that need no network.
+
+```shell
+python scripts/upstream_tests.py                          # all modules, about 4 minutes
+python scripts/upstream_tests.py --modules quic-go-utls   # one module
+python scripts/upstream_tests.py --race                   # with the race detector (needs cgo)
+```
+
+When a change breaks an upstream test on purpose, change the test in a kept tree (`--work DIR` keeps the trees in `DIR`), mark the change with a `// tamamo: ...` comment, and rebuild the test patches from it:
+
+```shell
+python scripts/upstream_tests.py --modules quic-go-utls --work tmp/up
+# edit tmp/up/quic-go-utls/..._test.go
+python scripts/upstream_tests.py diff --modules quic-go-utls --work tmp/up
+```
+
+To move a module to a new upstream version:
+
+1. Change the version in `native/third_party/versions.json`.
+1. Run `python scripts/third_party.py sync` to fetch fresh copies and apply the patches.
+1. Run `python scripts/third_party.py check`, the tests, and `python scripts/upstream_tests.py`.
+
+To check the native library for known vulnerabilities, as `govulncheck.yml` does in CI, run this in the repository root:
+
+```shell
+go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+```
+
+The result depends on the Go version that runs the command, because the standard library is checked too.
+
+## Update profile fingerprints
+
+The tests compare every build with reference fingerprints. When a profile changes on purpose, update the reference.
+
+### Update the TLS, HTTP/2, and header references
+
+To compare the TLS, HTTP/2, and header fingerprints with the reference, or to update the reference, run `scripts/profile_fixtures.py`. For more information, see [Diagnostics and fingerprint checks](diagnostics.md).
+
+### Add a new browser release
+
+Upstream's profiles end at `chrome_152`, `firefox_148`, `brave_146`, and `opera_91`, and tamamo's own Edge profiles at `edge_131`. Newer Chrome, Firefox, Edge, Brave, and Opera releases are captured from the release build: the first TLS ClientHello, the HTTP/2 preface of a page load, the HTTP/1.1 request, and the QUIC and HTTP/3 handshake. `scripts/browser_update.py` does every step on Windows x64 with 7-Zip:
+
+```shell
+pip install ".[test]" hpack cryptography
+python scripts/browser_update.py check
+python scripts/browser_update.py update --chrome 160 --firefox 162.0 --report report.md
+python scripts/browser_update.py update --edge installed --brave 1.101.67 --opera 142.0.6098.45 --report report.md
+```
+
+`check` compares the current stable releases with tamamo's newest profile of each browser: Chrome for Testing's Stable channel, Firefox's `LATEST_FIREFOX_VERSION`, Edge Stable from `edgeupdates.microsoft.com`, Brave's latest GitHub release, and the newest build in Opera's download directory. `update` gets the builds and captures them. Chrome is the newest Chrome for Testing build of the milestone, Firefox, Brave, and Opera are downloaded release builds, and Edge is the Edge installed on the machine, which must have the major version asked for (`--edge installed` takes it as it is). Then `update`:
+
+1. Adds the capture and the profile to `native/chrome_hellos.json` (Chrome, Edge, Brave, Opera) or `native/firefox_hellos.json`. Chrome and Brave get two profiles, `chrome_<milestone>` and `chrome_<milestone>_PSK`; Brave's are named after its Chromium version, `brave_159`. Edge's and Opera's are named after their own major version, `edge_159` and `opera_142`.
+1. Adds the HTTP/3 capture to `native/h3profiles.json` and `profiles.HTTP3_FINGERPRINTS`.
+1. Adds the navigation headers to `tests/fixtures/browser_headers.json`.
+1. Adds the identifiers to `tamamo/profiles.py` and moves `Profiles.LATEST_CHROME` or `Profiles.LATEST_FIREFOX`. `LATEST_CHROME` is the default profile.
+1. Updates the profile counts, the default, and the profile tables in the documentation, and the `[Unreleased]` section of `CHANGELOG.md`.
+1. Rebuilds the native library, adds the new identifiers to `tests/fixtures/profiles.json`, and runs the tests that compare profiles with captures.
+
+A new release keeps the HTTP/2 layer of the family's base profile: `chrome_152` for Chrome, Edge, Brave, and Opera, `firefox_148` for Firefox. If the capture's SETTINGS, WINDOW_UPDATE, pseudo-header order, or HEADERS priority differ from it, `update` stops before it changes anything: the release needs a Go profile in `extraProfiles` in `native/main.go`. Default headers are code in `tamamo/profiles.py`. If a release changes them, as Chrome 155 added `image/jxl` to `Accept`, `tests/test_browser_headers.py` fails and shows the difference.
+
+Captures go to `--work`, by default `browser_update`. A second run with the same `--work` uses them again instead of capturing anew. The exit code is 0 when the tests pass, 1 when they fail, 2 when a step needs a hand edit, and 3 when nothing was added, for example because the release needs a Go profile; `--report` lists what changed and what needs a look. A release that needs a Go profile does not hold up the other browsers. The headless builds of Edge, Brave, and Opera send `HeadlessChrome/` in the User-Agent; the header reference stores the User-Agent that the browser sends with a window.
+
+The `freshness` workflow runs `check` every Monday. When there is a newer release, it runs `update` on `windows-latest` and opens a pull request with the report as its description, a draft when `update` exits with 1 or 2: the tests fail, or a step needs a hand edit, also one of another browser in the same run. Edge is captured from the runner's installed Edge, so a new Edge major waits until the `windows-latest` image has it; `check` prints a notice meanwhile. A release source that fails, for example after an API change, opens an issue. For more information, see [CI workflows](#ci-workflows).
+
+### Capture browser ClientHellos
+
+`scripts/browser_hellos.py` is the capture step of `browser_update.py`. To capture a release again or by hand:
+
+```shell
+python scripts/browser_hellos.py capture 159.0 161.0.1 --out captures
+python scripts/browser_hellos.py capture --browser chrome 160 --out captures
+python scripts/browser_hellos.py capture --browser chrome 160 --alpn http/1.1 --out captures
+python scripts/browser_hellos.py capture --browser brave 1.101.67 --out captures
+python scripts/browser_hellos.py build captures --browser chrome --merge
+```
+
+`build --merge` adds the captures to `native/chrome_hellos.json` or `native/firefox_hellos.json` and keeps the profiles in them. The Firefox profiles of upstream versions are mapped to their captures in `PROFILES` in `scripts/browser_hellos.py`. Rebuild the native library afterwards, because the JSON files are embedded in it at build time. `tests/test_firefox_hellos.py` and `tests/test_chrome_hellos.py` compare each profile's ClientHello with its capture, field by field.
+
+`build` keeps the first ClientHello of each version. The values that the browser changes on every connection, such as the random, the key shares, the GREASE values, the GREASE ECH payload, and Chrome's extension order, are generated for each handshake.
+
+### Capture HTTP/3 and QUIC fingerprints
+
+HTTP/3 fingerprints are captured from real browsers on Windows x64. To capture new recordings:
+
+1. Install aioquic:
+
+   ```shell
+   pip install aioquic
+   ```
+
+1. Download the browser builds and capture the handshake. Run each browser twice to separate out the random fields:
+
+   ```shell
+   python scripts/h3_browsers.py chrome 133 144 --repeat 2 --out captures
+   python scripts/h3_browsers.py firefox 147.0 --repeat 2 --out captures
+   python scripts/h3_browsers.py opera 91.0.4516.77 --repeat 2 --out captures
+   python scripts/h3_browsers.py chrome 116 --tag pq \
+       --chrome-flag=--enable-features=PostQuantumKyber --out captures
+   ```
+
+1. Map the new captures to profiles in `PROFILE_SOURCES` in `scripts/h3_profiles.py`. The next step writes only the profiles listed there.
+1. Build `native/h3profiles.json` and the `profiles.HTTP3_FINGERPRINTS` list:
+
+   ```shell
+   python scripts/h3_profiles.py captures --out native/h3profiles.json
+   ```
+
+1. Rebuild the native library, because `native/h3profiles.json` is embedded in it at build time. For more information, see [Build the native library](#build-the-native-library).
+1. Run `tests/test_h3_fingerprints.py`. It checks each profile that has a capture against `native/h3profiles.json`.
+
+`scripts/h3_browsers.py` downloads Chrome 113 and later from Chrome for Testing and older versions as Chromium snapshots at the release branch position. Firefox comes from archive.mozilla.org and Opera from get.geo.opera.com. The download cache is the `--cache` option or the `TAMAMO_BROWSER_CACHE` environment variable.
+
+`scripts/h3_capture.py` is a recording server on aioquic. It decrypts the client's Initial packets and records the ClientHello, transport parameters, packet layout, HTTP/3 frames, and QPACK streams. To record another client, such as Safari or an app, run the server on its own, point the client at it, and press Ctrl+C to get the capture:
+
+```shell
+python scripts/h3_capture.py serve --port 4433
+```
+
+The server listens on `127.0.0.1` only, so the client must run on the same machine or reach the port through port forwarding.
+
+### Capture an iPhone
+
+The Safari, Chrome on iOS, and URLSession profiles are recorded from an iPhone with `scripts/device_capture.py`. The script runs a capture server on the local network. It records the ClientHello over TCP, the HTTP/2 preface and every request's headers in wire order, and the QUIC Initial packets, transport parameters, HTTP/3 SETTINGS, and headers over HTTP/3. To record a phone:
+
+1. Install the dependencies:
+
+   ```shell
+   pip install aioquic h2 hpack cryptography
+   ```
+
+1. Allow inbound TCP ports 8080 and 8443 and UDP port 8443 in the firewall of the computer.
+1. Start the server on the computer's address in the local network:
+
+   ```shell
+   python scripts/device_capture.py serve --ip <computer-address> --out captures
+   ```
+
+1. On the phone, open `http://<computer-address>:8080/`. Download the certificate, install it, and turn on full trust for it in Settings > General > About > Certificate Trust Settings. The certificate is valid for 14 days and only for the computer's address.
+1. Follow the Start link in Safari and in the other browsers that you want to record. Each page loads a stylesheet, an image, a script, a `fetch()` POST, and an XHR, and links to a second page.
+1. To record more than one HTTP/3 connection, reload the page a few times with a pause of about 5 seconds. Start the server with `--quic-idle 3`, so that the server closes an idle QUIC connection and every reload opens a new one. With the default, 60 seconds, all reloads share one connection, and the capture has one QUIC handshake.
+1. To record URLSession, run a Shortcuts action "Get Contents of URL" with the `/urlsession` address from the landing page.
+1. Press Ctrl+C on the computer. To summarize a capture, run `python scripts/device_capture.py summary captures/capture-<time>.jsonl`.
+1. Delete the certificate profile on the phone: Settings > General > VPN & Device Management.
+
+To build HTTP/3 profiles from a phone capture, add the client's User-Agent pattern to `APPLE_CLIENTS` and map the capture to profiles in `PROFILE_SOURCES` in `scripts/h3_profiles.py`, then add the capture to `native/h3profiles.json`:
+
+```shell
+python scripts/h3_profiles.py --device captures/capture-<time>.jsonl --peer <phone-address> --merge
+```
+
+`--peer` keeps only the requests from the phone's address. `--merge` keeps the existing captures in the file. `--device` can be given more than once to combine several captures of one phone. Then rebuild the native library and run `tests/test_h3_fingerprints.py`.
+
+`scripts/apple_capture.sh` records Safari and a URLSession client in every iOS Simulator runtime and on macOS without a device. It needs macOS with Xcode and sudo. The `apple-capture` workflow runs it on GitHub Actions on `capture/*` branches or by hand, and uploads the captures as artifacts; the `os` input picks the runner images, for example `gh workflow run apple-capture.yml -f os='["macos-15"]'`, and the `args` input passes more arguments to the script: `--no-sim` skips the Simulator, and `--mac-rounds 5` opens the macOS Safari pages five times, each in a new Safari process, for more QUIC connections.
+
+The Simulator sends what an iPhone of the same iOS sends in TLS over TCP, HTTP/2, the headers, and the HTTP/3 layer: Safari 26.4 and 26.5 in the Simulator send the same TLS, HTTP/2 settings, and QUIC ClientHello as Safari 26.6 on an iPhone. Two things to know:
+
+- From iOS 18 to 26.2, and on macOS 15, Network.framework ends the QUIC transport parameters with `0xff080808` (one byte), outside their rotation. iOS 16 and iOS 26.4 or later leave it out, in the Simulator and on a phone. `h3_profiles.py` keeps it and marks it `pinned`, so it stays last while the other parameters rotate.
+- Safari 18 opens QUIC and TCP at once and, on a slow runner, keeps TCP. `apple_capture.sh` starts `device_capture.py` with `--tcp-delay-after-quic 2`, which holds the TLS handshake of a client that has just sent a QUIC ClientHello.
+
+Safari on a Mac sends the same User-Agent on macOS 15 and 26, `Intel Mac OS X 10_15_7`. `h3_profiles.py` tells the two apart by the client name that `apple_capture.sh` reports to `/api/marker` before each round, `macos-safari-15.*` or `macos-safari-26.*` (`MARKER_CLIENTS`), and stores them as `safari_macos_15` and `safari_macos_26`.
+
+A URLSession command-line tool is not an app: it offers TLS 1.0 and 1.1 and other HTTP/2 settings, so its captures only lend their transport parameter rotation (`LENDERS` in `h3_profiles.py`).
+
+### Change an Apple profile
+
+The Safari, Chrome on iOS, and URLSession profiles are checked against recordings, not against what someone remembers about them. Every layer of every Apple profile has a row in `tests/fixtures/apple_provenance.toml`: the TLS ClientHello, the HTTP/2 preface, the headers over HTTP/2, the headers over HTTP/1.1, the User-Agent, QUIC, and HTTP/3. Each row says whether the layer is recorded from this client and version, from another client on the same network stack, from another version, or not recorded, and names the captures. `tests/fixtures/apple_captures.json` holds what those captures contain: the ClientHello, the HTTP/2 frames, and every request with its headers in wire order, taken from the logs of `device_capture.py`.
+
+`tests/test_apple_captures.py` sends each profile's requests through the same capture server and compares them with the captures that its rows name. A difference fails the test unless the row lists it under `differences`, with a `why`. So a change to a profile that contradicts a recorded request fails the test, and so does a new recording that contradicts a profile. Requests that were never recorded are not checked: list them under `guesses` in the row. `other_captures` names recordings of another version that the row is compared with too, for the requests that this version was not recorded with.
+
+To change an Apple profile:
+
+1. Record the client first, with `device_capture.py` or `apple_capture.sh`.
+2. Add the client to `CAPTURES` in `scripts/apple_reference.py`: a name, the device, the OS and client versions, the log files, and the User-Agent that picks its requests out of them. Run `python scripts/apple_reference.py --logs <directory of the logs>` to rewrite `apple_captures.json`, and name the capture in the rows of the profile. The logs stay out of the repository; the fixture keeps the SHA-256 of each log it read.
+3. Change the profile until `tests/test_apple_captures.py` passes. Do not add a `differences` entry to make a test pass unless the difference is known and its `why` says where it comes from.
+4. A layer that cannot be recorded can be taken from another version or another client, with status `other-version` or `same-stack` and a `note` that says from where. Do not mark it `recorded`.
+5. Run `python scripts/apple_reference.py --docs` to rebuild `docs/provenance.md` from the two files, and commit it with them. `tests/test_apple_captures.py` fails when the page is out of date.
+
+## Build wheels
+
+A wheel contains the current native library and is tagged `py3-none-<platform>`, because the library is loaded through `ctypes` and does not link against libpython.
+
+```shell
+python setup.py bdist_wheel                 # wheel with the current library
+python scripts/check_wheel.py dist/*.whl    # check the tag and the library
+sh scripts/build-linux-wheel.sh x86_64      # manylinux2014 in Docker
+```
+
+`scripts/build-linux-wheel.sh` takes `x86_64` or `aarch64`, and the architecture must match the host. On Windows, `scripts/build-native.ps1 -Arch arm64` builds the library for Windows on Arm with llvm-mingw (`scripts/llvm-mingw.ps1` installs it). To smoke-test an installed wheel from outside the source tree, run `python scripts/smoke_wheel.py`.
+
+## Release a version
+
+The release workflow builds and publishes the wheels when you publish a GitHub Release.
+
+1. Set the version in `pyproject.toml` and in `__version__` in `tamamo/__init__.py`. A test checks that they match. Update the version in the example output of `docs/installation.md` and `docs/diagnostics.md` too.
+1. In `CHANGELOG.md`, rename `[Unreleased]` to `[VERSION] — DATE`, and add the new version to the link definitions at the end of the file. Replace `VERSION` with the release number and `DATE` with the PyPI upload date in UTC.
+1. Make sure `test.yml` passes, and run `release.yml` on the branch without publishing:
+
+   ```shell
+   gh workflow run release.yml --ref BRANCH -f publish=false
+   ```
+
+   Replace `BRANCH` with the release branch.
+1. Merge into `main` and tag `vVERSION`.
+1. Create a GitHub Release with the `CHANGELOG.md` section as its text. Publishing the release starts the upload to PyPI.
+1. In a clean environment, run `pip install tamamo==VERSION` and `python scripts/smoke_wheel.py`.
+
+## Scripts reference
+
+The `scripts/` directory holds these tools.
+
+| Script | Description |
+| --- | --- |
+| `build-native.ps1` | Builds `tamamo/tamamo.dll` on Windows, for the machine's architecture or `-Arch amd64`/`arm64`. |
+| `build-native.sh` | Builds `tamamo/tamamo.so` on Linux or `tamamo/tamamo.dylib` on macOS. Refuses to run on Windows. |
+| `build-linux-wheel.sh` | Builds a manylinux2014 wheel in Docker for `x86_64` or `aarch64`. Defaults to the host architecture. |
+| `llvm-mingw.ps1` | Downloads the pinned llvm-mingw release, checks its SHA-256, and puts `aarch64-w64-mingw32-clang` in `PATH`: the C compiler for Windows on Arm. |
+| `check_wheel.py` | Checks that a wheel has the `py3-none-<platform>` tag and one native library of the right format. |
+| `smoke_wheel.py` | Imports the installed wheel, loads the library, and sends sync and async requests to a local server. |
+| `third_party.py` | `check`, `diff`, and `sync` for the patched upstream modules. |
+| `upstream_tests.py` | Runs the upstream test suites of the patched modules, and `diff` rebuilds their test patches. |
+| `go_consumer_check.py` | Builds a module that imports `github.com/yokai7482/tamamo/native` from a snapshot of the repository, with `CGO_ENABLED=0` for Linux, macOS, and Windows, sends a request with it, and checks that it does not depend on the upstream modules of the copies. `--worktree` takes uncommitted changes too, `--offline` the local module cache. |
+| `profile_fixtures.py` | Compares the profile fingerprints with `tests/fixtures/profiles.json`. `--update` overwrites the reference. |
+| `browser_update.py` | Checks for new Chrome, Firefox, Edge, Brave, and Opera releases and adds them as profiles. Windows x64 only. |
+| `browser_hellos.py` | Records the ClientHello and the first request of stock Chrome and Firefox builds and builds `native/chrome_hellos.json` and `native/firefox_hellos.json`. Windows x64 only. |
+| `h3_browsers.py` | Downloads browser builds and records their HTTP/3 handshake. Windows x64 only. |
+| `h3_capture.py` | Recording server for the QUIC and HTTP/3 handshake. Needs aioquic. |
+| `h3_profiles.py` | Builds `native/h3profiles.json` and `HTTP3_FINGERPRINTS` from captures. |
+| `device_capture.py` | Capture server for a phone in the local network: TLS, HTTP/2, HTTP/3, and headers. Needs aioquic, h2, hpack, and cryptography. |
+| `apple_capture.sh` | Records Safari and URLSession in the iOS Simulator and on macOS with `device_capture.py`. macOS only. |
+| `apple_reference.py` | Takes the requests of each recorded Apple client out of `device_capture.py` logs into `tests/fixtures/apple_captures.json` (`--logs DIR`), and builds `docs/provenance.md` from it and `tests/fixtures/apple_provenance.toml` (`--docs`). |
+
+## Environment variables
+
+These environment variables affect the build and the tests.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `TAMAMO_LIBRARY` | None (the library in the package) | Path to the native library to load. |
+| `TAMAMO_MAC_ARCHS` | `arm64 amd64` | Architectures that `build-native.sh` builds on macOS. |
+| `MACOSX_DEPLOYMENT_TARGET` | `12.0` | Minimum macOS version of the library. |
+| `CC` | `gcc` (`aarch64-w64-mingw32-clang` for arm64) | C compiler that `build-native.ps1` uses. |
+| `GO_VERSION` | `1.26.12` | Go version that `build-linux-wheel.sh` installs in the Docker image. |
+| `TAMAMO_BROWSER_CACHE` | `browsers` | Download cache of `h3_browsers.py`, `browser_hellos.py`, and `browser_update.py`. `h3_capture.py` reads it to find the browsers downloaded there. |
+
+## CI workflows
+
+Five GitHub Actions workflows run the checks, the release, the Apple captures, and the profile updates.
+
+| Workflow | Trigger | Jobs |
+| --- | --- | --- |
+| `.github/workflows/test.yml` | Every push and pull request, and a manual run | `third_party.py check`, the native build, Go tests, and pytest on Windows x64 and Arm, Linux, and Intel macOS, and on the free-threaded Python 3.14t (Linux and Windows) with the GIL off. Where aioquic does not install, the HTTP/3 tests are skipped. `upstream_tests.py` on Windows and Linux. On Linux, the Go package built with `CGO_ENABLED=0` for Linux, macOS, and Windows, and `go_consumer_check.py`. |
+| `.github/workflows/govulncheck.yml` | Every push and pull request, and every Monday | `govulncheck` on the native library. It fails when the code calls a function with a known vulnerability in a Go module or in the standard library of the Go version that CI uses. It does not check the upstream projects of the copies in `native/third_party`. |
+| `.github/workflows/release.yml` | A published GitHub Release, or a manual run with the `publish` input | Builds 5 wheels (Windows x64 and arm64, manylinux2014 x86_64 and aarch64, macOS universal2) and runs `check_wheel.py`. Smoke-tests each wheel on 5 runners with Python 3.11 to 3.15 and the free-threaded 3.14t, and in the manylinux2014 (glibc 2.17) image, then publishes to PyPI through Trusted Publishing. A separate job smoke-tests the macOS wheel on Apple silicon; publishing does not wait for it. |
+| `.github/workflows/apple-capture.yml` | A push to a `capture/**` branch, or a manual run with the `runtimes`, `os`, and `args` inputs | Runs `apple_capture.sh` on macOS runner images, by default `macos-15-intel`, `macos-15`, and `macos-26`, and uploads the captures as artifacts. For more information, see [Capture an iPhone](#capture-an-iphone). |
+| `.github/workflows/freshness.yml` | Every Monday, or a manual run with the `chrome`, `firefox`, `edge`, `brave`, and `opera` inputs | Runs `browser_update.py check` and, for a newer Chrome, Firefox, Edge, Brave, or Opera release, `browser_update.py update` on `windows-latest`, with the runner's Edge. Pushes the result to a `freshness/*` branch and opens a pull request, a draft if the tests fail or a step needs a hand edit. Uploads the captures as an artifact and opens an issue when nothing could be added. While a `freshness/*` pull request is open, the workflow waits for it. With the default `GITHUB_TOKEN`, enable **Allow GitHub Actions to create and approve pull requests** in the repository settings; the workflow then starts `test.yml` on the branch itself. With a `FRESHNESS_TOKEN` secret, a token that may push and open pull requests, the push starts the tests as usual. |
+
+## Further reading
+
+* [Contributing to tamamo](../CONTRIBUTING.md)
+* [Installing tamamo](installation.md)
+* [Known limitations](limitations.md)

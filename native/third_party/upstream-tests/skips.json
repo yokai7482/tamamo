@@ -1,0 +1,55 @@
+{
+  "fhttp": {
+    "./http2": {
+      "TestTransportRejectsConnHeaders": "fails on pristine upstream fhttp v0.6.9 too: fhttp's encodeHeaders forwards a caller-set Content-Length ('got = Accept-Encoding,Content-Length,User-Agent; want Accept-Encoding,User-Agent'); not touched by the patch",
+      "TestTransportReusesConn_RequestClose": "-race only, pristine upstream too: the server's ConnState hook in the test's onSameConn (transport_test.go) calls t.Logf after the test has returned, a data race in the test (-count=300 -run '^TestTransportReusesConn': 6 races on pristine fhttp v0.6.9, 5 on the patched tree)",
+      "TestTransportReusesConns": "-race only, pristine upstream too: the server's ConnState hook in the test's onSameConn (transport_test.go) calls t.Logf after the test has returned, a data race in the test (-count=300 -run '^TestTransportReusesConn': 6 races on pristine fhttp v0.6.9, 5 on the patched tree)"
+    },
+    ".": {
+      "TestCancelRequestWhenSharingConnection": "flaky on Windows, pristine upstream too: 10 s of cancelled requests churning loopback connections; the main loop's dial then fails with 'connectex: A connection attempt failed because the connected party did not properly respond...' (failed in 1 of 2 runs on pristine, 1 of 2 on patched)",
+      "TestClientWrites": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): 'Post request did 2 Write calls, want 1' (fhttp writes headers and body separately)",
+      "TestDetectInMemoryReaders": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): cases 5-7 want in-memory detection fhttp does not do",
+      "TestH12_AutoGzip_Disabled": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): h1 vs h2 response header mismatch",
+      "TestIdentityResponse": "fails on pristine upstream fhttp v0.6.9 too (res.ContentLength -1 for identity responses); the patch only removes the second symptom (Content-Length header now kept)",
+      "TestOmitHTTP2": "fails on pristine upstream fhttp v0.6.9 too with Go 1.26.12 (passes with Go 1.27): it runs the standard library's net/http tests (go test -short -tags nethttpomithttp2 net/http) from fhttp's module, where those of Go 1.26.12 see no multiple byte ranges ('len(parseRange(\"bytes=1-2,5-\")) = 0, want 2', TestServeFile/h1 'StatusCode=200, want 206'); it tests Go's net/http, not fhttp",
+      "TestRequestWrite": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): proxy case writes Transfer-Encoding: chunked twice",
+      "TestRetryRequestsOnError/IdempotentGetBodySomeWritten": "fails on pristine upstream fhttp v0.6.9 too (fhttp writes headers and body in separate writes, so the injected 2nd-write failure hits the body; request not retried)",
+      "TestRetryRequestsOnError/NothingWrittenGetBody": "fails on pristine upstream fhttp v0.6.9 too (same as IdempotentGetBodySomeWritten); patched error text differs only by the 'HTTP/1.x transport connection broken' prefix (tamamo bodyReader no longer counts a write error as a body read error)",
+      "TestServerEmptyBodyRace_h2": "-race only, pristine upstream too: upstream data race in h2_bundle.go `var http2noBody io.ReadCloser = ioutil.NopCloser(bytes.NewReader(nil))`, one shared bytes.Reader for every empty HTTP/2 response; since Go 1.20 io.NopCloser exposes WriterTo, so concurrent io.Copy calls write its prevRune (benign; same global in http2/transport.go noBody); not touched by the patch",
+      "TestTimeoutHandlerSuperfluousLogs": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): log names relevantCaller (server.go) instead of the test function",
+      "TestTrailersServerToClient_h2": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): 'ContentLength = -1; want 9'",
+      "TestTransferWriterWriteBodyReaderTypes/buffer,_non-chunked,_CONNECT,_negative_size": "tamamo: transfer.go doBodyCopy now copies from bodyReader{src, t} (keeps only read errors in bodyReadError), which hides *os.File/*bytes.Buffer from io.Copy, so the ReadFrom/WriteTo fast path this test checks is gone (performance only; intentional side effect)",
+      "TestTransferWriterWriteBodyReaderTypes/buffer,_non-chunked,_negative_size": "tamamo: transfer.go doBodyCopy now copies from bodyReader{src, t} (keeps only read errors in bodyReadError), which hides *os.File/*bytes.Buffer from io.Copy, so the ReadFrom/WriteTo fast path this test checks is gone (performance only; intentional side effect)",
+      "TestTransferWriterWriteBodyReaderTypes/buffer,_non-chunked,_size_set": "tamamo: transfer.go doBodyCopy now copies from bodyReader{src, t} (keeps only read errors in bodyReadError), which hides *os.File/*bytes.Buffer from io.Copy, so the ReadFrom/WriteTo fast path this test checks is gone (performance only; intentional side effect)",
+      "TestTransferWriterWriteBodyReaderTypes/buffer,_non-chunked,_size_set,_nopCloser_wrapped": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): 'got reader ... want ...'; tamamo: transfer.go doBodyCopy now copies from bodyReader{src, t} (keeps only read errors in bodyReadError), which hides *os.File/*bytes.Buffer from io.Copy, so the ReadFrom/WriteTo fast path this test checks is gone (performance only; intentional side effect)",
+      "TestTransferWriterWriteBodyReaderTypes/file,_non-chunked,_CONNECT,_negative_size": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): 'got reader ... want ...'; tamamo: transfer.go doBodyCopy now copies from bodyReader{src, t} (keeps only read errors in bodyReadError), which hides *os.File/*bytes.Buffer from io.Copy, so the ReadFrom/WriteTo fast path this test checks is gone (performance only; intentional side effect)",
+      "TestTransferWriterWriteBodyReaderTypes/file,_non-chunked,_negative_size": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): 'got reader ... want ...'; tamamo: transfer.go doBodyCopy now copies from bodyReader{src, t} (keeps only read errors in bodyReadError), which hides *os.File/*bytes.Buffer from io.Copy, so the ReadFrom/WriteTo fast path this test checks is gone (performance only; intentional side effect)",
+      "TestTransferWriterWriteBodyReaderTypes/file,_non-chunked,_size_set": "tamamo: transfer.go doBodyCopy now copies from bodyReader{src, t} (keeps only read errors in bodyReadError), which hides *os.File/*bytes.Buffer from io.Copy, so the ReadFrom/WriteTo fast path this test checks is gone (performance only; intentional side effect)",
+      "TestTransferWriterWriteBodyReaderTypes/file,_non-chunked,_size_set,_nopCloser_wrapped": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): 'got reader ... want ...'; tamamo: transfer.go doBodyCopy now copies from bodyReader{src, t} (keeps only read errors in bodyReadError), which hides *os.File/*bytes.Buffer from io.Copy, so the ReadFrom/WriteTo fast path this test checks is gone (performance only; intentional side effect)",
+      "TestTransportClone": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): Clone does not copy fhttp's H2transport, PseudoHeaderOrder, ConnectionFlow fields",
+      "TestTransportCloseResponseBody": "flaky on Windows, pristine upstream too: 'too long waiting for write error' after 18.9 s (the server handler never sees a write error after the client closes the body); -count=40 alone: pristine 4 fails, patched 3 fails",
+      "TestTransportContentEncodingCaseInsensitive/GZIP": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): 'GZIP' Content-Encoding not decoded (case-sensitive)",
+      "TestTransportGzip": "fails on pristine upstream fhttp v0.6.9 too ('expected error post-closed large Read; got = 59, <nil>'); on the patched tree also 'Content-Encoding = gzip; want \"\"' (tamamo intentionally keeps Content-Encoding/Content-Length on a decoded response, transport.go)",
+      "TestTransportIgnore1xxResponses": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): Content-Length missing from the final response",
+      "TestTransportReadToEndReusesConn": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): 'res.ContentLength = -1; want 6'",
+      "TestTransportRequestWriteRoundTrip/buffer": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): 'ReadFrom was unexpectedly invoked'",
+      "TestTransportRespectRequestWantsClose/DisableKeepAlive=false,RequestClose=true": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): 'Connection: close' written twice",
+      "TestTransportRespectRequestWantsClose/DisableKeepAlive=true,RequestClose=true": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): 'Connection: close' written twice",
+      "TestTransportUserAgent_h1": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): fhttp User-Agent handling differs from net/http",
+      "TestWriteHeaderNoCodeCheck_h1": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): log names relevantCaller (server.go) instead of the test function",
+      "TestWriteHeaderNoCodeCheck_h1hijack": "fails on pristine upstream fhttp v0.6.9 too, same output (bit-rotted net/http fork test): log names relevantCaller (server.go) instead of the test function"
+    },
+    "./httptrace": {}
+  },
+  "qpack": {},
+  "quic-go-utls": {
+    "./internal/wire": {
+      "TestFrameParserAllocs/STREAM": "-race only, pristine upstream too: in race mode sync.Pool drops Put items at random, so the pooled StreamFrame allocations are not zero (4-5 allocs); not related to tamamo's patch"
+    },
+    "./http3": {
+      "TestTransportClose": "flaky, a race in the upstream test: its Dial returns a nil *quic.Conn, and getClient (transport.go, identical to pristine) calls cl.conn.HandshakeComplete() when the dial goroutine has finished before its select, a nil dereference that panics and aborts the whole package; seen once in a -race run, not reproduced in 12 more -race package runs per tree nor in -count=2000 alone"
+    }
+  },
+  "utls": {},
+  "tls-client": {}
+}

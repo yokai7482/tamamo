@@ -1,0 +1,755 @@
+diff --git a/racer_test.go b/racer_test.go
+new file mode 100644
+--- /dev/null
++++ b/racer_test.go
+@@ -0,0 +1,277 @@
++package tls_client
++
++// tamamo: which failures of an HTTP/2 transport make the racer forget it, so that
++// the next request dials again instead of taking it for a working connection, and
++// which failures the racer sends again
++
++import (
++	"errors"
++	"net"
++	"sync"
++	"testing"
++
++	http "github.com/bogdanfinn/fhttp"
++	"github.com/bogdanfinn/fhttp/http2"
++)
++
++type failingTransport struct{ err error }
++
++func (f *failingTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, f.err }
++
++const racerTestAddr = "example.com:443"
++
++func newTestRacer(dropped *[]http.RoundTripper) *protocolRacer {
++	pr := &protocolRacer{
++		protocolCache:       map[string]string{},
++		broken:              map[string]brokenHTTP3{},
++		cachedTransports:    map[string]http.RoundTripper{},
++		cachedTransportsLck: &sync.Mutex{},
++	}
++	// as the round tripper's own (dropCachedTransport)
++	pr.dropTransport = func(addr string, stale http.RoundTripper) {
++		*dropped = append(*dropped, stale)
++		pr.cachedTransportsLck.Lock()
++		if pr.cachedTransports[addr] == stale {
++			delete(pr.cachedTransports, addr)
++		}
++		pr.cachedTransportsLck.Unlock()
++	}
++	return pr
++}
++
++var http2Failures = []struct {
++	name      string
++	err       error
++	forgotten bool // the transport (and the remembered protocol) is dropped
++	sentAgain bool // the remembered protocol hands a GET back to racing
++}{
++	// the connection is gone; fhttp has sent the request again as far as Chrome would
++	{"GOAWAY", &http2.NotSentError{Err: http2.GoAwayError{ErrCode: http2.ErrCodeNo}}, true, false},
++	{"GOAWAY with an error", &http2.NotSentError{Err: http2.GoAwayError{ErrCode: http2.ErrCodeInternal}}, true, false},
++	// refusals of this request only: the connection still serves the others
++	{"REFUSED_STREAM", http2.StreamError{StreamID: 1, Code: http2.ErrCodeRefusedStream}, false, false},
++	{"HTTP_1_1_REQUIRED", &http2.NotSentError{Err: http2.GoAwayError{ErrCode: http2.ErrCodeHTTP11Required}}, false, false},
++	// a stream reset with any other code, or for a malformed response: Chrome closes
++	// the stream only and fails the request (SpdySession::OnRstStream)
++	{"a reset", http2.StreamError{StreamID: 1, Code: http2.ErrCodeInternal}, false, false},
++	{"a malformed response", http2.StreamError{StreamID: 1, Code: http2.ErrCodeProtocol}, false, false},
++	// the connection failed
++	{"a lost connection", http2.ErrPingFailed, true, true},
++}
++
++func TestRacer_RememberedHTTP2Failure(t *testing.T) {
++	for _, c := range http2Failures {
++		t.Run(c.name, func(t *testing.T) {
++			var dropped []http.RoundTripper
++			pr := newTestRacer(&dropped)
++			ft := &failingTransport{err: c.err}
++			pr.cachedTransports[racerTestAddr] = ft
++			pr.protocolCache[racerTestAddr] = "h2"
++			req, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)
++
++			resp, err, again := pr.tryUseCachedProtocol(req, racerTestAddr, nil)
++			if resp != nil {
++				t.Fatalf("response %v", resp)
++			}
++			if c.sentAgain {
++				if err != nil || again == nil {
++					t.Fatalf("got (%v, %v), want the request back for racing", err, again)
++				}
++			} else if err != c.err || again != nil {
++				t.Fatalf("got (%v, %v), want %v", err, again, c.err)
++			}
++			_, remembered := pr.protocolCache[racerTestAddr]
++			if remembered == c.forgotten || (len(dropped) == 1) != c.forgotten {
++				t.Fatalf("protocol remembered %v, transports dropped %d; want forgotten %v",
++					remembered, len(dropped), c.forgotten)
++			}
++			if c.forgotten && dropped[0] != ft {
++				t.Fatalf("dropped %v, want the failed transport", dropped[0])
++			}
++		})
++	}
++}
++
++func TestRacer_RacedHTTP2Failure(t *testing.T) {
++	for _, c := range http2Failures {
++		t.Run(c.name, func(t *testing.T) {
++			var dropped []http.RoundTripper
++			pr := newTestRacer(&dropped)
++			ft := &failingTransport{err: c.err}
++			// called under cachedTransportsLck, as the round tripper's own
++			getTransport := func(_ *http.Request, key string) (http.RoundTripper, bool, error) {
++				pr.cachedTransports[key] = ft
++				return ft, true, nil
++			}
++			h3Failed := make(chan struct{})
++			close(h3Failed) // no 300 ms head start for HTTP/3
++			results := make(chan racingResult, 1)
++			req, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)
++
++			pr.attemptHTTP2(req, racerTestAddr, getTransport, newRaceGate(), h3Failed, results)
++			if r := <-results; r.err != c.err {
++				t.Fatalf("got %v, want %v", r.err, c.err)
++			}
++			if (len(dropped) == 1) != c.forgotten {
++				t.Fatalf("transports dropped %d, want forgotten %v", len(dropped), c.forgotten)
++			}
++		})
++	}
++}
++
++// a failure of the HTTP/2 transport that a concurrent race has remembered for the
++// host makes the next request race again, as a failure of the remembered protocol
++// does (tryUseCachedProtocol), and as Chrome's next request goes through the job
++// controller once the session is gone; a refusal of this request only keeps it
++func TestRacer_RacedHTTP2FailureForgetsTheRememberedProtocol(t *testing.T) {
++	for _, c := range http2Failures {
++		t.Run(c.name, func(t *testing.T) {
++			var dropped []http.RoundTripper
++			pr := newTestRacer(&dropped)
++			ft := &failingTransport{err: c.err}
++			pr.cachedTransports[racerTestAddr] = ft // a concurrent race dialed it and won
++			pr.protocolCache[racerTestAddr] = "h2"
++			getTransport := func(*http.Request, string) (http.RoundTripper, bool, error) {
++				t.Error("dialed again")
++				return nil, false, errClosed
++			}
++			h3Failed := make(chan struct{})
++			close(h3Failed)
++			results := make(chan racingResult, 1)
++			req, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)
++
++			pr.attemptHTTP2(req, racerTestAddr, getTransport, newRaceGate(), h3Failed, results)
++			if r := <-results; r.err != c.err {
++				t.Fatalf("got %v, want %v", r.err, c.err)
++			}
++			if _, remembered := pr.protocolCache[racerTestAddr]; remembered == c.forgotten {
++				t.Fatalf("protocol remembered %v, want forgotten %v", remembered, c.forgotten)
++			}
++		})
++	}
++}
++
++// discarding a transport that is no longer the cached one keeps the newer one, and
++// HTTP/3 remembered meanwhile stays
++func TestRacer_DiscardKeepsANewerTransportAndHTTP3(t *testing.T) {
++	var dropped []http.RoundTripper
++	failed, newer := &failingTransport{}, &failingTransport{}
++
++	pr := newTestRacer(&dropped)
++	pr.cachedTransports[racerTestAddr] = newer
++	pr.protocolCache[racerTestAddr] = "h2"
++	pr.discardTransport("h2", racerTestAddr, failed)
++	if pr.protocolCache[racerTestAddr] != "h2" || pr.cachedTransports[racerTestAddr] != newer {
++		t.Fatal("HTTP/2 or its transport forgotten for a failure of an older one")
++	}
++
++	pr = newTestRacer(&dropped)
++	pr.cachedTransports[racerTestAddr] = failed
++	pr.protocolCache[racerTestAddr] = "h3"
++	pr.discardTransport("h2", racerTestAddr, failed)
++	if pr.protocolCache[racerTestAddr] != "h3" {
++		t.Fatal("HTTP/3 forgotten after an HTTP/2 failure")
++	}
++	if _, cached := pr.cachedTransports[racerTestAddr]; cached {
++		t.Fatal("the failed transport stays cached")
++	}
++}
++
++// tamamo: two races share an HTTP/2 transport; one request fails it, the other
++// succeeds. Whichever ends first, the host's next request races again: TCP is not
++// remembered without its transport.
++func TestRacer_SuccessAndFailureOnOneTransport(t *testing.T) {
++	for _, failureFirst := range []bool{true, false} {
++		var dropped []http.RoundTripper
++		pr := newTestRacer(&dropped)
++		shared := &failingTransport{}
++		pr.cachedTransports[racerTestAddr] = shared
++		fail := func() { pr.discardTransport("h2", racerTestAddr, shared) }
++		succeed := func() { pr.cacheWinningProtocol(racerTestAddr, "h2", shared) }
++		if failureFirst {
++			fail()
++			succeed()
++		} else {
++			succeed()
++			fail()
++		}
++		if p, remembered := pr.protocolCache[racerTestAddr]; remembered {
++			t.Errorf("failure first %v: %q remembered without a transport", failureFirst, p)
++		}
++	}
++	// a winner whose transport is still the cached one is remembered
++	var dropped []http.RoundTripper
++	pr := newTestRacer(&dropped)
++	winner := &failingTransport{}
++	pr.cachedTransports[racerTestAddr] = winner
++	pr.cacheWinningProtocol(racerTestAddr, "h2", winner)
++	if pr.protocolCache[racerTestAddr] != "h2" {
++		t.Fatal("HTTP/2 not remembered for a working transport")
++	}
++}
++
++// tamamo: an HTTP/2 attempt that loses the race after its dial forgets its own
++// transport and closes its connection, but leaves alone a transport that a
++// concurrent first dial built (and which it only waited for)
++func TestRacer_LostHTTP2AttemptKeepsAConcurrentTransport(t *testing.T) {
++	for _, dialed := range []bool{true, false} {
++		var dropped []http.RoundTripper
++		pr := newTestRacer(&dropped)
++		ft := &failingTransport{}
++		var taken []string
++		pr.takeConn = func(addr string, owner http.RoundTripper) net.Conn {
++			if owner != ft {
++				t.Errorf("a connection taken for %v, want the lost attempt's transport %v", owner, ft)
++			}
++			taken = append(taken, addr)
++			return nil
++		}
++		gate := newRaceGate()
++		getTransport := func(_ *http.Request, key string) (http.RoundTripper, bool, error) {
++			pr.cachedTransports[key] = ft
++			gate.claim("h3") // HTTP/3 wins during the dial
++			return ft, dialed, nil
++		}
++		h3Failed := make(chan struct{})
++		close(h3Failed)
++		results := make(chan racingResult, 1)
++		req, _ := http.NewRequest(http.MethodGet, "https://example.com/", nil)
++
++		pr.attemptHTTP2(req, racerTestAddr, getTransport, gate, h3Failed, results)
++		if r := <-results; !errors.Is(r.err, errLostRace) {
++			t.Fatalf("dialed %v: got %v, want errLostRace", dialed, r.err)
++		}
++		_, cached := pr.cachedTransports[racerTestAddr]
++		if cached == dialed || (len(taken) == 1) != dialed {
++			t.Fatalf("dialed %v: transport still cached %v, connections taken %v", dialed, cached, taken)
++		}
++	}
++}
++
++type panickyRoundTripper struct{}
++
++func (*panickyRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
++	panic("a bug in a round trip")
++}
++
++// a round trip that panics (on the caller's goroutine, where safeCall recovers it)
++// ends its use, of an HTTP/1.1 or HTTP/2 transport and of an HTTP/3 one alike: the
++// transport, once retired, is still closed (the use stayed begun for good)
++func TestRacer_PanicEndsTheUse(t *testing.T) {
++	pr := newTestRacer(nil)
++	req, _ := http.NewRequest(http.MethodGet, "https://"+racerTestAddr+"/", nil)
++	tcp := &panickyRoundTripper{}
++	h3 := &racedHTTP3{} // without a transport, its round trip panics
++	for name, rt := range map[string]http.RoundTripper{"TCP": tcp, "HTTP/3": h3} {
++		if p := recovered(func() { _, _ = pr.roundTrip(rt, req, racerTestAddr) }); p == nil {
++			t.Fatalf("%s: the round trip did not panic", name)
++		}
++	}
++	for name, use := range map[string]*usage{"TCP": pr.usageOf(tcp), "HTTP/3": &h3.use} {
++		closed := false
++		use.retire(func() { closed = true })
++		if !closed {
++			t.Errorf("%s: the retired transport is not closed after the panic", name)
++		}
++	}
++}
+diff --git a/roundtripper_dial_test.go b/roundtripper_dial_test.go
+new file mode 100644
+--- /dev/null
++++ b/roundtripper_dial_test.go
+@@ -0,0 +1,468 @@
++package tls_client
++
++// tamamo: the round tripper's first dial for an address (getTransport) and the
++// dials of the transports it builds (dialAs)
++
++import (
++	"context"
++	"crypto/tls"
++	"errors"
++	"fmt"
++	"net"
++	stdhttp "net/http"
++	"net/http/httptest"
++	"runtime"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	http "github.com/bogdanfinn/fhttp"
++	"github.com/bogdanfinn/tls-client/bandwidth"
++	"github.com/bogdanfinn/tls-client/profiles"
++	utls "github.com/bogdanfinn/utls"
++	"golang.org/x/net/proxy"
++)
++
++// dialTestServer: an HTTP/2 server on 127.0.0.1 and the count of its connections
++func dialTestServer(t *testing.T) (string, *atomic.Int32) {
++	url, opened, _ := dialTestServerCounting(t)
++	return url, opened
++}
++
++// dialTestServerCounting: dialTestServer, with the count of the connections closed
++func dialTestServerCounting(t *testing.T) (string, *atomic.Int32, *atomic.Int32) {
++	var opened, closed atomic.Int32
++	srv := httptest.NewUnstartedServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++		_, _ = w.Write([]byte(r.Proto))
++	}))
++	srv.EnableHTTP2 = true
++	srv.TLS = &tls.Config{NextProtos: []string{"h2", "http/1.1"}}
++	srv.Config.ConnState = func(_ net.Conn, state stdhttp.ConnState) {
++		switch state {
++		case stdhttp.StateNew:
++			opened.Add(1)
++		case stdhttp.StateClosed:
++			closed.Add(1)
++		}
++	}
++	srv.StartTLS()
++	t.Cleanup(srv.Close)
++	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
++	return "https://127.0.0.1:" + port + "/", &opened, &closed
++}
++
++// silentServer accepts connections and never answers a ClientHello
++func silentServer(t *testing.T) string {
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var mu sync.Mutex
++	var conns []net.Conn
++	t.Cleanup(func() {
++		_ = ln.Close()
++		mu.Lock()
++		for _, c := range conns {
++			_ = c.Close()
++		}
++		mu.Unlock()
++	})
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			mu.Lock()
++			conns = append(conns, c)
++			mu.Unlock()
++		}
++	}()
++	return "https://" + ln.Addr().String() + "/"
++}
++
++// http1TestServer: an HTTPS server on 127.0.0.1 that speaks HTTP/1.1 only
++func http1TestServer(t *testing.T) string {
++	srv := httptest.NewUnstartedServer(stdhttp.HandlerFunc(func(w stdhttp.ResponseWriter, r *stdhttp.Request) {
++		_, _ = w.Write([]byte(r.Proto))
++	}))
++	srv.TLS = &tls.Config{NextProtos: []string{"http/1.1"}}
++	srv.StartTLS()
++	t.Cleanup(srv.Close)
++	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "https://"))
++	return "https://127.0.0.1:" + port + "/"
++}
++
++func hostPort(url string) string {
++	return strings.TrimSuffix(strings.TrimPrefix(url, "https://"), "/")
++}
++
++// panickyPinner panics in the first dial's pinning, after its handshake, as a bug
++// in vendored code on the dial's goroutine would (the handshake, the pinning or
++// building the transport: tamamo's dialer runs on a goroutine of its own, where a
++// panic cannot be recovered); then it pins nothing. When hold is set, the panic
++// waits for it to be closed.
++type panickyPinner struct {
++	pins    atomic.Int32
++	entered chan struct{}
++	hold    chan struct{}
++}
++
++func (p *panickyPinner) Pin(_ *utls.UConn, _ string) error {
++	if p.pins.Add(1) > 1 {
++		return nil
++	}
++	if p.entered != nil {
++		close(p.entered)
++	}
++	if p.hold != nil {
++		<-p.hold
++	}
++	panic("a bug in a dial")
++}
++
++// withPanickyPinner: rt with a panickyPinner
++func withPanickyPinner(rt *roundTripper, p *panickyPinner) *roundTripper {
++	rt.certificatePinner = p
++	if rt.racer != nil {
++		rt.racer.certificatePinner = p
++	}
++	return rt
++}
++
++// gatedDialer holds each dial until release is closed
++type gatedDialer struct {
++	entered chan struct{}
++	release chan struct{}
++}
++
++func (d *gatedDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
++	select {
++	case d.entered <- struct{}{}:
++	default:
++	}
++	<-d.release
++	return (&net.Dialer{}).DialContext(ctx, network, addr)
++}
++
++func recovered(f func()) (p any) {
++	defer func() { p = recover() }()
++	f()
++	return nil
++}
++
++func newDialTestRT(t *testing.T) *roundTripper {
++	return newDialTestRTWith(t, false, proxy.Direct)
++}
++
++// newDialTestRTWith: racing builds the racer (with HTTP/3 enabled)
++func newDialTestRTWith(t *testing.T, racing bool, dialer proxy.ContextDialer) *roundTripper {
++	rt, err := newRoundTripper(profiles.Chrome_133, nil, "", true, false, false, !racing, false,
++		DefaultSessionCachePolicy, racing, nil, nil, false, false, bandwidth.NewNopeTracker(), "", dialer)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(rt.(*roundTripper).Close)
++	return rt.(*roundTripper)
++}
++
++func get(t *testing.T, rt http.RoundTripper, ctx context.Context, url string) error {
++	t.Helper()
++	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
++	resp, err := rt.RoundTrip(req)
++	if err == nil {
++		_ = resp.Body.Close()
++	}
++	return err
++}
++
++// a handshake that hangs holds up no request to another server: the first dial
++// held the round tripper's locks, and every request of the session waited for it
++func TestRoundTripper_SlowHandshakeHoldsNoOtherServer(t *testing.T) {
++	fast, _ := dialTestServer(t)
++	slow := silentServer(t)
++	rt := newDialTestRT(t)
++
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	go func() { _ = get(t, rt, ctx, slow) }()
++	time.Sleep(200 * time.Millisecond) // the slow handshake is under way
++
++	start := time.Now()
++	if err := get(t, rt, context.Background(), fast); err != nil {
++		t.Fatal(err)
++	}
++	if took := time.Since(start); took > time.Second {
++		t.Fatalf("the request to another server took %v", took)
++	}
++}
++
++// concurrent first requests to a server wait for one dial and share its connection
++func TestRoundTripper_ConcurrentFirstRequestsShareTheDial(t *testing.T) {
++	url, conns := dialTestServer(t)
++	rt := newDialTestRT(t)
++	var wg sync.WaitGroup
++	errs := make(chan error, 8)
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			errs <- get(t, rt, context.Background(), url)
++		}()
++	}
++	wg.Wait()
++	close(errs)
++	for err := range errs {
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	if n := conns.Load(); n != 1 {
++		t.Fatalf("%d connections, want 1", n)
++	}
++}
++
++// a request waiting for another one's first dial to its server ends with its own
++// context
++func TestRoundTripper_WaiterEndsWithItsContext(t *testing.T) {
++	slow := silentServer(t)
++	rt := newDialTestRT(t)
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	go func() { _ = get(t, rt, ctx, slow) }()
++	time.Sleep(200 * time.Millisecond)
++
++	short, cancelShort := context.WithTimeout(context.Background(), 200*time.Millisecond)
++	defer cancelShort()
++	start := time.Now()
++	err := get(t, rt, short, slow)
++	if !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("got %v, want the waiter's deadline", err)
++	}
++	if took := time.Since(start); took > time.Second {
++		t.Fatalf("the waiter ended after %v", took)
++	}
++}
++
++// a transport forgotten by the racer (an HTTP/2 attempt that lost to HTTP/3 after
++// its dial) leaves nothing behind: the next first dial builds a transport again
++// (the kind it left cached made the next dial panic)
++func TestRoundTripper_FirstDialAfterAForgottenTransport(t *testing.T) {
++	url, _ := dialTestServer(t)
++	rt := newDialTestRT(t)
++	if err := get(t, rt, context.Background(), url); err != nil {
++		t.Fatal(err)
++	}
++	addr := strings.TrimSuffix(strings.TrimPrefix(url, "https://"), "/")
++	rt.cachedTransportsLck.Lock()
++	if _, ok := rt.cachedTransports[addr]; !ok {
++		t.Fatalf("no transport cached for %s", addr)
++	}
++	delete(rt.cachedTransports, addr) // as attemptHTTP2 when HTTP/3 won
++	rt.cachedTransportsLck.Unlock()
++	if err := get(t, rt, context.Background(), url); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// a transport that is no longer cached (dropped after a failure) dials a
++// connection of its own for a request it still serves, and builds no transport
++// (it took the dial for a first one: it cached a transport without the lock and
++// failed the request)
++func TestRoundTripper_DroppedTransportDialsItsOwnConnection(t *testing.T) {
++	url, _ := dialTestServer(t)
++	rt := newDialTestRT(t)
++	if err := get(t, rt, context.Background(), url); err != nil {
++		t.Fatal(err)
++	}
++	addr := strings.TrimSuffix(strings.TrimPrefix(url, "https://"), "/")
++	rt.cachedTransportsLck.Lock()
++	old := rt.cachedTransports[addr]
++	rt.cachedTransportsLck.Unlock()
++	rt.dropCachedTransport(addr, old) // closes its idle connections too
++
++	if err := get(t, old, context.Background(), url); err != nil {
++		t.Fatal(err)
++	}
++	rt.cachedTransportsLck.Lock()
++	_, cached := rt.cachedTransports[addr]
++	rt.cachedTransportsLck.Unlock()
++	if cached {
++		t.Fatal("a transport cached by the dropped transport's dial")
++	}
++}
++
++// a panic in a first dial (a bug in vendored code) ends the dial: its connection is
++// closed (it was left open), the next request to the server dials again (the dial's
++// entry stayed behind, and the request waited for it until its own timeout), and
++// the session's lock is free (a panic during the dial left it held before, and
++// every request of the session waited)
++func TestRoundTripper_PanicInAFirstDialEndsIt(t *testing.T) {
++	url, _, closed := dialTestServerCounting(t)
++	rt := withPanickyPinner(newDialTestRT(t), &panickyPinner{})
++	if p := recovered(func() { _ = get(t, rt, context.Background(), url) }); p == nil {
++		t.Fatal("the dial did not panic")
++	}
++	for deadline := time.Now().Add(2 * time.Second); closed.Load() == 0; time.Sleep(10 * time.Millisecond) {
++		if time.Now().After(deadline) {
++			t.Fatal("the connection of the dial that panicked is still open")
++		}
++	}
++	if !rt.cachedTransportsLck.TryLock() {
++		rt.cachedTransportsLck.Unlock() // for Close
++		t.Fatal("the lock is held after the panic")
++	}
++	rt.cachedTransportsLck.Unlock()
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	if err := get(t, rt, ctx, url); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// the same on the racer's path to the transport of a remembered protocol
++// (getOrCreateTransport, which unlocks in a defer): the panic reaches the caller,
++// where safeCall recovers it, rather than a fatal unlock of a lock not held
++func TestRoundTripper_PanicInARacersFirstDial(t *testing.T) {
++	url, _ := dialTestServer(t)
++	rt := withPanickyPinner(newDialTestRTWith(t, true, proxy.Direct), &panickyPinner{})
++	if rt.racer == nil {
++		t.Fatal("no racer")
++	}
++	req, _ := http.NewRequest(http.MethodGet, url, nil)
++	addr := hostPort(url)
++	if p := recovered(func() { _, _ = rt.racer.getOrCreateTransport("h2", addr, req, rt.getTransport) }); p == nil {
++		t.Fatal("the dial did not panic")
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	if tr, err := rt.racer.getOrCreateTransport("h2", addr, req.WithContext(ctx), rt.getTransport); err != nil || tr == nil {
++		t.Fatalf("got %v, %v after the panic", tr, err)
++	}
++}
++
++// a transport's dial takes the connection of a first dial only when the transport
++// was built from it: an HTTP/1 transport no longer cached took the connection that
++// an HTTP/2 first dial stashed for its new transport, and spoke HTTP/1.1 on it
++// (and one of the same kind left that transport to dial again)
++func TestRoundTripper_DialTakesOnlyItsOwnConnection(t *testing.T) {
++	for name, kind := range map[string]transportKind{"HTTP/1": transportHTTP1, "HTTP/2": transportHTTP2} {
++		t.Run(name, func(t *testing.T) {
++			url := http1TestServer(t)
++			if kind == transportHTTP2 {
++				url, _ = dialTestServer(t)
++			}
++			addr := hostPort(url)
++			rt := newDialTestRT(t)
++			owner, _ := rt.buildTransport(transportHTTP2)
++			other, _ := rt.buildTransport(kind)
++			stashed, peer := net.Pipe()
++			defer stashed.Close()
++			defer peer.Close()
++			rt.Lock()
++			rt.cachedConnections[addr] = stashedConn{conn: stashed, owner: owner}
++			rt.Unlock()
++
++			conn, err := rt.dialAs(context.Background(), "tcp", addr, kind, other)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer conn.Close()
++			if conn == stashed {
++				t.Fatal("another transport took the connection stashed for the new one")
++			}
++			conn, err = rt.dialAs(context.Background(), "tcp", addr, transportHTTP2, owner)
++			if err != nil || conn != stashed {
++				t.Fatalf("the transport built from the first dial got %v, %v", conn, err)
++			}
++		})
++	}
++}
++
++// a first dial that ends after Close caches nothing, and its request fails: its
++// transport and connection were cached after Close had closed the others, and
++// leaked
++func TestRoundTripper_CloseDuringAFirstDial(t *testing.T) {
++	url, _ := dialTestServer(t)
++	d := &gatedDialer{entered: make(chan struct{}, 1), release: make(chan struct{})}
++	rt := newDialTestRTWith(t, false, d)
++	errc := make(chan error, 1)
++	go func() { errc <- get(t, rt, context.Background(), url) }()
++	<-d.entered
++	rt.Close()
++	close(d.release)
++	if err := <-errc; !errors.Is(err, errClosed) {
++		t.Fatalf("got %v, want errClosed", err)
++	}
++	rt.cachedTransportsLck.Lock()
++	transports := len(rt.cachedTransports)
++	rt.cachedTransportsLck.Unlock()
++	rt.Lock()
++	conns := len(rt.cachedConnections)
++	rt.Unlock()
++	if transports != 0 || conns != 0 {
++		t.Fatalf("%d transports and %d connections cached after Close", transports, conns)
++	}
++}
++
++// waitForAWaiter waits until a request waits in getTransport for the first dial of
++// its address.
++func waitForAWaiter(t *testing.T) {
++	t.Helper()
++	buf := make([]byte, 1<<20)
++	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
++		n := runtime.Stack(buf, true)
++		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
++			lines := strings.SplitN(g, "\n", 3)
++			if len(lines) > 1 && strings.Contains(lines[0], "[select") && strings.Contains(lines[1], ").getTransport(") {
++				return
++			}
++		}
++	}
++	t.Fatal("no request waits for the first dial")
++}
++
++// a request waiting for a first dial that panics goes on when the dial ends, and
++// dials itself (a waiter not woken by the panic waited until its own timeout)
++func TestRoundTripper_WaiterOfAPanickedDial(t *testing.T) {
++	for _, racing := range []bool{false, true} {
++		t.Run(fmt.Sprint("racing ", racing), func(t *testing.T) {
++			url, _ := dialTestServer(t)
++			addr := hostPort(url)
++			pinner := &panickyPinner{entered: make(chan struct{}), hold: make(chan struct{})}
++			rt := withPanickyPinner(newDialTestRTWith(t, racing, proxy.Direct), pinner)
++			transport := func(ctx context.Context) error {
++				if !racing {
++					return get(t, rt, ctx, url)
++				}
++				// the racer's path to the transport of a remembered protocol
++				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
++				_, err := rt.racer.getOrCreateTransport("h2", addr, req, rt.getTransport)
++				return err
++			}
++			panicked := make(chan any, 1)
++			go func() { panicked <- recovered(func() { _ = transport(context.Background()) }) }()
++			select {
++			case <-pinner.entered:
++			case p := <-panicked:
++				t.Fatalf("the first dial ended before its pinning: %v", p)
++			case <-time.After(10 * time.Second):
++				t.Fatal("the first dial did not reach its pinning")
++			}
++			waiter := make(chan error, 1)
++			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++			defer cancel()
++			go func() { waiter <- transport(ctx) }()
++			waitForAWaiter(t) // a late one would find no first dial, and dial itself
++			close(pinner.hold)
++			if p := <-panicked; p == nil {
++				t.Fatal("the dial did not panic")
++			}
++			if err := <-waiter; err != nil {
++				t.Fatalf("the waiter: %v", err)
++			}
++		})
++	}
++}

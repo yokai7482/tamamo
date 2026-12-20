@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a new profile, option, or behavior for tamamo.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form to suggest a new feature. If an existing profile does not look like the real browser or app, use the **Fingerprint mismatch** form instead.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem to solve
+      description: |
+        Describe what you need and why. Explain the task you are working on, not only the solution you have in mind.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: |
+        The API or behavior you suggest. If a real browser or the requests library already does this, describe how.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you tried
+      description: Workarounds or other approaches you tried, and why they are not enough.

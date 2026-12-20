@@ -1,0 +1,5 @@
+# the root .gitignore drops lib/ (Python build output): node/lib is source here
+!/lib/
+node_modules/
+# native libraries copied into lib/<platform>-<arch>/ for packing (built from native/)
+/lib/*-*/

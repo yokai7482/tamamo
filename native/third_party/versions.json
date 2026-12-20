@@ -1,0 +1,8 @@
+{
+ "github.com/bogdanfinn/fhttp": "v0.6.9",
+ "github.com/bogdanfinn/tls-client": "v1.16.0",
+ "github.com/bogdanfinn/utls": "v1.7.8-barnius",
+ "github.com/bogdanfinn/quic-go-utls": "v1.0.10-utls",
+ "github.com/quic-go/qpack": "v0.6.0",
+ "github.com/bogdanfinn/websocket": "v1.5.6-barnius"
+}

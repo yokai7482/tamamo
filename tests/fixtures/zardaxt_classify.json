@@ -1,0 +1,57 @@
+{
+ "avg_score_os_class": {
+  "Linux": 14.41,
+  "Mac OS": 5.77,
+  "Windows": 6.96,
+  "iOS": 4.81
+ },
+ "details": {
+  "client_ip": "203.0.113.73",
+  "highest_os_avg": 14.41,
+  "lookup_ip": "203.0.113.73",
+  "num_fingerprints": 2,
+  "os_highest_class": "Linux",
+  "os_mismatch": null,
+  "perfect_score": 20.5
+ },
+ "fp": {
+  "ts": [
+   1797678062,
+   570548
+  ],
+  "header_len": 74,
+  "cap_len": 74,
+  "src_ip": "203.0.113.73",
+  "dst_ip": "198.51.100.219",
+  "src_port": 44600,
+  "dst_port": 443,
+  "ip_version": 4,
+  "ip_hdr_length": 5,
+  "ip_total_length": 60,
+  "ip_tos": 0,
+  "ip_id": 22809,
+  "ip_ttl": 56,
+  "ip_rf": 0,
+  "ip_df": 1,
+  "ip_mf": 0,
+  "ip_off": 16384,
+  "ip_protocol": 6,
+  "ip_checksum": 21898,
+  "ip_plen": null,
+  "ip_nxt": null,
+  "tcp_header_length": 20,
+  "tcp_off": 10,
+  "tcp_window_size": 64240,
+  "tcp_checksum": 31882,
+  "tcp_flags": 2,
+  "tcp_ack": 0,
+  "tcp_seq": 2516971810,
+  "tcp_urp": 0,
+  "tcp_options": "M1460,S,T,N,W9,",
+  "tcp_options_ordered": "MSTNW",
+  "tcp_window_scaling": 9,
+  "tcp_timestamp": 2120910563,
+  "tcp_timestamp_echo_reply": 0,
+  "tcp_mss": 1460
+ }
+}
