@@ -5,6 +5,10 @@
 # and /urlsession) on 127.0.0.1; the captures go to $OUT (default ./captures).
 #
 #   bash scripts/apple_capture.sh [--no-sim] [--no-mac] [--runtimes REGEX] [--mac-rounds N]
+#                                 [--download 18.0,17.0]
+#
+# --download fetches iOS Simulator runtimes the runner image lacks (xcodebuild
+# -downloadPlatform iOS -buildVersion V, from Apple without an account) before the run.
 #
 # --mac-rounds N opens the macOS Safari pages N times, each in a new Safari process
 # (more QUIC connections to tell the stable parts from the random ones).
@@ -16,13 +20,14 @@ cd "$(dirname "$0")/.."
 HOST=tamamo-capture.test
 OUT=${OUT:-$PWD/captures}
 STATE=${TMPDIR:-/tmp}/tamamo-capture-ca  # not in $OUT: it holds the CA key
-SIM=1 MAC=1 RUNTIMES=. MAC_ROUNDS=1
+SIM=1 MAC=1 RUNTIMES=. MAC_ROUNDS=1 DOWNLOAD=
 while [ $# -gt 0 ]; do
   case $1 in
     --no-sim) SIM=0 ;;
     --no-mac) MAC=0 ;;
     --runtimes) RUNTIMES=$2; shift ;;
     --mac-rounds) MAC_ROUNDS=$2; shift ;;
+    --download) DOWNLOAD=$2; shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
   shift
@@ -30,6 +35,11 @@ done
 mkdir -p "$OUT" "$STATE"
 BASE="https://$HOST:8443"
 
+for V in ${DOWNLOAD//,/ }; do
+  echo "::group::download iOS $V runtime"
+  xcodebuild -downloadPlatform iOS -buildVersion "$V" 2>&1 | tail -n 20 | tee "$OUT/download-$V.txt" || true
+  echo "::endgroup::"
+done
 { sw_vers; uname -m; xcodebuild -version; xcrun simctl list runtimes; } > "$OUT/env.txt" 2>&1
 grep -q " $HOST\$" /etc/hosts || echo "127.0.0.1 $HOST" | sudo tee -a /etc/hosts >/dev/null
 
