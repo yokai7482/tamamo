@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -179,8 +180,8 @@ func TestLoadWinDivertRefusesPaths(t *testing.T) {
 	for _, tc := range cases {
 		t.Setenv("TAMAMO_WINDIVERT", tc.env)
 		_, err := loadWinDivert()
-		if err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("TAMAMO_WINDIVERT=%q: %v, want %q", tc.env, err, tc.want)
+		if want := wantLoadError(tc.want); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("TAMAMO_WINDIVERT=%q: %v, want %q", tc.env, err, want)
 		} else if strings.Contains(err.Error(), dir) {
 			t.Errorf("the error names the path: %v", err)
 		}
@@ -188,6 +189,39 @@ func TestLoadWinDivertRefusesPaths(t *testing.T) {
 	// the files were let go
 	if err := os.Remove(filepath.Join(dir, "WinDivert.dll")); err != nil {
 		t.Error(err)
+	}
+}
+
+// wantLoadError: the error of loadWinDivert that a test wants, or in a 32-bit program
+// the refusal, which comes before loadWinDivert reads anything.
+func wantLoadError(want string) string {
+	if synWordBits < 64 {
+		return "tcp_syn: only in a 64-bit program; this one is 32-bit"
+	}
+	return want
+}
+
+// A 32-bit program: WinDivertOpen, WinDivertSetParam and WinDivertHelperCalcChecksums
+// take 64-bit values, which a call there would cut. loadWinDivert refuses it first.
+func TestLoadWinDivertRefuses32Bit(t *testing.T) {
+	winDivertLoad.Lock()
+	loaded := winDivertLoad.api != nil
+	winDivertLoad.Unlock()
+	if loaded {
+		t.Skip("WinDivert is already loaded in this process")
+	}
+	bits := synWordBits
+	t.Cleanup(func() { synWordBits = bits })
+	synWordBits = 32
+	const want = "tcp_syn: only in a 64-bit program; this one is 32-bit"
+	for _, env := range []string{"", `C:\Program Files\WinDivert`} {
+		t.Setenv("TAMAMO_WINDIVERT", env)
+		if _, err := loadWinDivert(); err == nil || err.Error() != want {
+			t.Errorf("TAMAMO_WINDIVERT=%q: %v, want %q", env, err, want)
+		}
+		if _, err := newTcpSyn(synTargets["linux"]); err == nil || err.Error() != want {
+			t.Errorf("newTcpSyn, TAMAMO_WINDIVERT=%q: %v, want %q", env, err, want)
+		}
 	}
 }
 
@@ -234,7 +268,7 @@ func TestLoadWinDivertRefusesSysLink(t *testing.T) {
 	}
 	t.Setenv("TAMAMO_WINDIVERT", dir)
 	_, err := loadWinDivert()
-	if err == nil || !strings.Contains(err.Error(), "WinDivert64.sys is a link to another directory") {
+	if err == nil || !strings.Contains(err.Error(), wantLoadError("WinDivert64.sys is a link to another directory")) {
 		t.Errorf("%v", err)
 	} else if strings.Contains(err.Error(), dir) || strings.Contains(err.Error(), other) {
 		t.Errorf("the error names the path: %v", err)
@@ -567,7 +601,7 @@ func TestSynDivertForward(t *testing.T) {
 	if !ended.expires.Equal(expires) {
 		t.Errorf("a second drop moved the stay from %v to %v", expires, ended.expires)
 	}
-	ended.expires = time.Now().Add(-time.Millisecond)
+	ended.expires = time.Now().Add(-50 * time.Millisecond)
 	synDiverts.Unlock()
 	again := kernelSyn(5002)
 	d.forward(again, takenAgo(0), w)
@@ -592,13 +626,150 @@ func TestSynAge(t *testing.T) {
 	if age := synAge(takenAgo(3 * time.Second)); age < 3*time.Second || age > 3*time.Second+100*time.Millisecond {
 		t.Errorf("a packet taken 3 s ago: %v old", age)
 	}
-	if age := synAge(takenAgo(-time.Second)); age != 0 {
-		t.Errorf("a timestamp ahead of now: %v old", age)
+	// a timestamp ahead of now by more than synClockSkew is of another clock
+	if age := synAge(takenAgo(-time.Second)); age != math.MaxInt64 {
+		t.Errorf("a timestamp 1 s ahead of now: %v old", age)
 	}
 	addr := new([winDivertAddressSize]byte)
 	binary.LittleEndian.PutUint64(addr[:8], 1<<63)
-	if age := synAge(addr); age < synQueueTime {
+	if age := synAge(addr); age != math.MaxInt64 {
 		t.Errorf("a negative timestamp: %v old", age)
+	}
+
+	// at 10 MHz, as on Windows 10: 10000 ticks in a millisecond
+	f := qpcFrequency
+	t.Cleanup(func() { qpcFrequency = f })
+	qpcFrequency = func() int64 { return 10_000_000 }
+	const now = 1 << 40
+	for _, tc := range []struct {
+		taken int64
+		want  time.Duration
+	}{
+		{now, 0},
+		{now - 2_500_000, synQueueTime},
+		{now - 10_000_000 - 1, time.Second + 100*time.Nanosecond},
+		{now + 5000, 0},               // ahead by half of synClockSkew: taken now
+		{now + 10_000, 0},             // by synClockSkew
+		{now + 10_001, math.MaxInt64}, // by more: another clock
+		{now + 2_000_000_000, math.MaxInt64},
+		{-1, math.MaxInt64}, // negative
+	} {
+		if got := qpcAge(tc.taken, now); got != tc.want {
+			t.Errorf("taken %d, now %d: %v, want %v", tc.taken, int64(now), got, tc.want)
+		}
+	}
+	// 1 Hz: whole seconds, and an age that a time.Duration cannot hold
+	qpcFrequency = func() int64 { return 1 }
+	if got := qpcAge(now-9_000_000_000, now); got != 9_000_000_000*time.Second {
+		t.Errorf("9e9 ticks at 1 Hz: %v", got)
+	}
+	if got := qpcAge(0, now); got != math.MaxInt64 {
+		t.Errorf("taken 0, 2^40 ticks at 1 Hz: %v, want math.MaxInt64", got)
+	}
+	// a frequency that cannot be read: every packet is old
+	for _, freq := range []int64{0, -1} {
+		qpcFrequency = func() int64 { return freq }
+		if got := synAge(addrAt(qpcNow())); got != math.MaxInt64 {
+			t.Errorf("frequency %d: a packet taken now is %v old", freq, got)
+		}
+		if got := qpcAge(now, now); got != math.MaxInt64 {
+			t.Errorf("frequency %d: %v", freq, got)
+		}
+	}
+}
+
+// addrAt: the address of a packet whose Timestamp is taken.
+func addrAt(taken int64) *[winDivertAddressSize]byte {
+	addr := new([winDivertAddressSize]byte)
+	binary.LittleEndian.PutUint64(addr[:8], uint64(taken))
+	return addr
+}
+
+// The loopback check refuses a driver whose timestamps are not QueryPerformanceCounter
+// readings: forward gives it the timestamp of each SYN of the check that it sends.
+func TestSynClockCheck(t *testing.T) {
+	for _, tc := range []struct {
+		ago  time.Duration
+		want string // "": no error
+	}{
+		{0, ""},
+		{synCheckTimeout - time.Second, ""}, // a busy host
+		{-time.Second, "the loopback check: the WinDivert driver's timestamp of its SYN is ahead of QueryPerformanceCounter; "},
+		{synCheckTimeout + time.Second, "the loopback check: the WinDivert driver's timestamp of its SYN is 6s old, longer than the check may take; "},
+	} {
+		a := testAttempt(5000, false)
+		a.target = synTargets["linux"]
+		a.clock = &synClockCheck{}
+		d := &synDivert{attempts: map[*winSynAttempt]struct{}{a: {}}, live: 1}
+		w := &fakeSender{attempt: a}
+		d.forward(kernelSyn(5000), takenAgo(tc.ago), w)
+		if len(w.pkts) != 1 || !w.rewritten[0] {
+			t.Errorf("taken %v ago: the check's SYN did not go out as the target's", tc.ago)
+		}
+		err := a.clock.result()
+		if tc.want == "" && err != nil {
+			t.Errorf("taken %v ago: %v", tc.ago, err)
+		}
+		if tc.want != "" && (err == nil || !strings.HasPrefix(err.Error(), "tcp_syn: "+tc.want) ||
+			!strings.HasSuffix(err.Error(), synClockFix)) {
+			t.Errorf("taken %v ago: %v, want %q", tc.ago, err, tc.want)
+		}
+	}
+	// the first error stays
+	c := &synClockCheck{}
+	c.saw(takenAgo(-time.Second))
+	c.saw(takenAgo(0))
+	if err := c.result(); err == nil {
+		t.Error("a timestamp ahead of the clock, then one that is not: no error")
+	}
+	if err := (&synClockCheck{}).result(); err == nil || !strings.Contains(err.Error(), "did not see the timestamp of its SYN") {
+		t.Errorf("no SYN seen: %v", err)
+	}
+	if err := synClockError(-1, qpcNow()); err == nil || !strings.Contains(err.Error(), "is ahead of QueryPerformanceCounter") {
+		t.Errorf("a negative timestamp: %v", err)
+	}
+	f := qpcFrequency
+	t.Cleanup(func() { qpcFrequency = f })
+	qpcFrequency = func() int64 { return 0 }
+	if err := synClockError(qpcNow(), qpcNow()); err == nil || !strings.Contains(err.Error(), "QueryPerformanceFrequency gave no frequency") {
+		t.Errorf("no frequency: %v", err)
+	}
+}
+
+// slowConn: the socket of an attempt, not bound yet, whose Control takes delay: owner
+// waits for it, as for a socket call on a busy host.
+type slowConn struct{ delay time.Duration }
+
+func (c slowConn) Control(f func(fd uintptr)) error {
+	time.Sleep(c.delay)
+	f(uintptr(syscall.InvalidHandle)) // getsockname and getpeername fail: no port, pending
+	return nil
+}
+func (c slowConn) Read(f func(fd uintptr) bool) error  { return errors.ErrUnsupported }
+func (c slowConn) Write(f func(fd uintptr) bool) error { return errors.ErrUnsupported }
+
+// A SYN that no attempt sent is judged again as it goes out: owner can take long. A
+// timestamp of another clock stays a drop, even when the clock has passed it by then.
+func TestSynDivertSlowOwner(t *testing.T) {
+	const delay = 100 * time.Millisecond
+	slow := &winSynAttempt{conn: slowConn{delay}, dial: &synDial{}}
+	d := &synDivert{attempts: map[*winSynAttempt]struct{}{slow: {}}, live: 1}
+	w := &fakeSender{}
+	// 200 ms old before owner, 300 ms or more after
+	d.forward(kernelSyn(42000), takenAgo(synQueueTime-50*time.Millisecond), w)
+	if len(w.pkts) != 0 {
+		t.Error("a SYN that became synQueueTime old while owner ran went out")
+	}
+	// taken now: about 100 ms old after owner
+	fresh := kernelSyn(42001)
+	d.forward(fresh, takenAgo(0), w)
+	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], fresh) {
+		t.Fatalf("another program's SYN, fresh after owner: %d packets", len(w.pkts))
+	}
+	// 50 ms ahead of the clock before owner, 50 ms old after
+	d.forward(kernelSyn(42002), takenAgo(-50*time.Millisecond), w)
+	if len(w.pkts) != 1 {
+		t.Error("a SYN with a timestamp ahead of the clock went out")
 	}
 }
 
@@ -648,37 +819,60 @@ func TestSynDivertLateSyn(t *testing.T) {
 }
 
 // fakeProc: a *syscall.Proc that calls fn (a func of uintptrs that returns a uintptr), for
-// a winDivertAPI without the driver. Its address field is not exported; the test skips
-// where it is missing.
+// a winDivertAPI without the driver. Its address field is not exported: where it is
+// missing, the test fails, so that a Go version without it is seen.
 func fakeProc(t *testing.T, fn any) *syscall.Proc {
 	t.Helper()
 	f, ok := reflect.TypeOf(syscall.Proc{}).FieldByName("addr")
 	if !ok || f.Type.Kind() != reflect.Uintptr {
-		t.Skip("syscall.Proc has no addr field in this Go version")
+		t.Fatal("syscall.Proc has no uintptr field addr in this Go version: fakeProc must set the address another way")
 	}
 	p := &syscall.Proc{Name: "fake"}
 	*(*uintptr)(unsafe.Add(unsafe.Pointer(p), f.Offset)) = syscall.NewCallback(fn)
 	return p
 }
 
-// The driver's queue time of a handle, and its close when that cannot be set.
-var queueTimeCalls struct {
+// The calls of fakeDivertAPI: WinDivertOpen (layer, priority, flags), WinDivertSetParam
+// (handle, parameter, value), WinDivertClose; fail makes WinDivertSetParam fail.
+var fakeDivert struct {
 	sync.Mutex
+	opened [][3]uintptr
 	set    [][3]uintptr
 	closed []uintptr
 	fail   bool
 }
 
 var (
-	queueTimeAPI      *winDivertAPI
+	fakeDivertProcs   *winDivertAPI
+	fakeDivertBuilt   sync.Once
 	procSetLastError  = kernel32.NewProc("SetLastError")
-	queueTimeAPIBuilt sync.Once
+	procRtlMoveMemory = kernel32.NewProc("RtlMoveMemory")
 )
 
-func TestSynQueueTime(t *testing.T) {
-	c := &queueTimeCalls
-	queueTimeAPIBuilt.Do(func() { // NewCallback keeps every callback until the process ends
-		queueTimeAPI = &winDivertAPI{
+// fakeDivertHandle: the handle that fakeDivertAPI's WinDivertOpen gives.
+const fakeDivertHandle = 0x5000
+
+// fakeDivertAPI: a winDivertAPI without the driver, whose calls fakeDivert records. Its
+// WinDivertGetParam says major version 2. Built once: NewCallback keeps every callback
+// until the process ends.
+func fakeDivertAPI(t *testing.T) *winDivertAPI {
+	t.Helper()
+	c := &fakeDivert
+	fakeDivertBuilt.Do(func() {
+		fakeDivertProcs = &winDivertAPI{
+			open: fakeProc(t, func(filter, layer, priority, flags uintptr) uintptr {
+				c.Lock()
+				defer c.Unlock()
+				c.opened = append(c.opened, [3]uintptr{layer, priority, flags})
+				return fakeDivertHandle
+			}),
+			getParam: fakeProc(t, func(h, param, value uintptr) uintptr {
+				if param == winDivertParamMajor {
+					major := uint64(2)
+					procRtlMoveMemory.Call(value, uintptr(unsafe.Pointer(&major)), unsafe.Sizeof(major))
+				}
+				return 1
+			}),
 			setParam: fakeProc(t, func(h, param, value uintptr) uintptr {
 				c.Lock()
 				defer c.Unlock()
@@ -697,14 +891,23 @@ func TestSynQueueTime(t *testing.T) {
 			}),
 		}
 	})
-	if queueTimeAPI == nil {
-		t.Skip("no fake WinDivert procs")
+	if fakeDivertProcs == nil {
+		t.Fatal("no fake WinDivert procs: syscall.Proc has no uintptr field addr in this Go version")
 	}
+	c.Lock()
+	c.opened, c.set, c.closed, c.fail = nil, nil, nil, false
+	c.Unlock()
+	return fakeDivertProcs
+}
+
+func TestSynQueueTime(t *testing.T) {
+	api := fakeDivertAPI(t)
+	c := &fakeDivert
 	for _, fail := range []bool{false, true} {
 		c.Lock()
 		c.set, c.closed, c.fail = nil, nil, fail
 		c.Unlock()
-		err := queueTimeAPI.setQueueTime(0x5000)
+		err := api.setQueueTime(0x5000)
 		c.Lock()
 		if len(c.set) != 1 || c.set[0] != [3]uintptr{0x5000, winDivertParamQueueTime, 250} {
 			t.Errorf("WinDivertSetParam calls: %v", c.set)
@@ -715,6 +918,47 @@ func TestSynQueueTime(t *testing.T) {
 		if fail && (err == nil || !strings.HasPrefix(err.Error(), "tcp_syn: WinDivertSetParam: ") ||
 			len(c.closed) != 1 || c.closed[0] != 0x5000) {
 			t.Errorf("refused: %v, closed %v", err, c.closed)
+		}
+		c.Unlock()
+	}
+}
+
+// synOpen sets the queue time of the handle that it opens, and closes the handle when
+// the driver refuses it.
+func TestSynOpenSetsQueueTime(t *testing.T) {
+	api := fakeDivertAPI(t)
+	// the priority of this process, claimed already: processPriority makes no call
+	p := &winDivertPriorityClaim
+	p.Lock()
+	if p.mutex == 0 {
+		p.mutex, p.priority = windows.Handle(1), winDivertPriority
+		t.Cleanup(func() {
+			p.Lock()
+			p.mutex, p.priority = 0, 0
+			p.Unlock()
+		})
+	}
+	priority := p.priority
+	p.Unlock()
+	c := &fakeDivert
+	for _, fail := range []bool{false, true} {
+		c.Lock()
+		c.opened, c.set, c.closed, c.fail = nil, nil, nil, fail
+		c.Unlock()
+		h, err := synOpen(api, netip.MustParseAddrPort("192.0.2.1:443"))
+		c.Lock()
+		if len(c.opened) != 1 || c.opened[0] != [3]uintptr{winDivertLayerNetwork, uintptr(uint16(priority)), 0} {
+			t.Errorf("WinDivertOpen calls: %v", c.opened)
+		}
+		if len(c.set) != 1 || c.set[0] != [3]uintptr{fakeDivertHandle, winDivertParamQueueTime, 250} {
+			t.Errorf("WinDivertSetParam calls: %v, want the queue time of the handle", c.set)
+		}
+		if !fail && (h != fakeDivertHandle || err != nil || len(c.closed) != 0) {
+			t.Errorf("opened: %#x %v, closed %v", h, err, c.closed)
+		}
+		if fail && (h != 0 || err == nil || !strings.HasPrefix(err.Error(), "tcp_syn: WinDivertSetParam: ") ||
+			len(c.closed) != 1 || c.closed[0] != fakeDivertHandle) {
+			t.Errorf("refused: %#x %v, closed %v", h, err, c.closed)
 		}
 		c.Unlock()
 	}
@@ -781,7 +1025,7 @@ func TestSynDivertUnknownPort(t *testing.T) {
 	if !ok || until.After(time.Now().Add(synSettleWait)) || until.Before(time.Now()) {
 		t.Errorf("blind until %v (%v), want up to %v from the close", until, ok, synSettleWait)
 	}
-	closedSeenAt(ended, time.Now().Add(-synSettleWait-time.Millisecond))
+	closedSeenAt(ended, time.Now().Add(-synSettleWait-50*time.Millisecond))
 	again := kernelSyn(port + 1)
 	d.forward(again, takenAgo(0), w)
 	if len(w.pkts) != 2 || !bytes.Equal(w.pkts[1], again) {
@@ -799,13 +1043,20 @@ func TestSynDivertUnknownPort(t *testing.T) {
 		t.Errorf("another program's SYN while the handle closes after the blind time: %d packets", len(w.pkts))
 	}
 
-	// the handle began to close within that time: settle can take synSettleWait, and the
-	// drain after it still forwards what the driver holds, the ended attempt's SYN too
+	// the handle began to close within that time (settle can take synSettleWait, then
+	// the drain forwards what the driver holds): it stays blind until it has closed. The
+	// ended attempt's own SYN was taken within the time; one taken after it is another
+	// program's, dropped as a margin (its kernel sends it again)
 	synDiverts.Lock()
 	until, _ = ended.blindUntil()
-	d.closedAt = until.Add(-time.Millisecond)
+	d.closedAt = until.Add(-50 * time.Millisecond)
 	synDiverts.Unlock()
-	d.forward(kernelSyn(port), takenAgo(0), w)
+	d.forward(kernelSyn(port+3), takenAgo(0), w)
+	if len(w.pkts) != 3 {
+		t.Errorf("another program's SYN went out in the drain of a handle that began to close while blind")
+	}
+	// the ended attempt's SYN, taken before the time ended and read in the drain: dropped
+	d.forward(kernelSyn(port), takenAgo(time.Since(until)+50*time.Millisecond), w)
 	if len(w.pkts) != 3 {
 		t.Errorf("the ended attempt's SYN went out unchanged in the closing handle's drain")
 	}
@@ -873,7 +1124,7 @@ func TestSynDivertBlindTimeFromClose(t *testing.T) {
 	if len(w.pkts) != 0 {
 		t.Error("another program's SYN went out right after the close was seen")
 	}
-	closedSeenAt(dialing, time.Now().Add(-synSettleWait-time.Millisecond))
+	closedSeenAt(dialing, time.Now().Add(-synSettleWait-50*time.Millisecond))
 	other := kernelSyn(40002)
 	d.forward(other, takenAgo(0), w)
 	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], other) {
@@ -981,7 +1232,7 @@ func TestLoadWinDivertChecksFinalDrive(t *testing.T) {
 	t.Cleanup(func() { volumeRoot = root })
 	t.Setenv("TAMAMO_WINDIVERT", link)
 	_, err := loadWinDivert()
-	if err == nil || !strings.Contains(err.Error(), "must be on a local drive; the drive of WinDivert.dll, past links, is not a fixed drive") {
+	if err == nil || !strings.Contains(err.Error(), wantLoadError("must be on a local drive; the drive of WinDivert.dll, past links, is not a fixed drive")) {
 		t.Errorf("a junction to another drive: %v", err)
 	} else if strings.Contains(err.Error(), dir) {
 		t.Errorf("the error names the path: %v", err)

@@ -10,7 +10,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -21,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -38,8 +38,8 @@ func TestTcpSynSetupErrors(t *testing.T) {
 		{filepath.Join(t.TempDir(), "missing.dll"), "TAMAMO_WINDIVERT: "},
 	} {
 		t.Setenv("TAMAMO_WINDIVERT", tc.env)
-		if _, err := newTcpSyn(synTargets["linux"]); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("TAMAMO_WINDIVERT=%q: %v, want %q", tc.env, err, tc.want)
+		if _, err := newTcpSyn(synTargets["linux"]); err == nil || !strings.Contains(err.Error(), wantLoadError(tc.want)) {
+			t.Errorf("TAMAMO_WINDIVERT=%q: %v, want %q", tc.env, err, wantLoadError(tc.want))
 		}
 	}
 }
@@ -48,6 +48,9 @@ func synTestAPI(t *testing.T) *winDivertAPI {
 	t.Helper()
 	if os.Getenv("TAMAMO_WINDIVERT") == "" {
 		t.Skip("TAMAMO_WINDIVERT is not set")
+	}
+	if synWordBits < 64 {
+		t.Skip("tcp_syn refuses a 32-bit program (TestLoadWinDivertRefuses32Bit)")
 	}
 	api, err := loadWinDivert()
 	if err != nil {
@@ -87,10 +90,10 @@ func sniffSyns(t *testing.T, api *winDivertAPI, port int) *synSniffer {
 			if err != nil {
 				return
 			}
-			if age := synAge(addr); age >= time.Second {
-				s.stale.Store(int64(age))
-			} else if int64(binary.LittleEndian.Uint64(addr[:8])) > qpcNow() {
+			if synStamp(addr) > qpcNow() {
 				s.stale.Store(-1)
+			} else if age := synAge(addr); age >= time.Second {
+				s.stale.Store(int64(age))
 			}
 			select {
 			case s.pkts <- append([]byte(nil), buf[:n]...):
@@ -110,6 +113,60 @@ func sniffSyns(t *testing.T, api *winDivertAPI, port int) *synSniffer {
 		}
 	})
 	return s
+}
+
+// The driver's timestamp is when it took a SYN, not when WinDivertRecv reads it: a SYN
+// left in a handle's queue for about 200 ms is at least 150 ms old as it is read, and
+// younger than the queue time, after which the driver would have dropped it. 50 ms on
+// each side for a coarse clock and a busy host.
+func TestSynAgeOfQueuedSyn(t *testing.T) {
+	api := synTestAPI(t)
+	ln := echoListener(t, "tcp4", "127.0.0.1:0")
+	dst := netip.MustParseAddrPort(ln.Addr().String())
+	h, err := synOpen(api, dst)
+	skipUnlessAdmin(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer api.close.Call(h)
+	// a SYN that does not come leaves the read with an error, not waiting
+	stop := time.AfterFunc(10*time.Second, func() { api.shutdown.Call(h, winDivertShutdownRecv) })
+	defer stop.Stop()
+	connecting := make(chan struct{})
+	dialed := make(chan error, 1)
+	go func() {
+		// Control runs just before the connect that sends the SYN
+		d := &net.Dialer{Timeout: 5 * time.Second, Control: func(string, string, syscall.RawConn) error {
+			close(connecting)
+			return nil
+		}}
+		conn, err := d.Dial("tcp4", dst.String())
+		if err == nil {
+			conn.Close()
+		}
+		dialed <- err
+	}()
+	select {
+	case <-connecting:
+	case err := <-dialed:
+		t.Fatalf("the dial ended before its connect: %v", err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	buf := make([]byte, 65535)
+	addr := new([winDivertAddressSize]byte)
+	n, err := api.recvPacket(h, buf, addr)
+	if err != nil {
+		t.Fatalf("no SYN read: %v", err)
+	}
+	if age := synAge(addr); age < 150*time.Millisecond || age >= synQueueTime {
+		t.Errorf("a SYN left in the queue for about 200 ms: %v old as it was read", age)
+	}
+	if err := api.sendPacket(h, buf[:n], addr); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-dialed; err != nil {
+		t.Errorf("the dial of the SYN sent on: %v", err)
+	}
 }
 
 func (s *synSniffer) next(t *testing.T) []byte {

@@ -95,6 +95,19 @@ const (
 	// The driver also drops a SYN that waits in the queue of a handle longer than this (at
 	// the soonest: WinDivert says the time can be exceeded).
 	synQueueTime = 250 * time.Millisecond
+	// synClockSkew: how far a timestamp may be ahead of qpcNow() and still count as taken
+	// now. QueryPerformanceCounter is one clock for all processors on Windows 10, which
+	// tcp_syn needs, and the driver reads it before WinDivertRecv returns: its timestamp
+	// is not ahead of a later reading. 1 ms is thousands of ticks of slack and far below
+	// synQueueTime; a timestamp further ahead is of another clock, and synAge makes it old.
+	synClockSkew = time.Millisecond
+	// synCheckTimeout: how long the loopback check may take to connect. The dial fails
+	// when it takes longer, so the SYN of a check that connects was taken and sent on
+	// within that time however busy the host is: a timestamp of that SYN that is older is
+	// not a QueryPerformanceCounter reading (synClockError). A bound of a second could
+	// refuse a host that is only slow; one of seconds still tells another clock, whose
+	// readings are off by far more.
+	synCheckTimeout = 5 * time.Second
 )
 
 // winDivertAPI: the functions of a loaded WinDivert.dll.
@@ -108,6 +121,10 @@ var winDivertLoad struct {
 	files [2]windows.Handle // WinDivert.dll and WinDivert64.sys, open until the process ends
 }
 
+// synWordBits: the size of a word of this program, in which a call to WinDivert passes
+// each value (a variable for the tests).
+var synWordBits = int(unsafe.Sizeof(uintptr(0))) * 8
+
 // loadWinDivert: the WinDivert.dll of TAMAMO_WINDIVERT, loaded once (a failure is retried).
 func loadWinDivert() (*winDivertAPI, error) {
 	winDivertLoad.Lock()
@@ -115,10 +132,10 @@ func loadWinDivert() (*winDivertAPI, error) {
 	if winDivertLoad.api != nil {
 		return winDivertLoad.api, nil
 	}
-	if unsafe.Sizeof(uintptr(0)) < 8 {
-		// WinDivertOpen and WinDivertSetParam take 64-bit values, which a call here
-		// passes in one word
-		return nil, synErrorf("tcp_syn needs a 64-bit program")
+	if synWordBits < 64 {
+		// WinDivertOpen, WinDivertSetParam and WinDivertHelperCalcChecksums take 64-bit
+		// values (flags, a parameter's value), which a call here passes in one word
+		return nil, synErrorf("only in a 64-bit program; this one is %d-bit", synWordBits)
 	}
 	path := os.Getenv("TAMAMO_WINDIVERT")
 	if path == "" {
@@ -462,28 +479,103 @@ var qpcFrequency = sync.OnceValue(func() int64 {
 	return f
 })
 
-// synAge: how long ago the driver took the packet of addr, by its Timestamp (WinDivert
-// 2: a QueryPerformanceCounter reading, at offset 0). A time ahead of now is 0; a
-// counter that cannot be read makes every packet old, so that late is the default.
+// synStamp: the Timestamp of the packet of addr (WinDivert 2: when the driver took it,
+// a QueryPerformanceCounter reading, at offset 0).
+func synStamp(addr *[winDivertAddressSize]byte) int64 {
+	return int64(binary.LittleEndian.Uint64(addr[:8]))
+}
+
+// synAge: how long ago the driver took the packet of addr, by its Timestamp.
 func synAge(addr *[winDivertAddressSize]byte) time.Duration {
+	return qpcAge(synStamp(addr), qpcNow())
+}
+
+// qpcAge: the time from taken to now, two QueryPerformanceCounter readings. taken
+// ahead of now by synClockSkew at most is 0. taken further ahead, or negative, is a
+// reading of another clock, and a counter whose frequency cannot be read gives no
+// time: these are math.MaxInt64, so that late is the default.
+func qpcAge(taken, now int64) time.Duration {
 	f := qpcFrequency()
 	if f <= 0 {
 		return math.MaxInt64
 	}
-	taken, now := int64(binary.LittleEndian.Uint64(addr[:8])), qpcNow()
 	if taken < 0 {
 		return math.MaxInt64
 	}
-	if taken >= now {
+	if taken > now {
+		if qpcDuration(taken-now, f) > synClockSkew {
+			return math.MaxInt64
+		}
 		return 0
 	}
-	secs, rest := (now-taken)/f, (now-taken)%f
+	return qpcDuration(now-taken, f)
+}
+
+// qpcDuration: ticks (0 or more) of a counter of frequency f (above 0) as a time;
+// math.MaxInt64 when it does not fit.
+func qpcDuration(ticks, f int64) time.Duration {
+	secs, rest := ticks/f, ticks%f
 	if secs >= math.MaxInt64/int64(time.Second) {
 		return math.MaxInt64
 	}
 	hi, lo := bits.Mul64(uint64(rest), uint64(time.Second))
 	frac, _ := bits.Div64(hi, lo, uint64(f)) // hi < f: rest < f
 	return time.Duration(secs)*time.Second + time.Duration(frac)
+}
+
+// synClockError: nil when taken, the driver's timestamp of a SYN of the loopback check,
+// read at now, can be a QueryPerformanceCounter reading, by which forward judges the
+// SYNs that no attempt sent: not ahead of now (beyond synClockSkew), and less than
+// synCheckTimeout old.
+func synClockError(taken, now int64) error {
+	age := qpcAge(taken, now)
+	switch {
+	case age < synCheckTimeout:
+		return nil
+	case qpcFrequency() <= 0:
+		return synErrorf("the loopback check: QueryPerformanceFrequency gave no frequency, so tamamo cannot tell how long a SYN waited")
+	case taken < 0 || taken > now:
+		return synErrorf("the loopback check: the WinDivert driver's timestamp of its SYN is ahead of QueryPerformanceCounter; %s", synClockFix)
+	}
+	return synErrorf("the loopback check: the WinDivert driver's timestamp of its SYN is %v old, longer than the check may take; %s",
+		age.Round(time.Millisecond), synClockFix)
+}
+
+const synClockFix = "the driver's timestamps must be QueryPerformanceCounter readings, as WinDivert 2.2 makes them " +
+	"(sc stop WinDivert stops another driver; see docs/tcp-syn.md)"
+
+// synClockKey: the context key of the loopback check's *synClockCheck, which control
+// gives the check's attempts.
+type synClockKey struct{}
+
+// synClockCheck: what the timestamps of the loopback check's SYNs say, as forward sends
+// them on.
+type synClockCheck struct {
+	mu   sync.Mutex
+	seen bool
+	err  error // the first synClockError
+}
+
+// saw: a SYN of the check, which the driver took at the timestamp of addr.
+func (c *synClockCheck) saw(addr *[winDivertAddressSize]byte) {
+	err := synClockError(synStamp(addr), qpcNow())
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil {
+		c.err = err
+	}
+	c.seen = true
+}
+
+// result: nil when forward saw a SYN of the check and its timestamp can be a
+// QueryPerformanceCounter reading.
+func (c *synClockCheck) result() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.seen {
+		return synErrorf("the loopback check: tamamo did not see the timestamp of its SYN")
+	}
+	return c.err
 }
 
 // errNotAdministrator: this process's token does not have the Administrators group
@@ -727,14 +819,15 @@ type winSynAttempt struct {
 	expires  time.Time   // once released, under synDiverts: when it leaves attempts
 	// its socket closed before its port was read: when that was first seen (synClock,
 	// 0: not seen). The SYN it may have sent was taken by the driver before that, by this
-	// handle or by one of a higher priority (which sends it on within synQueueTime of
-	// taking it, or not at all), and owner judges a SYN by when the driver took it: for
+	// handle or by one of a higher priority (which sends it on within about synQueueTime
+	// of taking it, or not at all), and owner judges a SYN by when the driver took it: for
 	// synSettleWait, a SYN that no attempt sent may be it
 	closedSeen atomic.Int64
 	port       atomic.Int32
 	seq        uint32 // the sequence number of its SYN, once seqKnown (under synDiverts)
 	seqKnown   bool
 	sent       atomic.Bool
+	clock      *synClockCheck // the loopback check's, which reads the timestamps of its SYNs (nil: none)
 }
 
 // synClock: the base of closedSeen, a monotonic reading.
@@ -1037,10 +1130,11 @@ func (d *synDivert) forward(pkt []byte, addr *[winDivertAddressSize]byte, w synS
 	age := synAge(addr)
 	a, blind := d.owner(pkt, time.Now().Add(-age))
 	if a == nil {
-		if blind || age >= synQueueTime {
-			// it may be the SYN of an attempt whose socket closed before its port was
-			// read, or, read late, of an attempt that has left attempts since; another
-			// program's SYN is sent again by its kernel
+		// it may be the SYN of an attempt whose socket closed before its port was read,
+		// or, read late, of an attempt that has left attempts since; another program's
+		// SYN is sent again by its kernel. The age is read again just before the send:
+		// owner can wait for synDiverts and for the sockets of the attempts (Control).
+		if blind || age >= synQueueTime || synAge(addr) >= synQueueTime {
 			return
 		}
 		w.sendPacket(d.h, pkt, addr) // another program's SYN
@@ -1067,7 +1161,10 @@ func (d *synDivert) forward(pkt []byte, addr *[winDivertAddressSize]byte, w synS
 	if err == nil {
 		// before the send: the connection can be up, and its dial (or one that shares
 		// the handle) can ask rewritten, as soon as the SYN is out. A failed send fails
-		// the dial, which finish reads first.
+		// the dial, which finish reads first. The loopback check reads the timestamp.
+		if a.clock != nil {
+			a.clock.saw(addr)
+		}
 		a.sent.Store(true)
 		err = w.sendPacket(d.h, out, addr)
 	}
@@ -1082,9 +1179,9 @@ func (d *synDivert) forward(pkt []byte, addr *[winDivertAddressSize]byte, w synS
 // not. Each SYN reads the port of every attempt not known yet, while their sockets are
 // open; released attempts whose time was up at now leave attempts (the SYNs come in the
 // order the driver took them). blind: an attempt's socket closed before its port was
-// read, synSettleWait before now at most when owner, settle, finish or release first saw
-// it, or the handle began to close within that time (settle, then the drain of what the
-// driver still holds): a SYN that no attempt sent may be its own.
+// read, and owner, settle, finish or release first saw that less than synSettleWait
+// before now, or before the handle began to close: a SYN that no attempt sent may be
+// its own.
 func (d *synDivert) owner(pkt []byte, now time.Time) (found *winSynAttempt, blind bool) {
 	if len(pkt) < 1 {
 		return nil, false
@@ -1107,6 +1204,11 @@ func (d *synDivert) owner(pkt []byte, now time.Time) (found *winSynAttempt, blin
 		}
 		p := a.localPort()
 		if p == 0 {
+			// the attempt's own SYN was taken before until: before the close was seen, or
+			// sent on by a handle of higher priority within about synQueueTime. A handle
+			// that began to close before until (settle, then the drain of what the driver
+			// still holds) stays blind for the SYNs taken after until too. Those are other
+			// programs' (their kernel sends them again): a margin
 			if until, ok := a.blindUntil(); ok && (now.Before(until) || (d.closing && d.closedAt.Before(until))) {
 				blind = true
 			}
@@ -1168,8 +1270,9 @@ func (s *tcpSyn) control(ctx context.Context, network, address string, c syscall
 	if optErr != nil {
 		return optErr
 	}
+	clock, _ := ctx.Value(synClockKey{}).(*synClockCheck)
 	return sd.add(func() (synAttempt, error) {
-		a := &winSynAttempt{api: api, conn: c, dst: dst, target: s.target, dial: sd}
+		a := &winSynAttempt{api: api, conn: c, dst: dst, target: s.target, dial: sd, clock: clock}
 		if err := a.divert(ctx, dst); err != nil {
 			return nil, err
 		}
@@ -1197,7 +1300,8 @@ func newTcpSyn(t synTarget) (*tcpSyn, error) {
 	return s, nil
 }
 
-// check: one connection to a loopback listener with s's SYN.
+// check: one connection to a loopback listener with s's SYN, whose timestamp from the
+// driver must be a QueryPerformanceCounter reading (synClockError).
 func (s *tcpSyn) check() error {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -1209,7 +1313,9 @@ func (s *tcpSyn) check() error {
 			c.Close()
 		}
 	}()
-	conn, err := s.contextDialer(nil, &net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "tcp4", ln.Addr().String())
+	clock := &synClockCheck{}
+	ctx := context.WithValue(context.Background(), synClockKey{}, clock)
+	conn, err := s.contextDialer(nil, &net.Dialer{Timeout: synCheckTimeout}).DialContext(ctx, "tcp4", ln.Addr().String())
 	if err != nil {
 		var se *synError
 		if errors.As(err, &se) {
@@ -1218,5 +1324,5 @@ func (s *tcpSyn) check() error {
 		return synErrorf("the loopback check: %v", err)
 	}
 	conn.Close()
-	return nil
+	return clock.result()
 }
