@@ -25,9 +25,9 @@
 # Ctrl+C until the System keychain, the rule and /etc/hosts are restored): it adds
 # "127.0.0.1 tamamo-capture.test" to /etc/hosts and, for the macOS rounds, adds the CA
 # to the System keychain as a trusted root (unless the keychain has it already, from an
-# earlier run with --state: then it stays as it is). For that one command it sets the
-# authorization rule com.apple.trust-settings.admin to allow and writes the saved rule
-# back right after (meanwhile any process can change the admin trust settings without
+# earlier run with --state: then it stays as it is). For that one command it reads the
+# authorization rule com.apple.trust-settings.admin, sets it to allow and writes what it
+# read back right after (meanwhile any process can change the admin trust settings without
 # a password); on exit it does the same around removing the CA's trust setting. On exit
 # it removes the CA's trust setting and then the CA from the System keychain (the CA
 # stays if its trust setting could not be removed), removes the line it added from
@@ -37,7 +37,8 @@
 # rule cannot be written back before the Safari rounds, it stops there (exit 1), and the
 # undo on exit tries again. At the start it reads the rule (no sudo needed): if it is allow
 # already (for example, left so by tamamo 0.6.1's apple_capture.sh), it says so, whatever
-# the options, and prints the command that restores the system default. Run it on a Mac
+# the options, and prints the command that restores the system default; the run does not
+# restore it, and a rule restored while the run goes on stays restored. Run it on a Mac
 # where that is acceptable, such as a CI runner. A Safari round on macOS that does not
 # finish gets a screenshot only in CI ($CI set): on a Mac of your own it would hold the
 # screen.
@@ -82,10 +83,8 @@ TMP_STATE= WORK= SERVER= UDID= SIM_NAME= HOSTS=0 RULE=0 CA_SHA1= KEEP=0 LEFT=0 S
 
 # KEEP=1 keeps $WORK, with what is needed to undo by hand; LEFT=1 ends the script with 3
 undo_failed() { echo "::warning::could not undo: $1"; KEEP=1 LEFT=1; }
-# The rule com.apple.trust-settings.admin as it was before the run, saved once in
-# $WORK/rule.plist (reading it needs no sudo) for rule_restore. A rule that is allow
-# already is reported whatever the options: tamamo 0.6.1's apple_capture.sh set it to
-# allow and never restored it, and a run ended by SIGKILL leaves it so too.
+# The rule com.apple.trust-settings.admin as it is now, saved in $WORK/rule.plist (reading
+# it needs no sudo) for rule_restore.
 rule_save() {
   security authorizationdb read com.apple.trust-settings.admin > "$WORK/rule.plist" &&
     [ -s "$WORK/rule.plist" ] || {
@@ -93,20 +92,32 @@ rule_save() {
       echo "could not read the rule com.apple.trust-settings.admin"
       return 1
     }
-  if grep -qF '<string>allow</string>' "$WORK/rule.plist"; then
-    echo "::warning::the rule com.apple.trust-settings.admin is allow: any process can change the" \
-      "admin trust settings without a password (tamamo 0.6.1's apple_capture.sh, for example, left" \
-      "it so). This run leaves it as it is. To restore the system default, run:"
-    echo "/usr/libexec/PlistBuddy -x -c 'Print :rights:com.apple.trust-settings.admin'" \
-      "/System/Library/Security/authorization.plist | sudo security authorizationdb write com.apple.trust-settings.admin"
-    echo "For what else 0.6.1 left, see \"If you ran apple_capture.sh from tamamo 0.6.1\" in docs/development.md."
-  fi
 }
-# The rule is allow only around add-trusted-cert and remove-trusted-cert. RULE=1 from just
-# before it is set to allow until the saved rule is written back, so cleanup knows whether
-# it may still be open.
+# At the start, for this warning only: a rule that is allow already is reported whatever
+# the options. tamamo 0.6.1's apple_capture.sh set it to allow and never restored it, and a
+# run ended by SIGKILL leaves it so too.
+rule_check() {
+  local rule
+  rule=$(security authorizationdb read com.apple.trust-settings.admin) || rule=
+  case $rule in
+    "") echo "could not read the rule com.apple.trust-settings.admin" ;;
+    *"<string>allow</string>"*)
+      echo "::warning::the rule com.apple.trust-settings.admin is allow: any process can change the" \
+        "admin trust settings without a password (tamamo 0.6.1's apple_capture.sh, for example, left" \
+        "it so). This run does not restore it: after this run ends, it is still allow. To restore" \
+        "the system default, run:"
+      echo "/usr/libexec/PlistBuddy -x -c 'Print :rights:com.apple.trust-settings.admin'" \
+        "/System/Library/Security/authorization.plist | sudo security authorizationdb write com.apple.trust-settings.admin"
+      echo "For what else 0.6.1 left, see \"If you ran apple_capture.sh from tamamo 0.6.1\" in docs/development.md." ;;
+  esac
+}
+# The rule is allow only around add-trusted-cert and remove-trusted-cert. Each time, the rule
+# is read just before, not at the start: one restored meanwhile (as the warning above asks)
+# is written back restored. RULE=1 from just before it is set to allow until the saved rule
+# is written back, so cleanup knows whether it may still be open; while RULE is 1, the rule
+# is not read again, since it may be this run's allow.
 rule_allow() {
-  [ -s "$WORK/rule.plist" ] || rule_save || return 1  # not read at the start
+  [ "$RULE" = 1 ] || rule_save || return 1
   RULE=1
   sudo security authorizationdb write com.apple.trust-settings.admin allow
 }
@@ -138,6 +149,8 @@ cleanup() {  # undoes what the steps below did; each step sets its flag first
   # closed pipe (bash script 2>&1 | tee log: Ctrl+C ends tee too); children inherit the
   # ignored SIGPIPE and get EPIPE instead
   trap '' INT TERM HUP PIPE
+  # once: after a signal trap ran it, the EXIT trap must not run it again
+  trap - EXIT
   [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null
   if [ -n "$CA_SHA1" ]; then
     local certs
@@ -178,25 +191,28 @@ sudo security authorizationdb write com.apple.trust-settings.admin < \"$WORK/rul
     rm -rf "$WORK"
   fi
   # the keychain, the rule and /etc/hosts are done with: Ctrl+C may end the slow step below
-  trap - INT TERM HUP
+  # (the simctl command that runs), and is noted, so that the status below still counts
+  trap 'SIG=INT' INT; trap 'SIG=TERM' TERM; trap 'SIG=HUP' HUP
   sim_delete  # last: the slowest step, after everything that touches the Mac's security
-  # an exit in the EXIT trap sets the script's status: 3 if something could not be undone;
-  # else a run that a signal ended ends by that signal, as the shell that started it expects
+  # the script's status: 3 if something could not be undone; else a run that a signal ended
+  # ends by that signal, as the shell that started it expects
   [ "$LEFT" = 0 ] || exit 3
   [ -z "$SIG" ] || { trap - "$SIG"; kill -s "$SIG" $$; }
 }
 trap cleanup EXIT
-# a signal ends the run through exit, not by the signal itself: the status that cleanup sets
-# with exit would not count then
-trap 'SIG=INT; exit 130' INT; trap 'SIG=TERM; exit 143' TERM
-trap 'SIG=HUP; exit 129' HUP; trap 'SIG=PIPE; exit 141' PIPE
+# a signal runs cleanup in its trap, not through exit and the EXIT trap: bash runs a trap
+# that is pending when the EXIT trap starts before the EXIT trap's first command, and an
+# exit there would end the shell before the undo. The exit after cleanup is for a signal
+# that its kill does not end the shell with.
+trap 'SIG=INT; cleanup; exit 130' INT; trap 'SIG=TERM; cleanup; exit 143' TERM
+trap 'SIG=HUP; cleanup; exit 129' HUP; trap 'SIG=PIPE; cleanup; exit 141' PIPE
 if [ -z "$STATE" ]; then
   # private to this run and removed on exit; not in $OUT: it holds the CA key
   STATE=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-capture-ca.XXXXXX") || exit 1
   TMP_STATE=$STATE
 fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-apple.XXXXXX") || exit 1
-rule_save  # says so if the rule is allow, whatever the options
+rule_check  # says so if the rule is allow, whatever the options
 mkdir -p "$OUT"
 
 for V in ${DOWNLOAD[@]+"${DOWNLOAD[@]}"}; do

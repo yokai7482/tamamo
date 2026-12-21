@@ -89,6 +89,8 @@ cleanup() {
   # closed pipe (bash script 2>&1 | tee log: Ctrl+C ends tee too); children inherit the
   # ignored SIGPIPE and get EPIPE instead
   trap '' INT TERM HUP PIPE
+  # once: after a signal trap ran it, the EXIT trap must not run it again
+  trap - EXIT
   [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null
   if [ "$TOUCHED" = 1 ]; then
     # Ctrl+C is ignored now: an emulator that stopped answering must not hold the shell
@@ -126,16 +128,18 @@ cleanup() {
   fi
   [ -n "$STATE" ] && rm -rf "$STATE"
   [ -n "$WORK" ] && rm -rf "$WORK"
-  # an exit in the EXIT trap sets the script's status: 3 if something could not be undone;
-  # else a run that a signal ended ends by that signal, as the shell that started it expects
+  # the script's status: 3 if something could not be undone; else a run that a signal ended
+  # ends by that signal, as the shell that started it expects
   [ "$LEFT" = 0 ] || exit 3
   [ -z "$SIG" ] || { trap - "$SIG"; kill -s "$SIG" $$; }
 }
 trap cleanup EXIT
-# a signal ends the run through exit, not by the signal itself: the status that cleanup sets
-# with exit would not count then
-trap 'SIG=INT; exit 130' INT; trap 'SIG=TERM; exit 143' TERM
-trap 'SIG=HUP; exit 129' HUP; trap 'SIG=PIPE; exit 141' PIPE
+# a signal runs cleanup in its trap, not through exit and the EXIT trap: bash runs a trap
+# that is pending when the EXIT trap starts before the EXIT trap's first command, and an
+# exit there would end the shell before the undo. The exit after cleanup is for a signal
+# that its kill does not end the shell with.
+trap 'SIG=INT; cleanup; exit 130' INT; trap 'SIG=TERM; cleanup; exit 143' TERM
+trap 'SIG=HUP; cleanup; exit 129' HUP; trap 'SIG=PIPE; cleanup; exit 141' PIPE
 # private to this run and removed on exit; STATE is not in $OUT: it holds the CA key
 STATE=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-capture-ca.XXXXXX") || exit 1
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-android.XXXXXX") || exit 1
