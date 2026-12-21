@@ -682,6 +682,35 @@ def known_profiles() -> set[str]:
     return names
 
 
+def device_logs(given: list[str]) -> list[Path]:
+    """The --device logs in a fixed order, the same however they are given: a capture's
+    first connection is the one its entry shows. The names sort regardless of case; a
+    log given twice (relative and absolute, in another letter case, through a link) is
+    read once: the same file is the same device and inode, also where resolve() keeps
+    the case as typed (macOS)."""
+    paths = sorted((Path(f).resolve() for f in given), key=lambda p: (p.name.casefold(), str(p).casefold(), str(p)))
+    seen: set[object] = set()
+    logs = []
+    for path in paths:
+        try:
+            st = path.stat()
+            key: object = (st.st_dev, st.st_ino) if st.st_ino else str(path)  # no file id: the path
+        except OSError:
+            key = str(path)  # reading it reports the error
+        if key not in seen:
+            seen.add(key)
+            logs.append(path)
+    return logs
+
+
+def same_file(a: Path, b: Path) -> bool:
+    """a and b are one file: also in another letter case, through a link or a hardlink."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:  # one of them does not exist yet
+        return a.resolve() == b.resolve()
+
+
 def python_list_text(text: str, names: list[str]) -> str:
     """tamamo/profiles.py (text) with names in HTTP3_FINGERPRINTS (warnings and checks on
     the Python side), between its begin and end lines; ValueError unless there is
@@ -708,6 +737,9 @@ def write_files(texts: dict[Path, str]) -> None:
     """Write the files all or none: each goes to a temporary file in its directory
     first, then replaces the file (os.replace); if a replace fails, the files replaced
     before it get their old contents back and the temporary files are removed."""
+    for path in texts:
+        if path.exists() and not os.access(path, os.W_OK):
+            sys.exit(f"{path}: the file is read-only; nothing written")
     temps: dict[Path, str] = {}
     replaced: list[tuple[Path, bytes | None]] = []
     try:
@@ -732,7 +764,12 @@ def write_files(texts: dict[Path, str]) -> None:
             except OSError as e:
                 print(f"{path}: could not put the old contents back: {e}", file=sys.stderr)
         for temp in temps.values():
-            Path(temp).unlink(missing_ok=True)
+            try:
+                if os.path.exists(temp):
+                    os.chmod(temp, 0o600)  # a read-only copy of the mode cannot be removed on Windows
+                    os.unlink(temp)
+            except OSError as e:
+                print(f"{temp}: could not remove the temporary file: {e}", file=sys.stderr)
         raise
 
 
@@ -756,7 +793,7 @@ def main() -> None:
     # tamamo/profiles.py goes with the default --out only; its markers are checked
     # before anything is built or written
     python_text = None
-    if Path(args.out).resolve() == DEFAULT_OUT.resolve():
+    if same_file(Path(args.out), DEFAULT_OUT):
         python_text = PROFILES_PY.read_text(encoding="utf-8")
         try:
             python_list_text(python_text, [])
@@ -783,14 +820,8 @@ def main() -> None:
         groups.setdefault(name, []).append(cap)
     built = {name: build(caps, name) for name, caps in groups.items()}
     if args.device:
-        # in a fixed order, the same for the same logs however they are given: a
-        # capture's first connection is the one its entry shows. resolve() gives the
-        # absolute path in the case on disk (Windows), so a log given twice, relative
-        # and absolute or in another case, is read once; the names sort regardless of case
-        logs = sorted({Path(f).resolve() for f in args.device},
-                      key=lambda p: (p.name.casefold(), str(p).casefold(), str(p)))
         built |= {name: build(caps, name, device=True)
-                  for name, caps in device_caps([str(p) for p in logs], args.peer).items()
+                  for name, caps in device_caps([str(p) for p in device_logs(args.device)], args.peer).items()
                   if wanted is None or name in wanted}
     if wanted is not None:
         # a composed capture is made of its sources: a lender from the inputs, a
@@ -879,9 +910,10 @@ def main() -> None:
             print(f"kept as in {args.out}; this rebuild would also change the profiles (PROFILE_SOURCES, "
                   f"the native profile lists): {', '.join(profile_drift)}", file=sys.stderr)
     out = {"format": "tamamo.h3profiles", "version": 1, "captures": captures, "profiles": profiles}
-    texts = {Path(args.out): json.dumps(out, indent=1, sort_keys=True) + "\n"}
+    # the files themselves, not links to them: os.replace would replace the link
+    texts = {Path(args.out).resolve(): json.dumps(out, indent=1, sort_keys=True) + "\n"}
     if python_text is not None:
-        texts[PROFILES_PY] = python_list_text(python_text, sorted(profiles))
+        texts[PROFILES_PY.resolve()] = python_list_text(python_text, sorted(profiles))
     write_files(texts)
     if python_text is None:
         print(f"HTTP3_FINGERPRINTS not written to {PROFILES_PY}: --out is not the default {DEFAULT_OUT}")

@@ -5,6 +5,7 @@ import copy
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -363,7 +364,50 @@ def test_device_logs_are_read_once_however_they_are_given(out, monkeypatch, tmp_
         if os.name == "nt":
             given.append(str(later)[0].swapcase() + str(later)[1:])  # d:\... for D:\...
     run(monkeypatch, *[a for f in given for a in ("--device", f)], "--merge", "--out", str(out))
-    assert logs.files == [str(earlier.resolve()), str(later.resolve())]
+    # one path of each file: on macOS resolve() keeps the case as typed
+    assert len(logs.files) == 2
+    assert os.path.samefile(logs.files[0], earlier) and os.path.samefile(logs.files[1], later)
+
+
+def test_a_device_log_through_a_link_is_read_once(out, monkeypatch, tmp_path, logs):
+    log = tmp_path / "capture-0.jsonl"
+    log.write_text("", encoding="utf-8")
+    link = tmp_path / "linked.jsonl"
+    try:
+        os.link(log, link)
+    except OSError as e:
+        pytest.skip(f"no hardlink here: {e}")
+    run(monkeypatch, "--device", str(log), "--device", str(link), "--merge", "--out", str(out))
+    assert len(logs.files) == 1
+
+
+def test_a_read_only_file_stops_before_anything_is_written(out, monkeypatch, tmp_path, logs, profiles_py):
+    # os.replace cannot replace it on Windows, and its temporary copy would be left
+    before = profiles_py.read_bytes()
+    profiles_py.chmod(stat.S_IREAD)
+    try:
+        logs.entries["safari_ios_27.2"] = built("safari_ios_27.2", client_hello=other_hello("safari_ios_27.2"))
+        with pytest.raises(SystemExit, match="read-only; nothing written"):
+            run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(out))
+    finally:
+        profiles_py.chmod(stat.S_IREAD | stat.S_IWRITE)
+    assert out.read_text(encoding="utf-8") == STORED_TEXT
+    assert profiles_py.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["h3profiles.json", "profiles.py"]
+
+
+def test_an_out_through_a_link_writes_the_files_themselves(out, monkeypatch, tmp_path, logs, profiles_py):
+    # a link to the default --out is the default: both files change, and the link stays
+    link = tmp_path / "link.json"
+    try:
+        link.symlink_to(out)
+    except OSError as e:
+        pytest.skip(f"no symlink here: {e}")
+    logs.entries["safari_ios_27.2"] = built("safari_ios_27.2", client_hello=other_hello("safari_ios_27.2"))
+    run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(link))
+    assert link.is_symlink()
+    assert "safari_ios_27.2" in json.loads(out.read_text(encoding="utf-8"))["captures"]
+    assert fingerprints(profiles_py)
 
 
 def test_docs_name_the_urlsession_captures_that_are_not_written():
@@ -511,11 +555,12 @@ def test_a_chain_is_built_from_finished_entries(out, monkeypatch, logs):
     # a composed capture that takes from another composed one, listed before it: it
     # gets the QUIC layer that Safari 18.0 has after this run, not the one in --out
     source = h3_profiles.COMPOSED["safari_ios_18.0"][2]
-    chained = {"safari_ios_18.0_copy": ("safari_ios_18.0", "safari_ios_18.0", source), **h3_profiles.COMPOSED}
+    # a name that sorts before its source: the tables' order alone would build it first
+    chained = {"safari_ios_10.0_copy": ("safari_ios_18.0", "safari_ios_18.0", source), **h3_profiles.COMPOSED}
     monkeypatch.setattr(h3_profiles, "COMPOSED", chained)
     hello = other_hello("safari_ios_18.0")
     logs.entries["cfnetwork_sim_17_18"] = lender("safari_ios_18.0", "safari_ios_17.0", client_hello=hello)
     run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(out))
     captures = json.loads(out.read_text(encoding="utf-8"))["captures"]
     assert captures["safari_ios_18.0"]["quic"]["client_hello"] == hello
-    assert captures["safari_ios_18.0_copy"]["quic"] == captures["safari_ios_18.0"]["quic"]
+    assert captures["safari_ios_10.0_copy"]["quic"] == captures["safari_ios_18.0"]["quic"]
