@@ -238,7 +238,11 @@ class Session {
     this.localAddress = o.localAddress;
     this.resolve = opts.resolveMap(o.resolve);
     this.dns = opts.dnsServer(o.dns);
-    this.tcpSyn = opts.tcpSyn(o.tcpSyn, { profile: ja3String === null ? this.clientIdentifier : null, clientOs: this.clientOs });
+    // read-only: the native session keeps the SYN it was built with
+    Object.defineProperty(this, '_tcpSyn', {
+      value: opts.tcpSyn(o.tcpSyn, { profile: ja3String === null ? this.clientIdentifier : null, clientOs: this.clientOs }),
+      enumerable: false,
+    });
     if (this.tcpSyn !== null && proxy !== null) throw new SessionConfigurationError(opts.SYN_PROXY);
     // advanced ClientHello controls (iOS CFNetwork-class fingerprints)
     if (o.tlsExtensionOrder !== null) {
@@ -363,6 +367,9 @@ class Session {
 
   /** The profile name (clientIdentifier). */
   get profile() { return this.clientIdentifier; }
+
+  /** The OS whose TCP SYN the connections send (tcpSyn), or null for this host's own. */
+  get tcpSyn() { return this._tcpSyn; }
 
   // ---- native session ids ----
 

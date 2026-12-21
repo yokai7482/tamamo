@@ -9,26 +9,35 @@ package native
 // driver needs. Windows loads the driver on first use and keeps it until the next
 // restart (or "sc stop WinDivert").
 //
+// A process that runs as administrator loads these two files, so only administrators
+// may be able to change them, their directory or a directory above it; and they stay
+// open, sharing neither writes nor deletes, while the process runs.
+//
 // A WinDivert handle diverts only the outbound SYNs to one address (ip:port), and only
 // while a dial to it runs: the dials to one address share it, and each SYN goes to the
-// attempt whose socket has its source port. A SYN of another program to that address
-// is sent on unchanged.
+// attempt whose socket has its source port (and then its sequence number). A SYN of
+// another program to that address is sent on unchanged; a SYN of an attempt whose dial
+// has ended is dropped, never sent as this host's.
 
 import (
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -37,7 +46,7 @@ const (
 	winDivertShutdownRecv  = 0x1
 	winDivertParamMajor    = 3
 	winDivertAddressSize   = 80
-	winDivertPriority      = 1000 // before a lower one (WinDivert: -30000 to 30000)
+	winDivertPriority      = 1000 // the first process's; the next take 1001, 1002... (WinDivert: -30000 to 30000, higher first)
 	winDivertInvalidHandle = ^uintptr(0)
 
 	sockIPProtoIP       = 0
@@ -57,7 +66,8 @@ type winDivertAPI struct {
 
 var winDivertLoad struct {
 	sync.Mutex
-	api *winDivertAPI
+	api   *winDivertAPI
+	files [2]windows.Handle // WinDivert.dll and WinDivert64.sys, open until the process ends
 }
 
 // loadWinDivert: the WinDivert.dll of TAMAMO_WINDIVERT, loaded once (a failure is retried).
@@ -75,14 +85,35 @@ func loadWinDivert() (*winDivertAPI, error) {
 	if !filepath.IsAbs(path) {
 		return nil, synErrorf("TAMAMO_WINDIVERT must be an absolute path, not %q", path)
 	}
+	if strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, `//`) {
+		// a share would get this host's credentials and give the code to load
+		return nil, synErrorf(`TAMAMO_WINDIVERT must be on a local drive, not a network or device path (\\...)`)
+	}
 	if info, err := os.Stat(path); err != nil {
-		return nil, synErrorf("TAMAMO_WINDIVERT: %v", err)
+		return nil, synErrorf("TAMAMO_WINDIVERT: %v", withoutPath(err))
 	} else if info.IsDir() {
 		path = filepath.Join(path, "WinDivert.dll")
 	}
-	dll, err := syscall.LoadDLL(path)
+	dll, final, err := openPinned(path)
 	if err != nil {
-		return nil, synErrorf("loading %s: %v", path, err)
+		return nil, synErrorf("WinDivert.dll: %v", err)
+	}
+	sys, _, err := openPinned(filepath.Join(filepath.Dir(final), "WinDivert64.sys"))
+	if err != nil {
+		windows.CloseHandle(dll)
+		return nil, synErrorf("WinDivert64.sys, next to WinDivert.dll: %v", err)
+	}
+	fail := func(err error) (*winDivertAPI, error) {
+		windows.CloseHandle(dll)
+		windows.CloseHandle(sys)
+		return nil, err
+	}
+	if err := adminOnly(dll, sys, final); err != nil {
+		return fail(err)
+	}
+	lib, err := syscall.LoadDLL(final)
+	if err != nil {
+		return fail(synErrorf("loading WinDivert.dll: %v", err))
 	}
 	api := &winDivertAPI{}
 	for name, proc := range map[string]**syscall.Proc{
@@ -90,13 +121,220 @@ func loadWinDivert() (*winDivertAPI, error) {
 		"WinDivertShutdown": &api.shutdown, "WinDivertClose": &api.close,
 		"WinDivertHelperCalcChecksums": &api.checksums, "WinDivertGetParam": &api.getParam,
 	} {
-		if *proc, err = dll.FindProc(name); err != nil {
-			dll.Release()
-			return nil, synErrorf("%s is not WinDivert 2: %v", path, err)
+		if *proc, err = lib.FindProc(name); err != nil {
+			lib.Release()
+			return fail(synErrorf("WinDivert.dll is not WinDivert 2: %v", err))
 		}
 	}
 	winDivertLoad.api = api
+	winDivertLoad.files = [2]windows.Handle{dll, sys}
 	return api, nil
+}
+
+// withoutPath: err without the path that os puts in it (a path can hold the user name).
+func withoutPath(err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Err
+	}
+	return err
+}
+
+// openPinned: the file at path, open for reading while nobody can write, delete or
+// rename it (FILE_SHARE_READ only), and its own path (links and 8.3 names resolved).
+func openPinned(path string) (windows.Handle, string, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, "", err
+	}
+	h, err := windows.CreateFile(p, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return 0, "", err
+	}
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetFinalPathNameByHandle(h, &buf[0], uint32(len(buf)), 0) // normalized, with a drive letter
+	if err == nil && n >= uint32(len(buf)) {
+		err = windows.ERROR_INSUFFICIENT_BUFFER
+	}
+	if err != nil {
+		windows.CloseHandle(h)
+		return 0, "", err
+	}
+	final := windows.UTF16ToString(buf[:n])
+	if strings.HasPrefix(final, `\\?\UNC\`) {
+		windows.CloseHandle(h)
+		return 0, "", errors.New("it is on a network share; use a local drive")
+	}
+	return h, strings.TrimPrefix(final, `\\?\`), nil
+}
+
+// Access rights that an account other than SYSTEM, Administrators and TrustedInstaller
+// must not have: on WinDivert's files, to write, delete or rename them; on their
+// directory, also to add to it; on a directory above, to rename it or what it holds.
+const (
+	accessDelete       = 0x00010000
+	accessWriteDAC     = 0x00040000
+	accessWriteOwner   = 0x00080000
+	accessMaximum      = 0x02000000
+	accessGenericAll   = 0x10000000
+	accessGenericWrite = 0x40000000
+	fileWriteData      = 0x0002 // of a directory: add a file
+	fileAppendData     = 0x0004 // of a directory: add a directory
+	fileDeleteChild    = 0x0040
+
+	unsafeAccess      = accessDelete | accessWriteDAC | accessWriteOwner | accessMaximum | accessGenericAll
+	unsafeFileAccess  = unsafeAccess | accessGenericWrite | fileWriteData | fileAppendData
+	unsafeDirAccess   = unsafeFileAccess | fileDeleteChild
+	unsafeAboveAccess = unsafeAccess | fileDeleteChild
+
+	aceAllowedCompound       = 4
+	aceAllowedObject         = 5
+	aceDeniedObject          = 6
+	aceAllowedCallback       = 9
+	aceDeniedCallback        = 10
+	aceAllowedCallbackObject = 11
+	aceDeniedCallbackObject  = 12
+)
+
+const adminOnlyFix = `put WinDivert in a directory that only administrators can change, such as C:\Program Files\WinDivert (see docs/tcp-syn.md)`
+
+// adminOnly: nil when only administrators can change WinDivert.dll (dll, at path),
+// WinDivert64.sys (sys), their directory, and each directory above it.
+func adminOnly(dll, sys windows.Handle, path string) error {
+	const info = windows.OWNER_SECURITY_INFORMATION | windows.DACL_SECURITY_INFORMATION
+	for _, f := range []struct {
+		h    windows.Handle
+		name string
+	}{{dll, "WinDivert.dll"}, {sys, "WinDivert64.sys"}} {
+		sd, err := windows.GetSecurityInfo(f.h, windows.SE_FILE_OBJECT, info)
+		if err != nil {
+			return synErrorf("the permissions of %s: %v", f.name, err)
+		}
+		if who := changedBy(sd, unsafeFileAccess); who != "" {
+			return synErrorf("%s can be changed by %s; %s", f.name, who, adminOnlyFix)
+		}
+	}
+	dir, mask := filepath.Dir(path), uint32(unsafeDirAccess)
+	for up := 0; ; up++ {
+		what := "the directory of WinDivert.dll"
+		if up > 0 {
+			what = fmt.Sprintf("the directory %d level(s) above WinDivert.dll", up)
+		}
+		sd, err := windows.GetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, info)
+		if err != nil {
+			return synErrorf("the permissions of %s: %v", what, err)
+		}
+		if who := changedBy(sd, mask); who != "" {
+			return synErrorf("%s can be changed by %s; %s", what, who, adminOnlyFix)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil
+		}
+		dir, mask = parent, unsafeAboveAccess
+	}
+}
+
+// changedBy: who other than SYSTEM, Administrators and TrustedInstaller owns the object
+// of sd or has an access of mask to it ("": nobody).
+func changedBy(sd *windows.SECURITY_DESCRIPTOR, mask uint32) string {
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil {
+		return "its owner (unknown)"
+	}
+	if !adminSID(owner) {
+		return "its owner, " + accountName(owner)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		return "everyone (it has no access list)"
+	}
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil {
+			return fmt.Sprintf("an access list entry that cannot be read (%v)", err)
+		}
+		if ace.Header.AceFlags&windows.INHERIT_ONLY_ACE != 0 {
+			continue // for what is created in a directory, not the directory
+		}
+		switch ace.Header.AceType {
+		case windows.ACCESS_ALLOWED_ACE_TYPE, aceAllowedCallback:
+		case aceAllowedCompound, aceAllowedObject, aceAllowedCallbackObject:
+			return fmt.Sprintf("an access list entry of type %d, which tamamo does not read", ace.Header.AceType)
+		default:
+			continue // denies (only ever less access) and entries that grant nothing
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		// OWNER RIGHTS: what the owner, checked above, may do
+		if uint32(ace.Mask)&mask != 0 && !adminSID(sid) && sid.String() != "S-1-3-4" {
+			return accountName(sid)
+		}
+	}
+	return ""
+}
+
+// adminSID: SYSTEM, Administrators or TrustedInstaller.
+func adminSID(sid *windows.SID) bool {
+	switch sid.String() {
+	case "S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464":
+		return true
+	}
+	return false
+}
+
+// accountName: a well-known account by its name; any other one without its name.
+func accountName(sid *windows.SID) string {
+	if strings.HasPrefix(sid.String(), "S-1-5-21-") {
+		return "an account of this computer or its domain that is not Administrators"
+	}
+	if name, domain, _, err := sid.LookupAccount(""); err == nil && name != "" {
+		if domain != "" {
+			return domain + `\` + name
+		}
+		return name
+	}
+	return sid.String()
+}
+
+// winDivertPriorityClaim: the priority of this process's handles, once claimed.
+var winDivertPriorityClaim struct {
+	sync.Mutex
+	priority int16
+	mutex    windows.Handle
+}
+
+// processPriority: the WinDivert priority of this process's handles. Handles of one
+// priority see a packet once between them (WinDivert), so a process takes its own while
+// another one with tcp_syn runs: the first free Global\tamamo-windivert-N, a named mutex
+// held until the process ends. A SYN that a handle sends on unchanged goes on to the
+// handles of lower priority, those of the process that dialed it among them.
+func processPriority() (int16, error) {
+	c := &winDivertPriorityClaim
+	c.Lock()
+	defer c.Unlock()
+	if c.mutex != 0 {
+		return c.priority, nil
+	}
+	for n := 0; n < 1000; n++ {
+		name, err := windows.UTF16PtrFromString(fmt.Sprintf(`Global\tamamo-windivert-%d`, n))
+		if err != nil {
+			return 0, err
+		}
+		h, err := windows.CreateMutex(nil, false, name)
+		if err == nil {
+			c.mutex, c.priority = h, int16(winDivertPriority+n)
+			return c.priority, nil
+		}
+		if h != 0 {
+			windows.CloseHandle(h)
+		}
+		// held by another process (of another account: access denied)
+		if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return 0, synErrorf("the WinDivert priority of this process: %v", err)
+		}
+	}
+	return 0, synErrorf("no free WinDivert priority: 1000 processes use tcp_syn")
 }
 
 // openHandle: a handle for filter at the network layer.
@@ -170,11 +408,17 @@ func (w *winDivertAPI) checksum(pkt []byte, addr *[winDivertAddressSize]byte) er
 }
 
 // synDivert: one handle, the SYNs to one address, shared by the attempts that dial it.
+// An attempt stays in attempts after its dial has ended (released) until the handle
+// closes, so that a SYN of it that the handle takes late is dropped.
 type synDivert struct {
 	key      string
 	h        uintptr
+	api      *winDivertAPI
 	attempts map[*winSynAttempt]struct{} // under synDiverts
-	done     chan struct{}
+	live     int                         // attempts not released, under synDiverts
+	closing  bool                        // under synDiverts: no new attempts; they wait for closed
+	done     chan struct{}               // run has returned
+	closed   chan struct{}               // the handle is closed and out of synDiverts
 }
 
 var synDiverts = struct {
@@ -184,13 +428,16 @@ var synDiverts = struct {
 
 // winSynAttempt: one socket that tcp_syn dials.
 type winSynAttempt struct {
-	api    *winDivertAPI
-	sock   syscall.Handle
-	target synTarget
-	dial   *synDial
-	div    *synDivert
-	port   atomic.Int32
-	sent   atomic.Bool
+	api      *winDivertAPI
+	conn     syscall.RawConn // the socket, through Control: only while it is open
+	target   synTarget
+	dial     *synDial
+	div      *synDivert
+	released atomic.Bool // its dial has ended
+	port     atomic.Int32
+	seq      uint32 // the sequence number of its SYN, once seqKnown (under synDiverts)
+	seqKnown bool
+	sent     atomic.Bool
 }
 
 func synFilter(dst netip.AddrPort) string {
@@ -201,68 +448,128 @@ func synFilter(dst netip.AddrPort) string {
 	return fmt.Sprintf("outbound and tcp.Syn and !tcp.Ack and %s.DstAddr == %s and tcp.DstPort == %d", ip, dst.Addr(), dst.Port())
 }
 
-// divert: a's SYN taken by the handle of dst (opened by the first attempt to dst).
+// divert: a's SYN taken by the handle of dst, opened by the first attempt to dst. While
+// the last handle of dst closes, a waits for it: two handles of one priority and one
+// filter would take each other's SYNs.
 func (a *winSynAttempt) divert(dst netip.AddrPort) error {
 	key := dst.String()
 	synDiverts.Lock()
 	defer synDiverts.Unlock()
-	d := synDiverts.m[key]
-	if d == nil {
-		h, err := a.api.openHandle(synFilter(dst), winDivertPriority, 0)
-		if err != nil {
-			return err
+	for {
+		d := synDiverts.m[key]
+		if d == nil {
+			break
 		}
-		d = &synDivert{key: key, h: h, attempts: map[*winSynAttempt]struct{}{}, done: make(chan struct{})}
-		synDiverts.m[key] = d
-		go d.run(a.api)
+		if !d.closing {
+			d.attempts[a] = struct{}{}
+			d.live++
+			a.div = d
+			return nil
+		}
+		closed := d.closed
+		synDiverts.Unlock()
+		<-closed
+		synDiverts.Lock()
 	}
-	d.attempts[a] = struct{}{}
+	priority, err := processPriority()
+	if err != nil {
+		return err
+	}
+	h, err := a.api.openHandle(synFilter(dst), priority, 0)
+	if err != nil {
+		return err
+	}
+	d := &synDivert{key: key, h: h, api: a.api, attempts: map[*winSynAttempt]struct{}{a: {}}, live: 1,
+		done: make(chan struct{}), closed: make(chan struct{})}
+	synDiverts.m[key] = d
 	a.div = d
+	go d.run()
 	return nil
 }
 
 // release: a's dial has ended; the last attempt to an address closes its handle.
 func (a *winSynAttempt) release() {
+	a.localPort() // the port of a socket still open (the dial's connection), for finish
 	synDiverts.Lock()
 	d := a.div
-	if d == nil {
+	if d == nil || a.released.Load() {
 		synDiverts.Unlock()
 		return
 	}
-	a.div = nil
-	delete(d.attempts, a)
-	last := len(d.attempts) == 0 && synDiverts.m[d.key] == d
+	a.released.Store(true)
+	d.live--
+	last := d.live == 0 && !d.closing
 	if last {
-		delete(synDiverts.m, d.key)
+		d.closing = true
 	}
 	synDiverts.Unlock()
 	if last {
-		// the SYNs already queued are still received (and sent on unchanged); then
-		// WinDivertRecv says ERROR_NO_DATA
-		a.api.shutdown.Call(d.h, winDivertShutdownRecv)
-		<-d.done
-		a.api.close.Call(d.h)
+		d.close()
 	}
 }
 
-// localPort: the socket's port, kept once known. The first SYN of the address asks
-// every attempt, so the port is read while the socket is open (a closed socket's
-// handle could be another socket's by now).
+// close: the handle, once run has taken the SYNs already queued (after WinDivertShutdown
+// WinDivertRecv says ERROR_NO_DATA); then the attempts waiting for it go on.
+func (d *synDivert) close() {
+	if ok, _, _ := d.api.shutdown.Call(d.h, winDivertShutdownRecv); ok != 0 {
+		<-d.done
+	} else {
+		// it fails only for a handle that is not valid, whose WinDivertRecv fails too
+		select {
+		case <-d.done:
+		case <-time.After(5 * time.Second):
+		}
+	}
+	d.api.close.Call(d.h)
+	synDiverts.Lock()
+	if synDiverts.m[d.key] == d {
+		delete(synDiverts.m, d.key)
+	}
+	synDiverts.Unlock()
+	close(d.closed)
+}
+
+// broke: WinDivertRecv failed on its own (not after WinDivertShutdown). No SYN of the
+// attempts would go out, and every SYN to the address would wait in the handle: the
+// attempts fail and the handle closes now.
+func (d *synDivert) broke(err error) {
+	synDiverts.Lock()
+	defer synDiverts.Unlock()
+	if d.closing {
+		return
+	}
+	d.closing = true
+	for a := range d.attempts {
+		if !a.released.Load() {
+			go a.fail(synErrorf("WinDivertRecv: %v", err))
+		}
+	}
+	go d.close()
+}
+
+// localPort: the socket's port, kept once known (0: not known, and the socket closed).
 func (a *winSynAttempt) localPort() int {
 	if p := a.port.Load(); p != 0 {
 		return int(p)
 	}
-	sa, err := syscall.Getsockname(a.sock)
-	if err != nil {
+	if a.conn == nil {
 		return 0
 	}
 	port := 0
-	switch s := sa.(type) {
-	case *syscall.SockaddrInet4:
-		port = s.Port
-	case *syscall.SockaddrInet6:
-		port = s.Port
-	}
+	// Control runs only while the socket is open, and keeps it open meanwhile: never
+	// on a handle number that another socket has by now
+	a.conn.Control(func(fd uintptr) {
+		sa, err := syscall.Getsockname(syscall.Handle(fd))
+		if err != nil {
+			return
+		}
+		switch s := sa.(type) {
+		case *syscall.SockaddrInet4:
+			port = s.Port
+		case *syscall.SockaddrInet6:
+			port = s.Port
+		}
+	})
 	if port != 0 {
 		a.port.Store(int32(port))
 	}
@@ -275,38 +582,38 @@ func (a *winSynAttempt) rewritten() bool { return a.sent.Load() }
 // is cancelled rather than left to time out.
 func (a *winSynAttempt) fail(err error) {
 	a.dial.fail(err)
-	syscall.CancelIoEx(a.sock, nil)
+	if a.conn != nil {
+		a.conn.Control(func(fd uintptr) { syscall.CancelIoEx(syscall.Handle(fd), nil) })
+	}
 }
 
-func (d *synDivert) run(api *winDivertAPI) {
+func (d *synDivert) run() {
 	defer close(d.done)
 	buf := make([]byte, 65535)
 	addr := new([winDivertAddressSize]byte)
 	for {
-		n, err := api.recvPacket(d.h, buf, addr)
+		n, err := d.api.recvPacket(d.h, buf, addr)
 		if err != nil {
 			if !errors.Is(err, errWinDivertNoData) {
-				// the handle broke: no SYN of these attempts would go out
-				synDiverts.Lock()
-				for a := range d.attempts {
-					go a.fail(synErrorf("WinDivertRecv: %v", err))
-				}
-				synDiverts.Unlock()
+				d.broke(err)
 			}
 			return
 		}
 		pkt := buf[:n]
 		a := d.owner(pkt)
 		if a == nil {
-			api.sendPacket(d.h, pkt, addr) // another program's SYN, or a closed attempt's
+			d.api.sendPacket(d.h, pkt, addr) // another program's SYN
 			continue
+		}
+		if a.released.Load() {
+			continue // a SYN of a dial that has ended: dropped
 		}
 		out, err := rewriteSyn(pkt, a.target, synIPID)
 		if err == nil {
-			err = api.checksum(out, addr)
+			err = d.api.checksum(out, addr)
 		}
 		if err == nil {
-			err = api.sendPacket(d.h, out, addr)
+			err = d.api.sendPacket(d.h, out, addr)
 		}
 		if err != nil {
 			a.fail(err) // the SYN is dropped
@@ -316,8 +623,14 @@ func (d *synDivert) run(api *winDivertAPI) {
 	}
 }
 
-// owner: the attempt whose socket sent pkt (nil: none).
+// owner: the attempt that sent pkt (nil: none). A SYN is its attempt's by the source
+// port, and after the first one also by the sequence number, which a retransmission
+// keeps and a new connection from the same port does not. Each SYN reads the port of
+// every attempt not known yet, while their sockets are open.
 func (d *synDivert) owner(pkt []byte) *winSynAttempt {
+	if len(pkt) < 1 {
+		return nil
+	}
 	ipLen := 40
 	if pkt[0]>>4 == 4 {
 		ipLen = int(pkt[0]&0x0f) * 4
@@ -326,13 +639,21 @@ func (d *synDivert) owner(pkt []byte) *winSynAttempt {
 		return nil
 	}
 	port := int(binary.BigEndian.Uint16(pkt[ipLen : ipLen+2]))
+	seq := binary.BigEndian.Uint32(pkt[ipLen+4 : ipLen+8])
 	synDiverts.Lock()
 	defer synDiverts.Unlock()
 	var found *winSynAttempt
 	for a := range d.attempts {
-		if a.localPort() == port && found == nil {
+		if a.localPort() != port || (a.seqKnown && a.seq != seq) {
+			continue
+		}
+		// an attempt that still dials before one that has ended
+		if found == nil || (found.released.Load() && !a.released.Load()) {
 			found = a
 		}
+	}
+	if found != nil && !found.seqKnown {
+		found.seq, found.seqKnown = seq, true
 	}
 	return found
 }
@@ -371,11 +692,9 @@ func (s *tcpSyn) control(ctx context.Context, network, address string, c syscall
 		return synErrorf("the address %q: %v", address, err)
 	}
 	dst = netip.AddrPortFrom(dst.Addr().Unmap().WithZone(""), dst.Port())
-	var sock syscall.Handle
 	var optErr error
 	if err := c.Control(func(fd uintptr) {
-		sock = syscall.Handle(fd)
-		optErr = setSynSockopts(sock, s.target, dst.Addr().Is4())
+		optErr = setSynSockopts(syscall.Handle(fd), s.target, dst.Addr().Is4())
 	}); err != nil {
 		return err
 	}
@@ -383,7 +702,7 @@ func (s *tcpSyn) control(ctx context.Context, network, address string, c syscall
 		return optErr
 	}
 	return sd.add(func() (synAttempt, error) {
-		a := &winSynAttempt{api: api, sock: sock, target: s.target, dial: sd}
+		a := &winSynAttempt{api: api, conn: c, target: s.target, dial: sd}
 		if err := a.divert(dst); err != nil {
 			return nil, err
 		}

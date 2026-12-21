@@ -40,6 +40,10 @@ test('values', { skip: !WINDOWS && 'tcpSyn is Windows only' }, async () => {
   }
   const direct = new Session({ tcpSyn: 'windows', proxy: '' }); // proxy: '' = direct
   assert.equal(direct.tcpSyn, 'windows');
+  // read-only: the native session keeps the SYN it was built with
+  assert.throws(() => { direct.tcpSyn = 'linux'; }, TypeError);
+  assert.equal(direct.tcpSyn, 'windows');
+  assert.ok(!Object.keys(direct).includes('_tcpSyn'));
   await direct.close();
 });
 
