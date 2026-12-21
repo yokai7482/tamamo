@@ -20,22 +20,26 @@ cd "$(dirname "$0")/.."
 HOST=tamamo-capture.test
 OUT=${OUT:-$PWD/captures}
 STATE=${TMPDIR:-/tmp}/tamamo-capture-ca  # not in $OUT: it holds the CA key
-SIM=1 MAC=1 RUNTIMES=. MAC_ROUNDS=1 DOWNLOAD=
+SIM=1 MAC=1 RUNTIMES=. MAC_ROUNDS=1 DOWNLOAD=()
 while [ $# -gt 0 ]; do
   case $1 in
     --no-sim) SIM=0 ;;
     --no-mac) MAC=0 ;;
     --runtimes) RUNTIMES=$2; shift ;;
     --mac-rounds) MAC_ROUNDS=$2; shift ;;
-    --download) DOWNLOAD=$2; shift ;;
+    --download) IFS=, read -ra DOWNLOAD <<< "$2"; shift ;;
     *) echo "unknown argument $1" >&2; exit 2 ;;
   esac
   shift
 done
-mkdir -p "$OUT" "$STATE"
+for V in ${DOWNLOAD[@]+"${DOWNLOAD[@]}"}; do  # bash 3.2 and set -u: an empty array is unset
+  [[ $V =~ ^[0-9]+(\.[0-9]+)*$ ]] || { echo "--download: $V is not a version such as 18.0" >&2; exit 2; }
+done
+mkdir -p "$OUT"
+(umask 077 && mkdir -p "$STATE")
 BASE="https://$HOST:8443"
 
-for V in ${DOWNLOAD//,/ }; do
+for V in ${DOWNLOAD[@]+"${DOWNLOAD[@]}"}; do
   echo "::group::download iOS $V runtime"
   xcodebuild -downloadPlatform iOS -buildVersion "$V" 2>&1 | tail -n 20 | tee "$OUT/download-$V.txt" || true
   echo "::endgroup::"

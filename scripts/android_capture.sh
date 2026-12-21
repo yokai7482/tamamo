@@ -31,14 +31,18 @@
 #
 # Needs adb with a google_apis image (adb root), python3 with aioquic h2 hpack
 # cryptography, openssl, curl, and a JDK and $ANDROID_HOME to build OkCapture.
+# Runs only on an emulator ($ANDROID_SERIAL, or the one device adb sees), and on exit
+# removes what it set on the device: the user CA, Chrome's command line and debug app,
+# the stay-awake setting, and its files in /data/local/tmp.
 # Exits 1 if Chrome did not reach /auto/done or a client request failed.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 HOST=tamamo-capture.test
 HOST_IP=10.0.2.2  # the host's loopback, seen from the emulator
 OUT=${OUT:-$PWD/captures}
-STATE=${TMPDIR:-/tmp}/tamamo-capture-ca  # not in $OUT: it holds the CA key
-WORK=${TMPDIR:-/tmp}/tamamo-android
+# private to this run and removed on exit; STATE is not in $OUT: it holds the CA key
+STATE=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-capture-ca.XXXXXX") || exit 1
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-android.XXXXXX") || exit 1
 CHROME=1 OKHTTP=1 SNAPSHOT=0
 while [ $# -gt 0 ]; do
   case $1 in
@@ -49,13 +53,35 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-mkdir -p "$OUT" "$STATE" "$WORK"
+mkdir -p "$OUT"
 BASE="https://$HOST:8443"
 DEV=/data/local/tmp
-FAILED=0
+FAILED=0 SERVER= HASH= TOUCHED=0
 
 dsh() { adb shell "$@" | tr -d '\r'; }
+cleanup() {
+  [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null
+  if [ "$TOUCHED" = 1 ]; then
+    dsh am clear-debug-app
+    dsh svc power stayon false
+    dsh rm -f "$DEV/chrome-command-line" "$DEV/tamamo-ca.pem" "$DEV/okcap.jar"
+    [ -n "$HASH" ] && dsh rm -f "/data/misc/user/0/cacerts-added/$HASH.0"
+  fi
+  rm -rf "$STATE" "$WORK"
+}
+trap cleanup EXIT
+if [ -z "${ANDROID_SERIAL:-}" ]; then
+  adb wait-for-device || exit 1
+  ANDROID_SERIAL=$(adb get-serialno) || { echo "more than one device: set ANDROID_SERIAL" >&2; exit 2; }
+fi
+export ANDROID_SERIAL
 adb wait-for-device
+# ro.kernel.qemu up to Android 11, ro.boot.qemu from Android 12
+case "$ANDROID_SERIAL $(dsh getprop ro.kernel.qemu) $(dsh getprop ro.boot.qemu)" in
+  emulator-*|*" 1 "*|*" 1") ;;
+  *) echo "$ANDROID_SERIAL is not an emulator; this script changes the device's settings" >&2; exit 2 ;;
+esac
+TOUCHED=1
 adb root > /dev/null
 for _ in $(seq 30); do
   [ "$(dsh id -u 2>/dev/null)" = 0 ] && break
@@ -67,7 +93,6 @@ SDK=$(dsh getprop ro.build.version.sdk)
 PYTHONPATH=scripts:tests:. python3 scripts/device_capture.py serve --ip 127.0.0.1 --no-mdns --name "$HOST" \
   --extra-ports --tcp-delay-after-quic 2 --out "$OUT" --state "$STATE" > "$OUT/server.log" 2>&1 &
 SERVER=$!
-trap 'kill $SERVER 2>/dev/null' EXIT
 listening() { (exec 3<>/dev/tcp/127.0.0.1/8443) 2>/dev/null; }
 for _ in $(seq 60); do
   [ -f "$STATE/ca.pem" ] && listening && break
@@ -102,9 +127,9 @@ dsh "mkdir -p /data/misc/user/0/cacerts-added && cp $DEV/tamamo-ca.pem /data/mis
   chown -R system:system /data/misc/user/0/cacerts-added && chmod 755 /data/misc/user/0/cacerts-added &&
   chmod 644 /data/misc/user/0/cacerts-added/$HASH.0 && restorecon -R /data/misc/user/0/cacerts-added" ||
   echo "could not install the user CA"
-# the fallback: the server's leaf and CA keys
+# the fallback: the key of the server's leaf certificate (the first in leaf-chain.pem)
 spki() { openssl x509 -noout -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64; }
-SPKI="$(spki < "$STATE/leaf-chain.pem"),$(spki < "$STATE/ca.pem")"
+SPKI=$(spki < "$STATE/leaf-chain.pem")
 
 dsh input keyevent 82  # unlock
 dsh svc power stayon true
@@ -172,8 +197,9 @@ if [ "$SNAPSHOT" = 1 ]; then
   echo "::group::Chromium snapshot"
   SNAP=https://storage.googleapis.com/chromium-browser-snapshots/Android_Arm64
   REV=$(curl -sSf "$SNAP/LAST_CHANGE")
+  [[ $REV =~ ^[0-9]+$ ]] || REV=  # a revision is a number; anything else fails the download below
   echo "Chromium snapshot r$REV"
-  if curl -sSfL -o "$WORK/chrome-android.zip" "$SNAP/$REV/chrome-android.zip" &&
+  if [ -n "$REV" ] && curl -sSfL -o "$WORK/chrome-android.zip" "$SNAP/$REV/chrome-android.zip" &&
      unzip -o -q "$WORK/chrome-android.zip" chrome-android/apks/ChromePublic.apk -d "$WORK" &&
      adb install -r -g "$WORK/chrome-android/apks/ChromePublic.apk"; then
     # arm64 code runs through translation, where the renderer process crashes ("Aw, Snap!")
@@ -211,7 +237,7 @@ if [ "$OKHTTP" = 1 ]; then
 fi
 
 sleep 3
-kill $SERVER 2>/dev/null
+kill "$SERVER" 2>/dev/null
 PYTHONPATH=scripts:tests:. python3 scripts/device_capture.py summary "$OUT"/capture-*.jsonl | cut -c1-220 > "$OUT/summary.txt" || true
 grep -c . "$OUT/summary.txt" || true
 cat "$OUT/result.txt"

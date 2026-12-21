@@ -15,15 +15,34 @@ on:
 permissions:
   contents: read
 jobs:
+  levels:
+    # the levels go into the emulator action's commands: numbers only
+    runs-on: ubuntu-latest
+    outputs:
+      api: ${{ steps.check.outputs.api }}
+    steps:
+      - id: check
+        env:
+          LEVELS: ${{ inputs.api_levels || '[24, 26, 28, 29, 30, 31, 32, 33, 34, 35, 36]' }}
+        run: |
+          python3 - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json, os
+          levels = json.loads(os.environ["LEVELS"])
+          assert isinstance(levels, list) and levels and all(type(v) is int and 21 <= v <= 99 for v in levels), levels
+          print("api=" + json.dumps(levels))
+          EOF
   capture:
+    needs: levels
     strategy:
       fail-fast: false
       matrix:
-        api: ${{ fromJSON(inputs.api_levels || '[24, 26, 28, 29, 30, 31, 32, 33, 34, 35, 36]') }}
+        api: ${{ fromJSON(needs.levels.outputs.api) }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # the job runs downloaded code
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"

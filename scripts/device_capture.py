@@ -62,23 +62,50 @@ AUTO_ORIGINS: list[str] = []  # set by main(): the origins /auto walks, in order
 # certificates
 # ---------------------------------------------------------------------------
 
+def private_dir(state: Path) -> None:
+    """Create STATE for the CA key, readable by this user only; on POSIX, refuse a
+    directory of another user or one that others can write to (a planted CA)."""
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.name == "posix":
+        st = state.stat()
+        if st.st_uid != os.getuid():
+            sys.exit(f"{state} belongs to another user; pass --state with a directory of your own")
+        if st.st_mode & 0o022:
+            sys.exit(f"{state} can be written by other users; chmod 700 it or pass another --state")
+        state.chmod(0o700)
+
+
+def write_private(path: Path, data: bytes) -> None:
+    """Write a key file that only this user can read."""
+    path.unlink(missing_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
 def ensure_ca(state: Path, ip: str, names: list[str]):
-    """The capture CA, kept in STATE and reused while it is valid and covers NAMES.
-    Its name constraints limit it to IP and NAMES, so the phone trusts nothing else."""
+    """The capture CA, kept in STATE and reused while it is valid and limited to exactly
+    IP and NAMES. Its name constraints limit it to them, so the phone trusts nothing else."""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
     from cryptography.x509.oid import NameOID
-    state.mkdir(parents=True, exist_ok=True)
+    private_dir(state)
     ca_pem, ca_key_pem = state / "ca.pem", state / "ca.key"
     permitted = [x509.IPAddress(ipaddress.ip_network(f"{ip}/32"))] + [x509.DNSName(n) for n in names]
     now = datetime.datetime.now(datetime.timezone.utc)
     if ca_pem.exists() and ca_key_pem.exists():
         ca = x509.load_pem_x509_certificate(ca_pem.read_bytes())
-        have = ca.extensions.get_extension_for_class(x509.NameConstraints).value.permitted_subtrees or []
-        if ca.not_valid_after_utc > now + datetime.timedelta(days=1) and all(n in have for n in permitted):
+        try:
+            constraints = ca.extensions.get_extension_for_class(x509.NameConstraints).value
+        except x509.ExtensionNotFound:
+            constraints = None
+        have = (constraints.permitted_subtrees or []) if constraints else []
+        exact = (constraints is not None and not constraints.excluded_subtrees
+                 and len(have) == len(permitted) and all(n in have for n in permitted))
+        if ca.not_valid_after_utc > now + datetime.timedelta(days=1) and exact:
             return ca, serialization.load_pem_private_key(ca_key_pem.read_bytes(), None)
-        stamp = ca.not_valid_before_utc.strftime("%Y%m%d-%H%M%S")
+        stamp = f"{ca.not_valid_before_utc:%Y%m%d-%H%M%S}-{ca.serial_number & 0xffffffff:08x}"
         ca_pem.rename(state / f"ca-{stamp}.pem")
         ca_key_pem.rename(state / f"ca-{stamp}.key")
     key = ec.generate_private_key(ec.SECP256R1())
@@ -92,8 +119,8 @@ def ensure_ca(state: Path, ip: str, names: list[str]):
           .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
           .sign(key, hashes.SHA256()))
     ca_pem.write_bytes(ca.public_bytes(serialization.Encoding.PEM))
-    ca_key_pem.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                             serialization.NoEncryption()))
+    write_private(ca_key_pem, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                serialization.NoEncryption()))
     return ca, key
 
 
@@ -117,7 +144,7 @@ def make_leaf(state: Path, ca, ca_key, ip: str, names: list[str]) -> tuple[str, 
     pem = serialization.Encoding.PEM
     chain, keyf = state / "leaf-chain.pem", state / "leaf.key"
     chain.write_bytes(leaf.public_bytes(pem) + ca.public_bytes(pem))
-    keyf.write_bytes(key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    write_private(keyf, key.private_bytes(pem, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     return str(chain), str(keyf)
 
 
