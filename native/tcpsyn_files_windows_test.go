@@ -429,7 +429,7 @@ func TestSynDivertOwner(t *testing.T) {
 		{synPacket(5000, 7), live},     // a retransmission
 		{synPacket(5000, 1), ended},    // the SYN of a dial that has ended (dropped by forward)
 		{synPacket(5000, 8), nil},      // another connection from the port
-		{synPacket(6000, 9), late},     // an ended attempt's first SYN, taken late (forward then forgets it)
+		{synPacket(6000, 9), late},     // an ended attempt's first SYN, taken late (forward then keeps it for synQueueWait)
 		{synPacket(6000, 10), nil},     //
 		{synPacket(7000, 1), nil},      // another program's
 		{synPacket(8000, 1), nil},      // the port of an attempt whose time is up
@@ -446,7 +446,8 @@ func TestSynDivertOwner(t *testing.T) {
 }
 
 // release: an attempt whose SYN the handle has seen, and whose socket is connected or
-// closed, leaves the handle; one whose SYN it has not seen stays for synRetransmitWindow.
+// closed, leaves the handle after synQueueWait (a retransmission already queued); one
+// whose SYN it has not seen stays for synRetransmitWindow.
 func TestSynDivertRelease(t *testing.T) {
 	live, seen, unseen := testAttempt(5000, false), testAttempt(5001, false), testAttempt(5002, false)
 	seen.seq, seen.seqKnown = 1, true
@@ -458,8 +459,18 @@ func TestSynDivertRelease(t *testing.T) {
 	seen.release()
 	unseen.release()
 	unseen.release() // a second time: nothing
-	if _, ok := d.attempts[seen]; ok {
-		t.Error("an attempt whose SYN was seen is kept")
+	if _, ok := d.attempts[seen]; !ok {
+		t.Error("an attempt whose SYN was seen is gone at once: a retransmission already queued would go out")
+	} else if seen.expires.Before(before.Add(synQueueWait)) || seen.expires.After(time.Now().Add(synQueueWait)) {
+		t.Errorf("kept until %v, want %v after its release", seen.expires, synQueueWait)
+	}
+	// a retransmission of its SYN that was queued before its socket connected: dropped
+	w := &fakeSender{}
+	retransmission := kernelSyn(5001)
+	binary.BigEndian.PutUint32(retransmission[24:28], 1)
+	d.forward(retransmission, new([winDivertAddressSize]byte), w)
+	if len(w.pkts) != 0 {
+		t.Error("a queued retransmission of a seen attempt's SYN went out after its release")
 	}
 	if _, ok := d.attempts[unseen]; !ok {
 		t.Error("an attempt whose SYN was not seen is gone")
@@ -528,7 +539,8 @@ func TestSynDivertForward(t *testing.T) {
 	}
 
 	// an attempt whose dial has ended before its SYN was seen takes the first SYN from
-	// its port, drops it and leaves: the next one (another program's, sent again) goes out
+	// its port, drops it, and leaves after synQueueWait (a retransmission already queued
+	// is dropped too): the next one (another program's, sent again) goes out
 	ended := testAttempt(5002, true)
 	d.attempts[ended] = struct{}{}
 	w = &fakeSender{}
@@ -536,9 +548,19 @@ func TestSynDivertForward(t *testing.T) {
 	if len(w.pkts) != 0 {
 		t.Error("the SYN of an ended attempt went out")
 	}
-	if _, ok := d.attempts[ended]; ok {
-		t.Error("the ended attempt is kept after it dropped a SYN")
+	synDiverts.Lock()
+	expires := ended.expires
+	synDiverts.Unlock()
+	if _, ok := d.attempts[ended]; !ok || expires.After(time.Now().Add(synQueueWait)) {
+		t.Errorf("the ended attempt after it dropped a SYN: kept %v, until %v", ok, expires)
 	}
+	d.forward(kernelSyn(5002), addr, w)
+	if len(w.pkts) != 0 {
+		t.Error("a queued retransmission of the ended attempt's SYN went out")
+	}
+	synDiverts.Lock()
+	ended.expires = time.Now().Add(-time.Millisecond)
+	synDiverts.Unlock()
 	again := kernelSyn(5002)
 	d.forward(again, addr, w)
 	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], again) {
@@ -546,10 +568,20 @@ func TestSynDivertForward(t *testing.T) {
 	}
 }
 
+// closedSeenAt: as if the close of a's socket, its port not read, had been seen at t.
+func closedSeenAt(a *winSynAttempt, t time.Time) {
+	at := int64(t.Sub(synClock))
+	if at == 0 {
+		at = 1
+	}
+	a.closedSeen.Store(at)
+}
+
 // The reviewer's probe: a dial cancelled right after ConnectEx. Go closes the socket
-// before anything read its port, and its SYN waits in the handle. Released with its port
-// unknown, the attempt makes the handle drop every SYN that no attempt sent, for
-// synSettleWait: that SYN does not leave as this host's. Another handle is unaffected.
+// before anything read its port, and its SYN waits in the handle. Once the close is
+// seen, before or after the release, the attempt makes the handle drop every SYN that
+// no attempt sent, for synSettleWait: that SYN does not leave as this host's. Another
+// handle is unaffected.
 func TestSynDivertUnknownPort(t *testing.T) {
 	addr := new([winDivertAddressSize]byte)
 	conn := loopbackConn(t)
@@ -593,21 +625,20 @@ func TestSynDivertUnknownPort(t *testing.T) {
 		t.Errorf("another address's SYN from another port: %d packets", len(w.pkts))
 	}
 
-	// synSettleWait after the release: another program's SYNs go out again
-	synDiverts.Lock()
-	if ended.blindUntil.After(time.Now().Add(synSettleWait)) || ended.blindUntil.Before(time.Now()) {
-		t.Errorf("blind until %v, want up to %v from the release", ended.blindUntil, synSettleWait)
+	// synSettleWait after the close was seen: another program's SYNs go out again
+	until, ok := ended.blindUntil()
+	if !ok || until.After(time.Now().Add(synSettleWait)) || until.Before(time.Now()) {
+		t.Errorf("blind until %v (%v), want up to %v from the close", until, ok, synSettleWait)
 	}
-	ended.blindUntil = time.Now().Add(-time.Millisecond)
-	synDiverts.Unlock()
+	closedSeenAt(ended, time.Now().Add(-synSettleWait-time.Millisecond))
 	again := kernelSyn(port + 1)
 	d.forward(again, addr, w)
 	if len(w.pkts) != 2 || !bytes.Equal(w.pkts[1], again) {
 		t.Errorf("after synSettleWait: %d packets", len(w.pkts))
 	}
 
-	// the handle closes once synSettleWait after the release has passed: not blind again
-	// (an attempt released long before while other dials kept the handle open)
+	// the handle closes once that time has passed: not blind again (an attempt released
+	// long before while other dials kept the handle open)
 	synDiverts.Lock()
 	d.closing, d.closedAt = true, time.Now()
 	synDiverts.Unlock()
@@ -620,8 +651,8 @@ func TestSynDivertUnknownPort(t *testing.T) {
 	// the handle began to close within that time: settle can take synSettleWait, and the
 	// drain after it still forwards what the driver holds, the ended attempt's SYN too
 	synDiverts.Lock()
-	ended.blindUntil = time.Now().Add(-time.Millisecond)
-	d.closedAt = ended.blindUntil.Add(-time.Millisecond)
+	until, _ = ended.blindUntil()
+	d.closedAt = until.Add(-time.Millisecond)
 	synDiverts.Unlock()
 	d.forward(kernelSyn(port), addr, w)
 	if len(w.pkts) != 3 {
@@ -630,7 +661,7 @@ func TestSynDivertUnknownPort(t *testing.T) {
 }
 
 // An attempt whose socket closes after its release, before its port was read: the
-// handle is blind from then on, for synSettleWait.
+// handle is blind from when the close is seen, for synSettleWait.
 func TestSynDivertClosedAfterRelease(t *testing.T) {
 	addr := new([winDivertAddressSize]byte)
 	conn := loopbackConn(t)
@@ -644,7 +675,6 @@ func TestSynDivertClosedAfterRelease(t *testing.T) {
 	d := &synDivert{attempts: map[*winSynAttempt]struct{}{ended: {}, live: {}}, live: 2}
 	ended.div, live.div = d, d
 	// released while open; its port is not read here (an unbound socket's would not be)
-	ended.port.Store(0)
 	synDiverts.Lock()
 	ended.released.Store(true)
 	ended.expires = time.Now().Add(synRetransmitWindow)
@@ -656,11 +686,46 @@ func TestSynDivertClosedAfterRelease(t *testing.T) {
 	if len(w.pkts) != 0 {
 		t.Errorf("the queued SYN of an attempt closed after its release (port %d) went out unchanged", port)
 	}
-	synDiverts.Lock()
-	until := ended.blindUntil
-	synDiverts.Unlock()
-	if until.IsZero() || until.After(time.Now().Add(synSettleWait)) {
-		t.Errorf("blind until %v, want up to %v from when the close was seen", until, synSettleWait)
+	if until, ok := ended.blindUntil(); !ok || until.After(time.Now().Add(synSettleWait)) {
+		t.Errorf("blind until %v (%v), want up to %v from when the close was seen", until, ok, synSettleWait)
+	}
+}
+
+// The blind time starts when the close is first seen, whoever sees it (finish, settle),
+// and lasts synSettleWait, also while the attempt still dials: a dial that goes on to
+// other addresses does not keep the handle blind.
+func TestSynDivertBlindTimeFromClose(t *testing.T) {
+	addr := new([winDivertAddressSize]byte)
+	conn := loopbackConn(t)
+	rc, err := conn.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	dialing := &winSynAttempt{conn: rc, dial: &synDial{}}
+	d := &synDivert{attempts: map[*winSynAttempt]struct{}{dialing: {}}, live: 1}
+	dialing.div = d
+	if dialing.pending() || dialing.localPort() != 0 { // finish and settle read it so
+		t.Fatal("a closed socket is pending or has a port")
+	}
+	first, ok := dialing.blindUntil()
+	if !ok {
+		t.Fatal("the close of a socket whose port was not read was not kept")
+	}
+	dialing.pending() // seen again: the time stays from the first
+	if again, _ := dialing.blindUntil(); !again.Equal(first) {
+		t.Errorf("blind until %v, then %v: the time moved", first, again)
+	}
+	w := &fakeSender{}
+	d.forward(kernelSyn(40001), addr, w)
+	if len(w.pkts) != 0 {
+		t.Error("another program's SYN went out right after the close was seen")
+	}
+	closedSeenAt(dialing, time.Now().Add(-synSettleWait-time.Millisecond))
+	other := kernelSyn(40002)
+	d.forward(other, addr, w)
+	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], other) {
+		t.Errorf("another program's SYN synSettleWait after the close, the attempt not released: %d packets", len(w.pkts))
 	}
 }
 
@@ -671,8 +736,9 @@ func (c *sockConn) Control(f func(fd uintptr)) error    { f(uintptr(c.fd)); retu
 func (c *sockConn) Read(f func(fd uintptr) bool) error  { return errors.ErrUnsupported }
 func (c *sockConn) Write(f func(fd uintptr) bool) error { return errors.ErrUnsupported }
 
-// A socket not bound yet when its dial ended: the handle is blind until its port is
-// read; pending (which settle polls) reads it, and the blindness ends.
+// A socket not bound yet when its dial ended: it sends no SYN before it is bound, so the
+// handle is not blind; pending (which settle polls) reads its port once it is bound,
+// and its own SYN is dropped.
 func TestSynDivertPortLearned(t *testing.T) {
 	addr := new([winDivertAddressSize]byte)
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, syscall.IPPROTO_TCP)
