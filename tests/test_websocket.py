@@ -408,6 +408,22 @@ def test_force_http1_keeps_websocket_on_http1(native):
         srv.close()
 
 
+def test_request_record_is_the_head_that_went_out(native):
+    # the caller's Proxy-Authorization is dropped (a tunnel would carry it to the
+    # server): the response's request does not show it either
+    srv = WsServer()
+    try:
+        with Session(client_identifier="chrome_160", timeout=5) as s:
+            with s.ws_connect(srv.url(), headers={"Proxy-Authorization": "Basic eDp5", "X-A": "1"}) as ws:
+                names = [k.lower() for k, _ in ws.response._request["headers"]]
+        assert "x-a" in names and "proxy-authorization" not in names
+        sent = [k.lower() for k, _ in srv.heads[-1]]
+        assert "x-a" in sent and "proxy-authorization" not in sent
+        assert [n for n in names if n not in ("cookie",)] == [n for n in sent if n not in ("cookie",)]
+    finally:
+        srv.close()
+
+
 def test_okhttp_handshake(native):
     srv = WsServer()
     try:

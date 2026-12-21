@@ -137,9 +137,10 @@ func wsDial(ctx context.Context, client tls_client.HttpClient, addr string, secu
 var aLongTimeAgo = time.Unix(1, 0)
 
 // wsCheckedHeaders: the caller's handshake header fields, each a valid name and value
-// and a Host that is a host ("" for Host and Cookie: the session's); without the
-// caller's Proxy-Authorization, which a tunnel to the proxy would carry to the server
-// (withoutProxyAuthorization: a WebSocket never goes through a forwarding proxy).
+// and a Host that is a host, in the asciiName form, as asciiRequest takes it ("" for
+// Host and Cookie: the session's); without the caller's Proxy-Authorization, which a
+// tunnel to the proxy would carry to the server (withoutProxyAuthorization: a
+// WebSocket never goes through a forwarding proxy).
 func wsCheckedHeaders(headers [][2]string) ([][2]string, error) {
 	out := make([][2]string, 0, len(headers))
 	for _, h := range headers {
@@ -151,10 +152,14 @@ func wsCheckedHeaders(headers [][2]string) ([][2]string, error) {
 			return nil, errors.New("websocket: an invalid header name: " + strconv.Quote(name))
 		case !httpguts.ValidHeaderFieldValue(value):
 			return nil, errors.New("websocket: an invalid value of the header " + name)
-		case strings.EqualFold(name, "host") && value != "" && !httpguts.ValidHostHeader(value):
-			return nil, errors.New("websocket: the Host header is not a host")
 		case strings.EqualFold(name, "proxy-authorization"):
 			continue
+		case strings.EqualFold(name, "host") && value != "":
+			host, err := asciiHostport(value)
+			if err != nil || !httpguts.ValidHostHeader(host) || hostError(host, false) != nil {
+				return nil, errors.New("websocket: the Host header is not a host")
+			}
+			h[1] = host
 		}
 		out = append(out, h)
 	}

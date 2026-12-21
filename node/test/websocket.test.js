@@ -277,6 +277,21 @@ test('chrome_160 handshake: headers, order, subprotocol, extensions, response', 
   } finally { await done(); }
 });
 
+test('the request record is the head that went out, without Proxy-Authorization', async () => {
+  // the caller's Proxy-Authorization is dropped (a tunnel would carry it to the server):
+  // the response's request does not show it either
+  const { srv, session, done } = await setup();
+  try {
+    const ws = await session.websocket(srv.url('/ws'), { headers: { 'Proxy-Authorization': 'Basic eDp5', 'X-A': '1' } });
+    const names = ws.response._request.headers.map(([k]) => k.toLowerCase());
+    const sent = srv.heads[0].names.map((n) => n.toLowerCase());
+    assert.ok(names.includes('x-a') && !names.includes('proxy-authorization'));
+    assert.ok(sent.includes('x-a') && !sent.includes('proxy-authorization'));
+    assert.deepEqual(names.filter((n) => n !== 'cookie'), sent.filter((n) => n !== 'cookie'));
+    await ws.close();
+  } finally { await done(); }
+});
+
 test('echo text and binary without compression', async () => {
   const { srv, session, done } = await setup({ deflate: false });
   try {

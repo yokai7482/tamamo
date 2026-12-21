@@ -1163,9 +1163,12 @@ async function connect(session, url, options = {}) {
   response.connectionInfo = result.connectionInfo || null;
   response.requestId = handle.id;
   // RFC 8441: an extended CONNECT, answered with 200 and without Upgrade, Connection and
-  // Sec-WebSocket-Accept; requestHeaders are its fields as they went out
+  // Sec-WebSocket-Accept; requestHeaders are its fields as they went out. Over HTTP/1.1,
+  // the head without the caller's Proxy-Authorization, which the native side drops
+  // (wsCheckedHeaders)
   const h2 = result.usedProtocol === 'HTTP/2.0';
-  const sent = h2 ? (result.requestHeaders || []) : wsHeaders;
+  const sent = h2 ? (result.requestHeaders || [])
+    : wsHeaders.filter(([k]) => k.toLowerCase() !== 'proxy-authorization');
   response._request = { method: h2 ? 'CONNECT' : 'GET', url: result.target || url, headers: sent.map((h) => [...h]), body: null };
 
   const refuse = (message) => {

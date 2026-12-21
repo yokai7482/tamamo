@@ -627,9 +627,20 @@ func TestWsCheckedHeaders(t *testing.T) {
 	if len(got) != 4 || got[1][0] != "Origin" || got[3][1] != "a.example:8443" {
 		t.Errorf("%q", got)
 	}
+	// a Host as asciiRequest takes it: in the asciiName form, and a host and a port
+	// that a request can go to (hostError)
+	for value, want := range map[string]string{"b\u00fccher.example": "xn--bcher-kva.example",
+		"B\u00dcCHER.example:8443": "xn--bcher-kva.example:8443", "[::1]:8080": "[::1]:8080"} {
+		got, err := wsCheckedHeaders([][2]string{{"X", "1"}, {"Host", value}, {"Y", "2"}})
+		if err != nil || len(got) != 3 || got[1] != [2]string{"Host", want} || got[2][0] != "Y" {
+			t.Errorf("Host %q: %q, %v", value, got, err)
+		}
+	}
 	for _, h := range [][2]string{
 		{"Host", "a.example\r\nX: y"}, {"X", "a\nb"}, {"Bad Name", "x"}, {"", "x"}, {"X", "a\x00b"},
 		{"Host", "a b"}, {"Host", "a/b"}, {"Host", "a\x7fb"},
+		{"Host", "[::1]x"}, {"Host", "[foo]"}, {"Host", "[127.0.0.1]"}, {"Host", "example.com:99999"},
+		{"Host", ":80"}, {"Host", "a<b.example"}, {"host", "a..b\u00fc"},
 	} {
 		if _, err := wsCheckedHeaders([][2]string{h}); err == nil {
 			t.Errorf("%q was taken", h)

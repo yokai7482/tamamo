@@ -390,11 +390,14 @@ def _connect(core: "_Core", url: str, *, headers: Any = None, cookies: Any = Non
     response.request_id = handle.id
     response._method = "GET"
     # RFC 8441: an extended CONNECT, answered with 200 and without Upgrade, Connection
-    # and Sec-WebSocket-Accept; the request's fields are the HTTP/2 ones that went out
+    # and Sec-WebSocket-Accept; the request's fields are the HTTP/2 ones that went out,
+    # or the head's without the caller's Proxy-Authorization, which the native side
+    # drops (wsCheckedHeaders)
     h2 = result.get("usedProtocol") == "HTTP/2.0"
-    sent = result.get("requestHeaders") if h2 else None
+    if h2: sent = result.get("requestHeaders") or []
+    else: sent = [h for h in wsHeaders if h[0].lower() != "proxy-authorization"]
     response._request = {"method": "CONNECT" if h2 else "GET", "url": result.get("target", url),
-                         "headers": [tuple(h) for h in ((sent or []) if h2 else wsHeaders)], "body": None}
+                         "headers": [tuple(h) for h in sent], "body": None}
 
     def refuse(message: str) -> WebSocketHandshakeError:
         if native is not None: native.close()

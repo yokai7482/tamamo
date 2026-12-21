@@ -15,11 +15,12 @@ All notable changes to this project are documented in this file. The format foll
 - A Firefox session whose server selects HTTP/2 without allowing WebSocket over it keeps that connection for its requests and opens the WebSocket on a new HTTP/1.1 connection, as Firefox does; before, it closed the HTTP/2 connection.
 
 ### Fixed
-- An HTTP/2 request whose streamed body fails after the response has started ends its response body with the body's error. Before, the reset stream's response body waited for data that the server would not send, and a WebSocket over HTTP/2 whose write timed out stopped receiving without an error.
-- An HTTP/2 request whose `Host` is not a valid host name (a space, a control character, a `/`) fails before it goes out. Before, it went out with that `:authority`.
+- An HTTP/2 request whose streamed body fails after the response has started ends its response body with an error that names the body's error, also when the server's last data arrives as the stream is reset. Before, the reset stream's response body waited for data that the server would not send, until the read timeout.
+- In the Go package, a request with a streamed body keeps sending it until its response body ends, as in Python and Node.js: an HTTP/2 server that answers before it has read the whole body gets all of it. Before, the upload stopped when the response arrived, and the response body waited until the read timeout.
+- A request cancelled just as the server's last HTTP/2 data arrives ends its response body with the cancel's error. Before, the body could end as complete without that data.
 
 ### Security
-- The header fields of a WebSocket handshake are checked before the connection opens: an invalid name or value, or a `Host` that is not a host, raises an error, and a `Proxy-Authorization` field is left out. Before, `Proxy-Authorization` reached the server, also through a proxy.
+- The header fields of a WebSocket handshake are checked before the connection opens: an invalid name or value, or a `Host` that is not a host as for other requests (`[::1]x`, `[foo]`, a port above 65535), raises `InvalidRequestError`, an internationalized `Host` goes in its `xn--` form, and a `Proxy-Authorization` field is left out. Before, `Proxy-Authorization` reached the server, also through a proxy.
 - Capture tooling: `scripts/apple_capture.sh` undoes its changes to the Mac on exit, also after an error or Ctrl+C: it writes back the saved `com.apple.trust-settings.admin` rule, removes the capture CA and its trust setting from the System keychain, and removes the `/etc/hosts` line that it added. Before, they stayed, and any process could change the administrator trust settings without a password. The capture scripts keep the CA key in a private directory that is deleted on exit, `scripts/device_capture.py` warns on Windows that it does not check the permissions of an existing `--state` directory, and `.gitignore` leaves out `captures/` and `capture-ca/`.
 
 ## [0.6.1] — 2026-12-20

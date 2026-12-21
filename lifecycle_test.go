@@ -273,6 +273,62 @@ func TestStreamedUploadBodyClosed(t *testing.T) {
 	}
 }
 
+// TestStreamedUploadDuplex: an HTTP/2 server may answer before it reads the body; the
+// upload goes on while the response's body is read (it ended with the response's
+// headers, and the server's reset of the stream failed the body).
+func TestStreamedUploadDuplex(t *testing.T) {
+	for _, mode := range []string{"echo", "late"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(200)
+				w.(http.Flusher).Flush()
+				if mode == "late" {
+					// the body is not read: it comes while the upload still waits
+					time.Sleep(300 * time.Millisecond)
+					_, _ = io.WriteString(w, "late")
+					return
+				}
+				b, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("the server's read: %v", err)
+				}
+				_, _ = w.Write(b)
+			}))
+			s := insecureSession(t, WithTrustEnv(false), WithHTTPVersion("2"), WithTimeout(Timeouts{Total: 5 * time.Second}))
+			pr, pw := io.Pipe()
+			defer pw.Close()
+			go func() { _, _ = pw.Write([]byte("first")) }()
+			req, _ := http.NewRequest("POST", srv.URL, pr)
+			var resp *http.Response
+			var err error
+			within(t, 10*time.Second, "the request", func() { resp, err = s.Do(req) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "echo" {
+				// the rest of the body goes after the response's headers
+				go func() {
+					_, _ = pw.Write([]byte(" second"))
+					_ = pw.Close()
+				}()
+			}
+			var b []byte
+			within(t, 10*time.Second, "the body", func() { b, err = io.ReadAll(resp.Body) })
+			_ = resp.Body.Close()
+			want := map[string]string{"echo": "first second", "late": "late"}[mode]
+			if err != nil || string(b) != want {
+				t.Fatalf("body %q, error %v (kind %q), want %q", b, err, kindOf(err), want)
+			}
+			// the response's end ends the upload: its body is closed
+			var perr error
+			within(t, 5*time.Second, "a Read of the request body", func() { _, perr = pr.Read(make([]byte, 1)) })
+			if !errors.Is(perr, io.ErrClosedPipe) {
+				t.Errorf("the request body is not closed: %v", perr)
+			}
+		})
+	}
+}
+
 // TestStreamedUploadBodyClosedOnError: the body is closed when the request fails too.
 func TestStreamedUploadBodyClosedOnError(t *testing.T) {
 	s := insecureSession(t, WithTrustEnv(false), WithTimeout(Timeouts{Connect: 5 * time.Second}))

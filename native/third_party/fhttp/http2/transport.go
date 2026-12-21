@@ -523,25 +523,43 @@ func (cs *clientStream) awaitRequestCancel(req *http.Request) {
 			return // tamamo: the stream was done as the request ended (its select chose at random)
 		default:
 		}
-		cs.cancelStream()
-		cs.bufPipe.CloseWithError(err)
+		cs.cancelStreamWith(err) // tamamo: the body ends with err as the stream is reset
 	}
 }
 
 // tamamo: one RST_STREAM, as x/net (upstream sent it only when the stream had
 // been reset already: none for a cancelled request, or a second one), and the
 // stream is forgotten either way
-func (cs *clientStream) cancelStream() {
+func (cs *clientStream) cancelStream() { cs.cancelStreamWith(nil) }
+
+// cancelStreamWith (tamamo) is cancelStream that also ends the response body
+// with bodyErr, unless it is nil (markResetLocked).
+func (cs *clientStream) cancelStreamWith(bodyErr error) {
 	cc := cs.cc
 	cc.mu.Lock()
-	sent := cs.didReset || cs.sentReset || cs.peerResetLocked()
-	cs.didReset, cs.sentReset = true, true
+	sent := cs.markResetLocked(bodyErr)
 	cc.mu.Unlock()
 
 	if !sent {
 		cc.writeStreamReset(cs.ID, ErrCodeCancel, nil)
 	}
 	cc.forgetStreamID(cs.ID)
+}
+
+// markResetLocked (tamamo): the stream is reset here (didReset, sentReset);
+// sent: a RST_STREAM of it is queued already or the server reset it, and none
+// goes out. A non-nil bodyErr ends the response body in the same cc.mu section:
+// from didReset on the read loop drops the stream's DATA (processData), and the
+// END_STREAM of a frame it dropped must not end the body cleanly before the
+// error does (a body that ended before stays as it is). Requires cc.mu; the
+// pipe's lock is taken under it.
+func (cs *clientStream) markResetLocked(bodyErr error) (sent bool) {
+	sent = cs.didReset || cs.sentReset || cs.peerResetLocked()
+	cs.didReset, cs.sentReset = true, true
+	if bodyErr != nil {
+		cs.bufPipe.CloseWithError(bodyErr)
+	}
+	return sent
 }
 
 // peerResetLocked (tamamo): the server reset the stream, which gets no RST_STREAM
@@ -1691,7 +1709,7 @@ func (cs *clientStream) resetRequest(hasBody bool, bodyWriter bodyWriterState) {
 	if hasBody && !cs.stopBodyWrite(bodyWriter) {
 		cs.req.Body.Close()
 	}
-	cs.resetStream(ErrCodeCancel, nil)
+	cs.resetStream(ErrCodeCancel, nil, nil)
 	cs.cc.forgetStreamID(cs.ID)
 }
 
@@ -1703,17 +1721,58 @@ func (e bodyResetError) Error() string {
 	return "http2: the stream was reset as its request body failed: " + e.err.Error()
 }
 
-func (e bodyResetError) Unwrap() error { return e.err }
+// Unwrap gives the body's error, but not one that is or wraps io.EOF: to a
+// reader of the response that is its clean end (errors.Is(err, io.EOF)), which a
+// reset is not. Is and As still find such an error's chain, io.EOF aside.
+func (e bodyResetError) Unwrap() error {
+	if errors.Is(e.err, io.EOF) {
+		return nil
+	}
+	return e.err
+}
+
+func (e bodyResetError) Is(target error) bool {
+	return target != io.EOF && e.Unwrap() == nil && errors.Is(e.err, target)
+}
+
+func (e bodyResetError) As(target any) bool {
+	return e.Unwrap() == nil && errors.As(e.err, target)
+}
+
+// tamamo: hooks of tamamo's tests (SetTestHooks), nil otherwise
+var testHookBodyReset, testHookBeforeBodyData atomic.Pointer[func()]
+
+// SetTestHooks (tamamo) is for tamamo's tests only: bodyReset runs in a request
+// body's writer after it reset the stream as the body failed, beforeBodyData in the
+// read loop before the data of a DATA frame goes into the response body; nil for
+// none.
+func SetTestHooks(bodyReset, beforeBodyData func()) {
+	set := func(p *atomic.Pointer[func()], f func()) {
+		if f == nil {
+			p.Store(nil)
+		} else {
+			p.Store(&f)
+		}
+	}
+	set(&testHookBodyReset, bodyReset)
+	set(&testHookBeforeBodyData, beforeBodyData)
+}
+
+func runTestHook(p *atomic.Pointer[func()]) {
+	if f := p.Load(); f != nil {
+		(*f)()
+	}
+}
 
 // resetStream (tamamo) queues a RST_STREAM of the request's stream, once: its
-// body's writer and the end of the request may both reset it.
-func (cs *clientStream) resetStream(code ErrCode, err error) {
+// body's writer and the end of the request may both reset it. A non-nil bodyErr
+// ends the response body as the stream is reset (markResetLocked).
+func (cs *clientStream) resetStream(code ErrCode, err, bodyErr error) {
 	cc := cs.cc
 	cc.mu.Lock()
 	// tamamo: one RST_STREAM whichever path sends it (cancelStream and the
 	// response body's Close mark didReset), none back to the server's
-	sent := cs.sentReset || cs.didReset || cs.peerResetLocked()
-	cs.sentReset, cs.didReset = true, true
+	sent := cs.markResetLocked(bodyErr)
 	cc.mu.Unlock()
 	if !sent {
 		cc.writeStreamReset(cs.ID, code, err)
@@ -2440,8 +2499,7 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 			}
 			if remainLen < 0 {
 				err = errReqBodyTooLong
-				cs.resetStream(ErrCodeCancel, err)
-				cs.bufPipe.CloseWithError(bodyResetError{err}) // tamamo: see below
+				cs.resetStream(ErrCodeCancel, err, bodyResetError{err}) // tamamo: see below
 
 				return err
 			}
@@ -2450,11 +2508,11 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 			sawEOF = true
 			err = nil
 		} else if err != nil {
-			cs.resetStream(ErrCodeCancel, err)
 			// tamamo: the reset stream gets no more of the response, whose body
 			// would wait for it (a WebSocket's, a 2xx's read during the upload):
 			// it ends after what came, with the error (nothing if it had ended)
-			cs.bufPipe.CloseWithError(bodyResetError{err})
+			cs.resetStream(ErrCodeCancel, err, bodyResetError{err})
+			runTestHook(&testHookBodyReset)
 
 			return err
 		}
@@ -2522,7 +2580,7 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 		cc.mu.Unlock()
 		if err != nil {
 			cc.wmu.Unlock()
-			cs.resetStream(ErrCodeInternal, err)
+			cs.resetStream(ErrCodeInternal, err, bodyResetError{err}) // tamamo: the body ends too
 			cc.forgetStreamID(cs.ID)
 
 			return err
@@ -2700,7 +2758,7 @@ func (cc *ClientConn) encodeHeadersOpt(req *http.Request, addGzipHeader bool, tr
 	}
 	// as x/net: :authority is a host, not any bytes
 	if !httpguts.ValidHostHeader(host) {
-		return nil, errors.New("http2: invalid Host header")
+		return nil, requestHeaderError("http2: invalid Host header") // tamamo: an invalid request
 	}
 
 	var path string
@@ -3824,7 +3882,7 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 			cc.mu.Unlock()
 			cc.queueWrite(func() error { return cc.fr.WriteWindowUpdate(0, uint32(f.Length)) }, false)
 		}
-		cs.resetStream(ErrCodeStreamClosed, errStreamClosed)
+		cs.resetStream(ErrCodeStreamClosed, errStreamClosed, nil)
 		cc.forgetStreamID(cs.ID)
 
 		return nil
@@ -3890,23 +3948,23 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 		cc.mu.Unlock()
 
 		if len(data) > 0 && !didReset {
+			runTestHook(&testHookBeforeBodyData)
 			if _, err := cs.bufPipe.Write(data); err != nil {
-				// tamamo: the request body's writer reset the stream since (it
-				// closes the pipe after the reset): the data is dropped and its
-				// window given back, as above, and the connection goes on
+				// tamamo: the stream was reset here since (markResetLocked
+				// closes the pipe as it resets): the data is dropped and its
+				// window given back, as above, and the connection goes on; an
+				// END_STREAM ends the stream below, as for a reset one above
 				cc.mu.Lock()
-				if cs.didReset {
-					n := len(data)
-					cc.inflow.add(int32(n))
-					cc.queueWrite(func() error { return cc.fr.WriteWindowUpdate(0, uint32(n)) }, false)
+				if !cs.didReset {
 					cc.mu.Unlock()
+					rl.endStreamError(cs, err)
 
-					return nil
+					return err
 				}
+				n := len(data)
+				cc.inflow.add(int32(n))
+				cc.queueWrite(func() error { return cc.fr.WriteWindowUpdate(0, uint32(n)) }, false)
 				cc.mu.Unlock()
-				rl.endStreamError(cs, err)
-
-				return err
 			}
 		}
 	}

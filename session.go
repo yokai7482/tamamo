@@ -473,13 +473,17 @@ func (s *Session) do(req *http.Request) (*http.Response, error) {
 	stop := context.AfterFunc(ctx, func() { native.Cancel(requestID) })
 	res := native.CallRaw(input, body.data)
 	s.requests.Delete(requestID)
+	// endUpload: the request no longer reads its body; closing it (as a RoundTripper
+	// must) ends a Read of pumpUpload that still waits
+	endUpload := func() {}
 	if stream != nil {
-		native.UploadRelease(requestID)
-		// the request no longer reads its body: closing it (as a RoundTripper must)
-		// ends a Read of pumpUpload that still waits
-		_ = stream.Close()
+		endUpload = func() {
+			native.UploadRelease(requestID)
+			_ = stream.Close()
+		}
 	}
 	if _, failed := res["errorKind"]; failed {
+		endUpload()
 		stop()
 		return nil, s.errorFrom(res, method, safe, ctx)
 	}
@@ -489,6 +493,7 @@ func (s *Session) do(req *http.Request) (*http.Response, error) {
 		if id, ok := res["streamId"].(string); ok {
 			native.StreamClose(id)
 		}
+		endUpload()
 		return nil, requestError("protocol", method, safe, "reading the engine's result: %v", err)
 	}
 	if s.keepCookies {
@@ -499,6 +504,17 @@ func (s *Session) do(req *http.Request) (*http.Response, error) {
 	sb := &streamBody{session: s, streamID: r.StreamID, method: method, url: safe, ctx: ctx, stop: stop,
 		info: info}
 	resp.Body = sb
+	if r.StreamID == "" {
+		endUpload()
+	} else if stream != nil {
+		// the response may come before the whole body went (an HTTP/2 server that
+		// answers while it still reads it): the upload ends with the response's body,
+		// as in Python and Node.js (the engine also releases it when the request ends)
+		sb.stop = func() bool {
+			endUpload()
+			return stop()
+		}
+	}
 	if r.StreamID != "" {
 		s.streams.Store(r.StreamID, sb)
 		if s.closed.Load() {
