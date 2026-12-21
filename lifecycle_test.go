@@ -394,6 +394,47 @@ func TestStreamedUploadCancelDuringCall(t *testing.T) {
 	}
 }
 
+// TestStreamedUploadCancelWhileReading: an HTTP/2 response that came before the whole
+// body went; a cancel while a Read of it waits fails the Read as cancelled, not as the
+// request body's closed pipe (the upload ends after the request is cancelled).
+func TestStreamedUploadCancelWhileReading(t *testing.T) {
+	srv := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		select { // the body is not read
+		case <-r.Context().Done():
+		case <-time.After(10 * time.Second):
+		}
+	}))
+	s := insecureSession(t, WithTrustEnv(false), WithHTTPVersion("2"), WithTimeout(Timeouts{Total: 30 * time.Second}))
+	for i := 0; i < 300; i++ {
+		pr, pw := io.Pipe()
+		go func() { _, _ = pw.Write([]byte("first")) }()
+		ctx, cancel := context.WithCancel(context.Background())
+		req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL, pr)
+		var resp *http.Response
+		var err error
+		within(t, 10*time.Second, "the request", func() { resp, err = s.Do(req) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		read := make(chan error, 1)
+		go func() {
+			_, rerr := resp.Body.Read(make([]byte, 16))
+			read <- rerr
+		}()
+		time.Sleep(time.Millisecond)
+		cancel()
+		var rerr error
+		within(t, 10*time.Second, "the Read", func() { rerr = <-read })
+		if kindOf(rerr) != "cancelled" {
+			t.Fatalf("attempt %d: %v (kind %q), want cancelled", i, rerr, kindOf(rerr))
+		}
+		_ = resp.Body.Close()
+		_ = pw.Close()
+	}
+}
+
 // TestStreamedUploadBodyClosedOnError: the body is closed when the request fails too.
 func TestStreamedUploadBodyClosedOnError(t *testing.T) {
 	s := insecureSession(t, WithTrustEnv(false), WithTimeout(Timeouts{Connect: 5 * time.Second}))
