@@ -272,7 +272,7 @@ HTTP/3 fingerprints are captured from real browsers on Windows x64. To capture n
 
    `--merge` keeps the captures that are already in `native/h3profiles.json` and replaces those with the same name. Without it, the file holds only the captures in the folder, and the phone and Simulator captures are lost.
 
-   The script writes `tamamo/profiles.py` only when `--out` is the default `native/h3profiles.json`; with another `--out`, for example for a trial run, it leaves `tamamo/profiles.py` as it is and prints that `HTTP3_FINGERPRINTS` was not written.
+   The script writes `tamamo/profiles.py` only when `--out` is the default `native/h3profiles.json`; with another `--out`, for example for a trial run, it leaves `tamamo/profiles.py` as it is and prints that `HTTP3_FINGERPRINTS` was not written. An `--out` that is the default file under another name, such as a hard link, counts as the default: the script writes `native/h3profiles.json` itself, so a hard link to it keeps the old contents.
 
 1. Rebuild the native library, because `native/h3profiles.json` is embedded in it at build time. For more information, see [Build the native library](#build-the-native-library).
 1. Run `tests/test_h3_fingerprints.py`. It checks each profile that has a capture against `native/h3profiles.json`.
@@ -319,7 +319,7 @@ To build HTTP/3 profiles from a phone capture, add the client's User-Agent patte
 python scripts/h3_profiles.py --device captures/capture-<time>.jsonl --peer <phone-address> --merge
 ```
 
-`--peer` keeps only the requests from the phone's address. `--merge` keeps the existing captures in the file. `--device` can be given more than once to combine several captures of one phone. Each log is read once, however it is given, for example relative or absolute, in another letter case or through a link. The logs are read in the order of their file names regardless of case, oldest first, and then of their full paths, whatever the order on the command line; the entry of each client shows its first connection. Then rebuild the native library and run `tests/test_h3_fingerprints.py`.
+`--peer` keeps only the requests from the phone's address. `--merge` keeps the existing captures in the file. `--device` can be given more than once to combine several captures of one phone. Each log is read once, however it is given, for example relative or absolute, in another letter case or through a link. The logs are read in the order of their file names regardless of case, oldest first, and then of their full paths, whatever the order on the command line; a log given under several names takes the place of the name that sorts first; the entry of each client shows its first connection. Then rebuild the native library and run `tests/test_h3_fingerprints.py`.
 
 To rebuild one capture and leave the others as they are, name it, or a profile that uses it, with `--only`. The option needs `--merge` and can be given more than once:
 

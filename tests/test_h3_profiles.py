@@ -398,6 +398,7 @@ def test_a_read_only_file_stops_before_anything_is_written(out, monkeypatch, tmp
 
 def test_an_out_through_a_link_writes_the_files_themselves(out, monkeypatch, tmp_path, logs, profiles_py):
     # a link to the default --out is the default: both files change, and the link stays
+    fingerprints_before = fingerprints(profiles_py)
     link = tmp_path / "link.json"
     try:
         link.symlink_to(out)
@@ -406,8 +407,40 @@ def test_an_out_through_a_link_writes_the_files_themselves(out, monkeypatch, tmp
     logs.entries["safari_ios_27.2"] = built("safari_ios_27.2", client_hello=other_hello("safari_ios_27.2"))
     run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(link))
     assert link.is_symlink()
-    assert "safari_ios_27.2" in json.loads(out.read_text(encoding="utf-8"))["captures"]
-    assert fingerprints(profiles_py)
+    captures = json.loads(out.read_text(encoding="utf-8"))["captures"]
+    assert captures["safari_ios_27.2"]["quic"]["client_hello"] == other_hello("safari_ios_27.2")
+    assert fingerprints(profiles_py) != fingerprints_before
+
+
+def test_an_out_hard_linked_to_the_default_writes_the_default(out, monkeypatch, tmp_path, logs, profiles_py):
+    # the default under another name: the default file gets the captures, as profiles.py
+    # does, so that the two do not drift apart
+    fingerprints_before = fingerprints(profiles_py)
+    link = tmp_path / "hard.json"
+    try:
+        os.link(out, link)
+    except OSError as e:
+        pytest.skip(f"no hardlink here: {e}")
+    logs.entries["safari_ios_27.2"] = built("safari_ios_27.2", client_hello=other_hello("safari_ios_27.2"))
+    run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(link))
+    captures = json.loads(out.read_text(encoding="utf-8"))["captures"]
+    assert captures["safari_ios_27.2"]["quic"]["client_hello"] == other_hello("safari_ios_27.2")
+    assert fingerprints(profiles_py) != fingerprints_before
+
+
+def test_a_directory_that_cannot_be_written_stops_with_its_reason(out, monkeypatch, tmp_path, logs, profiles_py):
+    before = profiles_py.read_bytes()
+
+    def refuse(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(h3_profiles.tempfile, "mkstemp", refuse)
+    logs.entries["safari_ios_27.2"] = built("safari_ios_27.2", client_hello=other_hello("safari_ios_27.2"))
+    with pytest.raises(SystemExit, match="Permission denied; nothing written"):
+        run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(out))
+    assert out.read_text(encoding="utf-8") == STORED_TEXT
+    assert profiles_py.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["h3profiles.json", "profiles.py"]
 
 
 def test_docs_name_the_urlsession_captures_that_are_not_written():
@@ -478,8 +511,9 @@ def test_a_failed_write_leaves_both_files(out, monkeypatch, tmp_path, logs, prof
 
     monkeypatch.setattr(os, "replace", held)
     logs.entries["safari_ios_27.2"] = built("safari_ios_27.2", client_hello=other_hello("safari_ios_27.2"))
-    with pytest.raises(PermissionError):
+    with pytest.raises(SystemExit, match="held by another process; nothing written") as exc:
         run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(out))
+    assert str(exc.value).startswith(f"{target.resolve()}: ")
     assert out.read_text(encoding="utf-8") == STORED_TEXT
     assert profiles_py.read_bytes() == before
     assert sorted(p.name for p in tmp_path.iterdir()) == ["h3profiles.json", "profiles.py"]

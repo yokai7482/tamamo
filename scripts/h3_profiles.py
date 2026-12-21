@@ -687,7 +687,8 @@ def device_logs(given: list[str]) -> list[Path]:
     first connection is the one its entry shows. The names sort regardless of case; a
     log given twice (relative and absolute, in another letter case, through a link) is
     read once: the same file is the same device and inode, also where resolve() keeps
-    the case as typed (macOS)."""
+    the case as typed (macOS). Of a file given under several names, the name that sorts
+    first is the one read, and its place in the order."""
     paths = sorted((Path(f).resolve() for f in given), key=lambda p: (p.name.casefold(), str(p).casefold(), str(p)))
     seen: set[object] = set()
     logs = []
@@ -736,14 +737,17 @@ def python_list_text(text: str, names: list[str]) -> str:
 def write_files(texts: dict[Path, str]) -> None:
     """Write the files all or none: each goes to a temporary file in its directory
     first, then replaces the file (os.replace); if a replace fails, the files replaced
-    before it get their old contents back and the temporary files are removed."""
+    before it get their old contents back and the temporary files are removed. An
+    OSError (a directory that cannot be written to) stops the run with its reason."""
     for path in texts:
         if path.exists() and not os.access(path, os.W_OK):
             sys.exit(f"{path}: the file is read-only; nothing written")
     temps: dict[Path, str] = {}
     replaced: list[tuple[Path, bytes | None]] = []
+    current = next(iter(texts))
     try:
         for path, text in texts.items():
+            current = path
             fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
             temps[path] = temp
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
@@ -751,10 +755,12 @@ def write_files(texts: dict[Path, str]) -> None:
             # mkstemp makes the file private (0600): keep the mode of the file it replaces
             os.chmod(temp, stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644)
         for path, temp in temps.items():
+            current = path
             old = path.read_bytes() if path.exists() else None
             os.replace(temp, path)
             replaced.append((path, old))
-    except BaseException:
+    except BaseException as error:
+        restored = True
         for path, old in reversed(replaced):
             try:
                 if old is None:
@@ -762,6 +768,7 @@ def write_files(texts: dict[Path, str]) -> None:
                 else:
                     path.write_bytes(old)
             except OSError as e:
+                restored = False
                 print(f"{path}: could not put the old contents back: {e}", file=sys.stderr)
         for temp in temps.values():
             try:
@@ -770,6 +777,8 @@ def write_files(texts: dict[Path, str]) -> None:
                     os.unlink(temp)
             except OSError as e:
                 print(f"{temp}: could not remove the temporary file: {e}", file=sys.stderr)
+        if isinstance(error, OSError) and restored:
+            sys.exit(f"{current}: {error.strerror or error}; nothing written")
         raise
 
 
@@ -910,8 +919,11 @@ def main() -> None:
             print(f"kept as in {args.out}; this rebuild would also change the profiles (PROFILE_SOURCES, "
                   f"the native profile lists): {', '.join(profile_drift)}", file=sys.stderr)
     out = {"format": "tamamo.h3profiles", "version": 1, "captures": captures, "profiles": profiles}
-    # the files themselves, not links to them: os.replace would replace the link
-    texts = {Path(args.out).resolve(): json.dumps(out, indent=1, sort_keys=True) + "\n"}
+    # the files themselves, not links to them: os.replace would replace the link. An
+    # --out that is the default file under another name (a hard link, another letter
+    # case) writes the default file, which goes with tamamo/profiles.py
+    target = DEFAULT_OUT if python_text is not None else Path(args.out)
+    texts = {target.resolve(): json.dumps(out, indent=1, sort_keys=True) + "\n"}
     if python_text is not None:
         texts[PROFILES_PY.resolve()] = python_list_text(python_text, sorted(profiles))
     write_files(texts)
