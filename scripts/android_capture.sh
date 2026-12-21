@@ -3,7 +3,8 @@
 # .github/workflows/android-capture.yml): Chrome, okhttp 4.12 over the system TLS
 # provider (Conscrypt), and HttpURLConnection (the platform's com.android.okhttp).
 # Uses scripts/device_capture.py (page /auto) on the host's 127.0.0.1, which the
-# emulator reaches as 10.0.2.2; the captures go to $OUT (default ./captures).
+# emulator reaches as 10.0.2.2; the captures go to $OUT (default: captures in the
+# checkout; a relative OUT is taken from the directory the script was started in).
 #
 #   bash scripts/android_capture.sh [--no-chrome] [--no-okhttp] [--chromium-snapshot]
 #
@@ -24,7 +25,10 @@
 # snapshot (Android_Arm64, ~400 MB, org.chromium.chrome), in a single process since its
 # renderer crashes under the arm64 translation of the x86_64 images. Works on API 36
 # only: the API 33 image has no arm64 translation, and on API 30, 32, 34 and 35
-# Chromium crashes in the translation (SIGILL, SIGSEGV) or loads nothing.
+# Chromium crashes in the translation (SIGILL, SIGSEGV) or loads nothing. A snapshot
+# that was installed before is replaced by the newest one (adb install -r, without -g:
+# no permissions granted beyond the notification one, which is revoked on exit) and
+# stays replaced: the earlier version is not put back.
 #
 # OkCapture (scripts/android/OkCapture.java) runs with app_process; $OKCAP is a
 # prebuilt okcap.jar, otherwise scripts/android/build_okcap.sh builds it.
@@ -33,17 +37,18 @@
 # cryptography, openssl, curl, timeout (GNU coreutils; on macOS gtimeout, from
 # Homebrew's coreutils) for OkCapture, and a JDK and $ANDROID_HOME to build OkCapture.
 # Runs only on an emulator ($ANDROID_SERIAL, or the one device adb sees), and on exit
-# undoes what it changed on the device: it removes the user CA, Chrome's command line
-# and its files in /data/local/tmp, clears the debug app, puts the stay-awake setting
-# back, revokes the notification permission it granted, uninstalls the Chromium
-# snapshot if it was not installed before, and ends adb root if adbd did not run as
-# root before.
+# undoes what it changed on the device (signals during the undo are ignored): it
+# removes the user CA, Chrome's command line and its files in /data/local/tmp, clears
+# the debug app, puts the stay-awake setting back, revokes the notification permission
+# it granted, uninstalls the Chromium snapshot if it was not installed before, and ends
+# adb root if adbd did not run as root before.
 # Exits 1 if Chrome did not reach /auto/done or a client request failed.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 HOST=tamamo-capture.test
 HOST_IP=10.0.2.2  # the host's loopback, seen from the emulator
-OUT=${OUT:-$PWD/captures}
+# a relative OUT is taken from the directory the script was started in
+case ${OUT:-} in "") OUT=$PWD/captures ;; /*) ;; *) OUT=$OLDPWD/$OUT ;; esac
 CHROME=1 OKHTTP=1 SNAPSHOT=0
 while [ $# -gt 0 ]; do
   case $1 in
@@ -64,12 +69,14 @@ BASE="https://$HOST:8443"
 DEV=/data/local/tmp
 SNAP_PKG=org.chromium.chrome
 FAILED=0 SERVER= HASH= TOUCHED=0 STATE= WORK=
-# what cleanup undoes: adb root, the stay-awake setting as it was ("": not changed), the
-# packages granted POST_NOTIFICATIONS, the Chromium snapshot installed
+# what cleanup undoes, each set before the change: adb root, the stay-awake setting as it
+# was ("": not changed), the packages granted POST_NOTIFICATIONS, the Chromium snapshot
+# installed
 UNROOT=0 STAYON= GRANTED= UNINSTALL=0
 
 dsh() { adb shell "$@" | tr -d '\r'; }
 cleanup() {
+  trap '' INT TERM HUP  # a second Ctrl+C must not end the shell halfway through the undo
   [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null
   if [ "$TOUCHED" = 1 ]; then
     dsh am clear-debug-app
@@ -190,7 +197,8 @@ chrome_capture() {  # chrome_capture PACKAGE LABEL [FLAGS]
   # notifications (API 33 and later): granted for the run if they were not
   if [ "$SDK" -ge 33 ] 2>/dev/null &&
      [ "$(dsh dumpsys package "$pkg" | grep -c 'POST_NOTIFICATIONS: granted=true')" = 0 ]; then
-    dsh pm grant "$pkg" android.permission.POST_NOTIFICATIONS && GRANTED="$GRANTED $pkg"
+    GRANTED="$GRANTED $pkg"  # first: revoking one that was not granted changes nothing
+    dsh pm grant "$pkg" android.permission.POST_NOTIFICATIONS
   fi
   name=android-$SDK-$2-$ver
   h=$(h3_count)
@@ -232,10 +240,24 @@ if [ "$SNAPSHOT" = 1 ]; then
   [[ $REV =~ ^[0-9]+$ ]] || REV=  # a revision is a number; anything else fails the download below
   echo "Chromium snapshot r$REV"
   HAD_SNAP=$(version "$SNAP_PKG")
+  APK=$WORK/chrome-android/apks/ChromePublic.apk
+  INSTALLED=0
   if [ -n "$REV" ] && curl -sSfL -o "$WORK/chrome-android.zip" "$SNAP/$REV/chrome-android.zip" &&
-     unzip -o -q "$WORK/chrome-android.zip" chrome-android/apks/ChromePublic.apk -d "$WORK" &&
-     adb install -r -g "$WORK/chrome-android/apks/ChromePublic.apk"; then
-    [ -n "$HAD_SNAP" ] || UNINSTALL=1
+     unzip -o -q "$WORK/chrome-android.zip" chrome-android/apks/ChromePublic.apk -d "$WORK"; then
+    if [ -n "$HAD_SNAP" ]; then
+      # without -g, which would grant it every runtime permission and stay so
+      echo "note: $SNAP_PKG $HAD_SNAP was installed before: replaced by r$REV, which stays installed"
+      adb install -r "$APK" && INSTALLED=1
+    else
+      UNINSTALL=1  # first: cleanup uninstalls it, also after Ctrl+C during the install
+      if adb install -g "$APK"; then
+        INSTALLED=1
+      else
+        UNINSTALL=0  # a failed install leaves nothing installed
+      fi
+    fi
+  fi
+  if [ "$INSTALLED" = 1 ]; then
     # arm64 code runs through translation, where the renderer process crashes ("Aw, Snap!")
     chrome_capture "$SNAP_PKG" chromium --single-process ||
       echo "Chromium snapshot: failed (experimental)"

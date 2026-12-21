@@ -33,6 +33,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # no step uses git or the API
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -83,6 +85,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # no step uses git or the API
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
@@ -108,6 +112,8 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # no step uses git or the API
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
@@ -136,6 +142,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # no step uses git or the API
       - uses: actions/download-artifact@v8
         with:
           path: wheelhouse

@@ -2,7 +2,8 @@
 # Record what Apple clients send, on a macOS machine (GitHub Actions runner): Safari in
 # every iOS Simulator runtime, a URLSession client inside each simulator, Safari on
 # macOS and a URLSession client on macOS. Uses scripts/device_capture.py (pages /auto
-# and /urlsession) on 127.0.0.1; the captures go to $OUT (default ./captures).
+# and /urlsession) on 127.0.0.1; the captures go to $OUT (default: captures in the
+# checkout; a relative OUT, like --state, is taken from the directory it was started in).
 #
 #   bash scripts/apple_capture.sh [--no-sim] [--no-mac] [--runtimes REGEX] [--mac-rounds N]
 #                                 [--download 18.0,17.0] [--state DIR]
@@ -20,20 +21,25 @@
 #
 # Needs Xcode with simulator runtimes, python3 with aioquic h2 hpack cryptography,
 # openssl, and sudo. It changes the Mac for the run and undoes the changes on exit, also
-# after an error or Ctrl+C: it adds "127.0.0.1 tamamo-capture.test" to /etc/hosts and,
-# for the macOS rounds, sets the authorization rule com.apple.trust-settings.admin to
-# allow (so while it runs, any process can change the admin trust settings without a
-# password) and adds the CA to the System keychain as a trusted root (unless the
-# keychain has it already, from an earlier run with --state: then it stays as it is).
-# On exit it removes the CA's trust setting and the CA from the System keychain, writes
-# the saved rule back, removes the line it added from /etc/hosts (other changes to the
-# file stay), and deletes the simulator it was recording in. If a step cannot be undone,
-# it says so and keeps its work directory with the saved rule, the CA and a copy of
-# /etc/hosts from before. Run it on a Mac where that is acceptable, such as a CI runner.
+# after an error or Ctrl+C (signals during the undo are ignored): it adds
+# "127.0.0.1 tamamo-capture.test" to /etc/hosts and, for the macOS rounds, adds the CA
+# to the System keychain as a trusted root (unless the keychain has it already, from an
+# earlier run with --state: then it stays as it is). For that one command it sets the
+# authorization rule com.apple.trust-settings.admin to allow and writes the saved rule
+# back right after (meanwhile any process can change the admin trust settings without
+# a password); on exit it does the same around removing the CA's trust setting. On exit
+# it removes the CA's trust setting and then the CA from the System keychain (the CA
+# stays if its trust setting could not be removed), removes the line it added from
+# /etc/hosts (other changes to the file stay), and, last, deletes the simulator it was
+# recording in. If a step cannot be undone, it says so and keeps its work directory with
+# the saved rule, the CA and a copy of /etc/hosts from before. Run it on a Mac where
+# that is acceptable, such as a CI runner. A Safari round on macOS that does not finish
+# gets a screenshot only in CI ($CI set): on a Mac of your own it would hold the screen.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 HOST=tamamo-capture.test
-OUT=${OUT:-$PWD/captures}
+# a relative OUT, like --state, is taken from the directory it was started in
+case ${OUT:-} in "") OUT=$PWD/captures ;; /*) ;; *) OUT=$OLDPWD/$OUT ;; esac
 SIM=1 MAC=1 RUNTIMES=. MAC_ROUNDS=1 DOWNLOAD=() STATE=
 usage() {
   echo "$1" >&2
@@ -48,7 +54,8 @@ while [ $# -gt 0 ]; do
     --no-mac) MAC=0 ;;
     --runtimes) need "$@"; RUNTIMES=$2; shift ;;
     --mac-rounds) need "$@"; MAC_ROUNDS=$2; shift ;;
-    --download) need "$@"; IFS=, read -ra DOWNLOAD <<< "${2// /}"; shift ;;  # "18.0, 17.0" too
+    --download) need "$@"; [ -n "${2//[ ,]/}" ] || usage "--download needs a version"
+      IFS=, read -ra DOWNLOAD <<< "${2// /}"; shift ;;  # "18.0, 17.0" too
     --state) need "$@"; STATE=$2; shift ;;
     *) usage "unknown argument $1" ;;
   esac
@@ -62,23 +69,76 @@ done
 case $STATE in ""|/*) ;; *) STATE=$OLDPWD/$STATE ;; esac  # relative to where it was started
 BASE="https://$HOST:8443"
 HOSTS_LINE="127.0.0.1 $HOST  # apple_capture.sh, removed on exit"
-TMP_STATE= WORK= SERVER= UDID= HOSTS=0 RULE=0 CA_SHA1= KEEP=0
+TMP_STATE= WORK= SERVER= UDID= SIM_NAME= HOSTS=0 RULE=0 CA_SHA1= KEEP=0
 
 undo_failed() { echo "::warning::could not undo: $1"; KEEP=1; }
-cleanup() {  # undoes what the steps below did, in reverse order; each step sets its flag first
-  [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null
-  [ -n "$UDID" ] && { xcrun simctl shutdown "$UDID"; xcrun simctl delete "$UDID"; }
-  # while the rule still allows it; not if adding the CA failed
-  case $([ -n "$CA_SHA1" ] && security find-certificate -a -Z /Library/Keychains/System.keychain 2>/dev/null) in
-    *"SHA-1 hash: $CA_SHA1"*)
-      sudo security remove-trusted-cert -d "$WORK/ca.pem" || undo_failed "the trust setting of $WORK/ca.pem"
-      sudo security delete-certificate -Z "$CA_SHA1" /Library/Keychains/System.keychain ||
-        undo_failed "the CA in the System keychain (SHA-1 $CA_SHA1)" ;;
-  esac
-  if [ "$RULE" = 1 ]; then
-    sudo security authorizationdb write com.apple.trust-settings.admin < "$WORK/rule.plist" ||
-      undo_failed "the rule com.apple.trust-settings.admin: write back $WORK/rule.plist"
+# The rule com.apple.trust-settings.admin is allow only around add-trusted-cert and
+# remove-trusted-cert. RULE=1 from just before it is set to allow until the saved rule
+# is written back, so cleanup knows whether it may still be open.
+rule_allow() {
+  if [ ! -s "$WORK/rule.plist" ]; then  # saved once: the rule as it was before the run
+    security authorizationdb read com.apple.trust-settings.admin > "$WORK/rule.plist" &&
+      [ -s "$WORK/rule.plist" ] || {
+        rm -f "$WORK/rule.plist"
+        echo "could not read the rule com.apple.trust-settings.admin: left as it is"
+        return 1
+      }
   fi
+  RULE=1
+  sudo security authorizationdb write com.apple.trust-settings.admin allow
+}
+rule_restore() {
+  [ "$RULE" = 1 ] || return 0
+  if sudo security authorizationdb write com.apple.trust-settings.admin < "$WORK/rule.plist"; then
+    RULE=0
+  else
+    undo_failed "the rule com.apple.trust-settings.admin: write back $WORK/rule.plist"
+  fi
+}
+# the simulator of this run, by its UDID, or by its name if simctl create was interrupted
+# before the UDID was known (the name ends in this run's random suffix: no other device)
+sim_delete() {
+  local d ids=$UDID
+  if [ -z "$ids" ] && [ -n "$SIM_NAME" ]; then
+    ids=$(xcrun simctl list devices -j | python3 -c '
+import json, sys
+for devices in json.load(sys.stdin)["devices"].values():
+    for d in devices:
+        if d["name"] == sys.argv[1]:
+            print(d["udid"])
+' "$SIM_NAME")
+  fi
+  for d in $ids; do
+    xcrun simctl shutdown "$d" 2>/dev/null  # fails if it is not booted
+    xcrun simctl delete "$d" || echo "::warning::could not delete the simulator $d ($SIM_NAME)"
+  done
+  UDID= SIM_NAME=
+}
+cleanup() {  # undoes what the steps below did; each step sets its flag first
+  trap '' INT TERM HUP  # a second Ctrl+C must not end the shell halfway through the undo
+  [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null
+  if [ -n "$CA_SHA1" ]; then
+    local certs
+    if ! certs=$(security find-certificate -a -Z /Library/Keychains/System.keychain 2>/dev/null) ||
+       [ -z "$certs" ]; then
+      undo_failed "the CA (SHA-1 $CA_SHA1): could not list the System keychain to look for it"
+    else
+      case $certs in
+        *"SHA-1 hash: $CA_SHA1"*)
+          rule_allow
+          if sudo security remove-trusted-cert -d "$WORK/ca.pem"; then
+            rule_restore
+            sudo security delete-certificate -Z "$CA_SHA1" /Library/Keychains/System.keychain ||
+              undo_failed "the CA in the System keychain (SHA-1 $CA_SHA1)"
+          else
+            rule_restore
+            # without its trust setting removed, the CA stays: no orphaned admin trust setting
+            undo_failed "the trust setting of $WORK/ca.pem; the CA (SHA-1 $CA_SHA1) stays in the System keychain"
+          fi ;;
+      esac  # not in the keychain: adding it failed
+    fi
+  fi
+  rule_restore  # still allow after an interrupted add or a failed write-back
   if [ "$HOSTS" = 1 ]; then
     # /etc/hosts as it is now, without the line added: other changes to it stay
     grep -vxF "$HOSTS_LINE" /etc/hosts > "$WORK/hosts"
@@ -93,6 +153,7 @@ cleanup() {  # undoes what the steps below did, in reverse order; each step sets
   elif [ -n "$WORK" ]; then
     rm -rf "$WORK"
   fi
+  sim_delete  # last: the slowest step, after everything that touches the Mac's security
 }
 trap cleanup EXIT
 if [ -z "$STATE" ]; then
@@ -191,7 +252,9 @@ for v, r in sorted(best.values(), key=lambda x: x[0]):
   cat "$OUT/runtimes.txt"
   while read -r RT VER DT; do
     echo "::group::iOS $VER ($DT)"
-    UDID=$(xcrun simctl create "cap-$VER" "$DT" "$RT") || { UDID=; echo "create failed"; echo "::endgroup::"; continue; }
+    SIM_NAME=cap-$VER-${WORK##*.}  # first: cleanup finds it by this name if create is interrupted
+    UDID=$(xcrun simctl create "$SIM_NAME" "$DT" "$RT") ||
+      { UDID=; echo "create failed"; sim_delete; echo "::endgroup::"; continue; }
     xcrun simctl boot "$UDID" && xcrun simctl bootstatus "$UDID" -b > /dev/null
     xcrun simctl keychain "$UDID" add-root-cert "$STATE/ca.pem"
     N=$(done_count)
@@ -205,20 +268,13 @@ for v, r in sorted(best.values(), key=lambda x: x[0]):
       mark "ios-sim-urlsession-$VER"
       xcrun simctl spawn "$UDID" "$OUT/urlsession-sim" "$BASE" > "$OUT/urlsession-ios-$VER.txt" 2>&1 || true
     fi
-    xcrun simctl shutdown "$UDID"; xcrun simctl delete "$UDID"; UDID=
+    sim_delete
     echo "::endgroup::"
   done < "$OUT/runtimes.txt"
 fi
 
 if [ "$MAC" = 1 ]; then
   echo "::group::macOS"
-  # the rule as it is, written back on exit
-  if security authorizationdb read com.apple.trust-settings.admin > "$WORK/rule.plist" && [ -s "$WORK/rule.plist" ]; then
-    RULE=1
-    sudo security authorizationdb write com.apple.trust-settings.admin allow
-  else
-    echo "could not read the rule com.apple.trust-settings.admin: left as it is"
-  fi
   cp "$STATE/ca.pem" "$WORK/ca.pem"
   SHA1=$(openssl x509 -in "$WORK/ca.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr a-f A-F)
   if [ -z "$SHA1" ]; then
@@ -227,14 +283,21 @@ if [ "$MAC" = 1 ]; then
          *"SHA-1 hash: $SHA1"*) true ;; *) false ;; esac; then
     echo "the CA is in the System keychain already: left as it is"
   else
-    CA_SHA1=$SHA1  # first: cleanup removes it, also after Ctrl+C during the next line
-    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$WORK/ca.pem"
+    CA_SHA1=$SHA1  # first: cleanup removes it, also after Ctrl+C during the next lines
+    rule_allow  # for the next command only: meanwhile any process may change the admin trust settings
+    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$WORK/ca.pem" ||
+      echo "could not add the CA as a trusted root"
+    rule_restore
   fi
   for ROUND in $(seq "$MAC_ROUNDS"); do
     N=$(done_count)
     mark "macos-safari-$(sw_vers -productVersion)-$ROUND"
     open -a Safari "$BASE/auto"
-    wait_done "$N" 180 || { echo "macOS Safari did not finish"; screencapture -x "$OUT/macos-$ROUND.png" || true; }
+    if ! wait_done "$N" 180; then
+      echo "macOS Safari did not finish"
+      # only in CI: on a Mac of one's own the whole screen holds other windows and notifications
+      if [ -n "${CI:-}" ]; then screencapture -x "$OUT/macos-$ROUND.png" || true; fi
+    fi
     osascript -e 'quit app "Safari"' || true
     sleep 3
   done

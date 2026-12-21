@@ -239,6 +239,6 @@ native/*.exe
 /browsers/
 /results/
 # the device and simulator captures (captures) and device_capture.py's CA and its key
-# (--state, default capture-ca), when run from the checkout
-/captures/
-/capture-ca/
+# (--state, default capture-ca), when run from any directory in the checkout
+captures/
+capture-ca/

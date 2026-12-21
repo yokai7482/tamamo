@@ -12,6 +12,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # no step uses git or the API
       - uses: actions/setup-go@v7
         with:
           go-version: "1.26.x"
