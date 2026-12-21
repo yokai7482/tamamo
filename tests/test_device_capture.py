@@ -197,6 +197,57 @@ def test_cleanup_trap_survives_signals_and_a_closed_pipe(tmp_path, script):
     assert (marker.read_text() if marker.exists() else "") == "child\nend\n", proc.returncode
 
 
+# the step of a script that writes env.txt, run with the script's traps: every command of
+# the step is stubbed and prints its name, the first one sends SIGTERM to the script, and
+# cleanup prints a warning and an error, as an undo that failed does, and exits with 3
+ENV_PROBE = r"""
+set -uo pipefail
+OUT=$1 SIG= LEFT=0
+cleanup() {
+  trap '' INT TERM HUP PIPE
+  trap - EXIT
+  echo "::warning::could not undo: something"
+  echo "an error of the undo" >&2
+  exit 3
+}
+%s
+step() {
+  [ -e "$OUT/signalled" ] || { : > "$OUT/signalled"; kill -s TERM $$; }
+  echo "$*"
+}
+for c in sw_vers uname xcodebuild xcrun dsh version; do eval "$c() { step $c \"\$@\"; }"; done
+%s
+echo "after the step"
+"""
+
+
+def env_step(script: Path) -> str:
+    """The step of SCRIPT that writes env.txt, from its first line to the redirection."""
+    lines = script.read_text(encoding="utf-8").splitlines()
+    end = next(i for i, line in enumerate(lines) if line.endswith('> "$OUT/env.txt" 2>&1'))
+    start = end
+    while lines[start][:1] not in ("(", "{"):
+        start -= 1
+    return "\n".join(lines[start:end + 1])
+
+
+@needs_bash
+@pytest.mark.parametrize("script", [APPLE, ANDROID], ids=["apple", "android"])
+def test_signal_while_env_txt_is_written_reaches_the_terminal(tmp_path, script):
+    # a signal while the output goes to env.txt: the undo, which the trap runs, writes its
+    # warnings to the script's output, not into env.txt, where nobody would see them
+    traps = "\n".join(line for line in script.read_text(encoding="utf-8").splitlines()
+                      if line.startswith(("trap cleanup EXIT", "trap 'SIG=")))
+    proc = run_probe(ENV_PROBE % (traps, env_step(script)), tmp_path.as_posix(), stdin=subprocess.DEVNULL,
+                     capture_output=True, text=True)
+    assert (tmp_path / "signalled").exists(), proc.stdout + proc.stderr  # the step ran, with the stubs
+    env = (tmp_path / "env.txt").read_text(encoding="utf-8")
+    assert "could not undo" not in env and "an error of the undo" not in env, env
+    assert proc.stdout.splitlines() == ["::warning::could not undo: something"], proc.stdout
+    assert proc.stderr.splitlines() == ["an error of the undo"], proc.stderr
+    assert proc.returncode == 3
+
+
 def test_apple_cleanup_deletes_the_simulator_last():
     body = function_body(APPLE, "cleanup")
 
@@ -234,7 +285,9 @@ def test_apple_rule_is_open_only_around_trust_changes():
     assert calls == ["rule_allow", "sudo", "rule_restore"]
     # cleanup: allow only around remove-trusted-cert, and the CA is deleted only after it
     cleanup = "\n".join(function_body(APPLE, "cleanup"))
-    assert re.search(r"rule_allow\nif sudo security remove-trusted-cert [^\n]*; then\nrule_restore\n"
+    # (not tried without allow: it would fail, or ask in a dialog)
+    assert re.search(r"if ! rule_allow; then\nundo_failed \"the CA \(SHA-1 \$CA_SHA1\) and its trust setting, [^\n]*\n"
+                     r"[^\n]*\nelif sudo security remove-trusted-cert [^\n]*; then\nrule_restore\n"
                      r"sudo security delete-certificate", cleanup), cleanup
     assert re.search(r"undo_failed \"the CA \(SHA-1 \$CA_SHA1\): could not list", cleanup)
 
@@ -344,24 +397,34 @@ def test_apple_rule_write_back_failure_leaves_the_rule_open(tmp_path):
 # The whole of apple_capture.sh, with every command that would touch the Mac stubbed by an
 # exported function, and /etc/hosts replaced by hosts.test in the copy that runs. The
 # state is in files in $M: the rule, the SHA-1 of the certificates in the System keychain
-# and of those with a trust setting, and a log of the calls. $M/fail-STEP makes a step
-# fail (always, or only the first time if the file holds "once"): allow (setting the rule
-# to allow), writeback (writing the saved rule back), list (find-certificate), delete
-# (delete-certificate). With KILL_AT_OPEN set, the run gets SIGTERM when it opens Safari.
-# $M/restore is a rule restored in another terminal after the warning at the start: it
-# becomes the rule when the run reads the macOS version, before the macOS round.
+# and of those with a trust setting, and a log of the calls. A trust setting changes only
+# while the rule is allow. $M/fail-STEP makes a step fail (always, only the first time if
+# the file holds "once", or from the first Safari round on if it holds "after-open"): read
+# (reading the rule), allow (setting the rule to allow), writeback (writing the saved rule
+# back), list (find-certificate), delete (delete-certificate). With KILL_AT_OPEN set, the
+# run gets SIGTERM when it opens Safari. $M/restore-at-sw_vers is a rule restored in
+# another terminal after the warning at the start: it becomes the rule when the run reads
+# the macOS version, before the CA is added; $M/restore-at-open becomes the rule when the
+# run opens Safari, between the add and the undo.
 APPLE_STUBS = r"""
 log() { echo "$*" >> "$M/log"; }
-fails() {
+fails() {  # $M/fail-STEP: always, once, or after-open (from the first Safari round on)
   [ -e "$M/fail-$1" ] || return 1
-  [ "$(cat "$M/fail-$1")" != once ] || rm "$M/fail-$1"
+  case $(cat "$M/fail-$1") in
+    once) rm "$M/fail-$1" ;;
+    after-open) [ -e "$M/opened" ] ;;
+  esac
 }
+restore() {  # the rule restored in another terminal when the run reaches $1
+  [ ! -e "$M/restore-at-$1" ] || mv "$M/restore-at-$1" "$M/rule"
+}
+allowed() { grep -q '<string>allow</string>' "$M/rule"; }  # else a dialog, or an error
 sha1() { openssl x509 -in "$1" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr a-f A-F; }
 security() {
   log "security $*"
   local h
   case "$1 $2" in
-    "authorizationdb read") cat "$M/rule" ;;
+    "authorizationdb read") fails read && return 1; cat "$M/rule" ;;
     "authorizationdb write")
       if [ "${4-}" = allow ]; then
         fails allow && return 1
@@ -371,8 +434,11 @@ security() {
         cat > "$M/rule"
       fi ;;
     "find-certificate -a") fails list && return 1; sed 's/^/SHA-1 hash: /' "$M/keychain" ;;
-    "add-trusted-cert -d") h=$(sha1 "${!#}"); echo "$h" >> "$M/keychain"; echo "$h" >> "$M/trust" ;;
+    "add-trusted-cert -d")
+      allowed || return 1
+      h=$(sha1 "${!#}"); echo "$h" >> "$M/keychain"; echo "$h" >> "$M/trust" ;;
     "remove-trusted-cert -d")
+      allowed || return 1
       h=$(sha1 "$3")
       grep -qx "$h" "$M/trust" || return 1
       grep -vx "$h" "$M/trust" > "$M/t"; mv "$M/t" "$M/trust" ;;
@@ -401,18 +467,21 @@ python3() {  # the server: its CA in --state, and port 8443 open for nc
 nc() { [ -e "$M/serving" ]; }
 open() {  # Safari reaches /auto/done
   log "open $*"
+  : > "$M/opened"
+  restore open
   echo '{"path": "/auto/done"}' >> "$OUT/capture-1.jsonl"
   [ -z "${KILL_AT_OPEN-}" ] || kill -TERM $$
 }
 xcrun() { log "xcrun $*"; }
-sw_vers() { [ ! -e "$M/restore" ] || mv "$M/restore" "$M/rule"; echo 15.0; }
+sw_vers() { restore sw_vers; echo 15.0; }
 xcodebuild() { echo Xcode; }
 swiftc() { return 1; }
 curl() { :; }
 osascript() { :; }
 screencapture() { log "screencapture $*"; }
 sleep() { command sleep 0.1; }
-export -f log fails sha1 security sudo python3 nc open xcrun sw_vers xcodebuild swiftc curl osascript
+export -f log fails restore allowed sha1 security sudo python3 nc open xcrun sw_vers xcodebuild swiftc curl
+export -f osascript
 export -f screencapture sleep
 exec bash "$@"
 """
@@ -458,7 +527,7 @@ def tool_path() -> str:
 
 
 def run_apple(tmp_path: Path, *args: str, rule: str = RULE_DEFAULT, fail: dict[str, str] | None = None,
-              keychain: str = "", restore: str = "", **env: str) -> AppleRun:
+              keychain: str = "", restore: str = "", restore_at: str = "sw_vers", **env: str) -> AppleRun:
     tree, m, tmp = tmp_path / "tree", tmp_path / "m", tmp_path / "tmp"
     for d in (tree / "scripts", m, tmp):
         d.mkdir(parents=True)
@@ -469,7 +538,7 @@ def run_apple(tmp_path: Path, *args: str, rule: str = RULE_DEFAULT, fail: dict[s
     for name, text in [("rule", rule), ("ca.pem", TEST_CA), ("keychain", keychain), ("trust", keychain)]:
         (m / name).write_text(text, encoding="utf-8", newline="\n")
     if restore:
-        (m / "restore").write_text(restore, encoding="utf-8", newline="\n")
+        (m / f"restore-at-{restore_at}").write_text(restore, encoding="utf-8", newline="\n")
     for step, how in (fail or {}).items():
         (m / f"fail-{step}").write_text(how, encoding="utf-8", newline="\n")
     path = tool_path()
@@ -504,10 +573,12 @@ def test_apple_rule_allow_is_reported_whatever_the_options(tmp_path, args):
 
 
 @needs_bash
-def test_apple_rule_restored_during_the_run_stays_restored(tmp_path):
-    # the warning at the start asks to restore the rule; restored in another terminal
-    # before the macOS round, it is what the run writes back, both times
-    run = run_apple(tmp_path, "--no-sim", rule=RULE_ALLOW, restore=RULE_DEFAULT)
+@pytest.mark.parametrize("restore_at", ["sw_vers", "open"], ids=["before-the-ca", "during-safari"])
+def test_apple_rule_restored_during_the_run_stays_restored(tmp_path, restore_at):
+    # the warning at the start asks to restore the rule; restored in another terminal,
+    # before the CA is added or during the Safari round, between the add and the undo, it
+    # is what the run writes back: each change of the trust settings reads the rule again
+    run = run_apple(tmp_path, "--no-sim", rule=RULE_ALLOW, restore=RULE_DEFAULT, restore_at=restore_at)
     assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
     assert len([line for line in run.lines if line.startswith(RULE_WARNING)]) == 1, run.proc.stdout
     assert "open -a Safari" in run.state("log")
@@ -578,23 +649,70 @@ def test_apple_rule_allow_failure_adds_nothing_to_undo(tmp_path):
     assert run.state("rule") == RULE_DEFAULT
 
 
+@needs_bash
+@pytest.mark.parametrize("step", ["read", "allow"])
+def test_apple_ca_stays_when_the_rule_cannot_be_opened_on_exit(tmp_path, step):
+    # the undo reads the rule again and sets it to allow for remove-trusted-cert; if it
+    # cannot, it does not try without (that would fail, or ask in a dialog): the CA and its
+    # trust setting stay, and the warning gives the commands that remove them
+    run = run_apple(tmp_path, "--no-sim", fail={step: "after-open"})
+    assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
+    assert "open -a Safari" in run.state("log")
+    assert "remove-trusted-cert" not in run.state("log")
+    assert run.state("keychain") == run.state("trust") == TEST_CA_SHA1 + "\n"
+    assert run.state("rule") == RULE_DEFAULT
+    warning = (f"::warning::could not undo: the CA (SHA-1 {TEST_CA_SHA1}) and its trust setting, which stay in "
+               "the System keychain: the rule com.apple.trust-settings.admin could not be set to allow; to remove "
+               "them, run in Terminal on the Mac, where a dialog asks for an administrator's password:")
+    assert [line for line in run.lines if line.startswith("::warning::")] == [warning], run.proc.stdout
+    work = next((tmp_path / "tmp").glob("tamamo-apple.*"))
+    m = re.fullmatch(r'sudo security remove-trusted-cert -d "(.*)/ca\.pem" && sudo security delete-certificate '
+                     rf"-Z {TEST_CA_SHA1} /Library/Keychains/System\.keychain", run.after(warning))
+    assert m and m.group(1).endswith("/" + work.name), run.proc.stdout  # Git Bash: /d/... for D:/...
+    assert (work / "ca.pem").read_text(encoding="utf-8") == TEST_CA
+    # the message names only what the kept work directory holds: no saved rule if it
+    # could not be read
+    kept = next(line for line in run.lines if line.startswith("kept "))
+    assert ("the saved rule (rule.plist)" in kept) == (step == "allow") == (work / "rule.plist").exists(), kept
+    assert "the CA (ca.pem)" in kept
+
+
 # cleanup of apple_capture.sh with only the simulator left to delete, and the script's traps:
 # xcrun logs its arguments, simctl delete returns $DELETE_RC, and $SEND_IN_SIM reaches the
 # shell while simctl delete runs (Ctrl+C reaches simctl and the script). LEFT_BEFORE=1 is an
 # undo step that failed before. $SEND is a signal during the run, $SEND_AT_EXIT one that is
-# still pending when the run exits.
+# still pending when the run exits. UDID= is a simctl create that Ctrl+C interrupted: the
+# simulator is looked for by name, and $LIST is what simctl list does: fail, print a list
+# and fail (only pipefail sees it), get Ctrl+C, or print a list with $LISTED. NO_PIPEFAIL
+# runs the probe without pipefail, to show that sim_delete sets it itself.
 SIM_PROBE = r"""
-set -uo pipefail
+set -u
+[ -n "${NO_PIPEFAIL-}" ] || set -o pipefail
 xcrun() {
   echo "xcrun $*" >> "$LOG"
   case $* in
     "simctl delete "*)
       [ -z "${SEND_IN_SIM-}" ] || kill -s "$SEND_IN_SIM" $$
       return "${DELETE_RC:-0}" ;;
+    "simctl list devices -j")
+      case ${LIST-} in
+        fail) return 1 ;;
+        listed-then-fail) echo '{"devices": {}}'; return 1 ;;
+        ctrl-c) kill -s INT $$; return 130 ;;
+        *) echo "{\"devices\": {\"iOS-18-0\": [{\"name\": \"${LISTED-}\", \"udid\": \"SIM-1\"}]}}" ;;
+      esac ;;
   esac
 }
+python3() {  # without the \r of Python on Windows
+  local o rc
+  o=$("$PYTHON" "$@"); rc=$?
+  o=${o//$'\r'/}
+  [ -z "$o" ] || printf '%%s\n' "$o"
+  return $rc
+}
 %s
-TMP_STATE= WORK= SERVER= UDID=SIM-1 SIM_NAME=cap-18.0-x HOSTS=0 RULE=0 CA_SHA1= KEEP=0 LEFT=${LEFT_BEFORE:-0} SIG=
+TMP_STATE= WORK= SERVER= UDID=${UDID-SIM-1} SIM_NAME=cap-18.0-x HOSTS=0 RULE=0 CA_SHA1= KEEP=0
+LEFT=${LEFT_BEFORE:-0} SIG=
 %s
 [ -z "${SEND-}" ] || kill -s "$SEND" $$
 exit $([ -z "${SEND_AT_EXIT-}" ] || kill -s "$SEND_AT_EXIT" $$; echo 0)
@@ -608,9 +726,10 @@ def run_sim_probe(tmp_path: Path, **env: str) -> tuple[subprocess.CompletedProce
     defs = "\n".join(definition(APPLE, name) for name in ("undo_failed", "rule_restore", "sim_delete", "cleanup"))
     traps = "\n".join(line for line in text.splitlines() if line.startswith(("trap cleanup EXIT", "trap 'SIG=")))
     log = tmp_path / "log"
-    base = {k: v for k, v in os.environ.items()
-            if k not in ("SEND", "SEND_IN_SIM", "SEND_AT_EXIT", "DELETE_RC", "LEFT_BEFORE")}
-    proc = run_probe(SIM_PROBE % (defs, traps), env=dict(base, LOG=log.as_posix(), **env),
+    base = {k: v for k, v in os.environ.items() if k not in ("SEND", "SEND_IN_SIM", "SEND_AT_EXIT", "DELETE_RC",
+                                                             "LEFT_BEFORE", "UDID", "LIST", "LISTED", "NO_PIPEFAIL")}
+    proc = run_probe(SIM_PROBE % (defs, traps),
+                     env=dict(base, LOG=log.as_posix(), PYTHON=Path(sys.executable).as_posix(), **env),
                      stdin=subprocess.DEVNULL, capture_output=True, text=True)
     return proc, log.read_text(encoding="utf-8").splitlines() if log.exists() else []
 
@@ -637,6 +756,32 @@ def test_apple_ctrl_c_while_deleting_the_simulator(tmp_path, send, left, delete_
         assert proc.returncode == 3, proc.stdout + proc.stderr
     else:
         assert proc.returncode not in (0, 1, 3)
+
+
+@needs_bash
+@pytest.mark.parametrize("list_,no_pipefail", [("fail", ""), ("listed-then-fail", ""), ("listed-then-fail", "1"),
+                                               ("ctrl-c", "")],
+                         ids=["fails", "xcrun-fails", "xcrun-fails-no-pipefail", "ctrl-c"])
+def test_apple_simulator_not_listed_is_reported(tmp_path, list_, no_pipefail):
+    # Ctrl+C during simctl create: the simulator has no UDID yet and is looked for by name.
+    # A list that failed, or that a second Ctrl+C ended, is not one without it: it may be
+    # left, trusting the capture CA, so the script says how to delete it and exits with 3
+    proc, log = run_sim_probe(tmp_path, UDID="", LIST=list_, NO_PIPEFAIL=no_pipefail)
+    assert log == ["xcrun simctl list devices -j"], proc.stdout + proc.stderr
+    assert proc.stdout.splitlines() == [
+        "::warning::could not undo: the simulator cap-18.0-x, if simctl create made it: the simulators could not "
+        "be listed to look for it; to delete it, run:", "xcrun simctl delete cap-18.0-x"], proc.stderr
+    assert proc.returncode == 3
+
+
+@needs_bash
+@pytest.mark.parametrize("listed", ["cap-18.0-x", "cap-18.0-y"], ids=["made", "not-made"])
+def test_apple_simulator_listed_by_name(tmp_path, listed):
+    # the list works: the simulator is deleted if create made it, and else nothing is left
+    proc, log = run_sim_probe(tmp_path, UDID="", LISTED=listed)
+    assert log == ["xcrun simctl list devices -j"] + (SIM_CALLS if listed == "cap-18.0-x" else []), proc.stderr
+    assert proc.stdout == ""
+    assert proc.returncode == 0
 
 
 @needs_bash
@@ -763,6 +908,173 @@ def test_docs_0_6_1_keeps_a_ca_whose_trust_setting_stays(tmp_path, keychain, tru
     assert (k / "keychain").read_text(encoding="utf-8").split() == [sha[n] for n in kept]
     assert (k / "trust").read_text(encoding="utf-8").split() == [sha[n] for n in trust if n in kept]
     assert not list(tmp.iterdir())  # the split certificates are removed
+
+
+# security find-certificate [-a] [-Z] -c NAME KEYCHAIN for the CAs in $K/keychain: the first
+# match only, or every one with -a, and with -Z its SHA-1
+FIND_STUB = r"""
+security() {
+  local all= hash= h
+  [ "$1" = find-certificate ] || return 1
+  shift
+  while [ "$1" != -c ]; do
+    case $1 in -a) all=1 ;; -Z) hash=1 ;; *) return 1 ;; esac
+    shift
+  done
+  [ "$2 $3" = "tamamo capture /Library/Keychains/System.keychain" ] || return 1
+  for h in $(cat "$K/keychain"); do
+    echo 'keychain: "/Library/Keychains/System.keychain"'
+    [ -z "$hash" ] || echo "SHA-1 hash: $h"
+    echo '    "labl"<blob>="tamamo capture test"'
+    [ -n "$all" ] || break
+  done
+}
+"""
+
+
+@needs_bash
+def test_docs_0_6_1_lists_every_kept_ca_with_its_sha1(tmp_path):
+    # the command that the docs give to see the CAs that the loop kept
+    text = DOCS.read_text(encoding="utf-8")
+    m = re.search(r"Then `(security find-certificate [^`]*)` lists the CAs that the loop kept, each with its SHA-1",
+                  text)
+    assert m, "the sentence after the loop"
+    kept = [hashlib.sha1(ssl.PEM_cert_to_DER_cert(pem)).hexdigest().upper() for pem in (TEST_CA, TEST_CA_2)]
+    (tmp_path / "keychain").write_text("".join(h + "\n" for h in kept), encoding="utf-8", newline="\n")
+    proc = run_probe(FIND_STUB + m.group(1), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                     env=dict(os.environ, K=tmp_path.as_posix()))
+    assert proc.returncode == 0, proc.stderr
+    assert re.findall(r"^SHA-1 hash: (\S+)$", proc.stdout, re.M) == kept, proc.stdout
+
+
+# a certificate whose name copies that of TEST_CA_2 and holds a command and an escape
+# sequence (CN tamamo capture test 2, O $(touch pwned) ESC [2J), made like TEST_CA
+TEST_CA_LOOKALIKE = """-----BEGIN CERTIFICATE-----
+MIIB0TCCAXegAwIBAgIUOLYuarNIpVqSadd3uNUSfebVPMEwCgYIKoZIzj0EAwIw
+PTEeMBwGA1UEAwwVdGFtYW1vIGNhcHR1cmUgdGVzdCAyMRswGQYDVQQKDBIkKHRv
+dWNoIHB3bmVkKRtbMkowIBcNMjYxMjIxMjExMDAyWhgPMjEyNjExMjcyMTEwMDJa
+MD0xHjAcBgNVBAMMFXRhbWFtbyBjYXB0dXJlIHRlc3QgMjEbMBkGA1UECgwSJCh0
+b3VjaCBwd25lZCkbWzJKMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEoFR2NpEj
+0C/Phtzv5aOh00jqJkjK6BpI4BxNrIMub8E1i/sDrVxwd+S4VgdcriHmWFovEbRC
+7Wr3ukeWHn1P0KNTMFEwHQYDVR0OBBYEFHw5j0TZZmHHYnvXcuE3FpB8Y3EwMB8G
+A1UdIwQYMBaAFHw5j0TZZmHHYnvXcuE3FpB8Y3EwMA8GA1UdEwEB/wQFMAMBAf8w
+CgYIKoZIzj0EAwIDSAAwRQIhANgw7M9MfB+o+VZvSy8RwcMOgKg0jOhzsnXglPml
+n6gIAiBbpxSE8hFbfroM5FNyoyZAWpgysCt3JESCh5DHE2w+8Q==
+-----END CERTIFICATE-----
+"""
+# security, sudo, plutil, PlistBuddy and openssl (without the \r of Git's openssl on Windows)
+# for the docs' blocks that check the administrator trust settings. trust-settings-export
+# writes $K/trust.plist. find-certificate -a -Z -p prints the certificates named in
+# $K/search (the search list) or, for the system roots, in $K/roots, each one $K/<name>.pem
+# after its SHA-256 and SHA-1, or before them if $K/after exists. remove-trusted-cert adds
+# the SHA-1 of its file to $K/removed, trust-settings-import writes the keys of its file
+# to $K/imported, and PlistBuddy deletes an entry, which is on one line in trust.plist.
+DOCS_TRUST_STUBS = r"""
+openssl() { command openssl "$@" | tr -d '\r'; return "${PIPESTATUS[0]}"; }
+fingerprint() { openssl x509 -in "$2" -noout -fingerprint "-$1" | sed 's/.*=//; s/://g'; }
+items() {
+  local n
+  for n in $(cat "$1"); do
+    [ -e "$K/after" ] || echo "SHA-256 hash: $(fingerprint sha256 "$K/$n.pem")
+SHA-1 hash: $(fingerprint sha1 "$K/$n.pem")"
+    cat "$K/$n.pem"
+    [ ! -e "$K/after" ] || echo "SHA-256 hash: $(fingerprint sha256 "$K/$n.pem")
+SHA-1 hash: $(fingerprint sha1 "$K/$n.pem")"
+  done
+}
+security() {
+  case "$1 $2" in
+    "trust-settings-export -d") cp "$K/trust.plist" "$3" ;;
+    "find-certificate -a")
+      if [ "$*" = "find-certificate -a -Z -p" ]; then items "$K/search"
+      elif [ "$*" = "find-certificate -a -Z -p /System/Library/Keychains/SystemRootCertificates.keychain" ]; then
+        items "$K/roots"
+      else return 1
+      fi ;;
+    "remove-trusted-cert -d") fingerprint sha1 "$3" >> "$K/removed" ;;
+    "trust-settings-import -d") grep -Eo '<key>[0-9A-F]{40}</key>' "$3" | sed -E 's#</?key>##g' > "$K/imported" ;;
+    *) return 1 ;;
+  esac
+}
+sudo() { "$@"; }
+plutil() { [ "$1 $2 $3 $4" = "-convert xml1 -o -" ] && cat "$5"; }
+PlistBuddy() {
+  local h=${2#Delete :trustList:}
+  grep -q "<key>$h</key>" "$3" || { echo "Delete: Entry, \":trustList:$h\", Does Not Exist" >&2; return 1; }
+  grep -v "<key>$h</key>" "$3" > "$3.new" && mv "$3.new" "$3"
+}
+"""
+NOT_A_KEY = "0123456789ABCDEF0123456789ABCDEF01234567"
+
+
+@needs_bash
+@pytest.mark.parametrize("chosen,after", [
+    ("a", False), ("b", False), ("c", False), ("c", True), ("d", False), ("absent", False),
+], ids=["system-root", "twice-in-keychains", "lookalike", "lookalike-hash-after-pem", "in-no-keychain",
+        "not-in-the-settings"])
+def test_docs_0_6_1_trust_settings_are_removed_by_sha1(tmp_path, chosen, after):
+    # the blocks of docs/development.md that list the administrator trust settings and
+    # remove one, as a user runs them: only the certificate with the SHA-1 that the user
+    # copied loses its trust setting, a name never reaches the shell, and a certificate in
+    # no keychain is removed from the exported settings, which are imported again.
+    # a: a system root; b: TEST_CA_2, in two keychains; c: a lookalike of b, listed first;
+    # d: a trust setting whose certificate is in no keychain
+    section = "If you ran apple_capture.sh from tamamo 0.6.1"
+    listing, remove, reimport = (docs_block(section, needle).replace("/usr/libexec/PlistBuddy", "PlistBuddy")
+                                 for needle in ("trust-settings-export", "unknown.pem", "trust-settings-import"))
+    pems = {"a": TEST_CA, "b": TEST_CA_2, "c": TEST_CA_LOOKALIKE, "d": TEST_CA_3}
+    sha = {name: hashlib.sha1(ssl.PEM_cert_to_DER_cert(pem)).hexdigest().upper() for name, pem in pems.items()}
+    sha["absent"] = "F" * 40
+    k, tmp = tmp_path / "k", tmp_path / "tmp"
+    k.mkdir()
+    tmp.mkdir()
+    for name, pem in pems.items():
+        (k / f"{name}.pem").write_text(pem, encoding="utf-8", newline="\n")
+    for name, text in (("search", "c b b\n"), ("roots", "a\n")):
+        (k / name).write_text(text, encoding="utf-8", newline="\n")
+    if after:
+        (k / "after").write_text("", encoding="utf-8")
+    # a string that looks like a key is no key: plutil -convert xml1 escapes its brackets
+    entries = "".join(f"\t\t<key>{sha[n]}</key><dict><key>note</key><string>&lt;key&gt;{NOT_A_KEY}&lt;/key&gt;"
+                      "</string></dict>\n" for n in "abcd")
+    (k / "trust.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n\t<key>trustList</key>\n\t<dict>\n'
+        f"{entries}\t</dict>\n\t<key>trustVersion</key>\n\t<integer>1</integer>\n</dict>\n</plist>\n",
+        encoding="utf-8", newline="\n")
+    found = chosen in "abc" and not after
+    assert remove.startswith("h='<SHA-1>'\n"), remove
+    probe = DOCS_TRUST_STUBS + listing + remove.replace("<SHA-1>", sha[chosen], 1) + ("" if found else reimport)
+    proc = run_probe(probe, cwd=tmp_path, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                     env=dict(os.environ, PATH=tool_path(), K=k.as_posix(), TMPDIR=tmp.as_posix()))
+    lines = proc.stdout.splitlines()
+    # the list: each SHA-1, and below it the names of its certificate, escaped
+    assert [line for line in lines if re.fullmatch("[0-9A-F]{40}", line)] == [sha[n] for n in "abcd"], proc.stdout
+    if not after:  # (with the SHA-1 after the PEM, the names below are of the wrong certificates)
+        below = {n: lines[lines.index(sha[n]) + 1:lines.index(sha[n]) + 3] for n in "abc"}
+        assert "tamamo capture test," not in below["a"][0] and "tamamo capture test" in below["a"][0]
+        assert "tamamo capture test 2" in below["b"][0] and "tamamo capture test 2" in below["c"][0], below
+        assert below["c"][0].endswith("$(touch pwned)\\1B[2J"), below  # ESC as \1B
+    assert "\x1b" not in proc.stdout
+    assert lines[lines.index(sha["d"]) + 1] == "  in no keychain"
+    assert not list(tmp_path.rglob("pwned"))
+    # the removal: by the SHA-1 only, never of another certificate
+    removed = k / "removed"
+    assert (removed.read_text(encoding="utf-8").split() if removed.exists() else []) == (
+        [sha[chosen]] if found else []), proc.stdout + proc.stderr
+    if found:
+        assert next(tmp.glob("*/unknown.pem")).read_text(encoding="utf-8") == pems[chosen]
+        assert "no certificate" not in proc.stdout
+    else:
+        assert f"no certificate with the SHA-1 {sha[chosen]} in the keychains" in lines
+    imported = k / "imported"
+    if chosen == "absent":  # not in the file: nothing is imported
+        assert not imported.exists()
+        assert f'Delete: Entry, ":trustList:{sha[chosen]}", Does Not Exist' in proc.stderr
+    elif not found:
+        assert imported.read_text(encoding="utf-8").split() == [sha[n] for n in "abcd" if n != chosen]
+    else:
+        assert not imported.exists()
+    assert proc.returncode == (1 if chosen == "absent" else 0), proc.stdout + proc.stderr
 
 
 def test_android_flags_set_before_the_change():

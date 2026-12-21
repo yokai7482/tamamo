@@ -130,13 +130,19 @@ rule_restore() {  # 1 if the saved rule could not be written back: RULE stays 1
 sim_delete() {
   local d ids=$UDID
   if [ -z "$ids" ] && [ -n "$SIM_NAME" ]; then
-    ids=$(xcrun simctl list devices -j | python3 -c '
+    # a list that failed or that Ctrl+C ended (xcrun too: pipefail) is not one without the
+    # simulator: it may be left
+    if ! ids=$(set -o pipefail; xcrun simctl list devices -j | python3 -c '
 import json, sys
 for devices in json.load(sys.stdin)["devices"].values():
     for d in devices:
         if d["name"] == sys.argv[1]:
             print(d["udid"])
-' "$SIM_NAME")
+' "$SIM_NAME"); then
+      ids=
+      undo_failed "the simulator $SIM_NAME, if simctl create made it: the simulators could not be listed to look for it; to delete it, run:
+xcrun simctl delete $SIM_NAME"
+    fi
   fi
   for d in $ids; do
     xcrun simctl shutdown "$d" 2>/dev/null  # fails if it is not booted
@@ -160,8 +166,11 @@ cleanup() {  # undoes what the steps below did; each step sets its flag first
     else
       case $certs in
         *"SHA-1 hash: $CA_SHA1"*)
-          rule_allow
-          if sudo security remove-trusted-cert -d "$WORK/ca.pem"; then
+          if ! rule_allow; then
+            # not tried without allow: it would fail, or ask in a dialog
+            undo_failed "the CA (SHA-1 $CA_SHA1) and its trust setting, which stay in the System keychain: the rule com.apple.trust-settings.admin could not be set to allow; to remove them, run in Terminal on the Mac, where a dialog asks for an administrator's password:
+sudo security remove-trusted-cert -d \"$WORK/ca.pem\" && sudo security delete-certificate -Z $CA_SHA1 /Library/Keychains/System.keychain"
+          elif sudo security remove-trusted-cert -d "$WORK/ca.pem"; then
             rule_restore
             sudo security delete-certificate -Z "$CA_SHA1" /Library/Keychains/System.keychain ||
               undo_failed "the CA in the System keychain (SHA-1 $CA_SHA1)"
@@ -186,7 +195,12 @@ sudo security authorizationdb write com.apple.trust-settings.admin < \"$WORK/rul
   fi
   [ -n "$TMP_STATE" ] && rm -rf "$TMP_STATE"
   if [ "$KEEP" = 1 ]; then
-    echo "kept $WORK: the saved rule, the CA and /etc/hosts from before the run"
+    # what it holds: the saved rule (not if the rule could not be read), the CA, /etc/hosts
+    local f kept=
+    for f in "rule.plist:the saved rule" "ca.pem:the CA" "hosts.before:/etc/hosts from before the run"; do
+      [ -s "$WORK/${f%%:*}" ] && kept="$kept, ${f#*:} (${f%%:*})"
+    done
+    echo "kept $WORK${kept:+: ${kept#, }}"
   elif [ -n "$WORK" ]; then
     rm -rf "$WORK"
   fi
@@ -225,7 +239,9 @@ for V in ${DOWNLOAD[@]+"${DOWNLOAD[@]}"}; do
     *) echo "::warning::iOS $V: the Simulator runtime is still missing after the download (download-$V.txt)" ;;
   esac
 done
-{ sw_vers; uname -m; xcodebuild -version; xcrun simctl list runtimes; } > "$OUT/env.txt" 2>&1
+# a subshell, not a group: cleanup, which a signal runs once it ends, writes to the
+# script's output, not to env.txt
+( sw_vers; uname -m; xcodebuild -version; xcrun simctl list runtimes ) > "$OUT/env.txt" 2>&1
 # the host name, unless /etc/hosts has it already
 if ! awk -v h="$HOST" '{ sub(/#.*/, ""); for (i = 2; i <= NF; i++) if ($i == h) found = 1 }
                       END { exit !found }' /etc/hosts; then

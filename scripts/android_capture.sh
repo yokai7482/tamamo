@@ -190,12 +190,14 @@ wait_done() {  # wait_done PREVIOUS_COUNT SECONDS
 }
 version() { dsh dumpsys package "$1" | grep -m1 versionName | sed 's/.*versionName=//'; }
 
-{
+# a subshell, not a group: cleanup, which a signal runs once it ends, writes to the
+# script's output, not to env.txt
+(
   for p in ro.build.version.release ro.build.version.sdk ro.build.type ro.build.fingerprint \
            ro.product.cpu.abi ro.product.cpu.abilist; do echo "$p=$(dsh getprop $p)"; done
   for p in com.android.chrome com.google.android.webview com.android.webview; do echo "$p $(version $p)"; done
   dsh pm list packages | grep -i -e chrom -e webview
-} > "$OUT/env.txt" 2>&1
+) > "$OUT/env.txt" 2>&1
 cat "$OUT/env.txt"
 
 # the CA as a user CA (Chrome trusts those; okhttp and HttpURLConnection load ca.pem)
