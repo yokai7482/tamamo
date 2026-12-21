@@ -540,6 +540,38 @@ def test_a_failed_write_leaves_both_files(out, monkeypatch, tmp_path, logs, prof
     assert sorted(p.name for p in tmp_path.iterdir()) == ["h3profiles.json", "profiles.py"]
 
 
+def test_a_temporary_file_that_cannot_be_removed_is_named(out, monkeypatch, tmp_path, logs, profiles_py, capsys):
+    # the write fails and a temporary file cannot be removed either: the message still
+    # says that nothing was written, and that a file named above is left
+    before = profiles_py.read_bytes()
+    replace, unlink = os.replace, os.unlink
+
+    def held(src, dst):
+        if Path(dst) == profiles_py:
+            raise PermissionError(13, "held by another process", str(dst))
+        replace(src, dst)
+
+    def stuck(path, *args, **kwargs):
+        if Path(path) not in (out, profiles_py):
+            raise PermissionError(13, "in use", str(path))
+        unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", held)
+    monkeypatch.setattr(os, "unlink", stuck)
+    logs.entries["safari_ios_27.2"] = built("safari_ios_27.2", client_hello=other_hello("safari_ios_27.2"))
+    with pytest.raises(SystemExit) as exc:
+        run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(out))
+    assert str(exc.value).endswith(
+        "held by another process; nothing written (a temporary file named above is left)")
+    assert out.read_text(encoding="utf-8") == STORED_TEXT
+    assert profiles_py.read_bytes() == before
+    left = [p for p in tmp_path.iterdir() if p.name not in ("h3profiles.json", "profiles.py")]
+    assert left
+    err = capsys.readouterr().err
+    for temp in left:
+        assert f"{temp}: could not remove the temporary file: " in err
+
+
 def test_a_failed_rollback_raises_the_first_error(out, monkeypatch, tmp_path, logs, profiles_py, capsys):
     # profiles.py cannot be replaced, and the JSON, replaced already, cannot get its old
     # contents back: not "nothing written", but the error itself, and what is left

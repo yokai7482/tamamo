@@ -481,7 +481,10 @@ func (s *Session) do(req *http.Request) (*http.Response, error) {
 	}
 	// while the call runs, a cancel only cancels it: the engine releases the upload once
 	// it has it, and ending the upload before that would fail the call as an unknown upload
-	stop := context.AfterFunc(ctx, func() { native.Cancel(requestID) })
+	// (one Cancel per request: a second one, after the body has ended, would leave the
+	// engine a tombstone for nothing)
+	cancel := sync.OnceFunc(func() { native.Cancel(requestID) })
+	stop := context.AfterFunc(ctx, cancel)
 	res := native.CallRaw(input, body.data)
 	s.requests.Delete(requestID)
 	if _, failed := res["errorKind"]; failed {
@@ -516,11 +519,12 @@ func (s *Session) do(req *http.Request) (*http.Response, error) {
 		// the caller may never read or close (at once if the context is done already):
 		// after it cancels the request, so that the engine does not report the closed
 		// upload as the request's error. One hook does both, in that order, in place of
-		// the call's: AfterFunc runs two hooks in no fixed order, and a second Cancel
-		// after the body has ended would leave the engine a tombstone for nothing.
+		// the call's: AfterFunc runs two hooks in no fixed order. When the call's hook
+		// has started already (stop returns false), this one does not cancel again but
+		// waits for that Cancel to return (sync.OnceFunc), and then ends the upload.
 		stop()
 		stopUpload := context.AfterFunc(ctx, func() {
-			native.Cancel(requestID)
+			cancel()
 			endUpload()
 		})
 		sb.stop = func() bool {
