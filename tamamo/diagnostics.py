@@ -27,7 +27,8 @@ TRACE_VERSION = 1
 
 # constructor options that shape the ClientHello / HTTP layer. Not part of a profile:
 # proxy, udp_proxy, proxy_auth, proxy_verify, proxy_cert, trust_env, no_proxy, timeout, cookies,
-# verify, cert, local_address, resolve, dns, max_content_size (environment, secrets or limits, not identity)
+# verify, cert, local_address, resolve, dns, max_content_size (environment, secrets or limits, not identity),
+# tcp_syn (it needs a driver and administrator rights on the machine that loads the profile)
 _IDENTITY_OPTIONS = (
     "client_identifier", "client_os", "header_style", "http_version", "random_tls_extension_order",
     "header_order", "force_http1", "disable_http3", "disable_session_tickets", "tls_resumption", "server_name_overwrite",

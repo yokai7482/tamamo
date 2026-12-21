@@ -124,6 +124,7 @@ The options have the names of the Python `Session` parameters in camelCase and s
 | `httpVersion` | `http_version` | `'auto'`, `'1.1'`, `'2'` or `'3'` |
 | `resolve` | `resolve` | Host name to IP address(es), used instead of DNS |
 | `dns` | `dns` | A DNS-over-HTTPS URL or a DNS server address |
+| `tcpSyn` | `tcp_syn` | The OS whose TCP SYN the connections send (`'profile'`, `'windows'`, `'macos'`, `'ios'`, `'linux'` or `'android'`); Windows only, see [Send the TCP SYN of another OS](tcp-syn.md) |
 | `localAddress` | `local_address` | The local IP address to connect from |
 | `maxContentSize` | `max_content_size` | Largest response body in bytes |
 

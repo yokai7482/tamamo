@@ -438,6 +438,12 @@ func (r *hopRouter) transportFor(u *url.URL) (*hopTransport, error) {
 		// redirected to https://
 		return nil, newRouteError(u, "session_configuration", entry.Error)
 	}
+	if proxy != "" {
+		if t, _ := synTargetFrom(r.raw); t != nil {
+			// every hop through a proxy, http:// ones too: the proxy opens the connection
+			return nil, newRouteError(u, "session_configuration", errSynProxy.Error())
+		}
+	}
 	if proxy == r.first {
 		r.last = nil
 		return nil, nil

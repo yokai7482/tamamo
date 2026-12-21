@@ -123,7 +123,7 @@ Two different profiles differ in many fields. For example, `chrome_152` and `fir
 
 ## Check the TCP/IP fingerprint
 
-A server can read the operating system from the first packet of a connection, the TCP SYN: its TTL, its window, and the TCP options and their order. FoxIO JA4T, p0f, and Zardaxt classify clients this way. The SYN comes from the operating system that opens the connection, which is your host, your proxy, or your VPN exit. tamamo does not change it, so a profile that claims Windows can arrive in a Linux SYN. For why tamamo does not change the SYN, see [The TCP/IP fingerprint comes from your OS](limitations.md#the-tcpip-fingerprint-comes-from-your-os).
+A server can read the operating system from the first packet of a connection, the TCP SYN: its TTL, its window, and the TCP options and their order. FoxIO JA4T, p0f, and Zardaxt classify clients this way. The SYN comes from the operating system that opens the connection, which is your host, your proxy, or your VPN exit. By default, tamamo does not change it, so a profile that claims Windows can arrive in a Linux SYN. For why, see [The TCP/IP fingerprint comes from your OS](limitations.md#the-tcpip-fingerprint-comes-from-your-os). On Windows, the `tcp_syn` option sends the SYN of another OS. See [Send the TCP SYN of another OS](tcp-syn.md).
 
 `tamamo.tcp_fingerprint()` compares the SYN with the OS that the profile claims. Without `echo_url`, it sends nothing. It reads the TCP settings of this host and reports the SYN that the host is expected to send:
 
@@ -170,8 +170,9 @@ syn = tamamo.parse_syn(packet)
 print(syn["ja4t"], syn["layout"], syn["initial_ttl"])   # 64240_2-1-3-1-1-4_1460_8 mss,nop,ws,nop,nop,sok 128
 ```
 
-If the verdict is `differs`, the fix is outside tamamo:
+If the verdict is `differs`, use one of these fixes:
 
+* On Windows, pass `tcp_syn="profile"` to send the SYN of the OS that the profile claims. It needs the WinDivert driver and administrator rights. See [Send the TCP SYN of another OS](tcp-syn.md). With the option, the report shows the SYN that it sends.
 * Run tamamo on a host with the OS that the profile claims, or pick a profile for the OS you have.
 * Send the requests through a proxy or a VPN whose exit runs the OS that the profile claims.
 * On Windows with TCP timestamps turned on, turn them off as administrator: `netsh int tcp set global timestamps=disabled`. Stock Windows sends no timestamps.
@@ -378,6 +379,7 @@ The result is a dictionary with these keys.
 | --- | --- |
 | `profile` | The profile name. |
 | `claimed_os`, `claimed_os_note` | The OS family that the profile claims: `windows`, `macos`, `ios`, `linux`, or `android`. The note explains a special case, such as Tor, or is `None`. |
+| `tcp_syn` | The OS whose SYN the `tcp_syn` option sends, or `None`. With it and without `echo_url`, `checks` compare that SYN instead of the SYN of this host. |
 | `expected` | What that OS sends: `os`, `initial_ttl`, `df`, `ip_id`, `timestamps`, `sack_permitted`, `ecn_setup`, `layouts`, `wscale`, `window`, `p0f_layout`, `notes`, and `ja4t`, a list of the typical JA4T values with their source. |
 | `host` | This host: `os`, `platform`, `settings` (the TCP settings that tamamo could read without administrator rights), `expected` (the SYN that the host is expected to send, with its `ja4t`), and `note`. On Windows, the settings are TCP timestamps, ECN, and the receive window auto-tuning level, read from `netsh` when its labels are in English, from the registry, or from `Get-NetTCPSetting`. A setting that cannot be read stays `None`, and the parts of the expected SYN that depend on it are `None` too, never the stock values: the timestamps decide the option layout and the JA4T, and an auto-tuning level other than `normal` leaves the window scale unknown. `note` says why. On Linux, the expected window comes from the default of `net.ipv4.tcp_rmem`. |
 | `route` | `proxy` (without credentials), `source` (where the proxy setting comes from), `udp_proxy`, and `notes`. |

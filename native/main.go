@@ -1036,7 +1036,9 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
   localAddr = la
   options = append(options, tls_client.WithLocalAddr(*localAddr))
  }
- hr, hrErr := sessionResolverFrom(rawPayload, dohClient{profile: profile, roots: roots, insecure: in.InsecureSkipVerify, timeoutMs: timeoutMs, localAddr: localAddr})
+ syn, synErr := sessionSynFrom(rawPayload, in.ProxyUrl)
+ if synErr != nil { return nil, sessionId, false, src.NewTLSClientError(synErr) }
+ hr, hrErr := sessionResolverFrom(rawPayload, dohClient{profile: profile, roots: roots, insecure: in.InsecureSkipVerify, timeoutMs: timeoutMs, localAddr: localAddr, syn: syn})
  if hrErr != nil { return nil, sessionId, false, src.NewTLSClientError(hrErr) }
  options = withHostLookup(options, transportOpts, hr)
  proxyUrl := ""
@@ -1059,7 +1061,7 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
  sp, spErr := sessionProxyFrom(rawPayload, proxyUrl)
  if spErr != nil { return nil, sessionId, false, src.NewTLSClientError(spErr) }
  if sp != nil && sp.auth != nil { sp.auth.resolver = hr } // Negotiate: the proxy's canonical name through hr
- dialOpts, d, dialErr := transportDialOptions(proxyUrl, sp, timeoutMs, localAddr, keepUpstream, sink, hr)
+ dialOpts, d, dialErr := transportDialOptions(proxyUrl, sp, timeoutMs, localAddr, keepUpstream, sink, hr, syn)
  if dialErr != nil { return nil, sessionId, false, src.NewTLSClientError(dialErr) }
  options = append(options, dialOpts...)
  sessionDialer, captured = d, d != nil
@@ -1078,7 +1080,7 @@ func buildJa3Client(in src.RequestInput, rawPayload []byte, sessionId string) (t
   if in.ServerNameOverwrite != nil { strict.serverName = *in.ServerNameOverwrite }
   if adv != nil { strict.ech = adv.echConfigList }
  }
- if layerErr := applySessionLayer(client, extras.layer(), strict, plainConfig{proxyUrl: proxyUrl, proxy: sp, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond, resolver: hr}); layerErr != nil { return nil, sessionId, false, src.NewTLSClientError(layerErr) }
+ if layerErr := applySessionLayer(client, extras.layer(), strict, plainConfig{proxyUrl: proxyUrl, proxy: sp, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond, resolver: hr, syn: syn}); layerErr != nil { return nil, sessionId, false, src.NewTLSClientError(layerErr) }
  if captured { helloSinks.Store(client, sink) }
  if hr != nil { sessionResolvers.Store(client, hr) }
 
@@ -1197,6 +1199,10 @@ func upstreamClient(in src.RequestInput, rawPayload []byte, proxyUrl string) (tl
   if err == nil { err = fmt.Errorf("resolve, dns: need tls_client_identifier or ja3_string") }
   return nil, "", false, src.NewTLSClientError(err)
  }
+ if t, err := synTargetFrom(rawPayload); err != nil || t != nil {
+  if err == nil { err = synErrorf("needs tls_client_identifier or ja3_string") }
+  return nil, "", false, src.NewTLSClientError(err)
+ }
  sp, spErr := sessionProxyFrom(rawPayload, proxyUrl)
  if spErr != nil { return nil, "", false, src.NewTLSClientError(spErr) }
  // built following redirects, so that upstream code never switches the session's
@@ -1288,7 +1294,9 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
   if resolveErr != nil { return nil, sessionId, false, src.NewTLSClientError(resolveErr) }
   localAddr = la
  }
- hr, hrErr := sessionResolverFrom(rawPayload, dohClient{profile: profile, roots: roots, insecure: in.InsecureSkipVerify, timeoutMs: timeoutMs, localAddr: localAddr})
+ syn, synErr := sessionSynFrom(rawPayload, in.ProxyUrl)
+ if synErr != nil { return nil, sessionId, false, src.NewTLSClientError(synErr) }
+ hr, hrErr := sessionResolverFrom(rawPayload, dohClient{profile: profile, roots: roots, insecure: in.InsecureSkipVerify, timeoutMs: timeoutMs, localAddr: localAddr, syn: syn})
  if hrErr != nil { return nil, sessionId, false, src.NewTLSClientError(hrErr) }
  options = withHostLookup(options, transportOpts, hr)
  sink := &helloSink{}
@@ -1303,7 +1311,7 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
  if spErr != nil { return nil, sessionId, false, src.NewTLSClientError(spErr) }
  if sp != nil && sp.auth != nil { sp.auth.resolver = hr } // Negotiate: the proxy's canonical name through hr
  dialOpts, sessionDialer, dialErr := transportDialOptions(proxyUrl, sp, timeoutMs, localAddr,
-  keepUpstream, sink, hr)
+  keepUpstream, sink, hr, syn)
  if dialErr != nil { return nil, sessionId, false, src.NewTLSClientError(dialErr) }
  captured := sessionDialer != nil
  options = append(options, dialOpts...)
@@ -1333,7 +1341,7 @@ func createPatchedClient(in src.RequestInput, rawPayload []byte) (tls_client.Htt
    cachePolicy: sessionCachePolicyFor(in.TLSClientIdentifier)}
   if in.ServerNameOverwrite != nil { strict.serverName = *in.ServerNameOverwrite }
  }
- if layerErr := applySessionLayer(tlsClient, extras.layer(), strict, plainConfig{proxyUrl: proxyUrl, proxy: sp, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond, resolver: hr}); layerErr != nil { return nil, sessionId, false, src.NewTLSClientError(layerErr) }
+ if layerErr := applySessionLayer(tlsClient, extras.layer(), strict, plainConfig{proxyUrl: proxyUrl, proxy: sp, localAddr: localAddr, dialTimeout: time.Duration(timeoutMs) * time.Millisecond, resolver: hr, syn: syn}); layerErr != nil { return nil, sessionId, false, src.NewTLSClientError(layerErr) }
  if captured { helloSinks.Store(tlsClient, sink) }
  if hr != nil { sessionResolvers.Store(tlsClient, hr) }
 

@@ -938,6 +938,7 @@ type dohClient struct {
 	insecure  bool
 	timeoutMs int
 	localAddr *net.TCPAddr
+	syn       *tcpSyn // the session's tcp_syn: the DoH server sees the same SYN as the targets
 }
 
 // sessionResolvers: client -> its *hostResolver, closed with the session.
@@ -1010,7 +1011,7 @@ func (c dohClient) build(static *hostResolver) (tls_client.HttpClient, error) {
 	if c.localAddr != nil {
 		nd.LocalAddr = c.localAddr
 	}
-	dialer := static.contextDialer(nd)
+	dialer := c.syn.contextDialer(static, nd)
 	options := []tls_client.HttpClientOption{
 		tls_client.WithClientProfile(c.profile),
 		tls_client.WithTimeoutMilliseconds(c.timeoutMs),

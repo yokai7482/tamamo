@@ -434,6 +434,40 @@ TCP_SIGNATURES: dict[str, dict[str, Any]] = {
 }
 OS_FAMILIES = tuple(TCP_SIGNATURES)
 
+#: The SYN that ``tcp_syn=`` sends per family (native/tcpsyn.go synTargets): the family's
+#: option layout, initial TTL, IP ID and timestamps, a window scale of its range (never
+#: above the kernel's: a lower one only makes the server count less window than there is),
+#: and a SYN window: ``"kept"`` (the kernel's), ``"mss"`` (the largest multiple of the MSS
+#: up to 65535) or a number. MSS and the timestamp values stay the kernel's; ECN on the SYN
+#: is removed unless ``ecn_kept`` (Apple sends it, the others do not).
+SYN_TARGETS: dict[str, dict[str, Any]] = {
+    "windows": {"initial_ttl": 128, "options": "2-1-3-1-1-4", "wscale": 8, "window": "kept", "timestamps": False,
+                "ip_id": "nonzero", "ecn_kept": False},
+    "macos": {"initial_ttl": 64, "options": "2-1-3-1-1-8-4-0-0", "wscale": 6, "window": 65535, "timestamps": True,
+              "ip_id": "zero", "ecn_kept": True},
+    "ios": {"initial_ttl": 64, "options": "2-1-3-1-1-8-4-0-0", "wscale": 6, "window": 65535, "timestamps": True,
+            "ip_id": "zero", "ecn_kept": True},
+    "linux": {"initial_ttl": 64, "options": "2-4-8-1-3", "wscale": 7, "window": "mss", "timestamps": True,
+              "ip_id": "nonzero", "ecn_kept": False},
+    "android": {"initial_ttl": 64, "options": "2-4-8-1-3", "wscale": 8, "window": 65535, "timestamps": True,
+                "ip_id": "nonzero", "ecn_kept": False},
+}
+
+
+def syn_expected(family: str, host: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The SYN ``tcp_syn=family`` sends on Ethernet (MSS 1460), in the shape of
+    :func:`host_stack`'s ``expected``. ``host``: :func:`host_stack` (the kernel's window
+    and ECN, which the rewrite may keep)."""
+    target, kernel = SYN_TARGETS[family], (host or {}).get("expected") or {}
+    window = target["window"]
+    if window == "kept": window = kernel.get("window") or 64240
+    elif window == "mss": window = 65535 // 1460 * 1460
+    layout = [int(kind) for kind in target["options"].split("-")]
+    return {"initial_ttl": target["initial_ttl"], "df": True, "ip_id": target["ip_id"], "options": target["options"],
+            "wscale": target["wscale"], "window": window, "mss": 1460, "timestamps": target["timestamps"],
+            "sack_permitted": True, "ecn_setup": kernel.get("ecn_setup") if target["ecn_kept"] else "none",
+            "ja4t": ja4t(window, layout, 1460, target["wscale"])}
+
 
 def profile_os_family(profile: str | None = None, client_os: str | None = None) -> dict[str, Any]:
     """The OS family a profile claims: ``{"os": ..., "note": ...}``. The family is the
@@ -797,6 +831,11 @@ def _explain(report: Mapping[str, Any]) -> tuple[str, list[str]]:
                 "the OS the profile claims, is unknown.")
         advice.append("Pass echo_url= (an echo server you run, for example scripts/syn_echo.py on a VPS) to see "
                       "the SYN this host sends.")
+    elif report.get("tcp_syn"):
+        text = (f"Expected, not observed: with tcp_syn='{report['tcp_syn']}' this host sends the SYN of "
+                f"{_osName(report['tcp_syn'])}, which {'fits' if verdict == 'match' else 'does not fit'} {claimed}, "
+                f"the OS the profile claims{'' if verdict == 'match' else ': ' + ', '.join(differing) + ' differ'}. "
+                "A VPN or a system-wide proxy changes what the target sees; check with echo_url=.")
     else:
         text = (f"Expected, not observed: this {_osName(host['os'])} host should send a SYN that "
                 f"{'fits' if verdict == 'match' else 'does not fit'} {claimed}, the OS the profile claims"
@@ -808,12 +847,20 @@ def _explain(report: Mapping[str, Any]) -> tuple[str, list[str]]:
                 and report["claimed_os"] not in ("linux", "android"):
             advice.append("The option order 2-4-8-1-3 is Linux's: the SYN comes from a Linux stack "
                           "(a proxy, a VPN exit or the host).")
-        if basis == "observed" or host.get("os") != report["claimed_os"]:
+        synOs = report.get("tcp_syn")
+        if synOs and synOs != report["claimed_os"]:
+            advice.append(f"tcp_syn='{synOs}' sends the SYN of {_osName(synOs)}, not of {claimed}; "
+                          "tcp_syn='profile' sends the one of the profile's OS.")
+        elif synOs:
+            advice.append(f"tcp_syn sent the SYN of {claimed}, and the target saw another: something on the path "
+                          "(a VPN, a NAT or a proxy that rewrites the SYN) changed it.")
+        elif basis == "observed" or host.get("os") != report["claimed_os"]:
             advice.append(f"Run on a host with {claimed}, or route the traffic through a proxy or VPN exit that "
-                          f"runs {claimed}. tamamo does not rewrite the SYN: that needs packet rewriting with "
-                          "administrator rights, and a partial change is easier to spot than none.")
+                          f"runs {claimed}. On Windows, tcp_syn='profile' sends the SYN of {claimed} through the "
+                          "WinDivert driver (administrator rights; docs/tcp-syn.md).")
     settings = host.get("settings") or {}
-    if host.get("os") == "windows" and report["claimed_os"] == "windows" and settings.get("timestamps") and not route["proxy"]:
+    if host.get("os") == "windows" and report["claimed_os"] == "windows" and settings.get("timestamps") \
+            and not route["proxy"] and not report.get("tcp_syn"):
         advice.append("Stock Windows sends no TCP timestamps and this host does. As administrator: "
                       "netsh int tcp set global timestamps=disabled")
     mss = (observed or {}).get("mss")
@@ -836,11 +883,15 @@ def tcp_fingerprint(profile: Any = None, /, *, echo_url: str | None = None, **se
     ``/classify?detail=1`` service) and the SYN it reports is compared (``basis``
     ``"observed"``).
 
-    Returns ``profile``, ``claimed_os``, ``claimed_os_note``, ``expected`` (the table entry
+    With ``tcp_syn=`` (or a session that has it) the expected SYN is the one it sends
+    instead of this host's (:func:`syn_expected`).
+
+    Returns ``profile``, ``claimed_os``, ``claimed_os_note``, ``tcp_syn`` (the OS whose SYN
+    ``tcp_syn=`` sends, or ``None``), ``expected`` (the table entry
     of the claimed OS), ``host`` (:func:`host_stack`), ``route``, ``observed``, ``basis``,
     ``checks`` (per field: ``expected``, ``actual``, ``verdict`` ``match`` / ``differs`` /
     ``unknown``), ``verdict``, ``explanation`` and ``advice``."""
-    from . import _SESSION_OPTIONS, AsyncSession, Session, SessionConfigurationError, _checkOptions
+    from . import _SESSION_OPTIONS, _SYN_PROXY, AsyncSession, Session, SessionConfigurationError, _checkOptions, _tcpSyn
     owned = core = None
     if isinstance(profile, (Session, AsyncSession)):
         if session_options: raise SessionConfigurationError("pass session options or a session, not both")
@@ -855,6 +906,9 @@ def tcp_fingerprint(profile: Any = None, /, *, echo_url: str | None = None, **se
     try: claimed = profile_os_family(name, clientOs)
     except ValueError as exc: raise SessionConfigurationError(str(exc)) from None
     family = claimed["os"]
+    if core is not None: synOs = core.tcp_syn
+    else: synOs = _tcpSyn(session_options.get("tcp_syn"), client_os=family,
+                          identifier=None if session_options.get("ja3_string") else name or "")
 
     observed = None
     if echo_url is not None:
@@ -880,6 +934,9 @@ def tcp_fingerprint(profile: Any = None, /, *, echo_url: str | None = None, **se
             if entry: proxy, source = entry
     else:
         proxy, source = _optionRoute(session_options)
+    if synOs and proxy:  # as a session with tcp_syn= refuses that route
+        raise SessionConfigurationError(_SYN_PROXY + ("" if source in (None, "proxy=") else
+                                                      f" (the proxy comes from {source}; trust_env=False ignores it)"))
     if core is not None: udpProxy, httpVersion = core.udp_proxy, core.http_version
     else: udpProxy, httpVersion = session_options.get("udp_proxy"), session_options.get("http_version")
 
@@ -894,8 +951,10 @@ def tcp_fingerprint(profile: Any = None, /, *, echo_url: str | None = None, **se
     host = host_stack()
     if observed is not None:
         basis, actual, ipVersion = "observed", _summary(observed), observed.get("ip_version", 4)
-    elif proxy or host["expected"] is None:
+    elif proxy or (host["expected"] is None and not synOs):
         basis, actual, ipVersion = "unknown", None, 4
+    elif synOs:
+        basis, actual, ipVersion = "expected, not observed", syn_expected(synOs, host), 4
     else:
         basis, actual, ipVersion = "expected, not observed", host["expected"], 4
     checks = _checks(actual, family, ipVersion)
@@ -907,7 +966,7 @@ def tcp_fingerprint(profile: Any = None, /, *, echo_url: str | None = None, **se
     else: verdict = "match"
     sig = TCP_SIGNATURES[family]
     report: dict[str, Any] = {
-        "profile": name or None, "claimed_os": family, "claimed_os_note": claimed["note"],
+        "profile": name or None, "claimed_os": family, "claimed_os_note": claimed["note"], "tcp_syn": synOs,
         "expected": {"os": family, "ja4t": [dict(v, source=SOURCES[v["source"]]) for v in sig["variants"]],
                      **{k: sig[k] for k in ("initial_ttl", "df", "ip_id", "timestamps", "sack_permitted",
                                             "p0f_layout", "notes")},
@@ -946,6 +1005,8 @@ def format_report(report: Mapping[str, Any], width: int = 100) -> str:
         lines.append(f"This host         {host['platform']}: no table entry")
     if host.get("note"): lines.extend(textwrap.wrap(host["note"], width, initial_indent=" " * 18,
                                                     subsequent_indent=" " * 18))
+    if report.get("tcp_syn"):
+        lines.append(f"tcp_syn           the SYN of {_osName(report['tcp_syn'])}, not this host's (WinDivert)")
     lines.append(f"Route             {'proxy ' + route['proxy'] if route['proxy'] else 'direct (no proxy configured)'}"
                  + (f" from {route['source']}" if route["source"] and route["source"] != "proxy=" else ""))
     observed = report["observed"]
@@ -956,7 +1017,8 @@ def format_report(report: Mapping[str, Any], width: int = 100) -> str:
                      f"({by}{', client ' + str(observed['client']) if observed.get('client') else ''})")
     lines.append(f"Basis             {report['basis']}")
     lines.append("")
-    seen = {"observed": "target saw", "unknown": "target sees"}.get(report["basis"], "host sends (expected)")
+    seen = {"observed": "target saw", "unknown": "target sees"}.get(
+        report["basis"], "tcp_syn sends (expected)" if report.get("tcp_syn") else "host sends (expected)")
     rows = [("Field", f"{_osName(report['claimed_os'])} sends", seen, "verdict")]
     rows += [(_FIELD_LABELS[c["field"]], _show(c["expected"]) + (f" or {c['or']}" if c.get("or") else ""), _show(c["actual"]),
               c["verdict"] + (" (path)" if c["kind"] == "path" else "")) for c in report["checks"]]

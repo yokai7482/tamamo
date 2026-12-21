@@ -48,7 +48,7 @@ const SESSION_DEFAULTS = {
   h2SettingsOrder: null, connectionFlow: 0, pseudoHeaderOrder: null, priorityFrames: null, headerPriority: null,
   fillCustomWithChromeDefaults: true, tlsExtensionOrder: null, echConfigList: null, grease: null, pskMode: null,
   udpProxy: null, proxyAuth: 'basic', proxyVerify: null, proxyCert: null, trustEnv: true, noProxy: null,
-  keyShareData: null, headerStyle: null, keepAlpn: false, maxContentSize: null, retries: 0,
+  keyShareData: null, headerStyle: null, keepAlpn: false, maxContentSize: null, retries: 0, tcpSyn: null,
 };
 const SESSION_OPTIONS = new Set([...Object.keys(SESSION_DEFAULTS), 'clientIdentifier']);
 const REQUEST_OPTIONS = new Set(['params', 'body', 'json', 'form', 'files', 'headers', 'cookies', 'timeout', 'proxy',
@@ -238,6 +238,8 @@ class Session {
     this.localAddress = o.localAddress;
     this.resolve = opts.resolveMap(o.resolve);
     this.dns = opts.dnsServer(o.dns);
+    this.tcpSyn = opts.tcpSyn(o.tcpSyn, { profile: ja3String === null ? this.clientIdentifier : null, clientOs: this.clientOs });
+    if (this.tcpSyn !== null && proxy !== null) throw new SessionConfigurationError(opts.SYN_PROXY);
     // advanced ClientHello controls (iOS CFNetwork-class fingerprints)
     if (o.tlsExtensionOrder !== null) {
       if (ja3String === null) throw new SessionConfigurationError('tlsExtensionOrder requires ja3String');
@@ -439,6 +441,7 @@ class Session {
         }),
       };
       try {
+        if (this.tcpSyn !== null && route) throw new SessionConfigurationError(opts.SYN_PROXY);
         opts.checkProtocol({
           httpVersion: this.httpVersion, forceHttp1: this.forceHttp1, disableHttp3: this.disableHttp3,
           keepAlpn: this.keepAlpn, udpProxy: this.udpProxy, proxy: route, alpn: null,
@@ -465,6 +468,7 @@ class Session {
     const [routed, source] = this._route(url, proxy);
     try {
       const alpn = this.custom ? this.custom.alpnProtocols || null : null;
+      if (this.tcpSyn !== null && routed) throw new SessionConfigurationError(opts.SYN_PROXY);
       opts.checkProtocol({
         httpVersion: this.httpVersion, forceHttp1: this.forceHttp1, disableHttp3: this.disableHttp3, keepAlpn: this.keepAlpn,
         udpProxy: this.udpProxy, proxy: (tls === null ? opts.tlsUrl(url) : tls) ? routed : null, alpn,
@@ -613,6 +617,7 @@ class Session {
     if (this._certId !== null) payload.certId = this._certId;
     if (this.resolve) payload.resolve = this.resolve;
     if (this.dns) payload.dns = this.dns;
+    if (this.tcpSyn) payload.tcpSyn = this.tcpSyn;
     const allowRedirects = o.allowRedirects !== false;
     const routes = allowRedirects ? this._redirectRoutes(o.proxy) : null;
     if (routes !== null) payload.redirectRoutes = routes;

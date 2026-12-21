@@ -1408,6 +1408,12 @@ func classifyError(err error, ctl *reqControl) (kind, stage string) {
 	if errors.As(err, &routeErr) {
 		return routeErr.kind, "request"
 	}
+	var synErr *synError
+	if errors.As(err, &synErr) {
+		// tcp_syn could not send the target's SYN: the setup's or this host's, not the
+		// server's, and another try meets it again
+		return "configuration", "connect"
+	}
 	var locationErr *http.LocationError // a Location that is not a URL: as one that names no host
 	if errors.As(err, &locationErr) {
 		return "invalid_request", "request"

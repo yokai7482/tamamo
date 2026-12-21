@@ -115,6 +115,7 @@ tamamo --tcp-fingerprint -p chrome_160 -x socks5://127.0.0.1:1080 http://203.0.1
 | `--describe` | Prints what the profile sends as JSON: JA3, JA4, the HTTP/2 fingerprint, and the request headers in wire order. Takes `-p`, `-H`, `-A`, `-e`, `-u`, `--http1.1`, and `--http2`, and no URL. See [`describe()` reference](diagnostics.md#describe-reference). |
 | `--tcp-fingerprint` | Compares the TCP SYN with the OS that the profile claims and prints a report. Without a URL, nothing is sent, and the report shows the SYN that this host is expected to send. A URL names a SYN echo server, such as `scripts/syn_echo.py`, and one request goes to it with the other options, such as `-x`. See [Check the TCP/IP fingerprint](diagnostics.md#check-the-tcpip-fingerprint). |
 | `--tcp-fingerprint-json` | The same report as JSON. See [`tcp_fingerprint()` reference](diagnostics.md#tcp_fingerprint-reference). |
+| `--tcp-syn OS` | Sends the TCP SYN of `OS`: `profile` (the OS that the profile claims), `windows`, `macos`, `ios`, `linux`, or `android`. Windows only, with the WinDivert driver and administrator rights, and not through a proxy. With `--tcp-fingerprint`, the report shows that SYN. See [Send the TCP SYN of another OS](tcp-syn.md). |
 | `-V`, `--version` | Prints the tamamo version, the Python version, and the native library with its Go version and build revision. |
 
 ## Verbose output

@@ -61,6 +61,7 @@ type Session struct {
 	disableHTTP3          bool
 	resolve               map[string][]string
 	dns                   string
+	tcpSyn                string // the OS whose SYN the connections send ("": the kernel's)
 	maxContentSize        int64
 	timeouts              Timeouts
 
@@ -231,6 +232,12 @@ func newSession(opts []Option) (*Session, error) {
 	}
 	if s.dns, err = dnsServer(cfg.dns); err != nil {
 		return nil, err
+	}
+	if s.tcpSyn, err = tcpSynTarget(cfg.tcpSyn, cfg.custom == nil, s.os); err != nil {
+		return nil, err
+	}
+	if s.tcpSyn != "" && s.proxy != "" {
+		return nil, configError("%s", synProxyMessage)
 	}
 	if s.udpProxy != "" {
 		l := strings.ToLower(s.udpProxy)

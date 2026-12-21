@@ -277,6 +277,9 @@ func (s *Session) buildRequest(req *http.Request, order []string, timeouts Timeo
 	if s.dns != "" {
 		p["dns"] = s.dns
 	}
+	if s.tcpSyn != "" {
+		p["tcpSyn"] = s.tcpSyn
+	}
 	var routes map[string]any
 	if s.followRedirects {
 		routes = s.redirectRoutes()
@@ -513,8 +516,11 @@ func (s *Session) flags(route, source string, tls bool) (transportFlags, *Error)
 	if tls {
 		checked = route
 	}
-	if err := checkProtocol(s.httpVersion, s.forceHTTP1, s.disableHTTP3, s.keepALPN, s.udpProxy, checked,
-		s.alpn()); err != nil {
+	err := s.checkSynRoute(route)
+	if err == nil {
+		err = checkProtocol(s.httpVersion, s.forceHTTP1, s.disableHTTP3, s.keepALPN, s.udpProxy, checked, s.alpn())
+	}
+	if err != nil {
 		if source != "" {
 			err.Message += fmt.Sprintf(" (the proxy comes from %s; trust_env=False ignores it)", source)
 		}
@@ -568,8 +574,11 @@ func (s *Session) redirectRoutes() map[string]any {
 	for route := range routes {
 		entry := map[string]any{"sessionId": s.sessionIDFor(route),
 			"flags": s.transportFlagsFor(carriesQuic(route, s.udpProxy)).payload()}
-		if err := checkProtocol(s.httpVersion, s.forceHTTP1, s.disableHTTP3, s.keepALPN, s.udpProxy, route,
-			nil); err != nil { // the hops that meet it are https:// ones
+		err := s.checkSynRoute(route)
+		if err == nil {
+			err = checkProtocol(s.httpVersion, s.forceHTTP1, s.disableHTTP3, s.keepALPN, s.udpProxy, route, nil)
+		}
+		if err != nil { // the hops that meet it are https:// ones
 			msg := err.Message
 			if tlsSource != nil && tlsSource.url == route {
 				msg += fmt.Sprintf(" (the proxy comes from %s; trust_env=False ignores it)", tlsSource.name)

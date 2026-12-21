@@ -37,6 +37,7 @@ These pages explain how to choose and control what tamamo sends on the wire.
 * [HTTP/1.1, HTTP/2, and HTTP/3](protocols.md): protocol selection, ALPN, h2c, and QUIC.
 * [Custom TLS fingerprints](custom-tls.md): build a ClientHello from a JA3 string and low-level TLS and HTTP/2 options.
 * [Diagnostics and fingerprint checks](diagnostics.md): read the JA3, JA4, and Akamai fingerprints, compare them, and trace requests. [Check the TCP/IP fingerprint](diagnostics.md#check-the-tcpip-fingerprint): whether the SYN fits the OS your profile claims.
+* [Send the TCP SYN of another OS](tcp-syn.md): on Windows, start each connection with the SYN of the OS that the profile claims, through the WinDivert driver.
 * [Conformance](conformance.md): each profile and protocol layer checked against its recording, with the evidence and the JA3, JA4, Akamai, and JA4H fingerprints.
 * [How tamamo compares with other clients](comparison.md): what tamamo and other Python clients that impersonate Chrome send, compared field by field with the real Chrome build they name.
 

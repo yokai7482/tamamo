@@ -301,6 +301,7 @@ Each keyword of the Python `Session` has a Go option:
 | `local_address` | `WithLocalAddress(addr)` |
 | `resolve` | `WithResolve(map[string][]string{...})` |
 | `dns` | `WithDNS(server)` |
+| `tcp_syn` | `WithTCPSyn(os)` |
 | `proxy` | `WithProxy(url)` |
 | `proxy_auth` | `WithProxyAuth(scheme)` |
 | `proxy_verify=False` | `WithProxyVerify(false)` |

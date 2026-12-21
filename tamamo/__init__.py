@@ -224,6 +224,29 @@ def _resolveMap(resolve: Any) -> dict[str, list[str]] | None:
     return out or None
 
 
+_SYN_OSES = ("android", "ios", "linux", "macos", "windows")
+# the same words as native/tcpsyn.go errSynProxy
+_SYN_PROXY = "tcp_syn: the target sees the SYN of the proxy, not this host's; tcp_syn needs a direct connection"
+
+
+def _tcpSyn(value: Any, *, identifier: str | None, client_os: str) -> str | None:
+    """tcp_syn=: the OS whose TCP SYN the session's connections send (docs/tcp-syn.md):
+    "profile" (the profile's client_os), an OS name, or None (this host's own SYN).
+    identifier: the session's profile, None for ja3_string."""
+    if value is None: return None
+    name = value.strip().lower() if isinstance(value, str) else None
+    if name not in (*_SYN_OSES, "profile"):
+        raise SessionConfigurationError(f"tcp_syn must be 'profile', one of {', '.join(_SYN_OSES)}, or None; got {value!r}")
+    if sys.platform != "win32":
+        raise SessionConfigurationError("tcp_syn works on Windows only (through the WinDivert driver); "
+                                        "on this OS the SYN is the kernel's, see docs/tcp-syn.md")
+    if name != "profile": return name
+    if identifier is None:
+        raise SessionConfigurationError("tcp_syn='profile' needs a client_identifier; with ja3_string name the OS, "
+                                        "e.g. tcp_syn='windows'")
+    return client_os
+
+
 def _dnsServer(dns: Any) -> str | None:
     """dns=: a DNS-over-HTTPS URL (https://...; a {?dns} template sends GET) or the IP
     address of a DNS server ("8.8.8.8", "[2001:4860:4860::8888]:53")."""
@@ -2007,6 +2030,7 @@ class _Core:
                  force_http1: bool = False, disable_http3: bool = False, disable_session_tickets: bool = False,
                  tls_resumption: bool | None = None, server_name_overwrite: str | None = None, local_address: str | None = None,
                  resolve: Mapping[str, str | Sequence[str]] | None = None, dns: str | None = None,
+                 tcp_syn: str | None = None,
                  ja3_string: str | None = None, supported_signature_algorithms: Sequence[str | int] | None = None,
                  key_share_curves: Sequence[str | int] | None = None, supported_versions: Sequence[str | int] | None = None,
                  alpn_protocols: Sequence[str] | None = None, alps_protocols: Sequence[str] | None = None,
@@ -2082,6 +2106,9 @@ class _Core:
         self._tls_resumption_option = tls_resumption
         self.server_name_overwrite, self.local_address = server_name_overwrite, local_address
         self.resolve, self.dns = _resolveMap(resolve), _dnsServer(dns)
+        self.tcp_syn = _tcpSyn(tcp_syn, identifier=None if ja3_string else self.client_identifier,
+                               client_os=self.client_os)
+        if self.tcp_syn is not None and proxy: raise SessionConfigurationError(_SYN_PROXY)
         # advanced ClientHello controls (iOS CFNetwork-class fingerprints)
         if tls_extension_order is not None:
             if ja3_string is None: raise SessionConfigurationError("tls_extension_order requires ja3_string")
@@ -2184,15 +2211,17 @@ class _Core:
         self._forgotten.atexit = False  # the process is ending anyway
 
     # -- transport identity -------------------------------------------------
-    def _withDns(self, payload: dict[str, Any]) -> None:
-        """resolve= and dns= into a request's payload (they shape the native session)."""
+    def _withConnectOptions(self, payload: dict[str, Any]) -> None:
+        """resolve=, dns= and tcp_syn= into a request's payload (they shape how the native
+        session connects)."""
         if self.resolve: payload["resolve"] = self.resolve
         if self.dns: payload["dns"] = self.dns
+        if self.tcp_syn: payload["tcpSyn"] = self.tcp_syn
 
     def _transportMark(self) -> tuple[Any, ...]:
         return (self.client_identifier, self.random_tls_extension_order, self.http_version, self.proxy,
                 self._verifyOn, self._caId, self.force_http1, self.disable_http3, self.disable_session_tickets, self.tls_resumption,
-                self.server_name_overwrite, self.local_address, json.dumps(self.resolve, sort_keys=True), self.dns,
+                self.server_name_overwrite, self.local_address, json.dumps(self.resolve, sort_keys=True), self.dns, self.tcp_syn,
                 self.grease, self.psk_mode,
                 tuple(self.tls_extension_order or ()), self.ech_config_list, self.udp_proxy,
                 self.header_style, self.keep_alpn, json.dumps(self.custom, sort_keys=True),
@@ -2265,6 +2294,7 @@ class _Core:
                 httpVer, force_http1=self.force_http1, disable_http3=self.disable_http3,
                 header_style=self.header_style, quic=_carriesQuic(route, self.udp_proxy))}
             try:
+                if self.tcp_syn is not None and route: raise SessionConfigurationError(_SYN_PROXY)
                 _checkProtocol(http_version=httpVer, force_http1=self.force_http1,
                                disable_http3=self.disable_http3, keep_alpn=self.keep_alpn,
                                udp_proxy=self.udp_proxy, proxy=route, alpn=None)
@@ -2413,7 +2443,7 @@ class _Core:
                                 udp_proxy=self.udp_proxy, want_fingerprint=True,
                                 header_style=self.header_style, keep_alpn=self.keep_alpn)
         if self._certId is not None: payload["certId"] = self._certId
-        self._withDns(payload)
+        self._withConnectOptions(payload)
         routes = self._redirectRoutes(proxy) if allow_redirects else None
         if routes is not None: payload["redirectRoutes"] = routes
         if any(route.lower().startswith(("http://", "https://"))
@@ -2540,6 +2570,7 @@ class _Core:
         if isinstance(url, str): url = _browserUrl(url)
         routed, source = self._route(url, proxy)
         try:
+            if self.tcp_syn is not None and routed: raise SessionConfigurationError(_SYN_PROXY)
             return _validateTransport(http_version=self.http_version, force_http1=self.force_http1,
                                       disable_http3=self.disable_http3, proxy=routed,
                                       client_identifier=self._h3Identity(), keep_alpn=self.keep_alpn,
@@ -2668,6 +2699,7 @@ class SessionOptions(_SharedOptions, total=False):
     local_address: str | None
     resolve: Mapping[str, str | Sequence[str]] | None
     dns: str | None
+    tcp_syn: str | None
     ja3_string: str | None
     supported_signature_algorithms: Sequence[str | int] | None
     key_share_curves: Sequence[str | int] | None
@@ -2883,6 +2915,10 @@ class Session(_FixedTransport):
     @property
     def client_os(self) -> str: return self._core.client_os
     @property
+    def tcp_syn(self) -> str | None:
+        """The OS whose TCP SYN the connections send (``tcp_syn=``), or None for this host's own."""
+        return self._core.tcp_syn
+    @property
     def cookies(self) -> CookieJar: return self._core.cookies
     @property
     def headers(self) -> dict[str, str]: return self._core.headers
@@ -2941,6 +2977,10 @@ class AsyncSession(_FixedTransport):
     def header_style(self) -> str: return self._core.header_style
     @property
     def client_os(self) -> str: return self._core.client_os
+    @property
+    def tcp_syn(self) -> str | None:
+        """The OS whose TCP SYN the connections send (``tcp_syn=``), or None for this host's own."""
+        return self._core.tcp_syn
     @property
     def cookies(self) -> CookieJar: return self._core.cookies
     @property

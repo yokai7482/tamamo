@@ -1112,6 +1112,7 @@ async function connect(session, url, options = {}) {
   if (session._certId !== null && session._certId !== undefined) payload.certId = session._certId;
   if (session.resolve) payload.resolve = session.resolve;
   if (session.dns) payload.dns = session.dns;
+  if (session.tcpSyn) payload.tcpSyn = session.tcpSyn;
   if (requestProxy && /^https?:\/\//i.test(requestProxy)) {
     payload.proxyAuth = session.proxyAuth;
     payload.proxyVerify = session._proxyVerify === null ? session._verifyOn : session._proxyVerify;

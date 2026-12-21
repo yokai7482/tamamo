@@ -347,7 +347,7 @@ def _connect(core: "_Core", url: str, *, headers: Any = None, cookies: Any = Non
                             local_address=core.local_address, custom=core.custom, request_header_order=None,
                             udp_proxy=core.udp_proxy, header_style=core.header_style, keep_alpn=core.keep_alpn)
     if core._certId is not None: payload["certId"] = core._certId
-    core._withDns(payload)
+    core._withConnectOptions(payload)
     if requestProxy and requestProxy.lower().startswith(("http://", "https://")):
         payload["proxyAuth"] = core.proxy_auth
         payload["proxyVerify"] = core._verifyOn if core._proxyVerify is None else core._proxyVerify

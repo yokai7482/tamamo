@@ -30,6 +30,7 @@ type plainRoutes struct {
 	localAddr   *net.TCPAddr
 	dialTimeout time.Duration
 	resolver    *hostResolver // resolve= / dns= (nil: the system resolver)
+	syn         *tcpSyn       // tcp_syn (nil: the kernel's SYN)
 	layer       httpLayer
 	jar         http.CookieJar
 	h2cOf       func() http.RoundTripper // nil: the session cannot speak h2c
@@ -52,10 +53,11 @@ type plainConfig struct {
 	// 30 s when unset
 	dialTimeout time.Duration
 	resolver    *hostResolver // resolve= / dns=
+	syn         *tcpSyn       // tcp_syn (nil: the kernel's SYN)
 }
 
 func newPlainRoutes(client interface{ GetCookieJar() http.CookieJar }, cfg plainConfig, layer httpLayer, inner http.RoundTripper) *plainRoutes {
-	p := &plainRoutes{proxyUrl: cfg.proxyUrl, proxy: cfg.proxy, localAddr: cfg.localAddr, dialTimeout: cfg.dialTimeout, resolver: cfg.resolver, layer: layer, jar: client.GetCookieJar()}
+	p := &plainRoutes{proxyUrl: cfg.proxyUrl, proxy: cfg.proxy, localAddr: cfg.localAddr, dialTimeout: cfg.dialTimeout, resolver: cfg.resolver, syn: cfg.syn, layer: layer, jar: client.GetCookieJar()}
 	if p.dialTimeout <= 0 {
 		p.dialTimeout = 30 * time.Second
 	}
@@ -120,7 +122,7 @@ func (p *plainRoutes) transport(h2c bool) (http.RoundTripper, error) {
 		if p.localAddr != nil {
 			d.LocalAddr = p.localAddr
 		}
-		t.DialContext = p.resolver.contextDialer(d).DialContext
+		t.DialContext = p.syn.contextDialer(p.resolver, d).DialContext
 		if strings.HasPrefix(strings.ToLower(p.proxyUrl), "socks") && p.dial != nil {
 			t.Proxy, t.DialContext = nil, p.dial
 		}

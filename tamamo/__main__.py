@@ -120,6 +120,8 @@ def _parser() -> _Parser:
     tcp.add_argument("--tcp-fingerprint", action="store_true",
                      help="compare the TCP SYN with the profile's OS; a URL names a SYN echo server")
     tcp.add_argument("--tcp-fingerprint-json", action="store_true", help="the same report as JSON")
+    t.add_argument("--tcp-syn", metavar="OS", help="send the TCP SYN of OS (profile, windows, macos, ios, linux, "
+                                                  "android); Windows, WinDivert and administrator rights, see docs/tcp-syn.md")
     t.add_argument("-V", "--version", action="store_true", help="print the tamamo and native library versions")
     return p
 
@@ -476,6 +478,7 @@ class _Transfer:
         if args.cert: options["cert"] = (args.cert, args.key) if args.key else args.cert
         if args.resolve: options["resolve"] = _resolveMap(args.resolve)
         if args.doh_url: options["dns"] = args.doh_url
+        if args.tcp_syn: options["tcp_syn"] = args.tcp_syn
         if args.max_filesize: options["max_content_size"] = args.max_filesize
         return options
 

@@ -14,10 +14,12 @@ These limitations concern what tamamo does not imitate.
 
 Tools such as FoxIO JA4T, p0f, and Zardaxt can still tell your client from the browser by the TCP SYN, the first packet of a connection: its TTL, TCP window size, and TCP options. These values are set by the operating system that opens the connection, not by the profile. That system is your host, or your proxy or VPN exit if you use one. A profile that claims Windows on a Linux host arrives in a Linux SYN.
 
-tamamo does not change the SYN, for two reasons:
+By default, tamamo does not change the SYN, for two reasons:
 
-* A program without administrator rights can set a few values per socket, but not the order of the TCP options. The TTL is one. The receive buffer (`SO_RCVBUF`), set before the connection, changes the window and the window scale. On Windows, `TCP_TIMESTAMPS` turns TCP timestamps on or off for one socket, which adds or removes option 8. tamamo sets none of these. Windows sends MSS, NOP, window scale, NOP, NOP, SACK permitted; Linux sends MSS, SACK permitted, timestamps, NOP, window scale. Only a packet filter driver or raw sockets with root can rewrite this order.
+* A program without administrator rights can set a few values per socket, but not the order of the TCP options. The TTL is one. The receive buffer (`SO_RCVBUF`), set before the connection, changes the window and the window scale. On Windows, `TCP_TIMESTAMPS` turns TCP timestamps on or off for one socket, which adds or removes option 8. Windows sends MSS, NOP, window scale, NOP, NOP, SACK permitted; Linux sends MSS, SACK permitted, timestamps, NOP, window scale. Only a packet filter driver or raw sockets with root can rewrite this order.
 * A partial change is worse than none. A Linux SYN with the TTL of Windows is a combination that no real operating system sends, and a classifier can flag it as a tool. A plain Linux SYN at least looks like a real Linux client.
+
+On Windows, the `tcp_syn` option changes the whole SYN through the WinDivert packet filter driver, in a program that runs as administrator. It also sets the TTL and TCP timestamps of every packet of the connection. The packets after the SYN stay the TCP of Windows. See [Send the TCP SYN of another OS](tcp-syn.md). On other operating systems, tamamo has no such option.
 
 To check what the target sees, use [`tcp_fingerprint()`](diagnostics.md#check-the-tcpip-fingerprint). To match a browser at this level, run tamamo on the same OS as the client you imitate, or send the requests through a proxy or a VPN whose exit runs that OS.
 

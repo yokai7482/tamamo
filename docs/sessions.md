@@ -320,6 +320,7 @@ These parameters control proxies, timeouts, certificates, and limits.
 | `local_address` | `str` | `None` | Local address for outgoing TCP connections, `"IP:port"`. Port `0` means any port. QUIC is not bound. |
 | `resolve` | `dict` | `None` | Addresses of host names, `{"host": "IP"}` or `{"host": ["IP", ...]}`, used instead of DNS. See [Resolve host names yourself](proxies.md#resolve-host-names-yourself). |
 | `dns` | `str` | `None` | DNS server for the names not in `resolve`: a DNS over HTTPS URL (`"https://1.1.1.1/dns-query"`) or a DNS server address (`"8.8.8.8"`, `"IP:port"`). |
+| `tcp_syn` | `str` | `None` | The OS whose TCP SYN the session's connections send: `"profile"` (the OS that the profile claims), `"windows"`, `"macos"`, `"ios"`, `"linux"`, or `"android"`. Windows only, with the WinDivert driver and administrator rights, and not through a proxy. See [Send the TCP SYN of another OS](tcp-syn.md). |
 | `max_content_size` | `int` | `None` | Maximum size of the decompressed response body in bytes. A larger body raises `ResponseTooLarge`. |
 | `retries` | `int` or `Retry` | `0` | Automatic retries of failed requests. |
 

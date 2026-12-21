@@ -135,6 +135,12 @@ export interface SessionOptions {
   resolve?: Record<string, string | readonly string[]> | Map<string, string | readonly string[]> | null;
   /** A DNS-over-HTTPS URL or the IP address of a DNS server. */
   dns?: string | null;
+  /**
+   * Send the TCP SYN of another OS on every connection ('profile': the profile's OS).
+   * Windows only, through the WinDivert 2.2 driver named by TAMAMO_WINDIVERT, in a process
+   * that runs as administrator; not with a proxy. See docs/tcp-syn.md.
+   */
+  tcpSyn?: 'profile' | 'windows' | 'macos' | 'ios' | 'linux' | 'android' | null;
   maxContentSize?: number | null;
   ja3String?: string | null;
   supportedSignatureAlgorithms?: readonly string[] | null;
@@ -391,6 +397,8 @@ export class Session {
   readonly profile: string;
   readonly clientIdentifier: string;
   readonly clientOs: string | null;
+  /** The OS whose TCP SYN the connections send (tcpSyn), or null for this host's own. */
+  readonly tcpSyn: 'windows' | 'macos' | 'ios' | 'linux' | 'android' | null;
   readonly httpVersion: HttpVersion;
   /** The proxy as scheme://host:port, without its user name and password. */
   readonly proxy: string | null;

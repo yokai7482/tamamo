@@ -154,6 +154,30 @@ function dnsServer(dns) {
   throw new SessionConfigurationError(`dns must be an https:// DNS-over-HTTPS URL or the IP address of a DNS server, not ${repr(dns)}`);
 }
 
+const SYN_OSES = ['android', 'ios', 'linux', 'macos', 'windows'];
+// a proxied route cannot carry a tcpSyn session's connections (native/tcpsyn.go errSynProxy)
+const SYN_PROXY = "tcpSyn: the target sees the SYN of the proxy, not this host's; tcpSyn needs a direct connection";
+
+/** tcpSyn: the OS whose TCP SYN the session's connections send (tamamo _tcpSyn,
+ * docs/tcp-syn.md): 'profile' (the profile's clientOs), an OS name, or null (this host's
+ * own SYN). profile: the session's profile, null for ja3String. */
+function tcpSyn(value, { profile, clientOs }) {
+  if (value === null || value === undefined) return null;
+  const name = typeof value === 'string' ? value.trim().toLowerCase() : null;
+  if (name !== 'profile' && !SYN_OSES.includes(name)) {
+    throw new SessionConfigurationError(`tcpSyn must be 'profile', one of ${SYN_OSES.join(', ')}, or null; got ${repr(value)}`);
+  }
+  if (process.platform !== 'win32') {
+    throw new SessionConfigurationError("tcpSyn works on Windows only (through the WinDivert driver); "
+      + "on this OS the SYN is the kernel's, see docs/tcp-syn.md");
+  }
+  if (name !== 'profile') return name;
+  if (profile === null) {
+    throw new SessionConfigurationError("tcpSyn: 'profile' needs a profile; with ja3String name the OS, e.g. tcpSyn: 'windows'");
+  }
+  return clientOs;
+}
+
 /** A proxy URL, checked before any request. "" means no proxy. */
 function proxyUrl(value, option = 'proxy') {
   if (value === null || value === undefined || value === '') return value;
@@ -491,5 +515,5 @@ module.exports = {
   PROXY_SCHEMES, repr, typeName, shownProxy, ipText, ipv6Text, isAscii, resolveMap, dnsServer, proxyUrl, proxyAuth,
   caFile, certFile, verifyOption, proxyVerifyOption, urlProblem, TimeoutConfig, timeoutConfig, ms,
   IDEMPOTENT_METHODS, Retry, retryAfter, retryPolicy, version, carriesQuic, tlsUrl, transportFlags,
-  checkProtocol, InvalidRequestError,
+  checkProtocol, InvalidRequestError, SYN_OSES, SYN_PROXY, tcpSyn,
 };

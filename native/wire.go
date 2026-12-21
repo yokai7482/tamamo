@@ -166,7 +166,12 @@ func sinkFor(client tls_client.HttpClient) *helloSink {
 //
 // hr: the names of resolve= and dns= (nil: the system resolver); with a proxy only the
 // proxy's own name, and the target of socks4://, which the proxy does not resolve.
-func transportDialOptions(proxyUrl string, sp *sessionProxy, timeoutMs int, localAddr *net.TCPAddr, keepUpstreamProxy bool, sink *helloSink, hr *hostResolver) ([]tls_client.HttpClientOption, proxy.ContextDialer, error) {
+//
+// syn: the session's tcp_syn (nil: none), for direct connections only.
+func transportDialOptions(proxyUrl string, sp *sessionProxy, timeoutMs int, localAddr *net.TCPAddr, keepUpstreamProxy bool, sink *helloSink, hr *hostResolver, syn *tcpSyn) ([]tls_client.HttpClientOption, proxy.ContextDialer, error) {
+	if syn != nil && proxyUrl != "" {
+		return nil, nil, errSynProxy
+	}
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 	var cd *captureDialer
 	factory := func(inner proxy.ContextDialer) tls_client.HttpClientOption {
@@ -230,7 +235,7 @@ func transportDialOptions(proxyUrl string, sp *sessionProxy, timeoutMs int, loca
 		if localAddr != nil {
 			nd.LocalAddr = localAddr
 		}
-		opt := factory(hr.contextDialer(nd))
+		opt := factory(syn.contextDialer(hr, nd))
 		return []tls_client.HttpClientOption{opt}, cd, nil
 	}
 }

@@ -85,6 +85,7 @@ type config struct {
 	timeouts              Timeouts
 	resolve               map[string][]string
 	dns                   string
+	tcpSyn                string
 	httpVersion           string
 	forceHTTP1            bool
 	disableHTTP3          bool
@@ -182,6 +183,12 @@ func WithResolve(hosts map[string][]string) Option {
 // WithDNS resolves host names through a DNS-over-HTTPS URL ("https://...", a {?dns}
 // template sends GET) or a DNS server's IP address ("8.8.8.8", "[2001:db8::1]:53").
 func WithDNS(server string) Option { return func(c *config) { c.dns = server } }
+
+// WithTCPSyn sends the TCP SYN of another OS on every connection the session opens
+// (tcp_syn=): "profile" (the profile's OS), "windows", "macos", "ios", "linux" or
+// "android". Windows only, through the WinDivert 2.2 driver that TAMAMO_WINDIVERT names,
+// in a process that runs as administrator; not with a proxy. See docs/tcp-syn.md.
+func WithTCPSyn(os string) Option { return func(c *config) { c.tcpSyn = os } }
 
 // WithHTTPVersion selects the HTTP version: "auto" (the default: HTTP/2 or HTTP/1.1
 // by ALPN, HTTP/3 where the server announces it), "1.1", "2" or "3".
