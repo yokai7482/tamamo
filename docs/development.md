@@ -430,52 +430,59 @@ The current script warns when it finds the rule at `allow`. To undo the rest, ru
      { security find-certificate -a -Z -p
        security find-certificate -a -Z -p /System/Library/Keychains/SystemRootCertificates.keychain
      } | awk -v h="$1" '
-       /^SHA-1 hash:/ { f = ($3 "" == h) }
+       /^SHA-1 hash:/ { f = ($3 "" == toupper(h)) }
        f && !n && /^-----BEGIN CERTIFICATE-----$/ { p = 1 }
        p { print }
        p && /^-----END CERTIFICATE-----$/ { p = 0; n = 1 }
        /^-----END CERTIFICATE-----$/ { f = 0 }'
    }
-   ts() {  # the trust settings of the SHA-1 $1, or with $2 = .N one of them, or .N.KEY its KEY
+   ts() {  # the trust settings of the entry $1, or with $2 = .N one of them, or .N.KEY its KEY
      plutil -extract "trustList.$1.trustSettings$2" xml1 -o - "$t/admin-trust.plist" 2>/dev/null
    }
-   plutil -convert xml1 -o - "$t/admin-trust.plist" | grep -Eo '<key>[0-9A-Fa-f]{40}</key>' |
-     sed -E 's#</?key>##g' | tr a-f A-F | while read -r h; do
+   plutil -extract trustList xml1 -o - "$t/admin-trust.plist" |
+     sed -n 's#^[[:blank:]]<key>\([0-9A-Za-z]\{1,\}\)</key>$#\1#p' | while read -r h; do
        echo "$h"
-       cert "$h" | openssl x509 -noout -subject -issuer -nameopt oneline 2>/dev/null || echo "  in no keychain"
-       if ts "$h" > /dev/null; then
-         r= i=0
-         while ts "$h" ".$i" > /dev/null; do  # one result for each setting, 1 where it has none
-           v=$(ts "$h" ".$i.kSecTrustSettingsResult" | sed -n 's#^[[:space:]]*<integer>\([0-9]*\)</integer>$#\1#p')
-           r="$r ${v:-1}" i=$((i + 1))
-         done
-         echo "  results:${r:- 1 (no settings)}"
+       if echo "$h" | grep -Eqx '[0-9A-Fa-f]{40}'; then
+         cert "$h" | openssl x509 -noout -subject -issuer -nameopt oneline 2>/dev/null || echo "  in no keychain"
        else
-         echo "  results: could not be read"
+         echo "  not a SHA-1"
        fi
+       # deny only: the settings are an array, and each one has the result 3 and allows no
+       # error. No settings, a setting without a result, and settings that cannot be read
+       # trust the certificate as a root.
+       v='deny only' i=0
+       { ts "$h" | grep -qx '<array>' && ts "$h" .0 > /dev/null; } || v='may trust'
+       while ts "$h" ".$i" > /dev/null; do
+         r=$(ts "$h" ".$i.kSecTrustSettingsResult" | sed -n 's#^<integer>\([0-9]*\)</integer>$#\1#p')
+         if [ "$r" != 3 ] || ts "$h" ".$i.kSecTrustSettingsAllowedError" > /dev/null; then
+           v='may trust'
+         fi
+         i=$((i + 1))
+       done
+       echo "  $v"
      done
    ```
 
-   `trust-settings-export -d` writes the administrator trust settings to a file. Each one is under the SHA-1 of its certificate. If there are none, it prints `No Trust Settings were found`, and you are done. `cert` prints the certificate with a given SHA-1, and `ts` its trust settings. `find-certificate -a -Z -p` prints every certificate in your keychains and in the system roots, each after its SHA-1, and `awk` keeps the first one whose SHA-1 matches. The loop prints each SHA-1, below it the subject and issuer of its certificate, with control characters escaped, or `in no keychain`, and then the result of each of its trust settings. A result of 1 or 2 trusts the certificate, 3 denies it, as Never Trust does in Keychain Access, and 4 leaves the decision to the rest of macOS. A setting without a result, and an entry without settings, trust the certificate, as 1 does.
+   `trust-settings-export -d` writes the administrator trust settings to a file, each entry under the SHA-1 of its certificate. If there are none, it prints `No Trust Settings were found`, and you are done. `cert` prints the certificate with a given SHA-1, and `ts` the trust settings of an entry. `find-certificate -a -Z -p` prints every certificate in your keychains and in the system roots, each after its SHA-1, and `awk` keeps the first one whose SHA-1 matches. The loop prints each entry's SHA-1; below it the subject and issuer of its certificate, with control characters escaped, or `in no keychain`; and then `deny only` or `may trust`. `deny only` means that every setting of the entry denies the certificate, as Never Trust in Keychain Access does, and allows no error: such an entry can only make macOS trust less. `may trust` means that at least one setting trusts the certificate, allows an error such as a wrong host name or an expired certificate, or cannot be read. An entry whose name is not a SHA-1 is not for one certificate: `kSecTrustRecordDefaultRootCert`, for example, applies to the system roots.
 
-   Each SHA-1 should belong to a certificate that you or your organization added, such as a company root. An entry whose results are only 3 or 4 does not make macOS trust more: it may be a root that you or your organization distrusted, so keep it. Removing it makes macOS trust more, not less. The `tamamo capture` CAs are gone after step 1, unless the loop kept one. Compare the SHA-1, not the name: ask your organization for the SHA-1 of its root, or look at the same certificate on a Mac where 0.6.1 did not run. Keychain Access shows the SHA-1 under Fingerprints. To remove the trust setting of one with 1 or 2, or without a result, that you do not know, copy its SHA-1 from the list into `h`, between the single quotes. The block saves the certificate to a file, checks that the file has that SHA-1, and passes the file to `remove-trusted-cert`. macOS asks for an administrator's password in a dialog, so run it in Terminal on the Mac, not over SSH:
+   Keep every `deny only` entry: removing it makes macOS trust more, not less. Keep a `may trust` entry only if you or your organization trust its certificate on purpose, such as a company root; a certificate that your organization distrusts should say `deny only`. The `tamamo capture` CAs are gone after step 1, unless the loop kept one. Compare the SHA-1, not the name: ask your organization for the SHA-1 of its root, or look at the same certificate on a Mac where 0.6.1 did not run. Keychain Access shows the SHA-1 under Fingerprints. To remove a `may trust` entry that you do not know, copy its SHA-1, or the name that is not a SHA-1, from the list into `h`, between the single quotes. The block saves the certificate to a file, checks that the file has that SHA-1, and passes the file to `remove-trusted-cert`. macOS asks for an administrator's password in a dialog, so run it in Terminal on the Mac, not over SSH:
 
    ```shell
    h='<SHA-1>'
    cert "$h" > "$t/unknown.pem"
    s=$(openssl x509 -in "$t/unknown.pem" -noout -fingerprint -sha1 2>/dev/null | sed 's/.*=//; s/://g')
-   if [ -n "$s" ] && [ "$s" = "$h" ]; then
+   if [ -n "$s" ] && [ "$s" = "$(printf '%s' "$h" | tr a-f A-F)" ]; then
      sudo security remove-trusted-cert -d "$t/unknown.pem"
    else
      echo "no certificate with the SHA-1 $h in the keychains"
    fi
    ```
 
-   If the block finds no certificate, its trust setting still counts when a server sends that certificate. Then export the settings again, delete its entry from the file, and import the file. The import replaces all the administrator trust settings with those in the file, so the block exports them first: a setting that you removed with the block above stays removed. `&&` stops before the import if the export fails or the entry is not in the file. If you cancel the dialog, run the block again:
+   If the block finds no certificate, the entry still counts: when a server sends that certificate, or, for a name that is not a SHA-1, for the certificates that it applies to. Then export the settings again, delete the entry from the file, and import the file. The import replaces all the administrator trust settings with those in the file, so the block exports them first: an entry that you removed with the block above stays removed. `&&` stops before the import if the export fails or the entry is not in the file, and `${t:?…}` and `${h:?…}` stop the block in a new Terminal window, where `t` and `h` are empty: PlistBuddy must not get an empty name. If you cancel the dialog, run the block again:
 
    ```shell
-   security trust-settings-export -d "$t/admin-trust.plist" &&
-     /usr/libexec/PlistBuddy -c "Delete :trustList:$h" "$t/admin-trust.plist" &&
+   security trust-settings-export -d "${t:?run the first block first}/admin-trust.plist" &&
+     /usr/libexec/PlistBuddy -c "Delete :trustList:${h:?set h first}" "$t/admin-trust.plist" &&
      sudo security trust-settings-import -d "$t/admin-trust.plist"
    ```
 
