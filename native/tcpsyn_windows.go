@@ -1315,7 +1315,7 @@ func (s *tcpSyn) check() error {
 	}()
 	clock := &synClockCheck{}
 	ctx := context.WithValue(context.Background(), synClockKey{}, clock)
-	conn, err := s.contextDialer(nil, &net.Dialer{Timeout: synCheckTimeout}).DialContext(ctx, "tcp4", ln.Addr().String())
+	conn, err := s.checkDialer().DialContext(ctx, "tcp4", ln.Addr().String())
 	if err != nil {
 		var se *synError
 		if errors.As(err, &se) {
@@ -1325,4 +1325,10 @@ func (s *tcpSyn) check() error {
 	}
 	conn.Close()
 	return clock.result()
+}
+
+// checkDialer: the dialer of the loopback check, whose connect fails after
+// synCheckTimeout.
+func (s *tcpSyn) checkDialer() bothDialer {
+	return s.contextDialer(nil, &net.Dialer{Timeout: synCheckTimeout})
 }

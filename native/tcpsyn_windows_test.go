@@ -49,7 +49,7 @@ func synTestAPI(t *testing.T) *winDivertAPI {
 	if os.Getenv("TAMAMO_WINDIVERT") == "" {
 		t.Skip("TAMAMO_WINDIVERT is not set")
 	}
-	if synWordBits < 64 {
+	if strconv.IntSize < 64 {
 		t.Skip("tcp_syn refuses a 32-bit program (TestLoadWinDivertRefuses32Bit)")
 	}
 	api, err := loadWinDivert()

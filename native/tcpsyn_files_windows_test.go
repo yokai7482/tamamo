@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -193,9 +194,10 @@ func TestLoadWinDivertRefusesPaths(t *testing.T) {
 }
 
 // wantLoadError: the error of loadWinDivert that a test wants, or in a 32-bit program
-// the refusal, which comes before loadWinDivert reads anything.
+// the refusal, which comes before loadWinDivert reads anything. The size of a word is
+// strconv.IntSize here, not synWordBits, the value that loadWinDivert reads.
 func wantLoadError(want string) string {
-	if synWordBits < 64 {
+	if strconv.IntSize < 64 {
 		return "tcp_syn: only in a 64-bit program; this one is 32-bit"
 	}
 	return want
@@ -204,6 +206,10 @@ func wantLoadError(want string) string {
 // A 32-bit program: WinDivertOpen, WinDivertSetParam and WinDivertHelperCalcChecksums
 // take 64-bit values, which a call there would cut. loadWinDivert refuses it first.
 func TestLoadWinDivertRefuses32Bit(t *testing.T) {
+	// a word of this program: Go makes int and uintptr one size
+	if synWordBits != strconv.IntSize {
+		t.Errorf("synWordBits is %d in a %d-bit program", synWordBits, strconv.IntSize)
+	}
 	winDivertLoad.Lock()
 	loaded := winDivertLoad.api != nil
 	winDivertLoad.Unlock()
@@ -522,6 +528,7 @@ type fakeSender struct {
 	attempt   *winSynAttempt
 	pkts      [][]byte
 	rewritten []bool // attempt.rewritten() as each packet went out
+	clocked   []bool // the clock of attempt had seen a SYN as each packet went out
 	err       error
 }
 
@@ -530,7 +537,18 @@ func (s *fakeSender) checksum(pkt []byte, addr *[winDivertAddressSize]byte) erro
 func (s *fakeSender) sendPacket(h uintptr, pkt []byte, addr *[winDivertAddressSize]byte) error {
 	s.pkts = append(s.pkts, append([]byte(nil), pkt...))
 	s.rewritten = append(s.rewritten, s.attempt != nil && s.attempt.rewritten())
+	s.clocked = append(s.clocked, s.attempt != nil && clockSeen(s.attempt.clock))
 	return s.err
+}
+
+// clockSeen: c (nil: none) has the timestamp of a SYN.
+func clockSeen(c *synClockCheck) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.seen
 }
 
 // kernelSyn: the SYN of testSyn with timestamps, from port.
@@ -685,8 +703,10 @@ func addrAt(taken int64) *[winDivertAddressSize]byte {
 	return addr
 }
 
-// The loopback check refuses a driver whose timestamps are not QueryPerformanceCounter
-// readings: forward gives it the timestamp of each SYN of the check that it sends.
+// The loopback check refuses a driver whose timestamps are far from QueryPerformanceCounter
+// readings: forward gives it the timestamp of each SYN of the check before it sends the
+// SYN. After the send, the check's dial could end first, and result would refuse a
+// healthy host (no SYN seen).
 func TestSynClockCheck(t *testing.T) {
 	for _, tc := range []struct {
 		ago  time.Duration
@@ -705,6 +725,8 @@ func TestSynClockCheck(t *testing.T) {
 		d.forward(kernelSyn(5000), takenAgo(tc.ago), w)
 		if len(w.pkts) != 1 || !w.rewritten[0] {
 			t.Errorf("taken %v ago: the check's SYN did not go out as the target's", tc.ago)
+		} else if !w.clocked[0] {
+			t.Errorf("taken %v ago: the check's SYN went out before the check had its timestamp", tc.ago)
 		}
 		err := a.clock.result()
 		if tc.want == "" && err != nil {
@@ -833,13 +855,28 @@ func fakeProc(t *testing.T, fn any) *syscall.Proc {
 }
 
 // The calls of fakeDivertAPI: WinDivertOpen (layer, priority, flags), WinDivertSetParam
-// (handle, parameter, value), WinDivertClose; fail makes WinDivertSetParam fail.
+// (handle, parameter, value), WinDivertShutdown, WinDivertClose; fail makes
+// WinDivertSetParam fail.
 var fakeDivert struct {
 	sync.Mutex
 	opened [][3]uintptr
 	set    [][3]uintptr
+	shut   []uintptr
 	closed []uintptr
 	fail   bool
+	down   map[uintptr]chan struct{} // by handle, until WinDivertClose: closed by WinDivertShutdown
+}
+
+// fakeDivertDown: the channel that WinDivertShutdown of h closes (under fakeDivert).
+func fakeDivertDown(h uintptr) chan struct{} {
+	c := &fakeDivert
+	if c.down == nil {
+		c.down = map[uintptr]chan struct{}{}
+	}
+	if c.down[h] == nil {
+		c.down[h] = make(chan struct{})
+	}
+	return c.down[h]
 }
 
 var (
@@ -853,8 +890,10 @@ var (
 const fakeDivertHandle = 0x5000
 
 // fakeDivertAPI: a winDivertAPI without the driver, whose calls fakeDivert records. Its
-// WinDivertGetParam says major version 2. Built once: NewCallback keeps every callback
-// until the process ends.
+// WinDivertGetParam says major version 2, and its WinDivertRecv takes no packet: it
+// waits for WinDivertShutdown of the handle, then says ERROR_NO_DATA (which a callback
+// cannot be sure to pass: the runtime can reset the last error on its way back). Built
+// once: NewCallback keeps every callback until the process ends.
 func fakeDivertAPI(t *testing.T) *winDivertAPI {
 	t.Helper()
 	c := &fakeDivert
@@ -883,10 +922,30 @@ func fakeDivertAPI(t *testing.T) *winDivertAPI {
 				}
 				return 1
 			}),
+			recv: fakeProc(t, func(h, pkt, size, n, addr uintptr) uintptr {
+				c.Lock()
+				down := fakeDivertDown(h)
+				c.Unlock()
+				<-down
+				procSetLastError.Call(uintptr(errWinDivertNoData))
+				return 0
+			}),
+			shutdown: fakeProc(t, func(h, how uintptr) uintptr {
+				c.Lock()
+				defer c.Unlock()
+				c.shut = append(c.shut, h)
+				select {
+				case <-fakeDivertDown(h):
+				default:
+					close(fakeDivertDown(h))
+				}
+				return 1
+			}),
 			close: fakeProc(t, func(h uintptr) uintptr {
 				c.Lock()
 				defer c.Unlock()
 				c.closed = append(c.closed, h)
+				delete(c.down, h)
 				return 1
 			}),
 		}
@@ -895,7 +954,7 @@ func fakeDivertAPI(t *testing.T) *winDivertAPI {
 		t.Fatal("no fake WinDivert procs: syscall.Proc has no uintptr field addr in this Go version")
 	}
 	c.Lock()
-	c.opened, c.set, c.closed, c.fail = nil, nil, nil, false
+	c.opened, c.set, c.shut, c.closed, c.fail, c.down = nil, nil, nil, nil, false, nil
 	c.Unlock()
 	return fakeDivertProcs
 }
@@ -961,6 +1020,124 @@ func TestSynOpenSetsQueueTime(t *testing.T) {
 			t.Errorf("refused: %#x %v, closed %v", h, err, c.closed)
 		}
 		c.Unlock()
+	}
+}
+
+// The loopback check without the driver: check gives its dial a context with the clock
+// that it reads, control gives that clock to the dial's attempt (and none to the
+// attempt of a session's dial), and the dial gives up after synCheckTimeout. loadWinDivert
+// gives fakeDivertAPI, and synOpen takes the SYN of the attempt that opens the handle as
+// forward would (the check reads its timestamp, then it goes out as the target's): the
+// kernel sends the real SYN, which no driver takes.
+func TestSynCheckWiring(t *testing.T) {
+	s := &tcpSyn{target: synTargets["linux"]}
+	sd, ok := s.checkDialer().(synDialer)
+	nd, okInner := sd.inner.(*net.Dialer)
+	if !ok || !okInner {
+		t.Fatalf("the check's dialer is %T", s.checkDialer())
+	}
+	if nd.Timeout != synCheckTimeout || nd.ControlContext == nil {
+		t.Errorf("the check's dialer: timeout %v, want %v; ControlContext set: %v", nd.Timeout, synCheckTimeout, nd.ControlContext != nil)
+	}
+
+	api := fakeDivertAPI(t)
+	winDivertLoad.Lock()
+	loaded := winDivertLoad.api
+	winDivertLoad.api = api
+	winDivertLoad.Unlock()
+	open := synOpen
+	t.Cleanup(func() {
+		synOpen = open
+		winDivertLoad.Lock()
+		winDivertLoad.api = loaded
+		winDivertLoad.Unlock()
+	})
+	var (
+		attempt *winSynAttempt              // the attempt that opened the last handle
+		dst     netip.AddrPort              // its address
+		stamp   *[winDivertAddressSize]byte // the timestamp of its SYN (nil: the driver takes none)
+	)
+	// control runs synOpen in the dial, before the connect
+	synOpen = func(_ *winDivertAPI, to netip.AddrPort) (uintptr, error) {
+		synDiverts.Lock()
+		attempt, dst = nil, to
+		if d := synDiverts.m[to.String()]; d != nil {
+			for a := range d.attempts {
+				attempt = a
+			}
+		}
+		synDiverts.Unlock()
+		if attempt == nil {
+			return 0, synErrorf("no attempt opens the handle of %s", to)
+		}
+		if stamp != nil {
+			if attempt.clock != nil {
+				attempt.clock.saw(stamp)
+			}
+			attempt.sent.Store(true)
+		}
+		return fakeDivertHandle, nil
+	}
+	// the handle closed after the dial, and left synDiverts
+	closed := func(what string) {
+		t.Helper()
+		synDiverts.Lock()
+		_, left := synDiverts.m[dst.String()]
+		synDiverts.Unlock()
+		c := &fakeDivert
+		c.Lock()
+		shut, closes := c.shut, c.closed
+		c.shut, c.closed = nil, nil
+		c.Unlock()
+		if left || len(shut) != 1 || len(closes) != 1 || closes[0] != fakeDivertHandle {
+			t.Errorf("%s: the handle is still in synDiverts: %v; shut down %v, closed %v", what, left, shut, closes)
+		}
+	}
+
+	// the check's context: its clock reaches the attempt
+	ln := echoListener(t, "tcp4", "127.0.0.1:0")
+	clock := &synClockCheck{}
+	stamp = takenAgo(0)
+	conn, err := s.checkDialer().DialContext(context.WithValue(context.Background(), synClockKey{}, clock), "tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("the check's dial: %v", err)
+	}
+	conn.Close()
+	if attempt.clock != clock {
+		t.Errorf("the attempt of the check's dial has clock %p, want the check's %p", attempt.clock, clock)
+	}
+	closed("the check's dial")
+	// a session's dial: no clock
+	conn, err = s.checkDialer().DialContext(context.Background(), "tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("a session's dial: %v", err)
+	}
+	conn.Close()
+	if attempt.clock != nil {
+		t.Error("the attempt of a session's dial has the clock of a loopback check")
+	}
+	closed("a session's dial")
+
+	// check itself: the result of the clock that its attempt had
+	for _, tc := range []struct {
+		name  string
+		stamp *[winDivertAddressSize]byte
+		want  string // "": no error
+	}{
+		{"a SYN taken now", takenAgo(0), ""},
+		{"a timestamp ahead of the clock", takenAgo(-time.Second),
+			"tcp_syn: the loopback check: the WinDivert driver's timestamp of its SYN is ahead of QueryPerformanceCounter"},
+		{"no SYN taken", nil, "did not pass through the filter driver"},
+	} {
+		stamp = tc.stamp
+		err := s.check()
+		if tc.want == "" && err != nil {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+		if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: %v, want %q", tc.name, err, tc.want)
+		}
+		closed(tc.name)
 	}
 }
 
