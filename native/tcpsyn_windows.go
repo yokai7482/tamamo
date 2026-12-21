@@ -53,13 +53,14 @@ import (
 )
 
 const (
-	winDivertLayerNetwork  = 0
-	winDivertFlagSniff     = 0x1
-	winDivertShutdownRecv  = 0x1
-	winDivertParamMajor    = 3
-	winDivertAddressSize   = 80
-	winDivertPriority      = 1000 // the first process's; the next take 1001, 1002... (WinDivert: -30000 to 30000, higher first)
-	winDivertInvalidHandle = ^uintptr(0)
+	winDivertLayerNetwork   = 0
+	winDivertFlagSniff      = 0x1
+	winDivertShutdownRecv   = 0x1
+	winDivertParamQueueTime = 1 // milliseconds, 100 to 16000 (2000 by default)
+	winDivertParamMajor     = 3
+	winDivertAddressSize    = 80
+	winDivertPriority       = 1000 // the first process's; the next take 1001, 1002... (WinDivert: -30000 to 30000, higher first)
+	winDivertInvalidHandle  = ^uintptr(0)
 
 	sockIPProtoIP       = 0
 	sockIPTTL           = 4
@@ -79,14 +80,20 @@ const (
 	// attempts whose dial has ended to connect or close, before the handle closes
 	synSettleWait = time.Second
 	// synQueueWait: how long an ended attempt whose socket can send no more SYNs stays,
-	// for a retransmission already in the handle's queue (run takes the queue at once;
-	// Windows sends a SYN again after one second at the soonest, by default)
+	// for a retransmission already in the handle's queue (run takes the queue at once, and
+	// the driver drops a SYN that waits longer than synQueueTime; Windows sends a SYN again
+	// after one second at the soonest, by default)
 	synQueueWait = 500 * time.Millisecond
+	// synQueueTime: the driver drops a SYN that waits in the queue of a handle longer than
+	// this (at the soonest: WinDivert says the time can be exceeded), so that a SYN that run
+	// would take late, the process paused or starved, is not sent unchanged after synQueueWait
+	// or synSettleWait have ended; its socket sends it again
+	synQueueTime = 250 * time.Millisecond
 )
 
 // winDivertAPI: the functions of a loaded WinDivert.dll.
 type winDivertAPI struct {
-	open, recv, send, shutdown, close, checksums, getParam *syscall.Proc
+	open, recv, send, shutdown, close, checksums, getParam, setParam *syscall.Proc
 }
 
 var winDivertLoad struct {
@@ -159,6 +166,7 @@ func loadWinDivert() (*winDivertAPI, error) {
 		"WinDivertOpen": &api.open, "WinDivertRecv": &api.recv, "WinDivertSend": &api.send,
 		"WinDivertShutdown": &api.shutdown, "WinDivertClose": &api.close,
 		"WinDivertHelperCalcChecksums": &api.checksums, "WinDivertGetParam": &api.getParam,
+		"WinDivertSetParam": &api.setParam,
 	} {
 		if *proc, err = lib.FindProc(name); err != nil {
 			lib.Release()
@@ -666,8 +674,10 @@ type winSynAttempt struct {
 	released atomic.Bool // its dial has ended
 	expires  time.Time   // once released, under synDiverts: when it leaves attempts
 	// its socket closed before its port was read: when that was first seen (synClock,
-	// 0: not seen). The SYN it may have sent was in the handle's queue by then, and run
-	// takes the queue in order: for synSettleWait, a SYN that no attempt sent may be it
+	// 0: not seen). The SYN it may have sent was in a handle's queue by then (this one's,
+	// or one of a higher priority, which sends it on), the driver drops it after
+	// synQueueTime there, and run takes the queue in order: for synSettleWait, a SYN that
+	// no attempt sent may be it
 	closedSeen atomic.Int64
 	port       atomic.Int32
 	seq        uint32 // the sequence number of its SYN, once seqKnown (under synDiverts)
@@ -712,7 +722,15 @@ var synOpen = func(api *winDivertAPI, dst netip.AddrPort) (uintptr, error) {
 	if err != nil {
 		return 0, err
 	}
-	return api.openHandle(synFilter(dst), priority, 0)
+	h, err := api.openHandle(synFilter(dst), priority, 0)
+	if err != nil {
+		return 0, err
+	}
+	if ok, _, callErr := api.setParam.Call(h, winDivertParamQueueTime, uintptr(synQueueTime/time.Millisecond)); ok == 0 {
+		api.close.Call(h)
+		return 0, synErrorf("WinDivertSetParam: %v", callErr)
+	}
+	return h, nil
 }
 
 // divert: a's SYN taken by the handle of dst, opened by the first attempt to dst without

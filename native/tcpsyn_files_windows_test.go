@@ -554,11 +554,19 @@ func TestSynDivertForward(t *testing.T) {
 	if _, ok := d.attempts[ended]; !ok || expires.After(time.Now().Add(synQueueWait)) {
 		t.Errorf("the ended attempt after it dropped a SYN: kept %v, until %v", ok, expires)
 	}
+	// a queued retransmission, 300 ms later: dropped, and the stay does not grow
+	synDiverts.Lock()
+	expires = time.Now().Add(synQueueWait - 300*time.Millisecond)
+	ended.expires = expires
+	synDiverts.Unlock()
 	d.forward(kernelSyn(5002), addr, w)
 	if len(w.pkts) != 0 {
 		t.Error("a queued retransmission of the ended attempt's SYN went out")
 	}
 	synDiverts.Lock()
+	if !ended.expires.Equal(expires) {
+		t.Errorf("a second drop moved the stay from %v to %v", expires, ended.expires)
+	}
 	ended.expires = time.Now().Add(-time.Millisecond)
 	synDiverts.Unlock()
 	again := kernelSyn(5002)
@@ -708,11 +716,14 @@ func TestSynDivertBlindTimeFromClose(t *testing.T) {
 	if dialing.pending() || dialing.localPort() != 0 { // finish and settle read it so
 		t.Fatal("a closed socket is pending or has a port")
 	}
-	first, ok := dialing.blindUntil()
-	if !ok {
+	if _, ok := dialing.blindUntil(); !ok {
 		t.Fatal("the close of a socket whose port was not read was not kept")
 	}
-	dialing.pending() // seen again: the time stays from the first
+	// seen again later: the time stays from the first (moved back, so that a Store of the
+	// second sight would differ from it even where the clock moves in steps)
+	closedSeenAt(dialing, time.Now().Add(-100*time.Millisecond))
+	first, _ := dialing.blindUntil()
+	dialing.pending()
 	if again, _ := dialing.blindUntil(); !again.Equal(first) {
 		t.Errorf("blind until %v, then %v: the time moved", first, again)
 	}
