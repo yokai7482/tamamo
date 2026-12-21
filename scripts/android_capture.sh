@@ -42,8 +42,10 @@
 # removes the user CA, Chrome's command line and its files in /data/local/tmp, clears
 # the debug app, puts the stay-awake setting back, revokes the notification permission
 # it granted, uninstalls the Chromium snapshot if it was not installed before, and ends
-# adb root if adbd did not run as root before.
-# Exits 1 if Chrome did not reach /auto/done or a client request failed.
+# adb root if adbd did not run as root before. A step of the undo that fails or is given
+# up gets a warning that names what may be left and the command that undoes it.
+# Exits 1 if Chrome did not reach /auto/done or a client request failed, and 3 if
+# something could not be undone (see the warnings).
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 HOST=tamamo-capture.test
@@ -69,7 +71,7 @@ fi
 BASE="https://$HOST:8443"
 DEV=/data/local/tmp
 SNAP_PKG=org.chromium.chrome
-FAILED=0 SERVER= HASH= TOUCHED=0 STATE= WORK=
+FAILED=0 SERVER= HASH= TOUCHED=0 STATE= WORK= LEFT=0 SIG=
 # what cleanup undoes, each set before the change: adb root, the stay-awake setting as it
 # was ("": not changed), the packages granted POST_NOTIFICATIONS, the Chromium snapshot
 # installed
@@ -79,6 +81,9 @@ ADB=(adb)  # cleanup puts timeout in front
 # stdin from /dev/null: timeout runs adb in a process group of its own, where reading the
 # terminal would stop it
 dsh() { "${ADB[@]}" shell "$@" < /dev/null | tr -d '\r'; }
+# an undo step that failed or was given up (124 from timeout, through pipefail in dsh):
+# what may be left and how to undo it by hand; LEFT=1 ends the script with 3
+undo_failed() { echo "::warning::could not undo on $ANDROID_SERIAL: $1; to undo it by hand, run: $2"; LEFT=1; }
 cleanup() {
   # a second Ctrl+C must not end the shell halfway through the undo, nor a write to a
   # closed pipe (bash script 2>&1 | tee log: Ctrl+C ends tee too); children inherit the
@@ -87,23 +92,50 @@ cleanup() {
   [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null
   if [ "$TOUCHED" = 1 ]; then
     # Ctrl+C is ignored now: an emulator that stopped answering must not hold the shell
-    [ -n "$TIMEOUT" ] && ADB=("$TIMEOUT" 30 adb)
-    dsh am clear-debug-app
-    for p in $GRANTED; do dsh pm revoke "$p" android.permission.POST_NOTIFICATIONS; done
+    # (KILL 5 s after the TERM, for an adb that does not end on TERM)
+    [ -n "$TIMEOUT" ] && ADB=("$TIMEOUT" -k 5 30 adb)
+    local a="adb -s $ANDROID_SERIAL" cert="/data/misc/user/0/cacerts-added/$HASH.0"
+    dsh am clear-debug-app ||
+      undo_failed "the debug app, which reads $DEV/chrome-command-line" "$a shell am clear-debug-app"
+    for p in $GRANTED; do
+      dsh pm revoke "$p" android.permission.POST_NOTIFICATIONS ||
+        undo_failed "the notification permission of $p" "$a shell pm revoke $p android.permission.POST_NOTIFICATIONS"
+    done
     case $STAYON in
       "") ;;
-      *[!0-9]*) dsh svc power stayon false ;;  # it had no value (null)
-      *) dsh settings put global stay_on_while_plugged_in "$STAYON" ;;
+      *[!0-9]*)  # it had no value (null)
+        dsh svc power stayon false || undo_failed "the stay-awake setting" "$a shell svc power stayon false" ;;
+      *) dsh settings put global stay_on_while_plugged_in "$STAYON" ||
+           undo_failed "the stay-awake setting" "$a shell settings put global stay_on_while_plugged_in $STAYON" ;;
     esac
-    dsh rm -f "$DEV/chrome-command-line" "$DEV/tamamo-ca.pem" "$DEV/okcap.jar"
-    [ -n "$HASH" ] && dsh rm -f "/data/misc/user/0/cacerts-added/$HASH.0"
-    [ "$UNINSTALL" = 1 ] && "${ADB[@]}" uninstall "$SNAP_PKG" < /dev/null > /dev/null
-    [ "$UNROOT" = 1 ] && "${ADB[@]}" unroot < /dev/null > /dev/null  # last: removing the user CA needs root
+    dsh rm -f "$DEV/chrome-command-line" "$DEV/tamamo-ca.pem" "$DEV/okcap.jar" ||
+      undo_failed "Chrome's command line and the files in $DEV" \
+        "$a shell rm -f $DEV/chrome-command-line $DEV/tamamo-ca.pem $DEV/okcap.jar"
+    if [ -n "$HASH" ] && ! dsh rm -f "$cert"; then
+      local how="$a root; $a shell rm -f $cert"
+      [ "$UNROOT" = 1 ] && how="$how; $a unroot"  # adbd did not run as root before
+      undo_failed "the user CA $cert, which the emulator trusts" "$how"
+    fi
+    if [ "$UNINSTALL" = 1 ] && ! "${ADB[@]}" uninstall "$SNAP_PKG" < /dev/null > /dev/null; then
+      undo_failed "the Chromium snapshot $SNAP_PKG, installed with every runtime permission (-g)" "$a uninstall $SNAP_PKG"
+    fi
+    # last: removing the user CA needs root
+    if [ "$UNROOT" = 1 ] && ! "${ADB[@]}" unroot < /dev/null > /dev/null; then
+      undo_failed "adb root: adbd may still run as root" "$a unroot"
+    fi
   fi
   [ -n "$STATE" ] && rm -rf "$STATE"
   [ -n "$WORK" ] && rm -rf "$WORK"
+  # an exit in the EXIT trap sets the script's status: 3 if something could not be undone;
+  # else a run that a signal ended ends by that signal, as the shell that started it expects
+  [ "$LEFT" = 0 ] || exit 3
+  [ -z "$SIG" ] || { trap - "$SIG"; kill -s "$SIG" $$; }
 }
 trap cleanup EXIT
+# a signal ends the run through exit, not by the signal itself: the status that cleanup sets
+# with exit would not count then
+trap 'SIG=INT; exit 130' INT; trap 'SIG=TERM; exit 143' TERM
+trap 'SIG=HUP; exit 129' HUP; trap 'SIG=PIPE; exit 141' PIPE
 # private to this run and removed on exit; STATE is not in $OUT: it holds the CA key
 STATE=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-capture-ca.XXXXXX") || exit 1
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-android.XXXXXX") || exit 1
@@ -164,11 +196,13 @@ cat "$OUT/env.txt"
 
 # the CA as a user CA (Chrome trusts those; okhttp and HttpURLConnection load ca.pem)
 adb push "$STATE/ca.pem" "$DEV/tamamo-ca.pem" > /dev/null
-HASH=$(openssl x509 -in "$STATE/ca.pem" -noout -subject_hash_old)
-dsh "mkdir -p /data/misc/user/0/cacerts-added && cp $DEV/tamamo-ca.pem /data/misc/user/0/cacerts-added/$HASH.0 &&
-  chown -R system:system /data/misc/user/0/cacerts-added && chmod 755 /data/misc/user/0/cacerts-added &&
-  chmod 644 /data/misc/user/0/cacerts-added/$HASH.0 && restorecon -R /data/misc/user/0/cacerts-added" ||
-  echo "could not install the user CA"
+if [ "$(dsh id -u)" = 0 ]; then  # without root: nothing installed, nothing for cleanup to remove
+  HASH=$(openssl x509 -in "$STATE/ca.pem" -noout -subject_hash_old)
+  dsh "mkdir -p /data/misc/user/0/cacerts-added && cp $DEV/tamamo-ca.pem /data/misc/user/0/cacerts-added/$HASH.0 &&
+    chown -R system:system /data/misc/user/0/cacerts-added && chmod 755 /data/misc/user/0/cacerts-added &&
+    chmod 644 /data/misc/user/0/cacerts-added/$HASH.0 && restorecon -R /data/misc/user/0/cacerts-added" ||
+    echo "could not install the user CA"
+fi
 # the fallback: the key of the server's leaf certificate (the first in leaf-chain.pem)
 spki() { openssl x509 -noout -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64; }
 SPKI=$(spki < "$STATE/leaf-chain.pem")
@@ -282,7 +316,9 @@ fi
 client() {  # client NAME ARGS...: run OkCapture, 0 if every request succeeded
   local name=android-$SDK-$1; shift
   mark "$name"
-  "$TIMEOUT" 180 adb shell "CLASSPATH=$DEV/okcap.jar app_process $DEV OkCapture --ca $DEV/tamamo-ca.pem $* $BASE" < /dev/null 2>&1 |
+  # --foreground: adb stays in the script's process group, where Ctrl+C reaches it; stdin
+  # from /dev/null all the same, so that it does not take what is typed or piped in
+  "$TIMEOUT" --foreground 180 adb shell "CLASSPATH=$DEV/okcap.jar app_process $DEV OkCapture --ca $DEV/tamamo-ca.pem $* $BASE" < /dev/null 2>&1 |
     tr -d '\r' | tee "$OUT/$name.txt"
   if [ "$(tail -1 "$OUT/$name.txt")" = ok ]; then
     echo "$name: ok" >> "$OUT/result.txt"

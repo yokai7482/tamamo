@@ -3,9 +3,12 @@ capture CA's key, and what scripts/apple_capture.sh and scripts/android_capture.
 before they touch the machine, and how they undo their changes."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
+import signal
+import ssl
 import subprocess
 import sys
 import textwrap
@@ -202,7 +205,8 @@ def test_apple_cleanup_deletes_the_simulator_last():
 
     assert first("kill \"$SERVER\"") == 1
     sim = first("sim_delete")
-    assert sim == len(body) - 1
+    # after it, only the exit status: 3 if something could not be undone
+    assert body[sim + 1:] == ['[ "$LEFT" = 0 ] || exit 3', '[ -z "$SIG" ] || { trap - "$SIG"; kill -s "$SIG" $$; }']
     assert not any("simctl" in line for line in body)  # only through sim_delete
     # Ctrl+C ends the undo again only for the simulator, after everything else
     assert [line for line in body if line.startswith("trap ")] == [body[0], "trap - INT TERM HUP"]
@@ -240,10 +244,11 @@ def test_apple_stops_when_the_rule_cannot_be_set():
     assert m and re.search(r"\n\s*exit 1\n", m.group(1)), mac
 
 
-# rule_allow and rule_restore with security and sudo stubbed: the rule now is in
-# $WORK/current.plist, and writing the saved rule back fails if $WORK/fail exists
+# rule_save, rule_allow and rule_restore with security and sudo stubbed, in the order of
+# the script (the rule is read at the start, set to allow and written back): the rule now
+# is in $WORK/current.plist, and writing the saved rule back fails if $WORK/fail exists
 RULE_PROBE = r"""
-WORK=$1 RULE=0 KEEP=0
+WORK=$1 RULE=0 KEEP=0 LEFT=0
 security() {
   case "$1 $2 ${4-}" in
     "authorizationdb read "*) cat "$WORK/current.plist" ;;
@@ -253,15 +258,18 @@ security() {
 }
 sudo() { "$@"; }
 %s
+rule_save
 rule_allow && rule_restore
-echo "RULE=$RULE KEEP=$KEEP"
+echo "rc=$? RULE=$RULE KEEP=$KEEP"
 """
 RULE_DEFAULT = ("<dict>\n\t<key>class</key>\n\t<string>rule</string>\n\t<key>rule</key>\n\t<array>\n"
                 "\t\t<string>authenticate-admin</string>\n\t</array>\n</dict>\n")
 RULE_ALLOW = RULE_DEFAULT.replace("authenticate-admin", "allow")
+# a pipe, not a file in /tmp, which another user of the Mac could have made first
 RESTORE_DEFAULT = ("/usr/libexec/PlistBuddy -x -c 'Print :rights:com.apple.trust-settings.admin' "
-                   "/System/Library/Security/authorization.plist > /tmp/trust-admin.plist && "
-                   "sudo security authorizationdb write com.apple.trust-settings.admin < /tmp/trust-admin.plist")
+                   "/System/Library/Security/authorization.plist | "
+                   "sudo security authorizationdb write com.apple.trust-settings.admin")
+RULE_WARNING = "::warning::the rule com.apple.trust-settings.admin is allow:"
 
 
 def run_rule_probe(work: Path, rule: str, fail: bool = False) -> tuple[str, list[str]]:
@@ -269,7 +277,7 @@ def run_rule_probe(work: Path, rule: str, fail: bool = False) -> tuple[str, list
     (work / "current.plist").write_text(rule, encoding="utf-8", newline="\n")
     if fail:
         (work / "fail").touch()
-    defs = "\n".join(definition(APPLE, name) for name in ("undo_failed", "rule_allow", "rule_restore"))
+    defs = "\n".join(definition(APPLE, name) for name in ("undo_failed", "rule_save", "rule_allow", "rule_restore"))
     proc = run_probe(RULE_PROBE % defs, work.as_posix(), capture_output=True, text=True)
     return proc.stdout, (work / "calls").read_text(encoding="utf-8").splitlines()
 
@@ -277,35 +285,242 @@ def run_rule_probe(work: Path, rule: str, fail: bool = False) -> tuple[str, list
 @needs_bash
 def test_apple_rule_default_is_written_back_quietly(tmp_path):
     out, calls = run_rule_probe(tmp_path / "work", RULE_DEFAULT)
-    assert out == "RULE=0 KEEP=0\n"
+    assert out == "rc=0 RULE=0 KEEP=0\n"
     assert calls == ["write allow", "write back"]
 
 
 @needs_bash
-def test_apple_rule_already_allow_is_reported(tmp_path):
+def test_apple_rule_already_allow_is_reported_once(tmp_path):
     # tamamo 0.6.1 set the rule to allow and left it so: the run writes back what it found,
-    # but says so and how to restore the system default
+    # but says so, once, and how to restore the system default
     out, calls = run_rule_probe(tmp_path / "work", RULE_ALLOW)
     lines = out.splitlines()
-    assert lines[0].startswith("::warning::the rule com.apple.trust-settings.admin was allow already")
-    assert "0.6.1" in lines[0]
-    assert lines[1:] == [RESTORE_DEFAULT, "RULE=0 KEEP=0"]
+    assert lines[0].startswith(RULE_WARNING) and "0.6.1" in lines[0]
+    assert lines[1] == RESTORE_DEFAULT
+    assert "docs/development.md" in lines[2]
+    assert lines[3:] == ["rc=0 RULE=0 KEEP=0"]
     assert calls == ["write allow", "write back"]
 
 
 @needs_bash
-def test_apple_rule_write_back_failure_names_the_command(tmp_path):
+def test_apple_rule_write_back_failure_leaves_the_rule_open(tmp_path):
+    # rule_restore says so with its status; the main path stops on it, cleanup reports it
     work = tmp_path / "work"
     out, calls = run_rule_probe(work, RULE_DEFAULT, fail=True)
     assert calls == ["write allow", "write back"]
-    lines = out.splitlines()
-    assert lines[0].startswith("::warning::could not undo: the rule com.apple.trust-settings.admin, "
-                               "which may still be allow")
-    write_back = ("sudo security authorizationdb write com.apple.trust-settings.admin "
-                  f'< "{work.as_posix()}/rule.plist"')
-    # cleanup tries again, and keeps $WORK with the saved rule
-    assert lines[1:] == [write_back, "RULE=1 KEEP=1"]
+    assert out == "rc=1 RULE=1 KEEP=0\n"
     assert (work / "rule.plist").read_text(encoding="utf-8") == RULE_DEFAULT
+
+
+# The whole of apple_capture.sh, with every command that would touch the Mac stubbed by an
+# exported function, and /etc/hosts replaced by hosts.test in the copy that runs. The
+# state is in files in $M: the rule, the SHA-1 of the certificates in the System keychain
+# and of those with a trust setting, and a log of the calls. $M/fail-STEP makes a step
+# fail (always, or only the first time if the file holds "once"): allow (setting the rule
+# to allow), writeback (writing the saved rule back), list (find-certificate), delete
+# (delete-certificate). With KILL_AT_OPEN set, the run gets SIGTERM when it opens Safari.
+APPLE_STUBS = r"""
+log() { echo "$*" >> "$M/log"; }
+fails() {
+  [ -e "$M/fail-$1" ] || return 1
+  [ "$(cat "$M/fail-$1")" != once ] || rm "$M/fail-$1"
+}
+sha1() { openssl x509 -in "$1" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr a-f A-F; }
+security() {
+  log "security $*"
+  local h
+  case "$1 $2" in
+    "authorizationdb read") cat "$M/rule" ;;
+    "authorizationdb write")
+      if [ "${4-}" = allow ]; then
+        fails allow && return 1
+        echo '<string>allow</string>' > "$M/rule"
+      else
+        fails writeback && { cat > /dev/null; return 1; }
+        cat > "$M/rule"
+      fi ;;
+    "find-certificate -a") fails list && return 1; sed 's/^/SHA-1 hash: /' "$M/keychain" ;;
+    "add-trusted-cert -d") h=$(sha1 "${!#}"); echo "$h" >> "$M/keychain"; echo "$h" >> "$M/trust" ;;
+    "remove-trusted-cert -d")
+      h=$(sha1 "$3")
+      grep -qx "$h" "$M/trust" || return 1
+      grep -vx "$h" "$M/trust" > "$M/t"; mv "$M/t" "$M/trust" ;;
+    "delete-certificate -Z")
+      fails delete && return 1
+      grep -vx "$3" "$M/keychain" > "$M/k"; mv "$M/k" "$M/keychain" ;;
+    *) return 1 ;;
+  esac
+}
+sudo() {
+  log "sudo $*"
+  case $1 in
+    security) "$@" ;;
+    tee) [ "${!#}" = hosts.test ] && "$@" ;;
+    *) return 1 ;;
+  esac
+}
+python3() {  # the server: its CA in --state, and port 8443 open for nc
+  local state=
+  [ "$1 ${2-}" = "scripts/device_capture.py serve" ] || return 0
+  while [ $# -gt 0 ]; do [ "$1" = --state ] && state=$2; shift; done
+  mkdir -p "$state"
+  [ -e "$state/ca.pem" ] || cp "$M/ca.pem" "$state/ca.pem"
+  : > "$M/serving"
+}
+nc() { [ -e "$M/serving" ]; }
+open() {  # Safari reaches /auto/done
+  log "open $*"
+  echo '{"path": "/auto/done"}' >> "$OUT/capture-1.jsonl"
+  [ -z "${KILL_AT_OPEN-}" ] || kill -TERM $$
+}
+xcrun() { log "xcrun $*"; }
+sw_vers() { echo 15.0; }
+xcodebuild() { echo Xcode; }
+swiftc() { return 1; }
+curl() { :; }
+osascript() { :; }
+screencapture() { log "screencapture $*"; }
+sleep() { command sleep 0.1; }
+export -f log fails sha1 security sudo python3 nc open xcrun sw_vers xcodebuild swiftc curl osascript
+export -f screencapture sleep
+exec bash "$@"
+"""
+# a CA for the stubs, made with openssl req -x509 (P-256, CN tamamo capture test)
+TEST_CA = """-----BEGIN CERTIFICATE-----
+MIIBkzCCATmgAwIBAgIUC9Klz02AtdUx1rewOZ/XjkkPCwwwCgYIKoZIzj0EAwIw
+HjEcMBoGA1UEAwwTdGFtYW1vIGNhcHR1cmUgdGVzdDAgFw0yNjEyMjExOTA1MDZa
+GA8yMTI2MTEyNzE5MDUwNlowHjEcMBoGA1UEAwwTdGFtYW1vIGNhcHR1cmUgdGVz
+dDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABBCfcV4b3i5m4q3PcZiyMUDF8R33
+trUIzsMg4uz4TjdA6vinCRsEnPUVfJgh9fVEpSxgkDVxTIg7WlK8s18+5BmjUzBR
+MB0GA1UdDgQWBBSFHM/di2DicEiADCxF8fl6c1cBzTAfBgNVHSMEGDAWgBSFHM/d
+i2DicEiADCxF8fl6c1cBzTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gA
+MEUCIBjXsoVmrxLbpAnOi0JUnx4UMXYiLYf9wRIvqKuE3w10AiEA5ZylKBgxAn7+
+QyQdyaJXhcRuEkeQyI+OGnQw1XYmQPQ=
+-----END CERTIFICATE-----
+"""
+TEST_CA_SHA1 = hashlib.sha1(ssl.PEM_cert_to_DER_cert(TEST_CA)).hexdigest().upper()
+
+
+class AppleRun:
+    def __init__(self, tmp_path: Path, proc: subprocess.CompletedProcess):
+        self.m, self.proc = tmp_path / "m", proc
+        self.lines = proc.stdout.splitlines()
+
+    def state(self, name: str) -> str:
+        path = self.m / name
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+    def after(self, start: str) -> str:
+        """The line after the first that starts with START."""
+        i = next(i for i, line in enumerate(self.lines) if line.startswith(start))
+        return self.lines[i + 1]
+
+
+def run_apple(tmp_path: Path, *args: str, rule: str = RULE_DEFAULT, fail: dict[str, str] | None = None,
+              keychain: str = "", **env: str) -> AppleRun:
+    tree, m, tmp = tmp_path / "tree", tmp_path / "m", tmp_path / "tmp"
+    for d in (tree / "scripts", m, tmp):
+        d.mkdir(parents=True)
+    script = tree / "scripts" / "apple_capture.sh"
+    script.write_text(APPLE.read_text(encoding="utf-8").replace("/etc/hosts", "hosts.test"),
+                      encoding="utf-8", newline="\n")
+    (tree / "hosts.test").write_text("127.0.0.1 localhost\n", encoding="utf-8", newline="\n")
+    for name, text in [("rule", rule), ("ca.pem", TEST_CA), ("keychain", keychain), ("trust", keychain)]:
+        (m / name).write_text(text, encoding="utf-8", newline="\n")
+    for step, how in (fail or {}).items():
+        (m / f"fail-{step}").write_text(how, encoding="utf-8", newline="\n")
+    path = os.environ.get("PATH", "")
+    if os.name == "nt":  # Git's find, sed and openssl before Windows' own find
+        path = str(Path(BASH).parent) + os.pathsep + path
+    if shutil.which("openssl", path=path) is None:
+        pytest.skip("no openssl")
+    base = {k: v for k, v in os.environ.items() if k not in ("CI", "OUT", "KILL_AT_OPEN")}
+    proc = subprocess.run(
+        [BASH, "-c", APPLE_STUBS, "bash", script.as_posix(), *args], cwd=tree, capture_output=True, text=True,
+        timeout=300, env=dict(base, PATH=path, M=m.as_posix(), OUT=(tmp_path / "out").as_posix(),
+                              TMPDIR=tmp.as_posix(), **env))
+    return AppleRun(tmp_path, proc)
+
+
+@needs_bash
+@pytest.mark.parametrize("args", [("--no-mac",), (), ("--state", "STATE")], ids=["no-mac", "adds-ca", "ca-trusted"])
+def test_apple_rule_allow_is_reported_whatever_the_options(tmp_path, args):
+    # a Mac left at allow by tamamo 0.6.1 hears of it also when this run does not add a CA:
+    # with --no-mac, or with the CA of --state in the keychain already
+    keychain = ""
+    if "STATE" in args:
+        state = tmp_path / "state"
+        state.mkdir()
+        (state / "ca.pem").write_text(TEST_CA, encoding="utf-8", newline="\n")
+        args, keychain = ("--state", state.as_posix()), TEST_CA_SHA1 + "\n"
+    run = run_apple(tmp_path, "--no-sim", *args, rule=RULE_ALLOW, keychain=keychain)
+    assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+    assert len([line for line in run.lines if line.startswith(RULE_WARNING)]) == 1, run.proc.stdout
+    assert run.after(RULE_WARNING) == RESTORE_DEFAULT
+    assert "/tmp/" not in run.proc.stdout
+    # left as it was found, and the keychain too
+    assert run.state("rule") == RULE_ALLOW
+    assert run.state("keychain") == run.state("trust") == keychain
+    assert ("open -a Safari https://tamamo-capture.test:8443/auto" in run.state("log")) == ("--no-mac" not in args)
+
+
+@needs_bash
+def test_apple_stops_when_the_rule_cannot_be_written_back(tmp_path):
+    # no Safari round with the rule at allow; the undo on exit writes it back
+    run = run_apple(tmp_path, "--no-sim", fail={"writeback": "once"})
+    assert run.proc.returncode == 1, run.proc.stdout + run.proc.stderr
+    assert run.after("::error::could not write the rule com.apple.trust-settings.admin back") == "::endgroup::"
+    assert "open -a Safari" not in run.state("log")
+    assert "could not undo" not in run.proc.stdout
+    assert run.state("rule") == RULE_DEFAULT
+    assert run.state("keychain") == run.state("trust") == ""
+    assert not list((tmp_path / "tmp").iterdir())
+
+
+@needs_bash
+def test_apple_exits_3_when_the_rule_cannot_be_written_back(tmp_path):
+    run = run_apple(tmp_path, "--no-sim", fail={"writeback": "always"})
+    assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
+    assert "open -a Safari" not in run.state("log")
+    # the command names the saved rule in the work directory, which is kept
+    work = next((tmp_path / "tmp").glob("tamamo-apple.*"))
+    m = re.fullmatch(r'sudo security authorizationdb write com\.apple\.trust-settings\.admin < "(.*)/rule\.plist"',
+                     run.after("::warning::could not undo: the rule com.apple.trust-settings.admin, "
+                               "which may still be allow"))
+    assert m and m.group(1).endswith("/" + work.name), run.proc.stdout  # Git Bash: /d/... for D:/...
+    assert (work / "rule.plist").read_text(encoding="utf-8") == RULE_DEFAULT
+    # the CA is gone all the same: its trust setting could be removed with the rule open
+    assert run.state("keychain") == run.state("trust") == ""
+
+
+@needs_bash
+@pytest.mark.parametrize("fail", [{"delete": "always"}, {}], ids=["undo-fails", "undone"])
+def test_apple_exit_status_after_a_signal(tmp_path, fail):
+    # SIGTERM during the Safari round: 3 if something could not be undone, else the run
+    # ends by the signal
+    run = run_apple(tmp_path, "--no-sim", fail=fail, KILL_AT_OPEN="1")
+    assert "open -a Safari" in run.state("log")
+    if fail:
+        assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
+        assert any(line.startswith("::warning::could not undo: the CA in the System keychain") for line in run.lines)
+        assert run.state("keychain") == TEST_CA_SHA1 + "\n"
+    else:
+        assert run.proc.returncode == (-signal.SIGTERM if os.name == "posix" else run.proc.returncode)
+        assert run.proc.returncode not in (0, 1, 3)
+        assert "::warning::" not in run.proc.stdout
+        assert run.state("keychain") == run.state("trust") == ""
+    assert run.state("rule") == RULE_DEFAULT
+
+
+@needs_bash
+def test_apple_rule_allow_failure_adds_nothing_to_undo(tmp_path):
+    # the CA was not added: cleanup does not look for it (here the listing would fail too)
+    run = run_apple(tmp_path, "--no-sim", fail={"allow": "always", "list": "always"})
+    assert run.proc.returncode == 1, run.proc.stdout + run.proc.stderr
+    assert run.after("::error::could not set the rule com.apple.trust-settings.admin to allow") == "::endgroup::"
+    assert "could not undo" not in run.proc.stdout
+    assert "add-trusted-cert" not in run.state("log")
+    assert run.state("rule") == RULE_DEFAULT
 
 
 def test_apple_screenshot_only_in_ci():
@@ -351,15 +566,24 @@ def test_adb_installs_finds_combined_options(line, combined):
     assert ([{"r", "g"} <= flags for _, flags in found] or [None]) == [combined]
 
 
-# cleanup with every undo step due, adb and timeout stubbed: they log their arguments
+# cleanup with every undo step due, as the EXIT trap of the script with its signal traps,
+# adb and timeout stubbed: they log their arguments; adb fails if its arguments hold
+# $FAIL, timeout returns $TIMEOUT_RC (124: given up), and $SEND is a signal the probe
+# sends itself before it exits
 ADB_PROBE = r"""
 set -uo pipefail
-adb() { echo "adb $*" >> "$LOG"; }
-fake_timeout() { echo "timeout $*" >> "$LOG"; }
+adb() {
+  echo "adb $*" >> "$LOG"
+  case "$*" in *"${FAIL:-no such step}"*) return 1 ;; esac
+}
+fake_timeout() { echo "timeout $*" >> "$LOG"; return "${TIMEOUT_RC:-0}"; }
 %s
-TOUCHED=1 GRANTED=" a b" STAYON=1 HASH=h UNINSTALL=1 UNROOT=1 SERVER= STATE= WORK=
-DEV=/data/local/tmp SNAP_PKG=org.chromium.chrome
-cleanup
+TOUCHED=1 GRANTED=" a b" STAYON=1 HASH=h UNINSTALL=1 UNROOT=1 SERVER= STATE= WORK= LEFT=0 SIG=
+DEV=/data/local/tmp SNAP_PKG=org.chromium.chrome ANDROID_SERIAL=emulator-5554
+trap cleanup EXIT
+%s
+[ -z "${SEND-}" ] || kill -s "$SEND" $$
+exit 0
 """
 UNDO_ADB = ["shell am clear-debug-app",
             "shell pm revoke a android.permission.POST_NOTIFICATIONS",
@@ -372,19 +596,126 @@ UNDO_ADB = ["shell am clear-debug-app",
             "unroot"]
 
 
+def run_adb_probe(tmp_path: Path, timeout: str = "", **env: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+    text = ANDROID.read_text(encoding="utf-8")
+    defs = "\n".join([next(line for line in text.splitlines() if line.startswith("ADB=")),
+                      definition(ANDROID, "dsh"), definition(ANDROID, "undo_failed"),
+                      definition(ANDROID, "cleanup")])
+    traps = "\n".join(line for line in text.splitlines() if line.startswith("trap 'SIG="))
+    log = tmp_path / "log"
+    base = {k: v for k, v in os.environ.items() if k not in ("FAIL", "TIMEOUT_RC", "SEND")}
+    proc = run_probe(ADB_PROBE % (defs, traps), env=dict(base, LOG=log.as_posix(), TIMEOUT=timeout, **env),
+                     stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    return proc, log.read_text(encoding="utf-8").splitlines()
+
+
 @needs_bash
 @pytest.mark.parametrize("timeout", ["fake_timeout", ""], ids=["timeout", "no-timeout"])
 def test_android_cleanup_runs_adb_through_timeout(tmp_path, timeout):
     # Ctrl+C is ignored during the undo: with timeout, an emulator that stopped answering
-    # holds every adb command for 30 seconds at most
-    text = ANDROID.read_text(encoding="utf-8")
-    defs = "\n".join([next(line for line in text.splitlines() if line.startswith("ADB=")),
-                      definition(ANDROID, "dsh"), definition(ANDROID, "cleanup")])
+    # holds every adb command for 30 seconds at most (then TERM, and KILL 5 s later)
+    proc, log = run_adb_probe(tmp_path, timeout)
+    prefix = "timeout -k 5 30 adb " if timeout else "adb "
+    assert log == [prefix + step for step in UNDO_ADB]
+    assert proc.returncode == 0 and "::warning::" not in proc.stdout, proc.stdout + proc.stderr
+
+
+UNDONE_BY_HAND = "::warning::could not undo on emulator-5554: {}; to undo it by hand, run: {}"
+A = "adb -s emulator-5554"
+UNDO_WARNINGS = {
+    "clear-debug-app": ("the debug app, which reads /data/local/tmp/chrome-command-line",
+                        f"{A} shell am clear-debug-app"),
+    "revoke a ": ("the notification permission of a", f"{A} shell pm revoke a android.permission.POST_NOTIFICATIONS"),
+    "stay_on_while": ("the stay-awake setting", f"{A} shell settings put global stay_on_while_plugged_in 1"),
+    "chrome-command-line": ("Chrome's command line and the files in /data/local/tmp",
+                            f"{A} shell rm -f /data/local/tmp/chrome-command-line /data/local/tmp/tamamo-ca.pem "
+                            "/data/local/tmp/okcap.jar"),
+    "cacerts-added": ("the user CA /data/misc/user/0/cacerts-added/h.0, which the emulator trusts",
+                      f"{A} root; {A} shell rm -f /data/misc/user/0/cacerts-added/h.0; {A} unroot"),
+    "uninstall": ("the Chromium snapshot org.chromium.chrome, installed with every runtime permission (-g)",
+                  f"{A} uninstall org.chromium.chrome"),
+    "unroot": ("adb root: adbd may still run as root", f"{A} unroot"),
+}
+
+
+@needs_bash
+@pytest.mark.parametrize("step", list(UNDO_WARNINGS))
+def test_android_undo_failure_is_reported(tmp_path, step):
+    # the step that failed is named, with how to undo it by hand; the other steps still run,
+    # and the script ends with 3
+    proc, log = run_adb_probe(tmp_path, FAIL=step)
+    assert log == ["adb " + s for s in UNDO_ADB]
+    warnings = [line for line in proc.stdout.splitlines() if line.startswith("::warning::")]
+    assert warnings == [UNDONE_BY_HAND.format(*UNDO_WARNINGS[step])], proc.stdout + proc.stderr
+    assert proc.returncode == 3
+
+
+@needs_bash
+def test_android_undo_given_up_is_reported(tmp_path):
+    # timeout ended every adb command (124, through pipefail in dsh): every step is named
+    proc, log = run_adb_probe(tmp_path, "fake_timeout", TIMEOUT_RC="124")
+    assert len(log) == len(UNDO_ADB)
+    warnings = [line for line in proc.stdout.splitlines() if line.startswith("::warning::")]
+    expected = {UNDONE_BY_HAND.format(*w) for w in UNDO_WARNINGS.values()}
+    expected.add(UNDONE_BY_HAND.format("the notification permission of b",
+                                       f"{A} shell pm revoke b android.permission.POST_NOTIFICATIONS"))
+    assert set(warnings) == expected and len(warnings) == len(expected), proc.stdout
+    assert proc.returncode == 3
+
+
+@needs_bash
+@pytest.mark.parametrize("fail", ["uninstall", ""], ids=["undo-fails", "undone"])
+def test_android_exit_status_after_a_signal(tmp_path, fail):
+    # an exit in the EXIT trap would not count after a signal: the signal traps make it count
+    proc, _ = run_adb_probe(tmp_path, FAIL=fail or "no such step", SEND="TERM")
+    if fail:
+        assert proc.returncode == 3, proc.stdout + proc.stderr
+    else:
+        assert proc.returncode == (-signal.SIGTERM if os.name == "posix" else proc.returncode)
+        assert proc.returncode not in (0, 1, 3)
+
+
+# stdin from /dev/null for every adb command: timeout runs adb in a process group of its
+# own, where reading the terminal stops it, and adb shell would take what is piped in. The
+# adb stub copies its stdin to $LOG.stdin; the probe's stdin carries a marker.
+STDIN_PROBE = r"""
+set -uo pipefail
+adb() { echo "adb $*" >> "$LOG"; cat >> "$LOG.stdin"; }
+fake_timeout() {  # runs the command after its options and its duration
+  echo "timeout $*" >> "$LOG"
+  while :; do case $1 in -k) shift 2 ;; -*) shift ;; *) break ;; esac; done
+  shift; "$@"
+}
+mark() { :; }
+%s
+TOUCHED=1 GRANTED= STAYON= HASH= UNINSTALL=1 UNROOT=1 SERVER= STATE= WORK= LEFT=0 SIG= TIMEOUT=fake_timeout
+DEV=/data/local/tmp SNAP_PKG=org.chromium.chrome ANDROID_SERIAL=emulator-5554 SDK=36 BASE=https://h:8443 OUT=$1
+ADB=(adb)
+case $2 in
+  dsh) dsh getprop ro.build.version.sdk ;;
+  cleanup) cleanup ;;
+  client) client okhttp ;;
+esac
+"""
+
+
+@needs_bash
+@pytest.mark.parametrize("what,called", [
+    ("dsh", "adb shell getprop ro.build.version.sdk"),
+    ("cleanup", "timeout -k 5 30 adb unroot"),
+    ("client", "timeout --foreground 180 adb shell CLASSPATH="),
+])
+def test_android_adb_does_not_read_stdin(tmp_path, what, called):
+    defs = "\n".join(definition(ANDROID, name) for name in ("dsh", "undo_failed", "cleanup", "client"))
     log = tmp_path / "log"
-    env = dict(os.environ, LOG=log.as_posix(), TIMEOUT=timeout)
-    run_probe(ADB_PROBE % defs, env=env, capture_output=True)
-    prefix = "timeout 30 adb " if timeout else "adb "
-    assert log.read_text(encoding="utf-8").splitlines() == [prefix + step for step in UNDO_ADB]
+    proc = run_probe(STDIN_PROBE % defs, tmp_path.as_posix(), what, input="MARKER\n" * 1000,
+                     env=dict(os.environ, LOG=log.as_posix()), capture_output=True, text=True)
+    calls = log.read_text(encoding="utf-8")
+    assert called in calls, calls + proc.stderr
+    if what == "cleanup":
+        assert "adb uninstall org.chromium.chrome" in calls and "adb unroot" in calls
+    stdin = tmp_path / "log.stdin"
+    assert "MARKER" not in (stdin.read_text(encoding="utf-8") if stdin.exists() else "")
 
 
 def test_gitignore_leaves_out_capture_dirs_anywhere():
@@ -407,6 +738,11 @@ def _key(line: str) -> tuple[int, str | None]:
     return (len(m.group(1)), m.group(2)) if m else (_indent(line), None)
 
 
+# GitHub takes the owner and the name of an action in any letter case
+CHECKOUT = re.compile(r"[\"']?actions/checkout@", re.I)
+CHECKOUT_USES = re.compile(r"^[^#\n]*\buses:\s*[\"']?actions/checkout@", re.I | re.M)
+
+
 def checkouts_keeping_credentials(text: str) -> tuple[int, list[int]]:
     """The steps of a workflow that use actions/checkout, read by indentation (CI has no
     PyYAML): how many there are, and the lines of those whose `with:` lacks
@@ -415,7 +751,7 @@ def checkouts_keeping_credentials(text: str) -> tuple[int, list[int]]:
     count, keeping = 0, []
     for i, line in enumerate(lines):
         col, key = _key(line)
-        if key != "uses" or not re.match(r"[\"']?actions/checkout@", line[col + len("uses:"):].strip()):
+        if key != "uses" or not CHECKOUT.match(line[col + len("uses:"):].strip()):
             continue
         count += 1
         start = i  # the step's `- `, on this line or above it
@@ -448,7 +784,7 @@ def test_checkouts_do_not_persist_credentials():
         count, keeping = checkouts_keeping_credentials(text)
         assert not keeping, f"{path.name}, lines {keeping}: a checkout without persist-credentials: false"
         # every checkout is read as a step: one in another form would not be checked
-        assert count == len(re.findall(r"^[^#\n]*\buses:\s*[\"']?actions/checkout@", text, re.M)), path.name
+        assert count == len(CHECKOUT_USES.findall(text)), path.name
         total += count
     assert total
 
@@ -467,3 +803,15 @@ def test_checkouts_do_not_persist_credentials():
 def test_checkout_check_finds_persisted_credentials(step, ok):
     count, keeping = checkouts_keeping_credentials("jobs:\n  a:\n    steps:\n" + textwrap.indent(step, "      "))
     assert count == 1 and (not keeping) == ok
+
+
+@pytest.mark.parametrize("step,ok", [
+    ("- uses: Actions/Checkout@v7\n", False),
+    ("- uses: ACTIONS/checkout@v7\n  with:\n    persist-credentials: false\n", True),
+], ids=["kept", "set"])
+def test_checkout_check_ignores_letter_case(step, ok):
+    # both counts see it: the steps read and the lines with uses
+    text = "jobs:\n  a:\n    steps:\n" + textwrap.indent(step, "      ")
+    count, keeping = checkouts_keeping_credentials(text)
+    assert count == len(CHECKOUT_USES.findall(text)) == 1
+    assert (not keeping) == ok

@@ -335,8 +335,10 @@ A capture that takes its transport parameter rotation or its QUIC layer from a c
 
 Both scripts change the machine or the emulator that they record on and undo the changes on exit, also after an error or Ctrl+C:
 
-- `apple_capture.sh` adds `127.0.0.1 tamamo-capture.test` to `/etc/hosts`. For the macOS rounds, it adds the capture CA to the System keychain as a trusted root, unless the keychain already has it from an earlier run with `--state`. For that command only, so that `security add-trusted-cert` does not open an authorization dialog, which a CI runner cannot answer, it sets the authorization rule `com.apple.trust-settings.admin` to `allow`, and it writes the saved rule back right after. The rule does not change `sudo`, which still asks for its password where it needs one. Meanwhile, any process can change the administrator trust settings without an administrator's password, so run the script on a Mac where that is acceptable, such as a CI runner. If the rule is `allow` already before the run, for example because the `apple_capture.sh` of tamamo 0.6.1 set it and did not restore it, the script writes it back as it found it and prints a warning with the commands that restore the system default. On exit, also after an error or Ctrl+C, the script removes the CA's trust setting, with the rule set to `allow` again for that command only, and then the CA from the System keychain; if the trust setting cannot be removed, the CA stays. It removes the line that it added from `/etc/hosts` and leaves other changes to the file, and, last, deletes the simulator that it was recording in. Until it deletes the simulator, it ignores further Ctrl+C, and output to a closed pipe, such as a `tee` that Ctrl+C has ended, does not stop it; Ctrl+\ ends the command that it is waiting for, and the script goes on with the next step. Ctrl+C while it deletes the simulator ends the script and leaves the simulator. A relative `OUT` is taken from the directory that the script was started in, like `--state`. If a macOS Safari round does not finish, the script takes a screenshot only in CI, when `CI` is set, because on your own Mac it would show the whole screen. If a step cannot be undone, the script prints a warning and keeps its work directory with the saved rule, the CA, and a copy of `/etc/hosts` from before the run; if the rule cannot be written back, the warning gives the command that writes it back. The CA and its key stay in a new private directory that is deleted on exit; `--state DIR` keeps them in `DIR` instead, to use them again. `--download` takes versions such as `18.0` or, with Xcode 16.1 or later, builds such as `22A3351`, and warns about a runtime that is still missing after the download.
-- `android_capture.sh` runs only on an emulator. On exit, it removes the user CA, Chrome's command line, and its files in `/data/local/tmp`, clears the debug app, puts the stay-awake setting back, revokes the notification permission that it granted, uninstalls the Chromium snapshot if it was not installed before, and ends `adb root` if `adbd` did not run as root before. During the undo, it ignores Ctrl+C and a closed output pipe, and, where `timeout` is installed, it gives up each `adb` command after 30 seconds. A Chromium snapshot that was installed before is replaced by the newest one and stays replaced; the script does not grant it the runtime permissions that `adb install -g` would grant. The CA and its key stay in a new private directory that is deleted on exit. The okhttp and HttpURLConnection clients need `timeout` from GNU coreutils; macOS does not have it, so install coreutils with Homebrew, which adds it as `gtimeout`, or pass `--no-okhttp`.
+- `apple_capture.sh` adds `127.0.0.1 tamamo-capture.test` to `/etc/hosts`. For the macOS rounds, it adds the capture CA to the System keychain as a trusted root, unless the keychain already has it from an earlier run with `--state`. For that command only, so that `security add-trusted-cert` does not open an authorization dialog, which a CI runner cannot answer, it sets the authorization rule `com.apple.trust-settings.admin` to `allow`, and it writes the saved rule back right after. If it cannot write the rule back, it stops before the Safari rounds with exit code 1, and the undo on exit tries again. The rule does not change `sudo`, which still asks for its password where it needs one. Meanwhile, any process can change the administrator trust settings without an administrator's password, so run the script on a Mac where that is acceptable, such as a CI runner. The script reads the rule at the start, which needs no `sudo`. If the rule is `allow` already, for example because the `apple_capture.sh` of tamamo 0.6.1 set it and did not restore it, the script prints a warning with the command that restores the system default, whatever the options, and leaves the rule as it found it; see [If you ran apple_capture.sh from tamamo 0.6.1](#if-you-ran-apple_capturesh-from-tamamo-061). On exit, also after an error or Ctrl+C, the script removes the CA's trust setting, with the rule set to `allow` again for that command only, and then the CA from the System keychain; if the trust setting cannot be removed, the CA stays. It removes the line that it added from `/etc/hosts` and leaves other changes to the file, and, last, deletes the simulator that it was recording in. Until it deletes the simulator, it ignores further Ctrl+C, and output to a closed pipe, such as a `tee` that Ctrl+C has ended, does not stop it; Ctrl+\ ends the command that it is waiting for, and the script goes on with the next step. Ctrl+C at a `sudo` password prompt during the undo still cancels that step, because `sudo` handles Ctrl+C itself while it reads the password; the script then prints a warning and exits with 3. Ctrl+C while it deletes the simulator ends the script and leaves the simulator. A relative `OUT` is taken from the directory that the script was started in, like `--state`. If a macOS Safari round does not finish, the script takes a screenshot only in CI, when `CI` is set, because on your own Mac it would show the whole screen. If a step cannot be undone, the script prints a warning, keeps its work directory with the saved rule, the CA, and a copy of `/etc/hosts` from before the run, and exits with 3; if the rule cannot be written back, the warning gives the command that writes it back. The CA and its key stay in a new private directory that is deleted on exit; `--state DIR` keeps them in `DIR` instead, to use them again. `--download` takes versions such as `18.0` or, with Xcode 16.1 or later, builds such as `22A3351`, and warns about a runtime that is still missing after the download.
+- `android_capture.sh` runs only on an emulator. On exit, it removes the user CA, Chrome's command line, and its files in `/data/local/tmp`, clears the debug app, puts the stay-awake setting back, revokes the notification permission that it granted, uninstalls the Chromium snapshot if it was not installed before, and ends `adb root` if `adbd` did not run as root before. During the undo, it ignores Ctrl+C and a closed output pipe, and, where `timeout` is installed, it gives up each `adb` command after 30 seconds. If a step of the undo fails or is given up, the script prints a warning that names what may be left on the emulator, such as the user CA, the Chromium snapshot with every runtime permission, or `adb root`, and the `adb` command that undoes it, and exits with 3. A Chromium snapshot that was installed before is replaced by the newest one and stays replaced; the script does not grant it the runtime permissions that `adb install -g` would grant. A new snapshot is installed with `adb install -g -R`; on an older system image whose `pm install` does not take `-R`, the install fails and the script does not uninstall anything. This was not tried on every API level. The CA and its key stay in a new private directory that is deleted on exit. The okhttp and HttpURLConnection clients need `timeout` from GNU coreutils; macOS does not have it, so install coreutils with Homebrew, which adds it as `gtimeout`, or pass `--no-okhttp`.
+
+Both scripts exit with 3 if something could not be undone; the warnings say what is left and how to undo it by hand. `apple_capture.sh` exits with 1 on an error, and `android_capture.sh` exits with 1 when Chrome did not reach the end of its page or a client request failed.
 
 The Simulator sends what an iPhone of the same iOS sends in TLS over TCP, HTTP/2, the headers, and the HTTP/3 layer: Safari 26.4 and 26.5 in the Simulator send the same TLS, HTTP/2 settings, and QUIC ClientHello as Safari 26.6 on an iPhone. Two things to know:
 
@@ -346,6 +348,69 @@ The Simulator sends what an iPhone of the same iOS sends in TLS over TCP, HTTP/2
 Safari on a Mac sends the same User-Agent on macOS 15 and 26, `Intel Mac OS X 10_15_7`. `h3_profiles.py` tells the two apart by the client name that `apple_capture.sh` reports to `/api/marker` before each round, `macos-safari-15.*` or `macos-safari-26.*` (`MARKER_CLIENTS`), and stores them as `safari_macos_15` and `safari_macos_26`.
 
 A URLSession command-line tool is not an app: it offers TLS 1.0 and 1.1 and other HTTP/2 settings, so its captures only lend their transport parameter rotation and, to Safari 18.0, the QUIC layer (`LENDERS` in `h3_profiles.py`).
+
+### If you ran apple_capture.sh from tamamo 0.6.1
+
+The `scripts/apple_capture.sh` of tamamo 0.6.1 did not undo its changes to the Mac. A GitHub-hosted runner is discarded after the job, so this matters only on a Mac that you keep. What a run left depends on its options:
+
+- Every run added `127.0.0.1 tamamo-capture.test` to `/etc/hosts` and kept the capture CA and its key in `$TMPDIR/tamamo-capture-ca`, or in `/tmp/tamamo-capture-ca` if `TMPDIR` was not set.
+- A run without `--no-mac` set the authorization rule `com.apple.trust-settings.admin` to `allow` and did not restore it, so any process can still change the administrator trust settings without a password. It also left the capture CA as a trusted root in the System keychain. The script made a new CA after about 13 days, so there can be several, and the name of each contains `tamamo capture`. If a macOS Safari round did not finish, the run took a screenshot of the whole screen, `macos-<n>.png` in `captures/` of the directory that the script was started in, or in `$OUT` if it was set. The `.gitignore` of 0.6.1 did not leave out `captures/`.
+- A run without `--no-sim` that was interrupted during a Simulator round left a simulator named `cap-<version>`, such as `cap-18.0`, that trusts the capture CA.
+
+The current script warns when it finds the rule at `allow`. To undo the rest, run these commands in Terminal, in this order. They were not tried on every macOS version, so read what each one prints.
+
+1. Remove every capture CA from the System keychain while the rule still allows it without a dialog. `remove-trusted-cert` fails for a CA that has no trust setting left; the loop goes on and deletes that CA too:
+
+   ```shell
+   d=$(mktemp -d)
+   security find-certificate -a -c "tamamo capture" -p /Library/Keychains/System.keychain |
+     awk -v d="$d" '/BEGIN CERTIFICATE/ { if (f) close(f); f = d "/ca-" (++n) ".pem" } f { print > f }'
+   for f in "$d"/ca-*.pem; do
+     [ -e "$f" ] || continue  # no CA found
+     h=$(openssl x509 -in "$f" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+     sudo security remove-trusted-cert -d "$f"
+     sudo security delete-certificate -Z "$h" /Library/Keychains/System.keychain
+   done
+   rm -rf "$d"
+   ```
+
+   Then `security find-certificate -c "tamamo capture" /Library/Keychains/System.keychain` finds nothing.
+1. Remove the line from `/etc/hosts`, and the CA's key:
+
+   ```shell
+   sudo sed -i '' '/^127\.0\.0\.1 tamamo-capture\.test$/d' /etc/hosts
+   rm -rf "${TMPDIR:-/tmp}/tamamo-capture-ca" /tmp/tamamo-capture-ca
+   ```
+1. Delete the simulators named `cap-<version>`. Other simulators stay, also those that the current script names `cap-<version>-<suffix>` while it runs:
+
+   ```shell
+   xcrun simctl list devices -j | python3 -c '
+   import json, re, sys
+   for devices in json.load(sys.stdin)["devices"].values():
+       for d in devices:
+           if re.fullmatch(r"cap-[0-9.]+", d["name"]):
+               print(d["udid"], d["name"])
+   ' | while read -r udid name; do
+     echo "deleting $name"
+     xcrun simctl shutdown "$udid" 2>/dev/null
+     xcrun simctl delete "$udid"
+   done
+   ```
+1. Delete the screenshots, and do not commit them: they show the whole screen. In the directory that you ran the script in, run `rm -f captures/macos-*.png`, or `rm -f "$OUT"/macos-*.png` if you set `OUT`.
+1. Last, restore the rule to the system default. First print the default rule:
+
+   ```shell
+   /usr/libexec/PlistBuddy -x -c "Print :rights:com.apple.trust-settings.admin" /System/Library/Security/authorization.plist
+   ```
+
+   If it prints a `<dict>` without `allow`, write it. `sudo` reads its password from the terminal, not from the pipe:
+
+   ```shell
+   /usr/libexec/PlistBuddy -x -c "Print :rights:com.apple.trust-settings.admin" /System/Library/Security/authorization.plist |
+     sudo security authorizationdb write com.apple.trust-settings.admin
+   ```
+
+   If `/System/Library/Security/authorization.plist` is missing, or the first command prints an error, do not write the rule. `security authorizationdb read com.apple.trust-settings.admin` shows the current rule; compare it with the output of the same command on a Mac with the same macOS version where 0.6.1 did not run.
 
 ### Change an Apple profile
 
