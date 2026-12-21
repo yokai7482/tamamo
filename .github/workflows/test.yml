@@ -31,6 +31,8 @@ jobs:
       PYTHON_GIL: ${{ endsWith(matrix.python || '', 't') && '0' || '' }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # no step pushes or calls the API
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python || '3.12' }}
@@ -72,6 +74,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -87,6 +91,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false  # go_consumer_check.py pushes to a local bare repository only
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"

@@ -5,52 +5,127 @@
 # and /urlsession) on 127.0.0.1; the captures go to $OUT (default ./captures).
 #
 #   bash scripts/apple_capture.sh [--no-sim] [--no-mac] [--runtimes REGEX] [--mac-rounds N]
-#                                 [--download 18.0,17.0]
+#                                 [--download 18.0,17.0] [--state DIR]
 #
 # --download fetches iOS Simulator runtimes the runner image lacks (xcodebuild
-# -downloadPlatform iOS -buildVersion V, from Apple without an account) before the run.
+# -downloadPlatform iOS -buildVersion V, from Apple without an account) before the run;
+# V is a version such as 18.0 or, with Xcode 16.1 or later, a build such as 22A3351. A
+# runtime still missing afterwards gets a warning.
 #
 # --mac-rounds N opens the macOS Safari pages N times, each in a new Safari process
 # (more QUIC connections to tell the stable parts from the random ones).
 #
+# --state DIR keeps the capture CA and its key in DIR, to use them again; without it they
+# go to a new private directory that is removed on exit.
+#
 # Needs Xcode with simulator runtimes, python3 with aioquic h2 hpack cryptography,
-# and sudo (for /etc/hosts and the macOS trust settings).
+# openssl, and sudo. It changes the Mac for the run and undoes the changes on exit, also
+# after an error or Ctrl+C: it adds "127.0.0.1 tamamo-capture.test" to /etc/hosts and,
+# for the macOS rounds, sets the authorization rule com.apple.trust-settings.admin to
+# allow (so while it runs, any process can change the admin trust settings without a
+# password) and adds the CA to the System keychain as a trusted root (unless the
+# keychain has it already, from an earlier run with --state: then it stays as it is).
+# On exit it removes the CA's trust setting and the CA from the System keychain, writes
+# the saved rule back, removes the line it added from /etc/hosts (other changes to the
+# file stay), and deletes the simulator it was recording in. If a step cannot be undone,
+# it says so and keeps its work directory with the saved rule, the CA and a copy of
+# /etc/hosts from before. Run it on a Mac where that is acceptable, such as a CI runner.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 HOST=tamamo-capture.test
 OUT=${OUT:-$PWD/captures}
-STATE=${TMPDIR:-/tmp}/tamamo-capture-ca  # not in $OUT: it holds the CA key
-SIM=1 MAC=1 RUNTIMES=. MAC_ROUNDS=1 DOWNLOAD=()
+SIM=1 MAC=1 RUNTIMES=. MAC_ROUNDS=1 DOWNLOAD=() STATE=
+usage() {
+  echo "$1" >&2
+  echo "usage: bash scripts/apple_capture.sh [--no-sim] [--no-mac] [--runtimes REGEX] [--mac-rounds N]" \
+    "[--download 18.0,17.0] [--state DIR]" >&2
+  exit 2
+}
+need() { [ $# -gt 1 ] || usage "$1 needs a value"; }
 while [ $# -gt 0 ]; do
   case $1 in
     --no-sim) SIM=0 ;;
     --no-mac) MAC=0 ;;
-    --runtimes) RUNTIMES=$2; shift ;;
-    --mac-rounds) MAC_ROUNDS=$2; shift ;;
-    --download) IFS=, read -ra DOWNLOAD <<< "$2"; shift ;;
-    *) echo "unknown argument $1" >&2; exit 2 ;;
+    --runtimes) need "$@"; RUNTIMES=$2; shift ;;
+    --mac-rounds) need "$@"; MAC_ROUNDS=$2; shift ;;
+    --download) need "$@"; IFS=, read -ra DOWNLOAD <<< "${2// /}"; shift ;;  # "18.0, 17.0" too
+    --state) need "$@"; STATE=$2; shift ;;
+    *) usage "unknown argument $1" ;;
   esac
   shift
 done
+[[ $MAC_ROUNDS =~ ^[1-9][0-9]*$ ]] || usage "--mac-rounds: $MAC_ROUNDS is not a number from 1"
+RELEASE='^([0-9]+(\.[0-9]+)*|[0-9]+[A-Z][0-9]+[a-z]?)$'  # 18.0 or the build 22A3351
 for V in ${DOWNLOAD[@]+"${DOWNLOAD[@]}"}; do  # bash 3.2 and set -u: an empty array is unset
-  [[ $V =~ ^[0-9]+(\.[0-9]+)*$ ]] || { echo "--download: $V is not a version such as 18.0" >&2; exit 2; }
+  [[ $V =~ $RELEASE ]] || usage "--download: $V is not a version such as 18.0 or a build such as 22A3351"
 done
-mkdir -p "$OUT"
-(umask 077 && mkdir -p "$STATE")
+case $STATE in ""|/*) ;; *) STATE=$OLDPWD/$STATE ;; esac  # relative to where it was started
 BASE="https://$HOST:8443"
+HOSTS_LINE="127.0.0.1 $HOST  # apple_capture.sh, removed on exit"
+TMP_STATE= WORK= SERVER= UDID= HOSTS=0 RULE=0 CA_SHA1= KEEP=0
+
+undo_failed() { echo "::warning::could not undo: $1"; KEEP=1; }
+cleanup() {  # undoes what the steps below did, in reverse order; each step sets its flag first
+  [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null
+  [ -n "$UDID" ] && { xcrun simctl shutdown "$UDID"; xcrun simctl delete "$UDID"; }
+  # while the rule still allows it; not if adding the CA failed
+  case $([ -n "$CA_SHA1" ] && security find-certificate -a -Z /Library/Keychains/System.keychain 2>/dev/null) in
+    *"SHA-1 hash: $CA_SHA1"*)
+      sudo security remove-trusted-cert -d "$WORK/ca.pem" || undo_failed "the trust setting of $WORK/ca.pem"
+      sudo security delete-certificate -Z "$CA_SHA1" /Library/Keychains/System.keychain ||
+        undo_failed "the CA in the System keychain (SHA-1 $CA_SHA1)" ;;
+  esac
+  if [ "$RULE" = 1 ]; then
+    sudo security authorizationdb write com.apple.trust-settings.admin < "$WORK/rule.plist" ||
+      undo_failed "the rule com.apple.trust-settings.admin: write back $WORK/rule.plist"
+  fi
+  if [ "$HOSTS" = 1 ]; then
+    # /etc/hosts as it is now, without the line added: other changes to it stay
+    grep -vxF "$HOSTS_LINE" /etc/hosts > "$WORK/hosts"
+    case $? in
+      0|1) sudo tee /etc/hosts < "$WORK/hosts" > /dev/null || undo_failed "the line '$HOSTS_LINE' in /etc/hosts" ;;
+      *) undo_failed "the line '$HOSTS_LINE' in /etc/hosts" ;;
+    esac
+  fi
+  [ -n "$TMP_STATE" ] && rm -rf "$TMP_STATE"
+  if [ "$KEEP" = 1 ]; then
+    echo "kept $WORK: the saved rule, the CA and /etc/hosts from before the run"
+  elif [ -n "$WORK" ]; then
+    rm -rf "$WORK"
+  fi
+}
+trap cleanup EXIT
+if [ -z "$STATE" ]; then
+  # private to this run and removed on exit; not in $OUT: it holds the CA key
+  STATE=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-capture-ca.XXXXXX") || exit 1
+  TMP_STATE=$STATE
+fi
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-apple.XXXXXX") || exit 1
+mkdir -p "$OUT"
 
 for V in ${DOWNLOAD[@]+"${DOWNLOAD[@]}"}; do
   echo "::group::download iOS $V runtime"
-  xcodebuild -downloadPlatform iOS -buildVersion "$V" 2>&1 | tail -n 20 | tee "$OUT/download-$V.txt" || true
+  xcodebuild -downloadPlatform iOS -buildVersion "$V" 2>&1 | tail -n 20 | tee "$OUT/download-$V.txt"
   echo "::endgroup::"
+  # a failed download shows only in its log: look for the runtime
+  case $(xcrun simctl list runtimes 2>&1 | grep -v unavailable) in
+    *"iOS $V "*|*"iOS $V."*|*" - $V)"*) ;;
+    *) echo "::warning::iOS $V: the Simulator runtime is still missing after the download (download-$V.txt)" ;;
+  esac
 done
 { sw_vers; uname -m; xcodebuild -version; xcrun simctl list runtimes; } > "$OUT/env.txt" 2>&1
-grep -q " $HOST\$" /etc/hosts || echo "127.0.0.1 $HOST" | sudo tee -a /etc/hosts >/dev/null
+# the host name, unless /etc/hosts has it already
+if ! awk -v h="$HOST" '{ sub(/#.*/, ""); for (i = 2; i <= NF; i++) if ($i == h) found = 1 }
+                      END { exit !found }' /etc/hosts; then
+  cp /etc/hosts "$WORK/hosts.before"
+  HOSTS=1
+  { [ -z "$(tail -c 1 /etc/hosts)" ] || echo; echo "$HOSTS_LINE"; } | sudo tee -a /etc/hosts > /dev/null
+fi
 
+: > "$WORK/start"  # the log of this run is newer
 PYTHONPATH=scripts:tests:. python3 scripts/device_capture.py serve --ip 127.0.0.1 --no-mdns --name "$HOST" \
   --extra-ports --tcp-delay-after-quic 2 --out "$OUT" --state "$STATE" > "$OUT/server.log" 2>&1 &
 SERVER=$!
-trap 'kill $SERVER 2>/dev/null' EXIT
 for _ in $(seq 60); do
   [ -f "$STATE/ca.pem" ] && nc -z 127.0.0.1 8443 2>/dev/null && break
   sleep 1
@@ -116,7 +191,7 @@ for v, r in sorted(best.values(), key=lambda x: x[0]):
   cat "$OUT/runtimes.txt"
   while read -r RT VER DT; do
     echo "::group::iOS $VER ($DT)"
-    UDID=$(xcrun simctl create "cap-$VER" "$DT" "$RT") || { echo "create failed"; echo "::endgroup::"; continue; }
+    UDID=$(xcrun simctl create "cap-$VER" "$DT" "$RT") || { UDID=; echo "create failed"; echo "::endgroup::"; continue; }
     xcrun simctl boot "$UDID" && xcrun simctl bootstatus "$UDID" -b > /dev/null
     xcrun simctl keychain "$UDID" add-root-cert "$STATE/ca.pem"
     N=$(done_count)
@@ -130,15 +205,31 @@ for v, r in sorted(best.values(), key=lambda x: x[0]):
       mark "ios-sim-urlsession-$VER"
       xcrun simctl spawn "$UDID" "$OUT/urlsession-sim" "$BASE" > "$OUT/urlsession-ios-$VER.txt" 2>&1 || true
     fi
-    xcrun simctl shutdown "$UDID"; xcrun simctl delete "$UDID"
+    xcrun simctl shutdown "$UDID"; xcrun simctl delete "$UDID"; UDID=
     echo "::endgroup::"
   done < "$OUT/runtimes.txt"
 fi
 
 if [ "$MAC" = 1 ]; then
   echo "::group::macOS"
-  sudo security authorizationdb write com.apple.trust-settings.admin allow
-  sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$STATE/ca.pem"
+  # the rule as it is, written back on exit
+  if security authorizationdb read com.apple.trust-settings.admin > "$WORK/rule.plist" && [ -s "$WORK/rule.plist" ]; then
+    RULE=1
+    sudo security authorizationdb write com.apple.trust-settings.admin allow
+  else
+    echo "could not read the rule com.apple.trust-settings.admin: left as it is"
+  fi
+  cp "$STATE/ca.pem" "$WORK/ca.pem"
+  SHA1=$(openssl x509 -in "$WORK/ca.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr a-f A-F)
+  if [ -z "$SHA1" ]; then
+    echo "could not read the SHA-1 of $STATE/ca.pem: the CA is not trusted"
+  elif case $(security find-certificate -a -Z /Library/Keychains/System.keychain 2>/dev/null) in
+         *"SHA-1 hash: $SHA1"*) true ;; *) false ;; esac; then
+    echo "the CA is in the System keychain already: left as it is"
+  else
+    CA_SHA1=$SHA1  # first: cleanup removes it, also after Ctrl+C during the next line
+    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$WORK/ca.pem"
+  fi
   for ROUND in $(seq "$MAC_ROUNDS"); do
     N=$(done_count)
     mark "macos-safari-$(sw_vers -productVersion)-$ROUND"
@@ -154,6 +245,9 @@ if [ "$MAC" = 1 ]; then
   echo "::endgroup::"
 fi
 sleep 3
-kill $SERVER 2>/dev/null
-PYTHONPATH=scripts:tests:. python3 scripts/device_capture.py summary "$OUT"/capture-*.jsonl | cut -c1-220 > "$OUT/summary.txt" || true
+kill "$SERVER" 2>/dev/null
+# the log of this run only: a reused $OUT holds those of earlier runs too
+find "$OUT" -maxdepth 1 -name 'capture-*.jsonl' -newer "$WORK/start" | sort | while read -r f; do
+  PYTHONPATH=scripts:tests:. python3 scripts/device_capture.py summary "$f" | cut -c1-220
+done > "$OUT/summary.txt"
 grep -c . "$OUT/summary.txt" || true

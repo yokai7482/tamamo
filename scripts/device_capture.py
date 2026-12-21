@@ -64,7 +64,11 @@ AUTO_ORIGINS: list[str] = []  # set by main(): the origins /auto walks, in order
 
 def private_dir(state: Path) -> None:
     """Create STATE for the CA key, readable by this user only; on POSIX, refuse a
-    directory of another user or one that others can write to (a planted CA)."""
+    directory of another user or one that others can write to (a planted CA). On
+    Windows the permissions are not checked: Python 3.13 and later give a new
+    directory an ACL for the user, SYSTEM and administrators only, but one that
+    existed keeps its own, often inherited from the drive (Authenticated Users: Modify)."""
+    existed = state.is_dir()
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     if os.name == "posix":
         st = state.stat()
@@ -73,6 +77,10 @@ def private_dir(state: Path) -> None:
         if st.st_mode & 0o022:
             sys.exit(f"{state} can be written by other users; chmod 700 it or pass another --state")
         state.chmod(0o700)
+    elif existed or sys.version_info < (3, 13):
+        print(f"warning: the permissions of {state} are not checked on Windows. It holds the CA key: "
+              f"if other users can read or change it, limit it to your account, in cmd with "
+              f'icacls "{state}" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"', file=sys.stderr)
 
 
 def write_private(path: Path, data: bytes) -> None:

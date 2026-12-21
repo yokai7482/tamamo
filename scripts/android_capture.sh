@@ -30,19 +30,20 @@
 # prebuilt okcap.jar, otherwise scripts/android/build_okcap.sh builds it.
 #
 # Needs adb with a google_apis image (adb root), python3 with aioquic h2 hpack
-# cryptography, openssl, curl, and a JDK and $ANDROID_HOME to build OkCapture.
+# cryptography, openssl, curl, timeout (GNU coreutils; on macOS gtimeout, from
+# Homebrew's coreutils) for OkCapture, and a JDK and $ANDROID_HOME to build OkCapture.
 # Runs only on an emulator ($ANDROID_SERIAL, or the one device adb sees), and on exit
-# removes what it set on the device: the user CA, Chrome's command line and debug app,
-# the stay-awake setting, and its files in /data/local/tmp.
+# undoes what it changed on the device: it removes the user CA, Chrome's command line
+# and its files in /data/local/tmp, clears the debug app, puts the stay-awake setting
+# back, revokes the notification permission it granted, uninstalls the Chromium
+# snapshot if it was not installed before, and ends adb root if adbd did not run as
+# root before.
 # Exits 1 if Chrome did not reach /auto/done or a client request failed.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 HOST=tamamo-capture.test
 HOST_IP=10.0.2.2  # the host's loopback, seen from the emulator
 OUT=${OUT:-$PWD/captures}
-# private to this run and removed on exit; STATE is not in $OUT: it holds the CA key
-STATE=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-capture-ca.XXXXXX") || exit 1
-WORK=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-android.XXXXXX") || exit 1
 CHROME=1 OKHTTP=1 SNAPSHOT=0
 while [ $# -gt 0 ]; do
   case $1 in
@@ -53,23 +54,44 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-mkdir -p "$OUT"
+# GNU coreutils' timeout, which macOS has only as gtimeout from Homebrew's coreutils
+TIMEOUT=$(command -v timeout || command -v gtimeout)
+if [ "$OKHTTP" = 1 ] && [ -z "$TIMEOUT" ]; then
+  echo "OkCapture needs timeout or gtimeout (GNU coreutils; on macOS: brew install coreutils); or pass --no-okhttp" >&2
+  exit 2
+fi
 BASE="https://$HOST:8443"
 DEV=/data/local/tmp
-FAILED=0 SERVER= HASH= TOUCHED=0
+SNAP_PKG=org.chromium.chrome
+FAILED=0 SERVER= HASH= TOUCHED=0 STATE= WORK=
+# what cleanup undoes: adb root, the stay-awake setting as it was ("": not changed), the
+# packages granted POST_NOTIFICATIONS, the Chromium snapshot installed
+UNROOT=0 STAYON= GRANTED= UNINSTALL=0
 
 dsh() { adb shell "$@" | tr -d '\r'; }
 cleanup() {
   [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null
   if [ "$TOUCHED" = 1 ]; then
     dsh am clear-debug-app
-    dsh svc power stayon false
+    for p in $GRANTED; do dsh pm revoke "$p" android.permission.POST_NOTIFICATIONS; done
+    case $STAYON in
+      "") ;;
+      *[!0-9]*) dsh svc power stayon false ;;  # it had no value (null)
+      *) dsh settings put global stay_on_while_plugged_in "$STAYON" ;;
+    esac
     dsh rm -f "$DEV/chrome-command-line" "$DEV/tamamo-ca.pem" "$DEV/okcap.jar"
     [ -n "$HASH" ] && dsh rm -f "/data/misc/user/0/cacerts-added/$HASH.0"
+    [ "$UNINSTALL" = 1 ] && adb uninstall "$SNAP_PKG" > /dev/null
+    [ "$UNROOT" = 1 ] && adb unroot > /dev/null  # last: removing the user CA needs root
   fi
-  rm -rf "$STATE" "$WORK"
+  [ -n "$STATE" ] && rm -rf "$STATE"
+  [ -n "$WORK" ] && rm -rf "$WORK"
 }
 trap cleanup EXIT
+# private to this run and removed on exit; STATE is not in $OUT: it holds the CA key
+STATE=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-capture-ca.XXXXXX") || exit 1
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-android.XXXXXX") || exit 1
+mkdir -p "$OUT"
 if [ -z "${ANDROID_SERIAL:-}" ]; then
   adb wait-for-device || exit 1
   ANDROID_SERIAL=$(adb get-serialno) || { echo "more than one device: set ANDROID_SERIAL" >&2; exit 2; }
@@ -82,14 +104,18 @@ case "$ANDROID_SERIAL $(dsh getprop ro.kernel.qemu) $(dsh getprop ro.boot.qemu)"
   *) echo "$ANDROID_SERIAL is not an emulator; this script changes the device's settings" >&2; exit 2 ;;
 esac
 TOUCHED=1
-adb root > /dev/null
-for _ in $(seq 30); do
-  [ "$(dsh id -u 2>/dev/null)" = 0 ] && break
-  sleep 2; adb wait-for-device
-done
+if [ "$(dsh id -u)" != 0 ]; then
+  UNROOT=1
+  adb root > /dev/null
+  for _ in $(seq 30); do
+    [ "$(dsh id -u 2>/dev/null)" = 0 ] && break
+    sleep 2; adb wait-for-device
+  done
+fi
 [ "$(dsh id -u)" = 0 ] || echo "adb root failed: the user CA cannot be installed"
 SDK=$(dsh getprop ro.build.version.sdk)
 
+: > "$WORK/start"  # the log of this run is newer
 PYTHONPATH=scripts:tests:. python3 scripts/device_capture.py serve --ip 127.0.0.1 --no-mdns --name "$HOST" \
   --extra-ports --tcp-delay-after-quic 2 --out "$OUT" --state "$STATE" > "$OUT/server.log" 2>&1 &
 SERVER=$!
@@ -132,6 +158,8 @@ spki() { openssl x509 -noout -pubkey | openssl pkey -pubin -outform der | openss
 SPKI=$(spki < "$STATE/leaf-chain.pem")
 
 dsh input keyevent 82  # unlock
+STAYON=$(dsh settings get global stay_on_while_plugged_in)
+STAYON=${STAYON:-null}
 dsh svc power stayon true
 
 chrome_round() {  # chrome_round PACKAGE MARKER EXTRA_FLAGS [SECONDS]: 0 if /auto/done was reached
@@ -159,7 +187,11 @@ chrome_capture() {  # chrome_capture PACKAGE LABEL [FLAGS]
   ver=$(version "$pkg")
   if [ -z "$ver" ]; then echo "$2: $pkg is not installed" | tee -a "$OUT/result.txt"; return 1; fi
   dsh am set-debug-app --persistent "$pkg"  # Chrome reads $DEV/chrome-command-line
-  dsh pm grant "$pkg" android.permission.POST_NOTIFICATIONS 2>/dev/null
+  # notifications (API 33 and later): granted for the run if they were not
+  if [ "$SDK" -ge 33 ] 2>/dev/null &&
+     [ "$(dsh dumpsys package "$pkg" | grep -c 'POST_NOTIFICATIONS: granted=true')" = 0 ]; then
+    dsh pm grant "$pkg" android.permission.POST_NOTIFICATIONS && GRANTED="$GRANTED $pkg"
+  fi
   name=android-$SDK-$2-$ver
   h=$(h3_count)
   if chrome_round "$pkg" "$name" "$extra"; then
@@ -199,11 +231,13 @@ if [ "$SNAPSHOT" = 1 ]; then
   REV=$(curl -sSf "$SNAP/LAST_CHANGE")
   [[ $REV =~ ^[0-9]+$ ]] || REV=  # a revision is a number; anything else fails the download below
   echo "Chromium snapshot r$REV"
+  HAD_SNAP=$(version "$SNAP_PKG")
   if [ -n "$REV" ] && curl -sSfL -o "$WORK/chrome-android.zip" "$SNAP/$REV/chrome-android.zip" &&
      unzip -o -q "$WORK/chrome-android.zip" chrome-android/apks/ChromePublic.apk -d "$WORK" &&
      adb install -r -g "$WORK/chrome-android/apks/ChromePublic.apk"; then
+    [ -n "$HAD_SNAP" ] || UNINSTALL=1
     # arm64 code runs through translation, where the renderer process crashes ("Aw, Snap!")
-    chrome_capture org.chromium.chrome chromium --single-process ||
+    chrome_capture "$SNAP_PKG" chromium --single-process ||
       echo "Chromium snapshot: failed (experimental)"
   else
     echo "chromium-r$REV: install FAILED (experimental)" | tee -a "$OUT/result.txt"
@@ -215,7 +249,7 @@ fi
 client() {  # client NAME ARGS...: run OkCapture, 0 if every request succeeded
   local name=android-$SDK-$1; shift
   mark "$name"
-  timeout 180 adb shell "CLASSPATH=$DEV/okcap.jar app_process $DEV OkCapture --ca $DEV/tamamo-ca.pem $* $BASE" 2>&1 |
+  "$TIMEOUT" 180 adb shell "CLASSPATH=$DEV/okcap.jar app_process $DEV OkCapture --ca $DEV/tamamo-ca.pem $* $BASE" 2>&1 |
     tr -d '\r' | tee "$OUT/$name.txt"
   if [ "$(tail -1 "$OUT/$name.txt")" = ok ]; then
     echo "$name: ok" >> "$OUT/result.txt"
@@ -238,7 +272,10 @@ fi
 
 sleep 3
 kill "$SERVER" 2>/dev/null
-PYTHONPATH=scripts:tests:. python3 scripts/device_capture.py summary "$OUT"/capture-*.jsonl | cut -c1-220 > "$OUT/summary.txt" || true
+# the log of this run only: a reused $OUT holds those of earlier runs too
+find "$OUT" -maxdepth 1 -name 'capture-*.jsonl' -newer "$WORK/start" | sort | while read -r f; do
+  PYTHONPATH=scripts:tests:. python3 scripts/device_capture.py summary "$f" | cut -c1-220
+done > "$OUT/summary.txt"
 grep -c . "$OUT/summary.txt" || true
 cat "$OUT/result.txt"
 exit $FAILED
