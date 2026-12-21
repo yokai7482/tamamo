@@ -12,6 +12,13 @@ All notable changes to this project are documented in this file. The format foll
 - A cancelled HTTP/2 request resets its stream with one `RST_STREAM` (`CANCEL`), as Chrome and Firefox do. Before, no frame went out, and the stream counted against the server's limit of concurrent streams until the server ended it.
 - A Firefox session whose server selects HTTP/2 without allowing WebSocket over it keeps that connection for its requests and opens the WebSocket on a new HTTP/1.1 connection, as Firefox does; before, it closed the HTTP/2 connection.
 
+### Fixed
+- An HTTP/2 request whose streamed body fails after the response has started ends its response body with the body's error. Before, the reset stream's response body waited for data that the server would not send, and a WebSocket over HTTP/2 whose write timed out stopped receiving without an error.
+- An HTTP/2 request whose `Host` is not a valid host name (a space, a control character, a `/`) fails before it goes out. Before, it went out with that `:authority`.
+
+### Security
+- The header fields of a WebSocket handshake are checked before the connection opens: an invalid name or value, or a `Host` that is not a host, raises an error, and a `Proxy-Authorization` field is left out. Before, `Proxy-Authorization` reached the server, also through a proxy.
+
 ## [0.6.1] — 2026-12-20
 
 ### Changed

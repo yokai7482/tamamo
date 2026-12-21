@@ -39,6 +39,18 @@ func (p *pipe) Len() int {
 	return p.b.Len()
 }
 
+// setBuffer (tamamo, as x/net) gives the pipe its buffer, unless it was closed
+// first: a request body's error may end the stream before its response comes
+// (writeRequestBody).
+func (p *pipe) setBuffer(b pipeBuffer) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.err != nil || p.breakErr != nil {
+		return
+	}
+	p.b = b
+}
+
 // Read waits until data is available and copies bytes
 // from the buffer into p.
 func (p *pipe) Read(d []byte) (n int, err error) {

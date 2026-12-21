@@ -1695,6 +1695,16 @@ func (cs *clientStream) resetRequest(hasBody bool, bodyWriter bodyWriterState) {
 	cs.cc.forgetStreamID(cs.ID)
 }
 
+// bodyResetError (tamamo): the end of the response of a stream that its request
+// body's writer reset, as the body failed.
+type bodyResetError struct{ err error }
+
+func (e bodyResetError) Error() string {
+	return "http2: the stream was reset as its request body failed: " + e.err.Error()
+}
+
+func (e bodyResetError) Unwrap() error { return e.err }
+
 // resetStream (tamamo) queues a RST_STREAM of the request's stream, once: its
 // body's writer and the end of the request may both reset it.
 func (cs *clientStream) resetStream(code ErrCode, err error) {
@@ -2431,6 +2441,7 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 			if remainLen < 0 {
 				err = errReqBodyTooLong
 				cs.resetStream(ErrCodeCancel, err)
+				cs.bufPipe.CloseWithError(bodyResetError{err}) // tamamo: see below
 
 				return err
 			}
@@ -2440,6 +2451,10 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 			err = nil
 		} else if err != nil {
 			cs.resetStream(ErrCodeCancel, err)
+			// tamamo: the reset stream gets no more of the response, whose body
+			// would wait for it (a WebSocket's, a 2xx's read during the upload):
+			// it ends after what came, with the error (nothing if it had ended)
+			cs.bufPipe.CloseWithError(bodyResetError{err})
 
 			return err
 		}
@@ -2682,6 +2697,10 @@ func (cc *ClientConn) encodeHeadersOpt(req *http.Request, addGzipHeader bool, tr
 	host, err := httpguts.PunycodeHostPort(host)
 	if err != nil {
 		return nil, err
+	}
+	// as x/net: :authority is a host, not any bytes
+	if !httpguts.ValidHostHeader(host) {
+		return nil, errors.New("http2: invalid Host header")
 	}
 
 	var path string
@@ -3568,7 +3587,7 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 		return res, nil
 	}
 
-	cs.bufPipe = pipe{b: &dataBuffer{expected: res.ContentLength}}
+	cs.bufPipe.setBuffer(&dataBuffer{expected: res.ContentLength}) // tamamo: unless the body's writer broke it
 	cs.bytesRemain = res.ContentLength
 	res.Body = transportResponseBody{cs}
 	go cs.awaitRequestCancel(cs.req)
@@ -3872,6 +3891,19 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 
 		if len(data) > 0 && !didReset {
 			if _, err := cs.bufPipe.Write(data); err != nil {
+				// tamamo: the request body's writer reset the stream since (it
+				// closes the pipe after the reset): the data is dropped and its
+				// window given back, as above, and the connection goes on
+				cc.mu.Lock()
+				if cs.didReset {
+					n := len(data)
+					cc.inflow.add(int32(n))
+					cc.queueWrite(func() error { return cc.fr.WriteWindowUpdate(0, uint32(n)) }, false)
+					cc.mu.Unlock()
+
+					return nil
+				}
+				cc.mu.Unlock()
 				rl.endStreamError(cs, err)
 
 				return err

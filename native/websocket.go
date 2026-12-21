@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 	tls_client "github.com/yokai7482/tamamo/native/third_party/tls-client"
 	src "github.com/yokai7482/tamamo/native/third_party/tls-client/cffi_src"
 	utls "github.com/yokai7482/tamamo/native/third_party/utls"
+	"golang.org/x/net/http/httpguts"
 )
 
 // WebSocket (RFC 6455) over its own connection, as browsers open it: the opening
@@ -134,6 +136,31 @@ func wsDial(ctx context.Context, client tls_client.HttpClient, addr string, secu
 // aLongTimeAgo: a deadline that ends a blocked read or write at once
 var aLongTimeAgo = time.Unix(1, 0)
 
+// wsCheckedHeaders: the caller's handshake header fields, each a valid name and value
+// and a Host that is a host ("" for Host and Cookie: the session's); without the
+// caller's Proxy-Authorization, which a tunnel to the proxy would carry to the server
+// (withoutProxyAuthorization: a WebSocket never goes through a forwarding proxy).
+func wsCheckedHeaders(headers [][2]string) ([][2]string, error) {
+	out := make([][2]string, 0, len(headers))
+	for _, h := range headers {
+		name, value := h[0], h[1]
+		switch {
+		case strings.ContainsAny(name+value, "\r\n"):
+			return nil, errors.New("websocket: a header with a line break: " + strconv.Quote(name))
+		case !httpguts.ValidHeaderFieldName(name):
+			return nil, errors.New("websocket: an invalid header name: " + strconv.Quote(name))
+		case !httpguts.ValidHeaderFieldValue(value):
+			return nil, errors.New("websocket: an invalid value of the header " + name)
+		case strings.EqualFold(name, "host") && value != "" && !httpguts.ValidHostHeader(value):
+			return nil, errors.New("websocket: the Host header is not a host")
+		case strings.EqualFold(name, "proxy-authorization"):
+			continue
+		}
+		out = append(out, h)
+	}
+	return out, nil
+}
+
 func runWsConnect(rawInput []byte) map[string]any {
 	var in src.RequestInput
 	if err := json.Unmarshal(rawInput, &in); err != nil {
@@ -172,6 +199,9 @@ func runWsConnect(rawInput []byte) map[string]any {
 	secure := scheme == "wss" || scheme == "https"
 	if (!secure && scheme != "ws" && scheme != "http") || target.Hostname() == "" {
 		return failure("invalid_request", "a WebSocket URL is ws:// or wss:// with a host: "+in.RequestUrl, ctl)
+	}
+	if ws.Headers, err = wsCheckedHeaders(ws.Headers); err != nil {
+		return failure("invalid_request", err.Error(), ctl)
 	}
 	port := target.Port()
 	if port == "" {

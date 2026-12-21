@@ -616,3 +616,25 @@ func TestWebSocketH2Headers(t *testing.T) {
 		t.Fatalf("%v, want %v", got, want)
 	}
 }
+
+func TestWsCheckedHeaders(t *testing.T) {
+	got, err := wsCheckedHeaders([][2]string{{"Host", ""}, {"Origin", "https://a.example"},
+		{"Proxy-Authorization", "Basic eDp5"}, {"proxy-authorization", "x"}, {"Cookie", ""},
+		{"Host", "a.example:8443"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 || got[1][0] != "Origin" || got[3][1] != "a.example:8443" {
+		t.Errorf("%q", got)
+	}
+	for _, h := range [][2]string{
+		{"Host", "a.example\r\nX: y"}, {"X", "a\nb"}, {"Bad Name", "x"}, {"", "x"}, {"X", "a\x00b"},
+		{"Host", "a b"}, {"Host", "a/b"}, {"Host", "a\x7fb"},
+	} {
+		if _, err := wsCheckedHeaders([][2]string{h}); err == nil {
+			t.Errorf("%q was taken", h)
+		} else if strings.Contains(err.Error(), h[1]) && h[1] != "" && h[1] != "x" {
+			t.Errorf("%q: the error carries the value: %v", h, err)
+		}
+	}
+}
