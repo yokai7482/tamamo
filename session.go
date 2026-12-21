@@ -515,15 +515,18 @@ func (s *Session) do(req *http.Request) (*http.Response, error) {
 		// a cancel ends the upload too, while the response's body is still open, which
 		// the caller may never read or close (at once if the context is done already):
 		// after it cancels the request, so that the engine does not report the closed
-		// upload as the request's error (AfterFunc runs the two hooks in no fixed order)
+		// upload as the request's error. One hook does both, in that order, in place of
+		// the call's: AfterFunc runs two hooks in no fixed order, and a second Cancel
+		// after the body has ended would leave the engine a tombstone for nothing.
+		stop()
 		stopUpload := context.AfterFunc(ctx, func() {
 			native.Cancel(requestID)
 			endUpload()
 		})
 		sb.stop = func() bool {
-			stopUpload()
+			stopped := stopUpload()
 			endUpload()
-			return stop()
+			return stopped
 		}
 		sb.endUpload = endUpload
 	}

@@ -687,8 +687,9 @@ def device_logs(given: list[str]) -> list[Path]:
     first connection is the one its entry shows. The names sort regardless of case; a
     log given twice (relative and absolute, in another letter case, through a link) is
     read once: the same file is the same device and inode, also where resolve() keeps
-    the case as typed (macOS). Of a file given under several names, the name that sorts
-    first is the one read, and its place in the order."""
+    the case as typed (macOS). Of a file given under several names (a hard link, another
+    letter case), the name that sorts first is the one read, and its place in the order;
+    a symbolic link counts as its target."""
     paths = sorted((Path(f).resolve() for f in given), key=lambda p: (p.name.casefold(), str(p).casefold(), str(p)))
     seen: set[object] = set()
     logs = []
@@ -705,11 +706,15 @@ def device_logs(given: list[str]) -> list[Path]:
 
 
 def same_file(a: Path, b: Path) -> bool:
-    """a and b are one file: also in another letter case, through a link or a hardlink."""
+    """a and b are one file: also in another letter case, through a link or a hardlink.
+    Where the file system reports no file id (st_ino 0), only the paths count."""
     try:
-        return os.path.samefile(a, b)
+        sa, sb = a.stat(), b.stat()
     except OSError:  # one of them does not exist yet
         return a.resolve() == b.resolve()
+    if sa.st_ino and sb.st_ino:
+        return os.path.samestat(sa, sb)
+    return a.resolve() == b.resolve()
 
 
 def python_list_text(text: str, names: list[str]) -> str:
@@ -770,15 +775,18 @@ def write_files(texts: dict[Path, str]) -> None:
             except OSError as e:
                 restored = False
                 print(f"{path}: could not put the old contents back: {e}", file=sys.stderr)
+        left = False
         for temp in temps.values():
             try:
                 if os.path.exists(temp):
                     os.chmod(temp, 0o600)  # a read-only copy of the mode cannot be removed on Windows
                     os.unlink(temp)
             except OSError as e:
+                left = True
                 print(f"{temp}: could not remove the temporary file: {e}", file=sys.stderr)
         if isinstance(error, OSError) and restored:
-            sys.exit(f"{current}: {error.strerror or error}; nothing written")
+            sys.exit(f"{current}: {error.strerror or error}; nothing written"
+                     + (" (a temporary file named above is left)" if left else ""))
         raise
 
 
@@ -929,7 +937,7 @@ def main() -> None:
     write_files(texts)
     if python_text is None:
         print(f"HTTP3_FINGERPRINTS not written to {PROFILES_PY}: --out is not the default {DEFAULT_OUT}")
-    print(f"{args.out}: {len(captures)} captures, {len(profiles)} profiles; no capture for: {', '.join(missing) or '-'}"
+    print(f"{target}: {len(captures)} captures, {len(profiles)} profiles; no capture for: {', '.join(missing) or '-'}"
           + (f"; not written under --only: {', '.join(unwritten) or '-'}" if wanted is not None else ""))
 
 

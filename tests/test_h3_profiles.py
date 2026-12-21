@@ -412,7 +412,8 @@ def test_an_out_through_a_link_writes_the_files_themselves(out, monkeypatch, tmp
     assert fingerprints(profiles_py) != fingerprints_before
 
 
-def test_an_out_hard_linked_to_the_default_writes_the_default(out, monkeypatch, tmp_path, logs, profiles_py):
+def test_an_out_hard_linked_to_the_default_writes_the_default(out, monkeypatch, tmp_path, logs, profiles_py,
+                                                             capsys):
     # the default under another name: the default file gets the captures, as profiles.py
     # does, so that the two do not drift apart
     fingerprints_before = fingerprints(profiles_py)
@@ -426,6 +427,25 @@ def test_an_out_hard_linked_to_the_default_writes_the_default(out, monkeypatch, 
     captures = json.loads(out.read_text(encoding="utf-8"))["captures"]
     assert captures["safari_ios_27.2"]["quic"]["client_hello"] == other_hello("safari_ios_27.2")
     assert fingerprints(profiles_py) != fingerprints_before
+    # the summary names the file written, not the link, which keeps its old contents
+    assert capsys.readouterr().out.splitlines()[-1].startswith(f"{out}: ")
+
+
+def test_a_volume_without_file_ids_compares_the_paths(out, monkeypatch, tmp_path):
+    # a file system that reports st_ino 0 for every file: another file there is not the
+    # default, which samefile alone would say
+    trial = tmp_path / "trial.json"
+    trial.write_text(STORED_TEXT, encoding="utf-8", newline="\n")
+    real_stat = os.stat
+
+    def no_ids(path, *args, **kwargs):
+        st = real_stat(path, *args, **kwargs)
+        return os.stat_result((st.st_mode, 0, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, st.st_size,
+                               int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+
+    monkeypatch.setattr(os, "stat", no_ids)
+    assert not h3_profiles.same_file(trial, out)
+    assert h3_profiles.same_file(tmp_path / "." / out.name, out)
 
 
 def test_a_directory_that_cannot_be_written_stops_with_its_reason(out, monkeypatch, tmp_path, logs, profiles_py):
@@ -436,8 +456,9 @@ def test_a_directory_that_cannot_be_written_stops_with_its_reason(out, monkeypat
 
     monkeypatch.setattr(h3_profiles.tempfile, "mkstemp", refuse)
     logs.entries["safari_ios_27.2"] = built("safari_ios_27.2", client_hello=other_hello("safari_ios_27.2"))
-    with pytest.raises(SystemExit, match="Permission denied; nothing written"):
+    with pytest.raises(SystemExit, match="Permission denied; nothing written$") as exc:
         run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(out))
+    assert str(exc.value).startswith(f"{out.resolve()}: ")  # the first file it tried
     assert out.read_text(encoding="utf-8") == STORED_TEXT
     assert profiles_py.read_bytes() == before
     assert sorted(p.name for p in tmp_path.iterdir()) == ["h3profiles.json", "profiles.py"]
@@ -514,6 +535,47 @@ def test_a_failed_write_leaves_both_files(out, monkeypatch, tmp_path, logs, prof
     with pytest.raises(SystemExit, match="held by another process; nothing written") as exc:
         run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(out))
     assert str(exc.value).startswith(f"{target.resolve()}: ")
+    assert out.read_text(encoding="utf-8") == STORED_TEXT
+    assert profiles_py.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["h3profiles.json", "profiles.py"]
+
+
+def test_a_failed_rollback_raises_the_first_error(out, monkeypatch, tmp_path, logs, profiles_py, capsys):
+    # profiles.py cannot be replaced, and the JSON, replaced already, cannot get its old
+    # contents back: not "nothing written", but the error itself, and what is left
+    replace = os.replace
+
+    def held(src, dst):
+        if Path(dst) == profiles_py.resolve():
+            raise PermissionError(13, "held by another process", str(dst))
+        replace(src, dst)
+
+    def cannot_put_back(self, data):
+        raise PermissionError(13, "read-only now", str(self))
+
+    monkeypatch.setattr(os, "replace", held)
+    monkeypatch.setattr(Path, "write_bytes", cannot_put_back)
+    logs.entries["safari_ios_27.2"] = built("safari_ios_27.2", client_hello=other_hello("safari_ios_27.2"))
+    with pytest.raises(PermissionError, match="held by another process"):
+        run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(out))
+    assert f"{out.resolve()}: could not put the old contents back" in capsys.readouterr().err
+
+
+def test_an_interrupt_during_the_write_leaves_both_files(out, monkeypatch, tmp_path, logs, profiles_py):
+    # Ctrl+C between the two replaces: the JSON gets its old contents back, and the
+    # interrupt goes on (it is not turned into an exit)
+    before = profiles_py.read_bytes()
+    replace = os.replace
+
+    def interrupted(src, dst):
+        if Path(dst) == profiles_py.resolve():
+            raise KeyboardInterrupt
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", interrupted)
+    logs.entries["safari_ios_27.2"] = built("safari_ios_27.2", client_hello=other_hello("safari_ios_27.2"))
+    with pytest.raises(KeyboardInterrupt):
+        run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(out))
     assert out.read_text(encoding="utf-8") == STORED_TEXT
     assert profiles_py.read_bytes() == before
     assert sorted(p.name for p in tmp_path.iterdir()) == ["h3profiles.json", "profiles.py"]

@@ -407,6 +407,9 @@ func TestStreamedUploadCancelWhileReading(t *testing.T) {
 		}
 	}))
 	s := insecureSession(t, WithTrustEnv(false), WithHTTPVersion("2"), WithTimeout(Timeouts{Total: 30 * time.Second}))
+	// one cancel per request: a second one, after the body ended, would leave the engine
+	// a tombstone (a cancel of a request it does not know)
+	tombstones := intOf(native.DebugStats()["tombstones"])
 	for i := 0; i < 300; i++ {
 		pr, pw := io.Pipe()
 		go func() { _, _ = pw.Write([]byte("first")) }()
@@ -432,6 +435,9 @@ func TestStreamedUploadCancelWhileReading(t *testing.T) {
 		}
 		_ = resp.Body.Close()
 		_ = pw.Close()
+	}
+	if n := intOf(native.DebugStats()["tombstones"]); n > tombstones {
+		t.Errorf("%d tombstones left in the engine by cancels after the body ended", n-tombstones)
 	}
 }
 
