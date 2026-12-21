@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# Record what Android clients send, in a booted Android Emulator (GitHub Actions:
+# .github/workflows/android-capture.yml): Chrome, okhttp 4.12 over the system TLS
+# provider (Conscrypt), and HttpURLConnection (the platform's com.android.okhttp).
+# Uses scripts/device_capture.py (page /auto) on the host's 127.0.0.1, which the
+# emulator reaches as 10.0.2.2; the captures go to $OUT (default ./captures).
+#
+#   bash scripts/android_capture.sh [--no-chrome] [--no-okhttp] [--chromium-snapshot]
+#
+# Chrome resolves tamamo-capture.test through --host-resolver-rules (TCP and QUIC)
+# and trusts the capture CA as a user CA; if it does not reach /auto/done, the round
+# is repeated with --ignore-certificate-errors-spki-list. Chrome drops the QUIC handshake
+# with a certificate from a user CA (not a known root), so if no HTTP/3 request came,
+# one more round with --origin-to-force-quic-on records HTTP/3 (marker "-forcequic").
+# Every record comes from 127.0.0.1 (the emulator's NAT), so only the marker requests
+# (android-<sdk>-chrome-<version>, -okhttp, -urlconnection) tell the clients apart.
+#
+# Chrome is the one the system image ships, as old as the image. Seen on the
+# google_apis x86_64 images: Chrome 69 (API 24, 26, 28), 74 (29), 83 (30), 91 (31),
+# 120 (32), 109 (33), 113 (34), 124 (35), 133 (36). Chrome 91 and older do not speak
+# QUIC version 1, the only one the server has, so there is no HTTP/3 below API 32.
+#
+# --chromium-snapshot (experimental): also install and record the newest Chromium
+# snapshot (Android_Arm64, ~400 MB, org.chromium.chrome), in a single process since its
+# renderer crashes under the arm64 translation of the x86_64 images. Works on API 36
+# only: the API 33 image has no arm64 translation, and on API 30, 32, 34 and 35
+# Chromium crashes in the translation (SIGILL, SIGSEGV) or loads nothing.
+#
+# OkCapture (scripts/android/OkCapture.java) runs with app_process; $OKCAP is a
+# prebuilt okcap.jar, otherwise scripts/android/build_okcap.sh builds it.
+#
+# Needs adb with a google_apis image (adb root), python3 with aioquic h2 hpack
+# cryptography, openssl, curl, and a JDK and $ANDROID_HOME to build OkCapture.
+# Exits 1 if Chrome did not reach /auto/done or a client request failed.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+HOST=tamamo-capture.test
+HOST_IP=10.0.2.2  # the host's loopback, seen from the emulator
+OUT=${OUT:-$PWD/captures}
+STATE=${TMPDIR:-/tmp}/tamamo-capture-ca  # not in $OUT: it holds the CA key
+WORK=${TMPDIR:-/tmp}/tamamo-android
+CHROME=1 OKHTTP=1 SNAPSHOT=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --no-chrome) CHROME=0 ;;
+    --no-okhttp) OKHTTP=0 ;;
+    --chromium-snapshot) SNAPSHOT=1 ;;
+    *) echo "unknown argument $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+mkdir -p "$OUT" "$STATE" "$WORK"
+BASE="https://$HOST:8443"
+DEV=/data/local/tmp
+FAILED=0
+
+dsh() { adb shell "$@" | tr -d '\r'; }
+adb wait-for-device
+adb root > /dev/null
+for _ in $(seq 30); do
+  [ "$(dsh id -u 2>/dev/null)" = 0 ] && break
+  sleep 2; adb wait-for-device
+done
+[ "$(dsh id -u)" = 0 ] || echo "adb root failed: the user CA cannot be installed"
+SDK=$(dsh getprop ro.build.version.sdk)
+
+PYTHONPATH=scripts:tests:. python3 scripts/device_capture.py serve --ip 127.0.0.1 --no-mdns --name "$HOST" \
+  --extra-ports --tcp-delay-after-quic 2 --out "$OUT" --state "$STATE" > "$OUT/server.log" 2>&1 &
+SERVER=$!
+trap 'kill $SERVER 2>/dev/null' EXIT
+listening() { (exec 3<>/dev/tcp/127.0.0.1/8443) 2>/dev/null; }
+for _ in $(seq 60); do
+  [ -f "$STATE/ca.pem" ] && listening && break
+  sleep 1
+done
+listening || { cat "$OUT/server.log"; exit 1; }
+
+count() { cat "$OUT"/capture-*.jsonl 2>/dev/null | grep -c "$1"; }
+done_count() { count '"path": "/auto/done"'; }
+h3_count() { count '"proto": "h3"'; }
+# a marker request in the log before every client, so the records can be told apart
+mark() { curl -sk -o /dev/null "https://127.0.0.1:8443/api/marker?client=$1" || true; }
+wait_done() {  # wait_done PREVIOUS_COUNT SECONDS
+  local t=0
+  while [ "$(done_count)" -le "$1" ] && [ $t -lt "$2" ]; do sleep 2; t=$((t + 2)); done
+  [ "$(done_count)" -gt "$1" ]
+}
+version() { dsh dumpsys package "$1" | grep -m1 versionName | sed 's/.*versionName=//'; }
+
+{
+  for p in ro.build.version.release ro.build.version.sdk ro.build.type ro.build.fingerprint \
+           ro.product.cpu.abi ro.product.cpu.abilist; do echo "$p=$(dsh getprop $p)"; done
+  for p in com.android.chrome com.google.android.webview com.android.webview; do echo "$p $(version $p)"; done
+  dsh pm list packages | grep -i -e chrom -e webview
+} > "$OUT/env.txt" 2>&1
+cat "$OUT/env.txt"
+
+# the CA as a user CA (Chrome trusts those; okhttp and HttpURLConnection load ca.pem)
+adb push "$STATE/ca.pem" "$DEV/tamamo-ca.pem" > /dev/null
+HASH=$(openssl x509 -in "$STATE/ca.pem" -noout -subject_hash_old)
+dsh "mkdir -p /data/misc/user/0/cacerts-added && cp $DEV/tamamo-ca.pem /data/misc/user/0/cacerts-added/$HASH.0 &&
+  chown -R system:system /data/misc/user/0/cacerts-added && chmod 755 /data/misc/user/0/cacerts-added &&
+  chmod 644 /data/misc/user/0/cacerts-added/$HASH.0 && restorecon -R /data/misc/user/0/cacerts-added" ||
+  echo "could not install the user CA"
+# the fallback: the server's leaf and CA keys
+spki() { openssl x509 -noout -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64; }
+SPKI="$(spki < "$STATE/leaf-chain.pem"),$(spki < "$STATE/ca.pem")"
+
+dsh input keyevent 82  # unlock
+dsh svc power stayon true
+
+chrome_round() {  # chrome_round PACKAGE MARKER EXTRA_FLAGS [SECONDS]: 0 if /auto/done was reached
+  local pkg=$1 name=$2 n rc=0
+  printf '_ --host-resolver-rules="MAP %s %s" --disable-fre --no-default-browser-check --no-first-run %s\n' \
+    "$HOST" "$HOST_IP" "$3" > "$WORK/chrome-command-line"
+  adb push "$WORK/chrome-command-line" "$DEV/chrome-command-line" > /dev/null
+  dsh chmod 644 "$DEV/chrome-command-line"
+  dsh am force-stop "$pkg"
+  n=$(done_count)
+  mark "$name"
+  dsh am start -a android.intent.action.VIEW -d "$BASE/auto" "$pkg"
+  if ! wait_done "$n" "${4:-300}"; then
+    echo "$name: did not reach /auto/done"
+    adb exec-out screencap -p > "$OUT/$name.png" || true
+    adb logcat -d -t 3000 > "$OUT/$name.logcat.txt" 2>&1 || true
+    rc=1
+  fi
+  dsh am force-stop "$pkg"
+  return $rc
+}
+
+chrome_capture() {  # chrome_capture PACKAGE LABEL [FLAGS]
+  local pkg=$1 ver name h extra=${3:-}
+  ver=$(version "$pkg")
+  if [ -z "$ver" ]; then echo "$2: $pkg is not installed" | tee -a "$OUT/result.txt"; return 1; fi
+  dsh am set-debug-app --persistent "$pkg"  # Chrome reads $DEV/chrome-command-line
+  dsh pm grant "$pkg" android.permission.POST_NOTIFICATIONS 2>/dev/null
+  name=android-$SDK-$2-$ver
+  h=$(h3_count)
+  if chrome_round "$pkg" "$name" "$extra"; then
+    echo "$name: done (user CA)" >> "$OUT/result.txt"
+  else
+    extra="$extra --ignore-certificate-errors-spki-list=$SPKI"
+    if chrome_round "$pkg" "$name-spki" "$extra"; then
+      echo "$name: done (user CA not honored, SPKI list)" >> "$OUT/result.txt"
+    else
+      echo "$name: FAILED" >> "$OUT/result.txt"
+      return 1
+    fi
+  fi
+  if [ "$(h3_count)" -gt "$h" ]; then
+    echo "$name: HTTP/3 after Alt-Svc" >> "$OUT/result.txt"
+    return 0
+  fi
+  # Chrome sends a QUIC ClientHello after the Alt-Svc but drops the handshake: it
+  # takes QUIC only with a known root, unless the origin is forced to QUIC
+  chrome_round "$pkg" "$name-forcequic" "$extra --origin-to-force-quic-on=$HOST:8443" 180
+  if [ "$(h3_count)" -gt "$h" ]; then
+    echo "$name: HTTP/3 with --origin-to-force-quic-on only" >> "$OUT/result.txt"
+  else
+    echo "$name: no HTTP/3" >> "$OUT/result.txt"
+  fi
+}
+
+if [ "$CHROME" = 1 ]; then
+  echo "::group::Chrome"
+  chrome_capture com.android.chrome chrome || FAILED=1
+  echo "::endgroup::"
+fi
+
+if [ "$SNAPSHOT" = 1 ]; then
+  echo "::group::Chromium snapshot"
+  SNAP=https://storage.googleapis.com/chromium-browser-snapshots/Android_Arm64
+  REV=$(curl -sSf "$SNAP/LAST_CHANGE")
+  echo "Chromium snapshot r$REV"
+  if curl -sSfL -o "$WORK/chrome-android.zip" "$SNAP/$REV/chrome-android.zip" &&
+     unzip -o -q "$WORK/chrome-android.zip" chrome-android/apks/ChromePublic.apk -d "$WORK" &&
+     adb install -r -g "$WORK/chrome-android/apks/ChromePublic.apk"; then
+    # arm64 code runs through translation, where the renderer process crashes ("Aw, Snap!")
+    chrome_capture org.chromium.chrome chromium --single-process ||
+      echo "Chromium snapshot: failed (experimental)"
+  else
+    echo "chromium-r$REV: install FAILED (experimental)" | tee -a "$OUT/result.txt"
+  fi
+  rm -rf "$WORK/chrome-android.zip" "$WORK/chrome-android"
+  echo "::endgroup::"
+fi
+
+client() {  # client NAME ARGS...: run OkCapture, 0 if every request succeeded
+  local name=android-$SDK-$1; shift
+  mark "$name"
+  timeout 180 adb shell "CLASSPATH=$DEV/okcap.jar app_process $DEV OkCapture --ca $DEV/tamamo-ca.pem $* $BASE" 2>&1 |
+    tr -d '\r' | tee "$OUT/$name.txt"
+  if [ "$(tail -1 "$OUT/$name.txt")" = ok ]; then
+    echo "$name: ok" >> "$OUT/result.txt"
+  else
+    echo "$name: FAILED" >> "$OUT/result.txt"; return 1
+  fi
+}
+
+if [ "$OKHTTP" = 1 ]; then
+  echo "::group::okhttp"
+  OKCAP=${OKCAP:-$(bash scripts/android/build_okcap.sh "$WORK/okcap")}
+  if adb push "$OKCAP" "$DEV/okcap.jar" > /dev/null; then
+    client okhttp || FAILED=1
+    client urlconnection --urlconnection || FAILED=1
+  else
+    echo "okhttp: build FAILED" >> "$OUT/result.txt"; FAILED=1
+  fi
+  echo "::endgroup::"
+fi
+
+sleep 3
+kill $SERVER 2>/dev/null
+PYTHONPATH=scripts:tests:. python3 scripts/device_capture.py summary "$OUT"/capture-*.jsonl | cut -c1-220 > "$OUT/summary.txt" || true
+grep -c . "$OUT/summary.txt" || true
+cat "$OUT/result.txt"
+exit $FAILED
