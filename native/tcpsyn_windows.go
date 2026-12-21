@@ -29,7 +29,9 @@ package native
 // its kernel). An attempt whose socket closed before its port was read may have left
 // its SYN in the handle: for synSettleWait after the close is seen (and through the close
 // of the handle, if that began before then), every SYN to the address that no attempt
-// sent is dropped, another program's too.
+// sent is dropped, another program's too. A SYN is judged by when the driver took it
+// (its timestamp), and one that no attempt sent goes on only while it is fresh
+// (synQueueTime), so that a process paused or starved sends no SYN of this host late.
 
 import (
 	"context"
@@ -37,6 +39,8 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
+	"math/bits"
 	"net"
 	"net/netip"
 	"os"
@@ -80,14 +84,16 @@ const (
 	// attempts whose dial has ended to connect or close, before the handle closes
 	synSettleWait = time.Second
 	// synQueueWait: how long an ended attempt whose socket can send no more SYNs stays,
-	// for a retransmission already in the handle's queue (run takes the queue at once, and
-	// the driver drops a SYN that waits longer than synQueueTime; Windows sends a SYN again
-	// after one second at the soonest, by default)
+	// for a retransmission that the driver has taken already (owner judges a SYN by when
+	// the driver took it, however late run reads it; Windows sends a SYN again after one
+	// second at the soonest, by default)
 	synQueueWait = 500 * time.Millisecond
-	// synQueueTime: the driver drops a SYN that waits in the queue of a handle longer than
-	// this (at the soonest: WinDivert says the time can be exceeded), so that a SYN that run
-	// would take late, the process paused or starved, is not sent unchanged after synQueueWait
-	// or synSettleWait have ended; its socket sends it again
+	// synQueueTime: a SYN that no attempt sent goes on unchanged only when the driver took
+	// it less than this ago (synAge). One taken earlier, read late while the process was
+	// paused or starved, may be the SYN of an attempt that has left attempts since, or one
+	// that a handle of higher priority held and sends on late; its socket sends it again.
+	// The driver also drops a SYN that waits in the queue of a handle longer than this (at
+	// the soonest: WinDivert says the time can be exceeded).
 	synQueueTime = 250 * time.Millisecond
 )
 
@@ -108,6 +114,11 @@ func loadWinDivert() (*winDivertAPI, error) {
 	defer winDivertLoad.Unlock()
 	if winDivertLoad.api != nil {
 		return winDivertLoad.api, nil
+	}
+	if unsafe.Sizeof(uintptr(0)) < 8 {
+		// WinDivertOpen and WinDivertSetParam take 64-bit values, which a call here
+		// passes in one word
+		return nil, synErrorf("tcp_syn needs a 64-bit program")
 	}
 	path := os.Getenv("TAMAMO_WINDIVERT")
 	if path == "" {
@@ -432,7 +443,48 @@ var (
 	procDeleteBoundaryDescriptor   = kernel32.NewProc("DeleteBoundaryDescriptor")
 	procCreatePrivateNamespaceW    = kernel32.NewProc("CreatePrivateNamespaceW")
 	procOpenPrivateNamespaceW      = kernel32.NewProc("OpenPrivateNamespaceW")
+	procQueryPerformanceCounter    = kernel32.NewProc("QueryPerformanceCounter")
+	procQueryPerformanceFrequency  = kernel32.NewProc("QueryPerformanceFrequency")
 )
+
+// qpcNow: QueryPerformanceCounter, the clock of the driver's timestamps.
+func qpcNow() int64 {
+	var now int64
+	procQueryPerformanceCounter.Call(uintptr(unsafe.Pointer(&now)))
+	return now
+}
+
+// qpcFrequency: the counts of QueryPerformanceCounter in a second, fixed at boot (0
+// if it cannot be read).
+var qpcFrequency = sync.OnceValue(func() int64 {
+	var f int64
+	procQueryPerformanceFrequency.Call(uintptr(unsafe.Pointer(&f)))
+	return f
+})
+
+// synAge: how long ago the driver took the packet of addr, by its Timestamp (WinDivert
+// 2: a QueryPerformanceCounter reading, at offset 0). A time ahead of now is 0; a
+// counter that cannot be read makes every packet old, so that late is the default.
+func synAge(addr *[winDivertAddressSize]byte) time.Duration {
+	f := qpcFrequency()
+	if f <= 0 {
+		return math.MaxInt64
+	}
+	taken, now := int64(binary.LittleEndian.Uint64(addr[:8])), qpcNow()
+	if taken < 0 {
+		return math.MaxInt64
+	}
+	if taken >= now {
+		return 0
+	}
+	secs, rest := (now-taken)/f, (now-taken)%f
+	if secs >= math.MaxInt64/int64(time.Second) {
+		return math.MaxInt64
+	}
+	hi, lo := bits.Mul64(uint64(rest), uint64(time.Second))
+	frac, _ := bits.Div64(hi, lo, uint64(f)) // hi < f: rest < f
+	return time.Duration(secs)*time.Second + time.Duration(frac)
+}
 
 // errNotAdministrator: this process's token does not have the Administrators group
 // enabled; the driver refuses it as well.
@@ -674,10 +726,10 @@ type winSynAttempt struct {
 	released atomic.Bool // its dial has ended
 	expires  time.Time   // once released, under synDiverts: when it leaves attempts
 	// its socket closed before its port was read: when that was first seen (synClock,
-	// 0: not seen). The SYN it may have sent was in a handle's queue by then (this one's,
-	// or one of a higher priority, which sends it on), the driver drops it after
-	// synQueueTime there, and run takes the queue in order: for synSettleWait, a SYN that
-	// no attempt sent may be it
+	// 0: not seen). The SYN it may have sent was taken by the driver before that, by this
+	// handle or by one of a higher priority (which sends it on within synQueueTime of
+	// taking it, or not at all), and owner judges a SYN by when the driver took it: for
+	// synSettleWait, a SYN that no attempt sent may be it
 	closedSeen atomic.Int64
 	port       atomic.Int32
 	seq        uint32 // the sequence number of its SYN, once seqKnown (under synDiverts)
@@ -723,14 +775,23 @@ var synOpen = func(api *winDivertAPI, dst netip.AddrPort) (uintptr, error) {
 		return 0, err
 	}
 	h, err := api.openHandle(synFilter(dst), priority, 0)
+	if err == nil {
+		err = api.setQueueTime(h)
+	}
 	if err != nil {
 		return 0, err
 	}
-	if ok, _, callErr := api.setParam.Call(h, winDivertParamQueueTime, uintptr(synQueueTime/time.Millisecond)); ok == 0 {
-		api.close.Call(h)
-		return 0, synErrorf("WinDivertSetParam: %v", callErr)
-	}
 	return h, nil
+}
+
+// setQueueTime: the driver drops a packet that waits in h's queue for synQueueTime;
+// h is closed when that cannot be set.
+func (w *winDivertAPI) setQueueTime(h uintptr) error {
+	if ok, _, err := w.setParam.Call(h, winDivertParamQueueTime, uintptr(synQueueTime/time.Millisecond)); ok == 0 {
+		w.close.Call(h)
+		return synErrorf("WinDivertSetParam: %v", err)
+	}
+	return nil
 }
 
 // divert: a's SYN taken by the handle of dst, opened by the first attempt to dst without
@@ -970,13 +1031,16 @@ type synSender interface {
 // forward: a SYN that the handle took, sent on as the target's when an attempt that
 // still dials sent it, unchanged when no attempt did (another program's), dropped when
 // the attempt's dial has ended, and dropped too, when no attempt sent it, while the
-// handle is blind (an attempt's socket closed before its port was read).
+// handle was blind when the driver took it (an attempt's socket closed before its port
+// was read) or when the driver took it synQueueTime ago or more.
 func (d *synDivert) forward(pkt []byte, addr *[winDivertAddressSize]byte, w synSender) {
-	a, blind := d.owner(pkt)
+	age := synAge(addr)
+	a, blind := d.owner(pkt, time.Now().Add(-age))
 	if a == nil {
-		if blind {
+		if blind || age >= synQueueTime {
 			// it may be the SYN of an attempt whose socket closed before its port was
-			// read; another program's SYN is sent again by its kernel
+			// read, or, read late, of an attempt that has left attempts since; another
+			// program's SYN is sent again by its kernel
 			return
 		}
 		w.sendPacket(d.h, pkt, addr) // another program's SYN
@@ -1012,15 +1076,16 @@ func (d *synDivert) forward(pkt []byte, addr *[winDivertAddressSize]byte, w synS
 	}
 }
 
-// owner: the attempt that sent pkt (nil: none). A SYN is its attempt's by the source
-// port, and after the first one also by the sequence number, which a retransmission
-// keeps and a new connection from the same port does not. Each SYN reads the port of
-// every attempt not known yet, while their sockets are open; released attempts whose
-// time is up leave attempts. blind: an attempt's socket closed before its port was read,
-// synSettleWait ago at most when owner, settle, finish or release first saw it, or the
-// handle began to close within that time (settle, then the drain of what the driver
-// still holds): a SYN that no attempt sent may be its own.
-func (d *synDivert) owner(pkt []byte) (found *winSynAttempt, blind bool) {
+// owner: the attempt that sent pkt (nil: none), which the driver took at now. A SYN is
+// its attempt's by the source port, and after the first one also by the sequence
+// number, which a retransmission keeps and a new connection from the same port does
+// not. Each SYN reads the port of every attempt not known yet, while their sockets are
+// open; released attempts whose time was up at now leave attempts (the SYNs come in the
+// order the driver took them). blind: an attempt's socket closed before its port was
+// read, synSettleWait before now at most when owner, settle, finish or release first saw
+// it, or the handle began to close within that time (settle, then the drain of what the
+// driver still holds): a SYN that no attempt sent may be its own.
+func (d *synDivert) owner(pkt []byte, now time.Time) (found *winSynAttempt, blind bool) {
 	if len(pkt) < 1 {
 		return nil, false
 	}
@@ -1033,7 +1098,6 @@ func (d *synDivert) owner(pkt []byte) (found *winSynAttempt, blind bool) {
 	}
 	port := int(binary.BigEndian.Uint16(pkt[ipLen : ipLen+2]))
 	seq := binary.BigEndian.Uint32(pkt[ipLen+4 : ipLen+8])
-	now := time.Now()
 	synDiverts.Lock()
 	defer synDiverts.Unlock()
 	for a := range d.attempts {

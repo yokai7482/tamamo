@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -63,7 +65,8 @@ func skipUnlessAdmin(t *testing.T, err error) {
 
 // synSniffer: the SYNs to one port as they leave.
 type synSniffer struct {
-	pkts chan []byte
+	pkts  chan []byte
+	stale atomic.Int64 // the age of a SYN whose timestamp was a second old or more as it came
 }
 
 func sniffSyns(t *testing.T, api *winDivertAPI, port int) *synSniffer {
@@ -84,6 +87,11 @@ func sniffSyns(t *testing.T, api *winDivertAPI, port int) *synSniffer {
 			if err != nil {
 				return
 			}
+			if age := synAge(addr); age >= time.Second {
+				s.stale.Store(int64(age))
+			} else if int64(binary.LittleEndian.Uint64(addr[:8])) > qpcNow() {
+				s.stale.Store(-1)
+			}
 			select {
 			case s.pkts <- append([]byte(nil), buf[:n]...):
 			default:
@@ -94,6 +102,12 @@ func sniffSyns(t *testing.T, api *winDivertAPI, port int) *synSniffer {
 		api.shutdown.Call(h, winDivertShutdownRecv)
 		<-done
 		api.close.Call(h)
+		// forward judges SYNs by these timestamps: they must be QueryPerformanceCounter readings
+		if age := s.stale.Load(); age < 0 {
+			t.Error("a SYN came before its timestamp: not the clock of synAge")
+		} else if age > 0 {
+			t.Errorf("a SYN came %v after its timestamp: not the clock of synAge", time.Duration(age))
+		}
 	})
 	return s
 }

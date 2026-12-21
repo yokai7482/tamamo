@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -436,7 +437,7 @@ func TestSynDivertOwner(t *testing.T) {
 		{synPacket(5000, 7)[:30], nil}, // too short
 		{nil, nil},
 	} {
-		if got, _ := d.owner(tc.pkt); got != tc.want {
+		if got, _ := d.owner(tc.pkt, time.Now()); got != tc.want {
 			t.Errorf("packet %d: the wrong attempt", i)
 		}
 	}
@@ -506,7 +507,6 @@ func kernelSyn(port int) []byte {
 }
 
 func TestSynDivertForward(t *testing.T) {
-	addr := new([winDivertAddressSize]byte)
 	a := testAttempt(5000, false)
 	a.target = synTargets["linux"]
 	d := &synDivert{attempts: map[*winSynAttempt]struct{}{a: {}}, live: 1}
@@ -514,7 +514,7 @@ func TestSynDivertForward(t *testing.T) {
 	// the attempt counts its SYN as rewritten before it goes out: the connection can be
 	// up, and a dial that shares the handle can ask, as soon as it is out
 	w := &fakeSender{attempt: a}
-	d.forward(kernelSyn(5000), addr, w)
+	d.forward(kernelSyn(5000), takenAgo(0), w)
 	if len(w.pkts) != 1 || !w.rewritten[0] {
 		t.Fatalf("%d packets; rewritten as the SYN went out: %v", len(w.pkts), w.rewritten)
 	}
@@ -523,7 +523,7 @@ func TestSynDivertForward(t *testing.T) {
 	// another program's SYN: unchanged
 	w = &fakeSender{}
 	other := kernelSyn(5999)
-	d.forward(other, addr, w)
+	d.forward(other, takenAgo(0), w)
 	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], other) {
 		t.Errorf("another program's SYN: %d packets", len(w.pkts))
 	}
@@ -533,7 +533,7 @@ func TestSynDivertForward(t *testing.T) {
 	failing.target = synTargets["linux"]
 	d.attempts[failing] = struct{}{}
 	w = &fakeSender{attempt: failing, err: synErrorf("WinDivertSend: test")}
-	d.forward(kernelSyn(5001), addr, w)
+	d.forward(kernelSyn(5001), takenAgo(0), w)
 	if failing.dial.err == nil || !strings.Contains(failing.dial.err.Error(), "WinDivertSend: test") {
 		t.Errorf("the dial of a failed send: %v", failing.dial.err)
 	}
@@ -544,7 +544,7 @@ func TestSynDivertForward(t *testing.T) {
 	ended := testAttempt(5002, true)
 	d.attempts[ended] = struct{}{}
 	w = &fakeSender{}
-	d.forward(kernelSyn(5002), addr, w)
+	d.forward(kernelSyn(5002), takenAgo(0), w)
 	if len(w.pkts) != 0 {
 		t.Error("the SYN of an ended attempt went out")
 	}
@@ -554,12 +554,12 @@ func TestSynDivertForward(t *testing.T) {
 	if _, ok := d.attempts[ended]; !ok || expires.After(time.Now().Add(synQueueWait)) {
 		t.Errorf("the ended attempt after it dropped a SYN: kept %v, until %v", ok, expires)
 	}
-	// a queued retransmission, 300 ms later: dropped, and the stay does not grow
+	// a queued retransmission, read a little later: dropped, and the stay does not grow
 	synDiverts.Lock()
-	expires = time.Now().Add(synQueueWait - 300*time.Millisecond)
+	expires = time.Now().Add(synQueueWait - time.Millisecond)
 	ended.expires = expires
 	synDiverts.Unlock()
-	d.forward(kernelSyn(5002), addr, w)
+	d.forward(kernelSyn(5002), takenAgo(0), w)
 	if len(w.pkts) != 0 {
 		t.Error("a queued retransmission of the ended attempt's SYN went out")
 	}
@@ -570,9 +570,153 @@ func TestSynDivertForward(t *testing.T) {
 	ended.expires = time.Now().Add(-time.Millisecond)
 	synDiverts.Unlock()
 	again := kernelSyn(5002)
-	d.forward(again, addr, w)
+	d.forward(again, takenAgo(0), w)
 	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], again) {
 		t.Errorf("the SYN sent again: %d packets", len(w.pkts))
+	}
+}
+
+// takenAgo: the address of a packet that the driver took ago before now (WinDivert's
+// Timestamp, a QueryPerformanceCounter reading).
+func takenAgo(ago time.Duration) *[winDivertAddressSize]byte {
+	addr := new([winDivertAddressSize]byte)
+	ticks := int64(ago.Seconds() * float64(qpcFrequency()))
+	binary.LittleEndian.PutUint64(addr[:8], uint64(qpcNow()-ticks))
+	return addr
+}
+
+func TestSynAge(t *testing.T) {
+	if age := synAge(takenAgo(0)); age > 100*time.Millisecond {
+		t.Errorf("a packet taken now: %v old", age)
+	}
+	if age := synAge(takenAgo(3 * time.Second)); age < 3*time.Second || age > 3*time.Second+100*time.Millisecond {
+		t.Errorf("a packet taken 3 s ago: %v old", age)
+	}
+	if age := synAge(takenAgo(-time.Second)); age != 0 {
+		t.Errorf("a timestamp ahead of now: %v old", age)
+	}
+	addr := new([winDivertAddressSize]byte)
+	binary.LittleEndian.PutUint64(addr[:8], 1<<63)
+	if age := synAge(addr); age < synQueueTime {
+		t.Errorf("a negative timestamp: %v old", age)
+	}
+}
+
+// forward judges a SYN by when the driver took it: read late, a SYN taken while an ended
+// attempt stayed, or while the handle was blind, is still dropped, and a SYN that no
+// attempt sent, taken synQueueTime ago or more, is dropped too.
+func TestSynDivertLateSyn(t *testing.T) {
+	d := &synDivert{attempts: map[*winSynAttempt]struct{}{}}
+	w := &fakeSender{}
+	fresh := kernelSyn(41000)
+	d.forward(fresh, takenAgo(synQueueTime-50*time.Millisecond), w)
+	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], fresh) {
+		t.Fatalf("another program's SYN, taken less than synQueueTime ago: %d packets", len(w.pkts))
+	}
+	d.forward(kernelSyn(41001), takenAgo(synQueueTime), w)
+	if len(w.pkts) != 1 {
+		t.Error("a SYN that no attempt sent, taken synQueueTime ago, went out")
+	}
+
+	// an ended attempt whose stay ended 100 ms ago; its SYN, taken 200 ms ago, is read now
+	ended := testAttempt(41002, true)
+	ended.expires = time.Now().Add(-100 * time.Millisecond)
+	d.attempts[ended] = struct{}{}
+	d.forward(kernelSyn(41002), takenAgo(200*time.Millisecond), w)
+	if len(w.pkts) != 1 {
+		t.Error("an ended attempt's SYN, taken before its stay ended and read after, went out")
+	}
+	again := kernelSyn(41002) // taken now: the attempt has left
+	d.forward(again, takenAgo(0), w)
+	if _, ok := d.attempts[ended]; ok || len(w.pkts) != 2 || !bytes.Equal(w.pkts[1], again) {
+		t.Errorf("a SYN from the port after the stay: kept %v, %d packets", ok, len(w.pkts))
+	}
+
+	// the handle was blind until 100 ms ago; a SYN taken 200 ms ago, read now
+	closed := testAttempt(0, false)
+	closedSeenAt(closed, time.Now().Add(-synSettleWait-100*time.Millisecond))
+	d.attempts[closed] = struct{}{}
+	d.forward(kernelSyn(41003), takenAgo(200*time.Millisecond), w)
+	if len(w.pkts) != 2 {
+		t.Error("a SYN taken while the handle was blind, read after, went out")
+	}
+	other := kernelSyn(41004)
+	d.forward(other, takenAgo(0), w)
+	if len(w.pkts) != 3 || !bytes.Equal(w.pkts[2], other) {
+		t.Errorf("another program's SYN after the blind time: %d packets", len(w.pkts))
+	}
+}
+
+// fakeProc: a *syscall.Proc that calls fn (a func of uintptrs that returns a uintptr), for
+// a winDivertAPI without the driver. Its address field is not exported; the test skips
+// where it is missing.
+func fakeProc(t *testing.T, fn any) *syscall.Proc {
+	t.Helper()
+	f, ok := reflect.TypeOf(syscall.Proc{}).FieldByName("addr")
+	if !ok || f.Type.Kind() != reflect.Uintptr {
+		t.Skip("syscall.Proc has no addr field in this Go version")
+	}
+	p := &syscall.Proc{Name: "fake"}
+	*(*uintptr)(unsafe.Add(unsafe.Pointer(p), f.Offset)) = syscall.NewCallback(fn)
+	return p
+}
+
+// The driver's queue time of a handle, and its close when that cannot be set.
+var queueTimeCalls struct {
+	sync.Mutex
+	set    [][3]uintptr
+	closed []uintptr
+	fail   bool
+}
+
+var (
+	queueTimeAPI      *winDivertAPI
+	procSetLastError  = kernel32.NewProc("SetLastError")
+	queueTimeAPIBuilt sync.Once
+)
+
+func TestSynQueueTime(t *testing.T) {
+	c := &queueTimeCalls
+	queueTimeAPIBuilt.Do(func() { // NewCallback keeps every callback until the process ends
+		queueTimeAPI = &winDivertAPI{
+			setParam: fakeProc(t, func(h, param, value uintptr) uintptr {
+				c.Lock()
+				defer c.Unlock()
+				c.set = append(c.set, [3]uintptr{h, param, value})
+				if c.fail {
+					procSetLastError.Call(uintptr(windows.ERROR_INVALID_PARAMETER))
+					return 0
+				}
+				return 1
+			}),
+			close: fakeProc(t, func(h uintptr) uintptr {
+				c.Lock()
+				defer c.Unlock()
+				c.closed = append(c.closed, h)
+				return 1
+			}),
+		}
+	})
+	if queueTimeAPI == nil {
+		t.Skip("no fake WinDivert procs")
+	}
+	for _, fail := range []bool{false, true} {
+		c.Lock()
+		c.set, c.closed, c.fail = nil, nil, fail
+		c.Unlock()
+		err := queueTimeAPI.setQueueTime(0x5000)
+		c.Lock()
+		if len(c.set) != 1 || c.set[0] != [3]uintptr{0x5000, winDivertParamQueueTime, 250} {
+			t.Errorf("WinDivertSetParam calls: %v", c.set)
+		}
+		if !fail && (err != nil || len(c.closed) != 0) {
+			t.Errorf("set: %v, closed %v", err, c.closed)
+		}
+		if fail && (err == nil || !strings.HasPrefix(err.Error(), "tcp_syn: WinDivertSetParam: ") ||
+			len(c.closed) != 1 || c.closed[0] != 0x5000) {
+			t.Errorf("refused: %v, closed %v", err, c.closed)
+		}
+		c.Unlock()
 	}
 }
 
@@ -591,7 +735,6 @@ func closedSeenAt(a *winSynAttempt, t time.Time) {
 // no attempt sent, for synSettleWait: that SYN does not leave as this host's. Another
 // handle is unaffected.
 func TestSynDivertUnknownPort(t *testing.T) {
-	addr := new([winDivertAddressSize]byte)
 	conn := loopbackConn(t)
 	port := conn.LocalAddr().(*net.TCPAddr).Port
 	rc, err := conn.(*net.TCPConn).SyscallConn()
@@ -606,7 +749,7 @@ func TestSynDivertUnknownPort(t *testing.T) {
 	w := &fakeSender{}
 	// Go closes a cancelled dial's socket before the dial returns and releases it: its
 	// SYN, taken in between, is dropped too
-	d.forward(kernelSyn(port), addr, w)
+	d.forward(kernelSyn(port), takenAgo(0), w)
 	if len(w.pkts) != 0 {
 		t.Errorf("the queued SYN of an attempt closed before its release (port %d) went out unchanged", port)
 	}
@@ -614,12 +757,12 @@ func TestSynDivertUnknownPort(t *testing.T) {
 	if ended.localPort() != 0 {
 		t.Fatal("the port of a closed socket was read")
 	}
-	d.forward(kernelSyn(port), addr, w)
+	d.forward(kernelSyn(port), takenAgo(0), w)
 	if len(w.pkts) != 0 {
 		t.Errorf("the queued SYN of the ended attempt (port %d) went out unchanged", port)
 	}
 	// another program's SYN to the address meanwhile: dropped too (its kernel sends it again)
-	d.forward(kernelSyn(port+1), addr, w)
+	d.forward(kernelSyn(port+1), takenAgo(0), w)
 	if len(w.pkts) != 0 {
 		t.Error("a SYN that no attempt sent went out while the handle is blind")
 	}
@@ -628,7 +771,7 @@ func TestSynDivertUnknownPort(t *testing.T) {
 	other := &synDivert{attempts: map[*winSynAttempt]struct{}{testAttempt(6001, false): {}}, live: 1}
 	pkt := kernelSyn(7000)
 	copy(pkt[16:20], []byte{203, 0, 113, 9})
-	other.forward(pkt, addr, w)
+	other.forward(pkt, takenAgo(0), w)
 	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], pkt) {
 		t.Errorf("another address's SYN from another port: %d packets", len(w.pkts))
 	}
@@ -640,7 +783,7 @@ func TestSynDivertUnknownPort(t *testing.T) {
 	}
 	closedSeenAt(ended, time.Now().Add(-synSettleWait-time.Millisecond))
 	again := kernelSyn(port + 1)
-	d.forward(again, addr, w)
+	d.forward(again, takenAgo(0), w)
 	if len(w.pkts) != 2 || !bytes.Equal(w.pkts[1], again) {
 		t.Errorf("after synSettleWait: %d packets", len(w.pkts))
 	}
@@ -651,7 +794,7 @@ func TestSynDivertUnknownPort(t *testing.T) {
 	d.closing, d.closedAt = true, time.Now()
 	synDiverts.Unlock()
 	late := kernelSyn(port + 2)
-	d.forward(late, addr, w)
+	d.forward(late, takenAgo(0), w)
 	if len(w.pkts) != 3 || !bytes.Equal(w.pkts[2], late) {
 		t.Errorf("another program's SYN while the handle closes after the blind time: %d packets", len(w.pkts))
 	}
@@ -662,7 +805,7 @@ func TestSynDivertUnknownPort(t *testing.T) {
 	until, _ = ended.blindUntil()
 	d.closedAt = until.Add(-time.Millisecond)
 	synDiverts.Unlock()
-	d.forward(kernelSyn(port), addr, w)
+	d.forward(kernelSyn(port), takenAgo(0), w)
 	if len(w.pkts) != 3 {
 		t.Errorf("the ended attempt's SYN went out unchanged in the closing handle's drain")
 	}
@@ -671,7 +814,6 @@ func TestSynDivertUnknownPort(t *testing.T) {
 // An attempt whose socket closes after its release, before its port was read: the
 // handle is blind from when the close is seen, for synSettleWait.
 func TestSynDivertClosedAfterRelease(t *testing.T) {
-	addr := new([winDivertAddressSize]byte)
 	conn := loopbackConn(t)
 	port := conn.LocalAddr().(*net.TCPAddr).Port
 	rc, err := conn.(*net.TCPConn).SyscallConn()
@@ -690,7 +832,7 @@ func TestSynDivertClosedAfterRelease(t *testing.T) {
 	synDiverts.Unlock()
 	conn.Close()
 	w := &fakeSender{}
-	d.forward(kernelSyn(port), addr, w)
+	d.forward(kernelSyn(port), takenAgo(0), w)
 	if len(w.pkts) != 0 {
 		t.Errorf("the queued SYN of an attempt closed after its release (port %d) went out unchanged", port)
 	}
@@ -703,7 +845,6 @@ func TestSynDivertClosedAfterRelease(t *testing.T) {
 // and lasts synSettleWait, also while the attempt still dials: a dial that goes on to
 // other addresses does not keep the handle blind.
 func TestSynDivertBlindTimeFromClose(t *testing.T) {
-	addr := new([winDivertAddressSize]byte)
 	conn := loopbackConn(t)
 	rc, err := conn.(*net.TCPConn).SyscallConn()
 	if err != nil {
@@ -728,13 +869,13 @@ func TestSynDivertBlindTimeFromClose(t *testing.T) {
 		t.Errorf("blind until %v, then %v: the time moved", first, again)
 	}
 	w := &fakeSender{}
-	d.forward(kernelSyn(40001), addr, w)
+	d.forward(kernelSyn(40001), takenAgo(0), w)
 	if len(w.pkts) != 0 {
 		t.Error("another program's SYN went out right after the close was seen")
 	}
 	closedSeenAt(dialing, time.Now().Add(-synSettleWait-time.Millisecond))
 	other := kernelSyn(40002)
-	d.forward(other, addr, w)
+	d.forward(other, takenAgo(0), w)
 	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], other) {
 		t.Errorf("another program's SYN synSettleWait after the close, the attempt not released: %d packets", len(w.pkts))
 	}
@@ -751,7 +892,6 @@ func (c *sockConn) Write(f func(fd uintptr) bool) error { return errors.ErrUnsup
 // handle is not blind; pending (which settle polls) reads its port once it is bound,
 // and its own SYN is dropped.
 func TestSynDivertPortLearned(t *testing.T) {
-	addr := new([winDivertAddressSize]byte)
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, syscall.IPPROTO_TCP)
 	if err != nil {
 		t.Fatal(err)
@@ -765,7 +905,7 @@ func TestSynDivertPortLearned(t *testing.T) {
 	w := &fakeSender{}
 	// an open socket sends no SYN before it is bound: another program's SYN goes out
 	first := kernelSyn(9998)
-	d.forward(first, addr, w)
+	d.forward(first, takenAgo(0), w)
 	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], first) {
 		t.Errorf("another program's SYN while an ended attempt's socket is open and not bound: %d packets", len(w.pkts))
 	}
@@ -781,12 +921,12 @@ func TestSynDivertPortLearned(t *testing.T) {
 		t.Fatal("pending did not keep the port")
 	}
 	other := kernelSyn(9999)
-	d.forward(other, addr, w)
+	d.forward(other, takenAgo(0), w)
 	if len(w.pkts) != 2 || !bytes.Equal(w.pkts[1], other) {
 		t.Errorf("another program's SYN once the port is known: %d packets", len(w.pkts))
 	}
 	// the ended attempt's own SYN: dropped
-	d.forward(kernelSyn(port), addr, w)
+	d.forward(kernelSyn(port), takenAgo(0), w)
 	if len(w.pkts) != 2 {
 		t.Error("the SYN of the ended attempt went out")
 	}
