@@ -205,7 +205,8 @@ func TestWebSocketHandshake(t *testing.T) {
 		t.Fatal(err)
 	}
 	ws, err := s.DialWebSocket(context.Background(), base+"/chat?room=1",
-		http.Header{"Authorization": {"Bearer x"}, "Proxy-Authorization": {"Basic c2VjcmV0"}})
+		http.Header{"Authorization": {"Bearer x"}, "Proxy-Authorization": {"Basic c2VjcmV0"},
+			"PROXY-AUTHORIZATION": {"Basic eA=="}}) // a key as given, not canonical
 	if err != nil {
 		t.Fatal(err)
 	}

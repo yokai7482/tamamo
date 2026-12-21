@@ -369,6 +369,31 @@ func TestStreamedUploadEndsOnCancel(t *testing.T) {
 	}
 }
 
+// TestStreamedUploadCancelDuringCall: a cancel while the call runs fails it as
+// cancelled, not as an unknown upload (the upload ended before the engine took it).
+func TestStreamedUploadCancelDuringCall(t *testing.T) {
+	srv := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+	}))
+	s := insecureSession(t, WithTrustEnv(false), WithTimeout(Timeouts{Total: 10 * time.Second}))
+	for i := 0; i < 300; i++ {
+		ctx, cancel := context.WithCancel(context.Background())
+		pr, pw := io.Pipe()
+		go func() { _, _ = pw.Write([]byte("body")); _ = pw.Close() }()
+		req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL, pr)
+		time.AfterFunc(time.Duration(i%40)*25*time.Microsecond, cancel)
+		var resp *http.Response
+		var err error
+		within(t, 15*time.Second, "the request", func() { resp, err = s.Do(req) })
+		if err == nil {
+			_ = resp.Body.Close()
+		} else if kindOf(err) != "cancelled" {
+			t.Fatalf("attempt %d: %v (kind %q), want cancelled", i, err, kindOf(err))
+		}
+		cancel()
+	}
+}
+
 // TestStreamedUploadBodyClosedOnError: the body is closed when the request fails too.
 func TestStreamedUploadBodyClosedOnError(t *testing.T) {
 	s := insecureSession(t, WithTrustEnv(false), WithTimeout(Timeouts{Connect: 5 * time.Second}))

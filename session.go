@@ -479,12 +479,9 @@ func (s *Session) do(req *http.Request) (*http.Response, error) {
 	if s.closed.Load() {
 		native.Cancel(requestID) // Close ran before the request was registered
 	}
-	// a cancel also ends the upload while the response's body is still open, which the
-	// caller may never read or close
-	stop := context.AfterFunc(ctx, func() {
-		native.Cancel(requestID)
-		endUpload()
-	})
+	// while the call runs, a cancel only cancels it: the engine releases the upload once
+	// it has it, and ending the upload before that would fail the call as an unknown upload
+	stop := context.AfterFunc(ctx, func() { native.Cancel(requestID) })
 	res := native.CallRaw(input, body.data)
 	s.requests.Delete(requestID)
 	if _, failed := res["errorKind"]; failed {
@@ -515,7 +512,11 @@ func (s *Session) do(req *http.Request) (*http.Response, error) {
 		// the response may come before the whole body went (an HTTP/2 server that
 		// answers while it still reads it): the upload ends with the response's body,
 		// as in Python and Node.js (the engine also releases it when the request ends)
+		// a cancel ends the upload too, while the response's body is still open, which
+		// the caller may never read or close (at once if the context is done already)
+		stopUpload := context.AfterFunc(ctx, endUpload)
 		sb.stop = func() bool {
+			stopUpload()
 			endUpload()
 			return stop()
 		}
