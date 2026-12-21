@@ -267,8 +267,10 @@ HTTP/3 fingerprints are captured from real browsers on Windows x64. To capture n
 1. Build `native/h3profiles.json` and the `profiles.HTTP3_FINGERPRINTS` list:
 
    ```shell
-   python scripts/h3_profiles.py captures --out native/h3profiles.json
+   python scripts/h3_profiles.py captures --merge
    ```
+
+   `--merge` keeps the captures that are already in `native/h3profiles.json` and replaces those with the same name. Without it, the file holds only the captures in the folder, and the phone and Simulator captures are lost.
 
 1. Rebuild the native library, because `native/h3profiles.json` is embedded in it at build time. For more information, see [Build the native library](#build-the-native-library).
 1. Run `tests/test_h3_fingerprints.py`. It checks each profile that has a capture against `native/h3profiles.json`.
@@ -314,6 +316,14 @@ python scripts/h3_profiles.py --device captures/capture-<time>.jsonl --peer <pho
 ```
 
 `--peer` keeps only the requests from the phone's address. `--merge` keeps the existing captures in the file. `--device` can be given more than once to combine several captures of one phone. Then rebuild the native library and run `tests/test_h3_fingerprints.py`.
+
+To rebuild one capture and leave the others as they are, name it, or a profile that uses it, with `--only`. The option needs `--merge` and can be given more than once:
+
+```shell
+python scripts/h3_profiles.py --device captures/capture-<time>.jsonl --merge --only safari_ios_17_0
+```
+
+A capture that takes its transport parameter rotation or its QUIC layer from a URLSession capture (`SAME_STACK`, `COMPOSED`) needs that capture in the same logs, because URLSession captures are not written to the file. Without it, the script stops and names the missing capture. The script prints what changed in each rebuilt capture. A capture can come out different from other logs, because its entry shows the first connection, so pass the logs it was built from. If the rebuild would also change other captures, the script names them and keeps them as they are.
 
 `scripts/apple_capture.sh` records Safari and a URLSession client in every iOS Simulator runtime and on macOS without a device. It needs macOS with Xcode and sudo. The `apple-capture` workflow runs it on GitHub Actions on `capture/*` branches or by hand, and uploads the captures as artifacts; the `os` input picks the runner images, for example `gh workflow run apple-capture.yml -f os='["macos-15"]'`, and the `args` input passes more arguments to the script: `--no-sim` skips the Simulator, `--mac-rounds 5` opens the macOS Safari pages five times, each in a new Safari process, for more QUIC connections, and `--download 18.0,17.0` first fetches the iOS Simulator runtimes the runner image lacks, from Apple and without an account.
 

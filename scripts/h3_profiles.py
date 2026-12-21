@@ -3,10 +3,17 @@ from captures made with scripts/h3_browsers.py (scripts/h3_capture.py).
 
   python scripts/h3_profiles.py CAPTURE_DIR [--out native/h3profiles.json] [--merge]
   python scripts/h3_profiles.py --device LOG.jsonl [--device ...] --peer IP --merge
+  python scripts/h3_profiles.py [CAPTURE_DIR] [--device ...] --merge --only NAME [--only ...]
 
 --device reads the logs of scripts/device_capture.py (phones, the iOS Simulator):
 every QUIC connection of the peer becomes one capture of the Apple client its
 requests name (APPLE_CLIENTS).
+
+--only rebuilds the named captures (or the captures of the named profiles) and keeps
+the others as they are in --out. The lenders (LENDERS) that a named capture takes from
+(SAME_STACK, COMPOSED) are not written out, so they are built along from the inputs:
+without them a capture would lose, for example, its transport parameter rotation.
+What a full run would also change in the other captures is reported, not written.
 
 Every entry records the build it was captured from. Only the stable parts of a
 capture are kept; what varies per connection (extension and transport parameter
@@ -201,6 +208,22 @@ COMPOSED: dict[str, tuple[str, str, dict]] = {
                          "os": "Xcode 26.6 on macOS 26.7.3, Xcode 16.4 on macOS 15.7.9", "version": "18.0",
                          "clients": "URLSession in the iOS 18.0 Simulator (QUIC); Safari 18.6 in the iOS 18.6 Simulator (HTTP/3)"}),
 }
+
+
+def capture_of(name: str) -> str:
+    """The capture of a profile (PROFILE_SOURCES), or the name itself."""
+    return PROFILE_SOURCES[name][0] if name in PROFILE_SOURCES else name
+
+
+def with_lenders(names: set[str]) -> set[str]:
+    """The captures and the lenders (LENDERS) they take from (SAME_STACK, COMPOSED): a
+    lender is not written out, so a capture rebuilt alone needs it from the inputs."""
+    out = set(names)
+    for name in names:
+        takes = [SAME_STACK[name]] if name in SAME_STACK else []
+        takes += list(COMPOSED[name][:2]) if name in COMPOSED else []
+        out |= {t for t in takes if t in LENDERS}
+    return out
 
 
 def _num(name: str) -> int:
@@ -532,27 +555,51 @@ def main() -> None:
     ap.add_argument("--device", action="append", default=[], help="a device_capture.py log (JSONL)")
     ap.add_argument("--peer", help="with --device: only this client address")
     ap.add_argument("--only", action="append", default=[],
-                    help="with --device: build only this capture (repeatable); the log's other clients are left out")
+                    help="with --merge: rebuild only this capture, or the capture of this profile (repeatable), "
+                         "with the captures it takes from (SAME_STACK, COMPOSED); the others are kept from --out")
     ap.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "native" / "h3profiles.json"))
     ap.add_argument("--merge", action="store_true",
                     help="add the captures to the existing --out file (same name: replaced) instead of starting anew")
     args = ap.parse_args()
+    if args.only and not args.merge:
+        ap.error("--only needs --merge: the other captures come from --out")
+    requested = {capture_of(n) for n in args.only}
+    wanted = with_lenders(requested) if args.only else None
     groups: dict[str, list[dict]] = {}
     for f in sorted(glob.glob(str(Path(args.captures) / "*.json"))) if args.captures else []:
         stem = Path(f).stem
         name = re.sub(r"_\d$", "", stem)
+        if wanted is not None and name not in wanted:
+            continue
         cap = json.loads(Path(f).read_text(encoding="utf-8"))
         if not cap.get("ok") or not cap.get("connections") or "build" not in cap:
             continue
         if not cap["connections"][0]["tls"] or "raw_hello" not in cap["connections"][0]["tls"]:
             continue
         groups.setdefault(name, []).append(cap)
-    captures = {name: build(caps, name) for name, caps in groups.items()}
+    built = {name: build(caps, name) for name, caps in groups.items()}
     if args.device:
-        captures |= {name: build(caps, name, device=True) for name, caps in device_caps(args.device, args.peer).items()
-                     if not args.only or name in args.only}
-    if args.merge:
-        captures = json.loads(Path(args.out).read_text(encoding="utf-8"))["captures"] | captures
+        # in a fixed order: a capture's first connection is the one its entry shows
+        built |= {name: build(caps, name, device=True)
+                  for name, caps in device_caps(sorted(args.device), args.peer).items()
+                  if wanted is None or name in wanted}
+    stored = Path(args.out).read_text(encoding="utf-8") if args.merge else '{"captures": {}}'
+    previous = json.loads(stored)["captures"]
+    if wanted is not None:
+        # a composed capture is made of its sources: a lender from the inputs, a
+        # written-out capture from them or from --out
+        sources = {src for n in requested if n in COMPOSED for src in COMPOSED[n][:2]}
+        absent = sorted(n for n in wanted | sources if n not in COMPOSED and n not in built
+                        and (n in wanted or n not in previous))
+        if absent:
+            sys.exit(f"no capture of {', '.join(absent)} in the inputs "
+                     f"(--only {' '.join(args.only)} builds {', '.join(sorted(wanted - set(COMPOSED)))})")
+    for name in sorted(built):
+        lender = SAME_STACK.get(name)
+        if lender and lender not in built and lender not in previous:
+            sys.exit(f"{name} takes its transport parameter rotation from {lender} (SAME_STACK), which is not "
+                     f"in the inputs: pass the log with {lender}'s connections too")
+    captures = previous | built
     # a client whose Destination Connection ID length varies in any capture picks it
     # at random: a few captures of one version may just happen to agree
     for family in {n.split("_")[0] for n in captures}:
@@ -583,13 +630,34 @@ def main() -> None:
         if notes:
             c["note"] = f"{' and '.join(notes)} from {like} (same iOS)"
     for name, (quic_from, h3_from, source) in COMPOSED.items():
-        q, h = captures.get(quic_from), captures.get(h3_from)
+        # a source that is not built here (a lender is never in --out) is the part of
+        # the composed capture that --out already has
+        old = captures.get(name, {})
+        q = captures[quic_from]["quic"] if quic_from in captures else old.get("quic")
+        h = captures[h3_from]["h3"] if h3_from in captures else old.get("h3")
         if q and h:
             captures[name] = {"source": source | {"client_version": source["version"]},
-                              "quic": json.loads(json.dumps(q["quic"])), "h3": json.loads(json.dumps(h["h3"])),
+                              "quic": json.loads(json.dumps(q)), "h3": json.loads(json.dumps(h)),
                               "note": f"QUIC of {quic_from}, HTTP/3 of {h3_from}"}
     for name in LENDERS:
         captures.pop(name, None)
+    if wanted is not None:
+        # only the named captures change; the passes above work on the parsed --out
+        kept = json.loads(stored)["captures"]
+        drift = sorted(n for n in set(kept) | set(captures)
+                       if n not in requested and captures.get(n) != kept.get(n))
+        captures = kept | {n: captures[n] for n in sorted(requested) if n in captures}
+        for n in sorted(requested & kept.keys()):
+            # a rebuild from other logs may pick another first connection, or miss a
+            # property (a rotation) that the entry had: say what moved
+            old, new = kept[n], captures[n]
+            moved = [f"{part}.{k}" for part in ("quic", "h3") for k in sorted(set(old[part]) | set(new[part]))
+                     if old[part].get(k) != new[part].get(k)]
+            moved += [k for k in sorted(set(old) | set(new)) if k not in ("quic", "h3") and old.get(k) != new.get(k)]
+            print(f"{n}: {'changed ' + ', '.join(moved) if moved else 'unchanged'}")
+        if drift:
+            print(f"kept as in {args.out}, though a full run would change them: {', '.join(drift)}",
+                  file=sys.stderr)
     profiles = {}
     missing = []
     known = known_profiles()
