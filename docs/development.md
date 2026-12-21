@@ -272,6 +272,8 @@ HTTP/3 fingerprints are captured from real browsers on Windows x64. To capture n
 
    `--merge` keeps the captures that are already in `native/h3profiles.json` and replaces those with the same name. Without it, the file holds only the captures in the folder, and the phone and Simulator captures are lost.
 
+   The script writes `tamamo/profiles.py` only when `--out` is the default `native/h3profiles.json`; with another `--out`, for example for a trial run, it leaves `tamamo/profiles.py` as it is and prints that `HTTP3_FINGERPRINTS` was not written.
+
 1. Rebuild the native library, because `native/h3profiles.json` is embedded in it at build time. For more information, see [Build the native library](#build-the-native-library).
 1. Run `tests/test_h3_fingerprints.py`. It checks each profile that has a capture against `native/h3profiles.json`.
 
@@ -317,7 +319,7 @@ To build HTTP/3 profiles from a phone capture, add the client's User-Agent patte
 python scripts/h3_profiles.py --device captures/capture-<time>.jsonl --peer <phone-address> --merge
 ```
 
-`--peer` keeps only the requests from the phone's address. `--merge` keeps the existing captures in the file. `--device` can be given more than once to combine several captures of one phone. The logs are read in the order of their file names, oldest first, and then of their full paths, whatever the order on the command line; the entry of each client shows its first connection. Then rebuild the native library and run `tests/test_h3_fingerprints.py`.
+`--peer` keeps only the requests from the phone's address. `--merge` keeps the existing captures in the file. `--device` can be given more than once to combine several captures of one phone. Each log is read once, however it is given, for example relative or absolute or in another letter case. The logs are read in the order of their file names regardless of case, oldest first, and then of their full paths, whatever the order on the command line; the entry of each client shows its first connection. Then rebuild the native library and run `tests/test_h3_fingerprints.py`.
 
 To rebuild one capture and leave the others as they are, name it, or a profile that uses it, with `--only`. The option needs `--merge` and can be given more than once:
 
@@ -325,7 +327,7 @@ To rebuild one capture and leave the others as they are, name it, or a profile t
 python scripts/h3_profiles.py --device captures/capture-<time>.jsonl --merge --only safari_ios_17_0
 ```
 
-A capture that takes its transport parameter rotation or its QUIC layer from a URLSession capture (`SAME_STACK`, `COMPOSED`) needs that capture in the same logs, because URLSession captures are not written to the file and cannot be named with `--only`. A part taken from a capture that is in the file comes from the file; if the file lacks it, name that capture too. A name that is neither a capture nor a profile stops the script, which suggests the closest names. For each rebuilt capture, the script prints what changed, or that it was added, and the profiles that use it, and it updates the entries of those profiles and `HTTP3_FINGERPRINTS`. A capture can come out different from other logs, because its entry shows the first connection, so pass the logs it was built from. The script also names the captures that take a part from a rebuilt one, so you can add them with `--only`. If the rebuild would also change other captures or profiles, the script names them and keeps them as they are.
+A capture that takes its transport parameter rotation or its QUIC layer from a capture of a URLSession command-line tool in the Simulator (`cfnetwork_sim_18` and `cfnetwork_sim_17_18`, the `LENDERS` in `SAME_STACK` and `COMPOSED`) needs that capture in the same logs, because these captures are not written to the file and cannot be named with `--only`. The Shortcuts URLSession captures from phones, such as `cfnetwork_ios_16`, are written to the file and can be named. A part taken from a capture that is in the file comes from the file; if the file lacks it, name that capture too. Without `--only` too, the script stops when the logs lack a capture that another one takes from and the file does not have it either. A name that is neither a capture nor a profile stops the script, which suggests the closest names. For each rebuilt capture, the script prints what changed, or that it was added, and the profiles that use it, and it updates the entries of those profiles and `HTTP3_FINGERPRINTS`. A capture can come out different from other logs, because its entry shows the first connection, so pass the logs it was built from. The script also names the captures that take a part from a rebuilt one, so you can add them with `--only`. If the rebuild would also change other captures or profiles, the script names them and keeps them as they are. Its last line names the profiles that have no capture and the profiles that `--only` did not write although their capture is in the file.
 
 `scripts/apple_capture.sh` records Safari and a URLSession client in every iOS Simulator runtime and on macOS without a device. It needs macOS with Xcode and sudo. The `apple-capture` workflow runs it on GitHub Actions on `capture/*` branches or by hand, and uploads the captures as artifacts; the `os` input picks the runner images, for example `gh workflow run apple-capture.yml -f os='["macos-15"]'`, and the `args` input passes more arguments to the script: `--no-sim` skips the Simulator, `--mac-rounds 5` opens the macOS Safari pages five times, each in a new Safari process, for more QUIC connections, and `--download 18.0,17.0` first fetches the iOS Simulator runtimes the runner image lacks, from Apple and without an account.
 
@@ -343,7 +345,7 @@ The Simulator sends what an iPhone of the same iOS sends in TLS over TCP, HTTP/2
 
 Safari on a Mac sends the same User-Agent on macOS 15 and 26, `Intel Mac OS X 10_15_7`. `h3_profiles.py` tells the two apart by the client name that `apple_capture.sh` reports to `/api/marker` before each round, `macos-safari-15.*` or `macos-safari-26.*` (`MARKER_CLIENTS`), and stores them as `safari_macos_15` and `safari_macos_26`.
 
-A URLSession command-line tool is not an app: it offers TLS 1.0 and 1.1 and other HTTP/2 settings, so its captures only lend their transport parameter rotation (`LENDERS` in `h3_profiles.py`).
+A URLSession command-line tool is not an app: it offers TLS 1.0 and 1.1 and other HTTP/2 settings, so its captures only lend their transport parameter rotation and, to Safari 18.0, the QUIC layer (`LENDERS` in `h3_profiles.py`).
 
 ### Change an Apple profile
 

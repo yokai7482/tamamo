@@ -7,8 +7,9 @@ from captures made with scripts/h3_browsers.py (scripts/h3_capture.py).
 
 --device reads the logs of scripts/device_capture.py (phones, the iOS Simulator):
 every QUIC connection of the peer becomes one capture of the Apple client its
-requests name (APPLE_CLIENTS). The logs are read in the order of their file names
-(capture-<time>.jsonl: the oldest first), then of their full paths, whatever the
+requests name (APPLE_CLIENTS). Each log is read once, however it is given (relative
+or absolute, in another letter case), in the order of the file names regardless of
+case (capture-<time>.jsonl: the oldest first), then of the full paths, whatever the
 order on the command line.
 
 --only rebuilds the named captures (or the captures of the named profiles) and their
@@ -18,6 +19,11 @@ so they are built along from the inputs: without them a capture would lose, for
 example, its transport parameter rotation. What the rebuild would also change in the
 other captures and profiles, and which other captures take from a rebuilt one, is
 reported, not written.
+
+The new --out and tamamo/profiles.py (HTTP3_FINGERPRINTS) are made before either is
+written, and are written through temporary files, both or neither. tamamo/profiles.py
+is written only when --out is the default, native/h3profiles.json: a trial run to
+another file leaves it alone.
 
 Every entry records the build it was captured from. Only the stable parts of a
 capture are kept; what varies per connection (extension and transport parameter
@@ -29,8 +35,12 @@ import argparse
 import difflib
 import glob
 import json
+import os
 import re
+import stat
 import sys
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -39,6 +49,12 @@ from h3_capture import H3_SETTING_NAMES, TP_NAMES  # noqa: E402
 SETTING_IDS = {v: k for k, v in H3_SETTING_NAMES.items()}
 TP_IDS = {v: k for k, v in TP_NAMES.items()}
 VARINT_TPS = {0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0E, 0x20, 0x3127, 0xFF04DE1B}
+
+ROOT = Path(__file__).resolve().parents[1]
+# the file that the native library embeds; only a run that writes it updates PROFILES_PY
+DEFAULT_OUT = ROOT / "native" / "h3profiles.json"
+PROFILES_PY = ROOT / "tamamo" / "profiles.py"
+FINGERPRINTS_BEGIN, FINGERPRINTS_END = "# --- HTTP3_FINGERPRINTS begin ---\n", "# --- HTTP3_FINGERPRINTS end ---"
 
 # tamamo profile -> capture, and how the capture relates to it
 PROFILE_SOURCES: dict[str, tuple[str, str]] = {}
@@ -200,6 +216,14 @@ HASHED_HEADER_ORDER: frozenset[str] = frozenset({"safari_ios_16.6", "cfnetwork_i
 # (no server_name) takes the other's when it is the same apart from that
 SAME_STACK: dict[str, str] = {"cfnetwork_ios_16": "safari_ios_16.6", "safari_ios_18.6": "cfnetwork_sim_18",
                               "safari_ios_17.0": "cfnetwork_sim_17_18"}
+# what a SAME_STACK capture takes from the other, when its own entry lacks it: the
+# part's name (in the note and the messages) -> whether a QUIC entry lacks it
+ROTATION = "transport parameter rotation"
+SERVER_NAME_HELLO = "ClientHello with server_name (captured to an IP address)"
+SAME_STACK_PARTS: dict[str, Callable[[dict], bool]] = {
+    ROTATION: lambda quic: not quic.get("rotate_transport_parameters"),
+    SERVER_NAME_HELLO: lambda quic: quic["ja4"][3] == "i",  # q13i...: no server_name
+}
 # captures that only lend (SAME_STACK, COMPOSED), not written out
 LENDERS: frozenset[str] = frozenset({"cfnetwork_sim_18", "cfnetwork_sim_17_18"})
 # a client whose own HTTP/3 was not captured: the QUIC layer (ClientHello, transport
@@ -220,20 +244,95 @@ def capture_of(name: str) -> str:
     return PROFILE_SOURCES[name][0] if name in PROFILE_SOURCES else name
 
 
-def with_lenders(names: set[str]) -> set[str]:
-    """The captures and the lenders (LENDERS) they take from (SAME_STACK, COMPOSED): a
-    lender is not written out, so a capture rebuilt alone needs it from the inputs."""
-    out = set(names)
-    for name in names:
-        takes = [SAME_STACK[name]] if name in SAME_STACK else []
-        takes += list(COMPOSED[name][:2]) if name in COMPOSED else []
-        out |= {t for t in takes if t in LENDERS}
-    return out
-
-
 def takes_from(name: str) -> list[str]:
     """The captures a capture takes from (SAME_STACK, COMPOSED)."""
     return ([SAME_STACK[name]] if name in SAME_STACK else []) + (list(COMPOSED[name][:2]) if name in COMPOSED else [])
+
+
+def with_lenders(names: set[str]) -> set[str]:
+    """The captures and the lenders (LENDERS) they take from (SAME_STACK, COMPOSED),
+    and the lenders those take from: a lender is not written out, so a capture rebuilt
+    alone needs it from the inputs. A written-out capture is taken from --out as it is,
+    with what it took itself, so the closure stops there."""
+    out, todo = set(names), sorted(names)
+    while todo:
+        for src in takes_from(todo.pop()):
+            if src in LENDERS and src not in out:
+                out.add(src)
+                todo.append(src)
+    return out
+
+
+def taking_order() -> list[str]:
+    """The captures that take from others (SAME_STACK, COMPOSED), each after the ones it
+    takes from, so that a chain is made from finished entries: Safari 18.0 (COMPOSED)
+    takes the HTTP/3 layer of Safari 18.6, which takes its rotation from
+    cfnetwork_sim_18 (SAME_STACK). A circle is an error in the tables."""
+    order: list[str] = []
+    done: set[str] = set()
+
+    def visit(name: str, path: list[str]) -> None:
+        if name in done:
+            return
+        if name in path:
+            raise ValueError(f"SAME_STACK and COMPOSED take in a circle: {' -> '.join([*path, name])}")
+        for src in takes_from(name):
+            visit(src, [*path, name])
+        done.add(name)
+        if name in SAME_STACK or name in COMPOSED:
+            order.append(name)
+
+    for name in sorted(set(SAME_STACK) | set(COMPOSED)):
+        visit(name, [])
+    return order
+
+
+def same_stack_parts(entry: dict) -> list[str]:
+    """What a SAME_STACK capture can take from the other (SAME_STACK_PARTS): the parts
+    its own entry lacks."""
+    return [part for part, lacks in SAME_STACK_PARTS.items() if lacks(entry["quic"])]
+
+
+def take_same_stack(captures: dict, name: str) -> None:
+    """Give a SAME_STACK capture the parts it lacks from the other capture of its stack."""
+    like = SAME_STACK[name]
+    c, sib = captures.get(name), captures.get(like)
+    if not c or not sib:
+        return
+    notes = []
+    ids = [t.get("id", "grease") for t in c["quic"]["transport_parameters"]]
+    cycle = [t.get("id", "grease") for t in sib["quic"]["transport_parameters"]]
+    tail = sum(1 for t in sib["quic"]["transport_parameters"] if t.get("pinned"))
+    cut = len(cycle) - tail
+    if sib["quic"].get("rotate_transport_parameters") and SAME_STACK_PARTS[ROTATION](c["quic"]) \
+            and ids[cut:] == cycle[cut:] and _is_rotation(ids[:cut], cycle[:cut]):
+        c["quic"]["rotate_transport_parameters"] = True
+        c["quic"]["shuffle_transport_parameters"] = False
+        _pin_tail(c["quic"]["transport_parameters"], tail)
+        notes.append(ROTATION)
+    ja4, sib_ja4 = c["quic"]["ja4"], sib["quic"]["ja4"]
+    if SAME_STACK_PARTS[SERVER_NAME_HELLO](c["quic"]) and sib_ja4[3] == "d" \
+            and ja4.split("_")[1:] == sib_ja4.split("_")[1:] and int(sib_ja4[6:8]) == int(ja4[6:8]) + 1:
+        c["quic"]["client_hello"], c["quic"]["ja4"] = sib["quic"]["client_hello"], sib_ja4
+        notes.append(SERVER_NAME_HELLO)
+    if notes:
+        c["note"] = f"{' and '.join(notes)} from {like} (same iOS)"
+
+
+def compose(captures: dict, name: str) -> bool:
+    """Make a COMPOSED capture of its sources; False if a part is missing. A source that
+    is not built here (a lender is never in --out) is the part of the composed capture
+    that --out already has."""
+    quic_from, h3_from, source = COMPOSED[name]
+    old = captures.get(name, {})
+    q = captures[quic_from]["quic"] if quic_from in captures else old.get("quic")
+    h = captures[h3_from]["h3"] if h3_from in captures else old.get("h3")
+    if not (q and h):
+        return False
+    captures[name] = {"source": source | {"client_version": source["version"]},
+                      "quic": json.loads(json.dumps(q)), "h3": json.loads(json.dumps(h)),
+                      "note": f"QUIC of {quic_from}, HTTP/3 of {h3_from}"}
+    return True
 
 
 def dependants(name: str) -> list[str]:
@@ -258,7 +357,7 @@ def check_only(ap: argparse.ArgumentParser, names: list[str], previous: dict, fi
             ap.error(f"--only {name}: {lender} is not written out, it lends to {', '.join(users)} (LENDERS): "
                      f"use {' or '.join('--only ' + u for u in users)}")
     requested = {capture_of(n) for n in names}
-    for name in sorted(requested):
+    for name in sorted(with_lenders(requested)):
         for src in takes_from(name):
             # a lender comes from the inputs; a written-out capture comes from --out
             # unless it is named too
@@ -583,11 +682,14 @@ def known_profiles() -> set[str]:
     return names
 
 
-def write_python_list(names: list[str]) -> None:
-    """tamamo/profiles.py HTTP3_FINGERPRINTS (warnings and checks on the Python side)."""
-    path = Path(__file__).resolve().parents[1] / "tamamo" / "profiles.py"
-    text = path.read_text(encoding="utf-8")
-    begin, end = "# --- HTTP3_FINGERPRINTS begin ---\n", "# --- HTTP3_FINGERPRINTS end ---"
+def python_list_text(text: str, names: list[str]) -> str:
+    """tamamo/profiles.py (text) with names in HTTP3_FINGERPRINTS (warnings and checks on
+    the Python side), between its begin and end lines; ValueError unless there is
+    exactly one of each, in that order."""
+    begin, end = FINGERPRINTS_BEGIN, FINGERPRINTS_END
+    if text.count(begin) != 1 or text.count(end) != 1 or text.index(begin) > text.index(end):
+        raise ValueError(f"HTTP3_FINGERPRINTS needs one line {begin.strip()!r} and, after it, one line {end!r} "
+                         f"(found {text.count(begin)} and {text.count(end)})")
     head, rest = text.split(begin)
     _, tail = rest.split(end)
     lines, line = [], "   "
@@ -599,7 +701,39 @@ def write_python_list(names: list[str]) -> None:
         line += item
     lines.append(line)
     body = "HTTP3_FINGERPRINTS: Final[frozenset[str]] = frozenset({\n" + "\n".join(lines) + "\n})\n"
-    path.write_text(head + begin + body + end + tail, encoding="utf-8", newline="\n")
+    return head + begin + body + end + tail
+
+
+def write_files(texts: dict[Path, str]) -> None:
+    """Write the files all or none: each goes to a temporary file in its directory
+    first, then replaces the file (os.replace); if a replace fails, the files replaced
+    before it get their old contents back and the temporary files are removed."""
+    temps: dict[Path, str] = {}
+    replaced: list[tuple[Path, bytes | None]] = []
+    try:
+        for path, text in texts.items():
+            fd, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+            temps[path] = temp
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            # mkstemp makes the file private (0600): keep the mode of the file it replaces
+            os.chmod(temp, stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644)
+        for path, temp in temps.items():
+            old = path.read_bytes() if path.exists() else None
+            os.replace(temp, path)
+            replaced.append((path, old))
+    except BaseException:
+        for path, old in reversed(replaced):
+            try:
+                if old is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(old)
+            except OSError as e:
+                print(f"{path}: could not put the old contents back: {e}", file=sys.stderr)
+        for temp in temps.values():
+            Path(temp).unlink(missing_ok=True)
+        raise
 
 
 def main() -> None:
@@ -611,12 +745,23 @@ def main() -> None:
                     help="with --merge: rebuild only this capture, or the capture of this profile (repeatable), "
                          "with the lenders it takes from (SAME_STACK, COMPOSED), and its profiles; the other "
                          "captures and profiles are kept from --out")
-    ap.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "native" / "h3profiles.json"))
+    ap.add_argument("--out", default=str(DEFAULT_OUT),
+                    help="the file to write (default: %(default)s); tamamo/profiles.py HTTP3_FINGERPRINTS is "
+                         "written only with the default")
     ap.add_argument("--merge", action="store_true",
                     help="add the captures to the existing --out file (same name: replaced) instead of starting anew")
     args = ap.parse_args()
     if args.only and not args.merge:
         ap.error("--only needs --merge: the other captures come from --out")
+    # tamamo/profiles.py goes with the default --out only; its markers are checked
+    # before anything is built or written
+    python_text = None
+    if Path(args.out).resolve() == DEFAULT_OUT.resolve():
+        python_text = PROFILES_PY.read_text(encoding="utf-8")
+        try:
+            python_list_text(python_text, [])
+        except ValueError as e:
+            sys.exit(f"{PROFILES_PY}: {e}; nothing written")
     stored = Path(args.out).read_text(encoding="utf-8") if args.merge else '{"captures": {}}'
     previous = json.loads(stored)["captures"]
     files = sorted(glob.glob(str(Path(args.captures) / "*.json"))) if args.captures else []
@@ -639,10 +784,13 @@ def main() -> None:
     built = {name: build(caps, name) for name, caps in groups.items()}
     if args.device:
         # in a fixed order, the same for the same logs however they are given: a
-        # capture's first connection is the one its entry shows
-        logs = sorted(args.device, key=lambda f: (Path(f).name, str(Path(f).resolve())))
+        # capture's first connection is the one its entry shows. resolve() gives the
+        # absolute path in the case on disk (Windows), so a log given twice, relative
+        # and absolute or in another case, is read once; the names sort regardless of case
+        logs = sorted({Path(f).resolve() for f in args.device},
+                      key=lambda p: (p.name.casefold(), str(p).casefold(), str(p)))
         built |= {name: build(caps, name, device=True)
-                  for name, caps in device_caps(logs, args.peer).items()
+                  for name, caps in device_caps([str(p) for p in logs], args.peer).items()
                   if wanted is None or name in wanted}
     if wanted is not None:
         # a composed capture is made of its sources: a lender from the inputs, a
@@ -650,11 +798,15 @@ def main() -> None:
         absent = sorted(n for n in wanted if n not in COMPOSED and n not in built)
         if absent:
             sys.exit(f"no capture of {', '.join(absent)} in the inputs "
-                     f"(--only {' '.join(args.only)} builds {', '.join(sorted(wanted - set(COMPOSED)))})")
+                     f"({' '.join('--only ' + n for n in args.only)} builds "
+                     f"{', '.join(sorted(wanted - set(COMPOSED)))})")
     for name in sorted(built):
+        # a full run too: without the other capture of its stack, a capture would be
+        # written without the parts it takes from it
         lender = SAME_STACK.get(name)
-        if lender and lender not in built and lender not in previous:
-            sys.exit(f"{name} takes its transport parameter rotation from {lender} (SAME_STACK), which is not "
+        parts = same_stack_parts(built[name]) if lender else []
+        if parts and lender not in built and lender not in previous:
+            sys.exit(f"{name} takes its {' and '.join(parts)} from {lender} (SAME_STACK), which is not "
                      f"in the inputs: pass the log with {lender}'s connections too")
     captures = previous | built
     # a client whose Destination Connection ID length varies in any capture picks it
@@ -664,40 +816,14 @@ def main() -> None:
         if any(c["quic"]["dcid_len"] == 0 for c in members):
             for c in members:
                 c["quic"]["dcid_len"] = 0
-    for name, like in SAME_STACK.items():
-        c, sib = captures.get(name), captures.get(like)
-        if not c or not sib:
-            continue
-        notes = []
-        ids = [t.get("id", "grease") for t in c["quic"]["transport_parameters"]]
-        cycle = [t.get("id", "grease") for t in sib["quic"]["transport_parameters"]]
-        tail = sum(1 for t in sib["quic"]["transport_parameters"] if t.get("pinned"))
-        cut = len(cycle) - tail
-        if sib["quic"].get("rotate_transport_parameters") and not c["quic"].get("rotate_transport_parameters") \
-                and ids[cut:] == cycle[cut:] and _is_rotation(ids[:cut], cycle[:cut]):
-            c["quic"]["rotate_transport_parameters"] = True
-            c["quic"]["shuffle_transport_parameters"] = False
-            _pin_tail(c["quic"]["transport_parameters"], tail)
-            notes.append("transport parameter rotation")
-        ja4, sib_ja4 = c["quic"]["ja4"], sib["quic"]["ja4"]
-        if ja4[3] == "i" and sib_ja4[3] == "d" and ja4.split("_")[1:] == sib_ja4.split("_")[1:] \
-                and int(sib_ja4[6:8]) == int(ja4[6:8]) + 1:
-            c["quic"]["client_hello"], c["quic"]["ja4"] = sib["quic"]["client_hello"], sib_ja4
-            notes.append("ClientHello with server_name (captured to an IP address)")
-        if notes:
-            c["note"] = f"{' and '.join(notes)} from {like} (same iOS)"
+    # each capture that takes from others after those (a chain), whatever the order of
+    # the tables
     composed = set()
-    for name, (quic_from, h3_from, source) in COMPOSED.items():
-        # a source that is not built here (a lender is never in --out) is the part of
-        # the composed capture that --out already has
-        old = captures.get(name, {})
-        q = captures[quic_from]["quic"] if quic_from in captures else old.get("quic")
-        h = captures[h3_from]["h3"] if h3_from in captures else old.get("h3")
-        if q and h:
-            captures[name] = {"source": source | {"client_version": source["version"]},
-                              "quic": json.loads(json.dumps(q)), "h3": json.loads(json.dumps(h)),
-                              "note": f"QUIC of {quic_from}, HTTP/3 of {h3_from}"}
+    for name in taking_order():
+        if name in COMPOSED and compose(captures, name):
             composed.add(name)
+        if name in SAME_STACK:
+            take_same_stack(captures, name)
     for name in LENDERS:
         captures.pop(name, None)
     known = known_profiles()
@@ -718,6 +844,9 @@ def main() -> None:
         profiles = {p: e for p, e in before.items() if p not in theirs} | {p: fresh[p] for p in theirs if p in fresh}
         profile_drift = [f"{p} ({'added' if p not in before else 'removed' if p not in full else 'changed'})"
                          for p in sorted(set(before) | set(full)) if p not in theirs and full.get(p) != before.get(p)]
+        # the summary accounts for every profile tamamo has: one whose capture is in the
+        # file but that is not written (new in tamamo, of a capture not named) is listed
+        unwritten = sorted(p for p in fresh if p not in profiles)
         for n in sorted(requested):
             users = sorted(p for p, e in profiles.items() if e["capture"] == n)
             used = f" (profiles {', '.join(users)})" if users else " (no profile)"
@@ -750,9 +879,14 @@ def main() -> None:
             print(f"kept as in {args.out}; this rebuild would also change the profiles (PROFILE_SOURCES, "
                   f"the native profile lists): {', '.join(profile_drift)}", file=sys.stderr)
     out = {"format": "tamamo.h3profiles", "version": 1, "captures": captures, "profiles": profiles}
-    Path(args.out).write_text(json.dumps(out, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
-    write_python_list(sorted(profiles))
-    print(f"{args.out}: {len(captures)} captures, {len(profiles)} profiles; no capture for: {', '.join(missing) or '-'}")
+    texts = {Path(args.out): json.dumps(out, indent=1, sort_keys=True) + "\n"}
+    if python_text is not None:
+        texts[PROFILES_PY] = python_list_text(python_text, sorted(profiles))
+    write_files(texts)
+    if python_text is None:
+        print(f"HTTP3_FINGERPRINTS not written to {PROFILES_PY}: --out is not the default {DEFAULT_OUT}")
+    print(f"{args.out}: {len(captures)} captures, {len(profiles)} profiles; no capture for: {', '.join(missing) or '-'}"
+          + (f"; not written under --only: {', '.join(unwritten) or '-'}" if wanted is not None else ""))
 
 
 if __name__ == "__main__":

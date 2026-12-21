@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -19,19 +21,32 @@ STORED_TEXT = (ROOT / "native" / "h3profiles.json").read_text(encoding="utf-8")
 STORED = json.loads(STORED_TEXT)
 
 
-@pytest.fixture
-def python_list(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
-    """The names that would go to tamamo/profiles.py; the file stays as it is."""
-    calls: list[list[str]] = []
-    monkeypatch.setattr(h3_profiles, "write_python_list", calls.append)
-    return calls
+BEGIN, END = "# --- HTTP3_FINGERPRINTS begin ---\n", "# --- HTTP3_FINGERPRINTS end ---"
 
 
 @pytest.fixture
-def out(tmp_path: Path, python_list: list[list[str]]) -> Path:
-    """A copy of native/h3profiles.json."""
+def profiles_py(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A copy of tamamo/profiles.py, which the script writes instead of the real one,
+    with HTTP3_FINGERPRINTS empty: what is in it was written by the run."""
+    path = tmp_path / "profiles.py"
+    text = (ROOT / "tamamo" / "profiles.py").read_text(encoding="utf-8")
+    path.write_text(h3_profiles.python_list_text(text, []), encoding="utf-8", newline="\n")
+    monkeypatch.setattr(h3_profiles, "PROFILES_PY", path)
+    return path
+
+
+def fingerprints(path: Path) -> list[str]:
+    """The names in HTTP3_FINGERPRINTS of a profiles.py."""
+    block = path.read_text(encoding="utf-8").split(BEGIN)[1].split(END)[0]
+    return sorted(re.findall(r'"([^"]+)"', block))
+
+
+@pytest.fixture
+def out(tmp_path: Path, profiles_py: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A copy of native/h3profiles.json, which is the default --out of the runs."""
     path = tmp_path / "h3profiles.json"
     path.write_text(STORED_TEXT, encoding="utf-8", newline="\n")
+    monkeypatch.setattr(h3_profiles, "DEFAULT_OUT", path)
     return path
 
 
@@ -123,10 +138,11 @@ def test_dependants_are_the_captures_that_take_from_one():
     assert h3_profiles.dependants("safari_ios_27.2") == []
 
 
-def test_merge_without_captures_writes_the_file_back_unchanged(out, monkeypatch):
+def test_merge_without_captures_writes_the_file_back_unchanged(out, monkeypatch, profiles_py):
     before = json.loads(out.read_text(encoding="utf-8"))
     run(monkeypatch, "--merge", "--out", str(out))
     assert json.loads(out.read_text(encoding="utf-8")) == before
+    assert fingerprints(profiles_py) == sorted(before["profiles"])
 
 
 def test_only_needs_merge(out, monkeypatch):
@@ -149,7 +165,7 @@ def test_only_refuses_without_the_lender(out, monkeypatch, name, absent):
     assert out.read_bytes() == before
 
 
-def test_only_changes_only_the_named_capture(out, monkeypatch, capsys, logs, python_list):
+def test_only_changes_only_the_named_capture(out, monkeypatch, capsys, logs, profiles_py):
     # the lender's QUIC differs from the stored one, which Safari 18.0 takes (COMPOSED):
     # a full run would change Safari 18.0 as well
     logs.entries["safari_ios_17.0"] = built("safari_ios_17.0", client_hello=other_hello("safari_ios_17.0"))
@@ -163,7 +179,7 @@ def test_only_changes_only_the_named_capture(out, monkeypatch, capsys, logs, pyt
     stored["quic"]["client_hello"] = other_hello("safari_ios_17.0")
     assert entry == stored  # with the lender's rotation and the note that says so
     assert json.loads(text)["profiles"] == STORED["profiles"]
-    assert python_list == [sorted(STORED["profiles"])]
+    assert fingerprints(profiles_py) == sorted(STORED["profiles"])
     stdout, stderr = capsys.readouterr()
     assert "safari_ios_17.0: changed quic.client_hello (profiles safari_ios_17_0)\n" in stdout
     assert "safari_ios_18.0 takes from cfnetwork_sim_17_18, which this run rebuilds: add --only safari_ios_18.0" \
@@ -215,7 +231,7 @@ def test_only_names_the_same_stack_capture_that_takes_from_it(out, monkeypatch, 
     assert "takes from" not in stderr
 
 
-def test_only_keeps_the_profiles_of_the_other_captures(out, monkeypatch, capsys, logs, python_list):
+def test_only_keeps_the_profiles_of_the_other_captures(out, monkeypatch, capsys, logs, profiles_py):
     # tamamo has gained chrome_116, and the tables have changed for a capture not named:
     # neither is written, both are reported; the profiles of the named capture follow the tables
     known = h3_profiles.known_profiles()
@@ -230,7 +246,7 @@ def test_only_keeps_the_profiles_of_the_other_captures(out, monkeypatch, capsys,
     expected["profiles"]["safari_ios_17_0"]["relation"] = "another relation"
     expected["profiles"]["safari_ios_17_9"] = {"capture": "safari_ios_17.0", "relation": "a new profile"}
     assert out.read_text(encoding="utf-8") == dump(expected)
-    assert python_list == [sorted(expected["profiles"])]
+    assert fingerprints(profiles_py) == sorted(expected["profiles"])
     stdout, stderr = capsys.readouterr()
     assert "safari_ios_17.0: unchanged (profiles safari_ios_17_0, safari_ios_17_9)\n" in stdout
     assert "profiles: safari_ios_17_0 (changed), safari_ios_17_9 (added)\n" in stdout
@@ -290,7 +306,7 @@ def test_only_needs_the_written_out_capture_it_takes_from(out, monkeypatch, logs
                              "add --only safari_ios_18.6"
 
 
-def test_only_adds_a_new_capture_and_its_profiles(out, monkeypatch, capsys, logs, python_list):
+def test_only_adds_a_new_capture_and_its_profiles(out, monkeypatch, capsys, logs, profiles_py):
     doc = copy.deepcopy(STORED)
     del doc["captures"]["safari_ios_27.2"]
     doc["profiles"] = {p: e for p, e in doc["profiles"].items() if e["capture"] != "safari_ios_27.2"}
@@ -298,7 +314,7 @@ def test_only_adds_a_new_capture_and_its_profiles(out, monkeypatch, capsys, logs
     logs.entries["safari_ios_27.2"] = built("safari_ios_27.2")
     run(monkeypatch, "--device", "capture.jsonl", "--merge", "--only", "safari_ios_27_2", "--out", str(out))
     assert out.read_text(encoding="utf-8") == STORED_TEXT
-    assert python_list == [sorted(STORED["profiles"])]
+    assert fingerprints(profiles_py) == sorted(STORED["profiles"])
     stdout = capsys.readouterr().out
     assert "safari_ios_27.2: added (profiles chrome_ios_27_2, safari_ios_27_2)\n" in stdout
     assert "profiles: chrome_ios_27_2 (added), safari_ios_27_2 (added)\n" in stdout
@@ -330,3 +346,176 @@ def test_device_logs_are_read_in_the_order_of_their_names(out, monkeypatch, tmp_
         "--device", str(tmp_path / "c" / "capture-0.jsonl"), "--merge", "--out", str(out))
     assert [Path(f).resolve() for f in logs.files] == [(tmp_path / d / f).resolve() for d, f in (
         ("c", "capture-0.jsonl"), ("a", "capture-1.jsonl"), ("b", "capture-1.jsonl"))]
+
+
+def test_device_logs_are_read_once_however_they_are_given(out, monkeypatch, tmp_path, logs):
+    # the names sort regardless of case, and a log given twice is read once: otherwise
+    # its connections count twice (and the "one capture" note goes)
+    folder = tmp_path / "logs"
+    folder.mkdir()
+    later, earlier = folder / "Capture-1.jsonl", folder / "capture-0.jsonl"
+    later.write_text("", encoding="utf-8")
+    earlier.write_text("", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    given = [str(later), str(Path("logs") / later.name), str(earlier), str(earlier)]
+    if (folder / "CAPTURE-1.JSONL").exists():  # a file system that ignores case (Windows, macOS)
+        given.append(str(folder / "CAPTURE-1.JSONL"))
+        if os.name == "nt":
+            given.append(str(later)[0].swapcase() + str(later)[1:])  # d:\... for D:\...
+    run(monkeypatch, *[a for f in given for a in ("--device", f)], "--merge", "--out", str(out))
+    assert logs.files == [str(earlier.resolve()), str(later.resolve())]
+
+
+def test_docs_name_the_urlsession_captures_that_are_not_written():
+    # only the Simulator command-line captures (LENDERS) are left out of the file; the
+    # Shortcuts URLSession captures from phones are written and can be named with --only
+    text = (ROOT / "docs" / "development.md").read_text(encoding="utf-8")
+    paragraph = next(p for p in text.split("\n\n") if "cannot be named with `--only`" in p)
+    assert set(re.findall(r"`(cfnetwork_sim_\w+)`", paragraph)) == set(h3_profiles.LENDERS)
+    written = sorted(n for n in h3_profiles.APPLE_CLIENTS
+                     if n.startswith("cfnetwork_") and n not in h3_profiles.LENDERS)
+    assert written and all(n in STORED["captures"] for n in written)
+    assert "URLSession captures are not written" not in paragraph
+    assert "Shortcuts URLSession captures from phones, such as `cfnetwork_ios_16`, are written" in paragraph
+
+
+def test_only_names_a_shortcuts_urlsession_capture(out, monkeypatch, capsys, logs):
+    logs.entries["cfnetwork_ios_26"] = built("cfnetwork_ios_26")
+    run(monkeypatch, "--device", "capture.jsonl", "--merge", "--only", "cfnetwork_ios_26", "--out", str(out))
+    assert out.read_text(encoding="utf-8") == STORED_TEXT
+    assert "cfnetwork_ios_26: unchanged (profiles cfnetwork_ios_26_7)\n" in capsys.readouterr().out
+
+
+def test_another_out_leaves_profiles_py_alone(out, monkeypatch, capsys, tmp_path, profiles_py):
+    trial = tmp_path / "trial.json"
+    trial.write_text(STORED_TEXT, encoding="utf-8", newline="\n")
+    before = profiles_py.read_bytes()
+    run(monkeypatch, "--merge", "--out", str(trial))
+    assert trial.read_text(encoding="utf-8") == STORED_TEXT
+    assert profiles_py.read_bytes() == before
+    assert capsys.readouterr().out.startswith(
+        f"HTTP3_FINGERPRINTS not written to {profiles_py}: --out is not the default {out}\n")
+    # the default, given another way, is the default
+    monkeypatch.chdir(tmp_path)
+    run(monkeypatch, "--merge", "--out", out.name)
+    assert fingerprints(profiles_py) == sorted(STORED["profiles"])
+    assert "HTTP3_FINGERPRINTS not written" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("broken", [
+    lambda text: text.replace(BEGIN, BEGIN + BEGIN),  # two begin lines
+    lambda text: text.replace(END, ""),  # no end line
+    lambda text: text.replace(BEGIN, "").replace(END, END + "\n" + BEGIN),  # end before begin
+])
+def test_broken_markers_stop_before_anything_is_written(out, monkeypatch, logs, profiles_py, broken):
+    profiles_py.write_text(broken(profiles_py.read_text(encoding="utf-8")), encoding="utf-8", newline="\n")
+    before = profiles_py.read_bytes()
+    logs.entries["safari_ios_27.2"] = built("safari_ios_27.2", client_hello=other_hello("safari_ios_27.2"))
+    with pytest.raises(SystemExit) as exc:
+        run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(out))
+    assert str(exc.value).startswith(f"{profiles_py}: HTTP3_FINGERPRINTS needs one line ")
+    assert str(exc.value).endswith("; nothing written")
+    assert out.read_text(encoding="utf-8") == STORED_TEXT
+    assert profiles_py.read_bytes() == before
+
+
+@pytest.mark.parametrize("failing", ["out", "profiles_py"])
+def test_a_failed_write_leaves_both_files(out, monkeypatch, tmp_path, logs, profiles_py, failing):
+    # an editor that holds tamamo/profiles.py, say: neither file changes, and no
+    # temporary file is left
+    target = {"out": out, "profiles_py": profiles_py}[failing]
+    before = profiles_py.read_bytes()
+    replace = os.replace
+
+    def held(src, dst):
+        if Path(dst) == target:
+            raise PermissionError(13, "held by another process", str(dst))
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", held)
+    logs.entries["safari_ios_27.2"] = built("safari_ios_27.2", client_hello=other_hello("safari_ios_27.2"))
+    with pytest.raises(PermissionError):
+        run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(out))
+    assert out.read_text(encoding="utf-8") == STORED_TEXT
+    assert profiles_py.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["h3profiles.json", "profiles.py"]
+
+
+def test_only_names_each_option_when_a_capture_is_absent(out, monkeypatch):
+    with pytest.raises(SystemExit) as exc:
+        run(monkeypatch, "--merge", "--only", "safari_ios_17.0", "--only", "safari_ios_16.6", "--out", str(out))
+    assert str(exc.value) == ("no capture of cfnetwork_sim_17_18, safari_ios_16.6, safari_ios_17.0 in the inputs "
+                              "(--only safari_ios_17.0 --only safari_ios_16.6 builds "
+                              "cfnetwork_sim_17_18, safari_ios_16.6, safari_ios_17.0)")
+
+
+def test_only_lists_the_profiles_it_does_not_write(out, monkeypatch, capsys, logs):
+    # chrome_116 is new in tamamo and its capture is in the file: a run without --only
+    # writes it, this one does not, and says so
+    logs.entries["safari_ios_17.0"] = built("safari_ios_17.0")
+    logs.entries["cfnetwork_sim_17_18"] = lender("safari_ios_18.0", "safari_ios_17.0")
+    args = ("--device", "capture.jsonl", "--merge", "--only", "safari_ios_17_0", "--out", str(out))
+    run(monkeypatch, *args)
+    assert capsys.readouterr().out.endswith("; not written under --only: -\n")
+    known = h3_profiles.known_profiles()
+    monkeypatch.setattr(h3_profiles, "known_profiles", lambda: known | {"chrome_116"})
+    run(monkeypatch, *args)
+    assert "chrome_116" not in json.loads(out.read_text(encoding="utf-8"))["profiles"]
+    assert capsys.readouterr().out.endswith("; not written under --only: chrome_116\n")
+
+
+@pytest.mark.parametrize(("name", "quic", "message"), [
+    # the Shortcuts capture rotates its parameters itself; it was sent to an IP address
+    ("cfnetwork_ios_16", {"ja4": _ip_address_hello("cfnetwork_ios_16")},
+     "cfnetwork_ios_16 takes its ClientHello with server_name (captured to an IP address) from safari_ios_16.6"),
+    ("safari_ios_17.0", {}, "safari_ios_17.0 takes its transport parameter rotation from cfnetwork_sim_17_18"),
+    ("safari_ios_17.0", {"ja4": _ip_address_hello("safari_ios_17.0")},
+     "safari_ios_17.0 takes its transport parameter rotation and ClientHello with server_name (captured to an IP "
+     "address) from cfnetwork_sim_17_18"),
+])
+def test_a_full_run_names_what_a_capture_takes_from_a_missing_one(out, monkeypatch, logs, name, quic, message):
+    logs.entries[name] = built(name, **quic)
+    with pytest.raises(SystemExit) as exc:
+        run(monkeypatch, "--device", "capture.jsonl", "--out", str(out))
+    assert str(exc.value).startswith(f"{message} (SAME_STACK), which is not in the inputs")
+    assert out.read_text(encoding="utf-8") == STORED_TEXT
+
+
+def test_a_full_run_does_not_need_a_capture_that_nothing_is_taken_from(out, monkeypatch, logs):
+    # its own connections rotate the parameters, and its ClientHello has server_name
+    logs.entries["cfnetwork_ios_16"] = copy.deepcopy(STORED["captures"]["cfnetwork_ios_16"])
+    run(monkeypatch, "--device", "capture.jsonl", "--out", str(out))
+    assert list(json.loads(out.read_text(encoding="utf-8"))["captures"]) == ["cfnetwork_ios_16"]
+
+
+def test_with_lenders_follows_a_lender_that_takes_from_a_lender(monkeypatch):
+    monkeypatch.setitem(h3_profiles.SAME_STACK, "cfnetwork_sim_18", "cfnetwork_sim_17_18")
+    assert h3_profiles.with_lenders({"safari_ios_18.6"}) == {"safari_ios_18.6", "cfnetwork_sim_18",
+                                                             "cfnetwork_sim_17_18"}
+
+
+def test_taking_order_puts_each_capture_after_its_sources(monkeypatch):
+    order = h3_profiles.taking_order()
+    assert sorted(order) == sorted(set(h3_profiles.SAME_STACK) | set(h3_profiles.COMPOSED))
+    for name in order:
+        for src in h3_profiles.takes_from(name):
+            assert src not in order or order.index(src) < order.index(name)
+    # Safari 18.0 takes the HTTP/3 layer of Safari 18.6, which takes from cfnetwork_sim_18
+    assert order.index("safari_ios_18.6") < order.index("safari_ios_18.0")
+    monkeypatch.setitem(h3_profiles.SAME_STACK, "safari_ios_18.6", "safari_ios_18.0")
+    with pytest.raises(ValueError, match="take in a circle: safari_ios_18.0 -> safari_ios_18.6 -> safari_ios_18.0"):
+        h3_profiles.taking_order()
+
+
+def test_a_chain_is_built_from_finished_entries(out, monkeypatch, logs):
+    # a composed capture that takes from another composed one, listed before it: it
+    # gets the QUIC layer that Safari 18.0 has after this run, not the one in --out
+    source = h3_profiles.COMPOSED["safari_ios_18.0"][2]
+    chained = {"safari_ios_18.0_copy": ("safari_ios_18.0", "safari_ios_18.0", source), **h3_profiles.COMPOSED}
+    monkeypatch.setattr(h3_profiles, "COMPOSED", chained)
+    hello = other_hello("safari_ios_18.0")
+    logs.entries["cfnetwork_sim_17_18"] = lender("safari_ios_18.0", "safari_ios_17.0", client_hello=hello)
+    run(monkeypatch, "--device", "capture.jsonl", "--merge", "--out", str(out))
+    captures = json.loads(out.read_text(encoding="utf-8"))["captures"]
+    assert captures["safari_ios_18.0"]["quic"]["client_hello"] == hello
+    assert captures["safari_ios_18.0_copy"]["quic"] == captures["safari_ios_18.0"]["quic"]
