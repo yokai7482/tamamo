@@ -204,18 +204,21 @@ def _plainTls(files) -> ssl.SSLContext:
 
 def test_http2(native, files):
     server = H2Server()
-    server.ctx.verify_mode = ssl.CERT_REQUIRED
-    server.ctx.load_verify_locations(cadata=CLIENT_CA)
-    url = f"https://127.0.0.1:{server.port}/"
-    with Session(verify=False, timeout=10, http_version="2", cert=files["ec.pem"]) as s:
-        r = s.get(url)
-        assert (r.status_code, r.http_version, r.text) == (200, "2", "ok")
-    # the server's alert, or a reset before it is read; never a wait for the timeout
-    # (HTTP/2 used to retry a new connection that the server ended, with backoff)
-    for _ in range(20):
-        with Session(verify=False, timeout=5, http_version="2") as s:
-            with pytest.raises((tamamo.TLSError, tamamo.ConnectionClosed, tamamo.ConnectError)):
-                s.get(url)
+    try:
+        server.ctx.verify_mode = ssl.CERT_REQUIRED
+        server.ctx.load_verify_locations(cadata=CLIENT_CA)
+        url = f"https://127.0.0.1:{server.port}/"
+        with Session(verify=False, timeout=10, http_version="2", cert=files["ec.pem"]) as s:
+            r = s.get(url)
+            assert (r.status_code, r.http_version, r.text) == (200, "2", "ok")
+        # the server's alert, or a reset before it is read; never a wait for the timeout
+        # (HTTP/2 used to retry a new connection that the server ended, with backoff)
+        for _ in range(20):
+            with Session(verify=False, timeout=5, http_version="2") as s:
+                with pytest.raises((tamamo.TLSError, tamamo.ConnectionClosed, tamamo.ConnectError)):
+                    s.get(url)
+    finally:
+        server.close()
 
 
 def test_redirect_hops_on_another_route_get_it(native, files, asking):

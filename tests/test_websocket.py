@@ -53,7 +53,10 @@ class WsServer:
             fd, pem = tempfile.mkstemp(suffix=".pem")
             with os.fdopen(fd, "w") as fh: fh.write(_PEM)
             self.ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            self.ctx.load_cert_chain(pem)
+            try:
+                self.ctx.load_cert_chain(pem)
+            finally:
+                os.unlink(pem)  # the context holds the key now
             self.ctx.set_alpn_protocols(alpn or ["http/1.1"])
         self.hellos: list[dict] = []
         self.heads: list[list[tuple[str, str]]] = []

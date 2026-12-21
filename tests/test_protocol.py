@@ -643,7 +643,7 @@ def test_redirect_from_http_to_https_keeps_the_profile(native):
         hellos = [parse_hello(h) for h in sniffer.hellos]
         assert len({h["ja4"] for h in hellos}) == 1, [h["ja4"] for h in hellos]
     finally:
-        srv.shutdown(); srv.server_close()
+        srv.shutdown(); srv.server_close(); sniffer.close()
 
 
 def test_header_http2_refuses_is_an_invalid_request(native):
