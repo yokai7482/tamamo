@@ -430,7 +430,7 @@ The current script warns when it finds the rule at `allow`. To undo the rest, ru
      { security find-certificate -a -Z -p
        security find-certificate -a -Z -p /System/Library/Keychains/SystemRootCertificates.keychain
      } | awk -v h="$1" '
-       /^SHA-1 hash:/ { f = ($3 "" == toupper(h)) }
+       /^SHA-1 hash:/ { f = ($3 "" == h) }
        f && !n && /^-----BEGIN CERTIFICATE-----$/ { p = 1 }
        p { print }
        p && /^-----END CERTIFICATE-----$/ { p = 0; n = 1 }
@@ -442,43 +442,44 @@ The current script warns when it finds the rule at `allow`. To undo the rest, ru
    plutil -extract trustList xml1 -o - "$t/admin-trust.plist" |
      sed -n 's#^[[:blank:]]<key>\([0-9A-Za-z]\{1,\}\)</key>$#\1#p' | while read -r h; do
        echo "$h"
-       if echo "$h" | grep -Eqx '[0-9A-Fa-f]{40}'; then
+       if echo "$h" | grep -Eqx '[0-9A-F]{40}'; then
          cert "$h" | openssl x509 -noout -subject -issuer -nameopt oneline 2>/dev/null || echo "  in no keychain"
+         security find-certificate -a -Z -p /System/Library/Keychains/SystemRootCertificates.keychain |
+           grep -qx "SHA-1 hash: $h" && echo "  a system root"
        else
          echo "  not a SHA-1"
        fi
-       # deny only: the settings are an array, and each one has the result 3 and allows no
-       # error. No settings, a setting without a result, and settings that cannot be read
-       # trust the certificate as a root.
-       v='deny only' i=0
-       { ts "$h" | grep -qx '<array>' && ts "$h" .0 > /dev/null; } || v='may trust'
+       # adds no trust: the settings are an array, and each one denies (3) or leaves the
+       # decision to macOS (4) and allows no error. No settings, a setting without a result,
+       # and settings that cannot be read trust the certificate as a root.
+       v='adds no trust' i=0
+       { ts "$h" | grep -qx '<array>' && ts "$h" .0 > /dev/null; } || v='may add trust'
        while ts "$h" ".$i" > /dev/null; do
          r=$(ts "$h" ".$i.kSecTrustSettingsResult" | sed -n 's#^<integer>\([0-9]*\)</integer>$#\1#p')
-         if [ "$r" != 3 ] || ts "$h" ".$i.kSecTrustSettingsAllowedError" > /dev/null; then
-           v='may trust'
-         fi
+         case $r in 3|4) ;; *) v='may add trust' ;; esac
+         ts "$h" ".$i.kSecTrustSettingsAllowedError" > /dev/null && v='may add trust'
          i=$((i + 1))
        done
        echo "  $v"
      done
    ```
 
-   `trust-settings-export -d` writes the administrator trust settings to a file, each entry under the SHA-1 of its certificate. If there are none, it prints `No Trust Settings were found`, and you are done. `cert` prints the certificate with a given SHA-1, and `ts` the trust settings of an entry. `find-certificate -a -Z -p` prints every certificate in your keychains and in the system roots, each after its SHA-1, and `awk` keeps the first one whose SHA-1 matches. The loop prints each entry's SHA-1; below it the subject and issuer of its certificate, with control characters escaped, or `in no keychain`; and then `deny only` or `may trust`. `deny only` means that every setting of the entry denies the certificate, as Never Trust in Keychain Access does, and allows no error: such an entry can only make macOS trust less. `may trust` means that at least one setting trusts the certificate, allows an error such as a wrong host name or an expired certificate, or cannot be read. An entry whose name is not a SHA-1 is not for one certificate: `kSecTrustRecordDefaultRootCert`, for example, applies to the system roots.
+   `trust-settings-export -d` writes the administrator trust settings to a file, each entry under the SHA-1 of its certificate in capital letters. If there are none, it prints `No Trust Settings were found`, or the list below is empty, and you are done. `cert` prints the certificate with a given SHA-1, and `ts` the trust settings of an entry. `find-certificate -a -Z -p` prints every certificate in your keychains and in the system roots, each after its SHA-1, and `awk` keeps the first one whose SHA-1 matches. The loop prints the name of each entry; below it the subject and issuer of its certificate, with control characters escaped, or `in no keychain`; `a system root` if the certificate is one of the roots that macOS trusts by itself; and then `adds no trust` or `may add trust`. `adds no trust` means that every setting of the entry denies the certificate, as Never Trust in Keychain Access does, or leaves the decision to macOS, and that none allows an error: such an entry can only make macOS trust less. `may add trust` means that at least one setting trusts the certificate, allows an error such as a wrong host name or an expired certificate, or cannot be read. A name that is not 40 capital hexadecimal characters is not a SHA-1, even if it looks like one in small letters: `kSecTrustRecordDefaultRootCert`, for example, applies to the system roots.
 
-   Keep every `deny only` entry: removing it makes macOS trust more, not less. Keep a `may trust` entry only if you or your organization trust its certificate on purpose, such as a company root; a certificate that your organization distrusts should say `deny only`. The `tamamo capture` CAs are gone after step 1, unless the loop kept one. Compare the SHA-1, not the name: ask your organization for the SHA-1 of its root, or look at the same certificate on a Mac where 0.6.1 did not run. Keychain Access shows the SHA-1 under Fingerprints. To remove a `may trust` entry that you do not know, copy its SHA-1, or the name that is not a SHA-1, from the list into `h`, between the single quotes. The block saves the certificate to a file, checks that the file has that SHA-1, and passes the file to `remove-trusted-cert`. macOS asks for an administrator's password in a dialog, so run it in Terminal on the Mac, not over SSH:
+   Keep every `adds no trust` entry: removing it makes macOS trust more, not less. Keep a `may add trust` entry only if you or your organization trust its certificate on purpose, such as a company root. A system root needs no administrator setting: remove a `may add trust` entry for one unless your organization added it, and the same for a name that is not a SHA-1. A certificate that your organization distrusts should say `adds no trust`. The `tamamo capture` CAs are gone after step 1, unless the loop kept one. Compare the SHA-1, not the name: ask your organization for the SHA-1 of its root, or look at the same certificate on a Mac where 0.6.1 did not run. Keychain Access shows the SHA-1 under Fingerprints. To remove an entry, copy its name from the list into `h`, between the single quotes. The block saves the certificate to a file, checks that the file has that SHA-1, and passes the file to `remove-trusted-cert`. macOS asks for an administrator's password in a dialog, so run it in Terminal on the Mac, not over SSH:
 
    ```shell
    h='<SHA-1>'
-   cert "$h" > "$t/unknown.pem"
-   s=$(openssl x509 -in "$t/unknown.pem" -noout -fingerprint -sha1 2>/dev/null | sed 's/.*=//; s/://g')
-   if [ -n "$s" ] && [ "$s" = "$(printf '%s' "$h" | tr a-f A-F)" ]; then
-     sudo security remove-trusted-cert -d "$t/unknown.pem"
-   else
-     echo "no certificate with the SHA-1 $h in the keychains"
-   fi
+   cert "$h" > "${t:?run the first block first}/unknown.pem" &&
+     s=$(openssl x509 -in "$t/unknown.pem" -noout -fingerprint -sha1 2>/dev/null | sed 's/.*=//; s/://g') &&
+     if [ -n "$s" ] && [ "$s" = "$h" ]; then
+       sudo security remove-trusted-cert -d "$t/unknown.pem"
+     else
+       echo "no certificate with the SHA-1 $h in the keychains"
+     fi
    ```
 
-   If the block finds no certificate, the entry still counts: when a server sends that certificate, or, for a name that is not a SHA-1, for the certificates that it applies to. Then export the settings again, delete the entry from the file, and import the file. The import replaces all the administrator trust settings with those in the file, so the block exports them first: an entry that you removed with the block above stays removed. `&&` stops before the import if the export fails or the entry is not in the file, and `${t:?…}` and `${h:?…}` stop the block in a new Terminal window, where `t` and `h` are empty: PlistBuddy must not get an empty name. If you cancel the dialog, run the block again:
+   If the block finds no certificate, remove the entry anyway: an entry for a certificate in no keychain counts when a server sends that certificate, and `kSecTrustRecordDefaultRootCert` counts for the system roots. Export the settings again, delete the entry from the file, and import the file. The import replaces all the administrator trust settings with those in the file, so the block exports them first: an entry that you removed with the block above stays removed. `&&` stops before the import if the export fails or the entry is not in the file. `${t:?…}` and `${h:?…}` stop the blocks in a new Terminal window, where `t` and `h` are empty and PlistBuddy would get an empty name: type `bash`, run the first block again, and set `h` again. If you cancel the dialog, run the block again:
 
    ```shell
    security trust-settings-export -d "${t:?run the first block first}/admin-trust.plist" &&
@@ -486,7 +487,20 @@ The current script warns when it finds the rule at `allow`. To undo the rest, ru
      sudo security trust-settings-import -d "$t/admin-trust.plist"
    ```
 
-   Then run `rm -rf "$t"` and the first block again: the SHA-1 is no longer in the list. The certificate itself stays in its keychain; delete it there too if you do not need it.
+   Removing an entry does not distrust its certificate: macOS goes back to what it decides by itself, and trusts a system root and a certificate that chains to one. If the entry was a Never Trust of your organization that now says `may add trust`, set Never Trust again. Right after the first of the two blocks above removed it, run:
+
+   ```shell
+   s=$(openssl x509 -in "${t:?run the first block first}/unknown.pem" -noout -fingerprint -sha1 2>/dev/null | sed 's/.*=//; s/://g')
+   if [ -n "$s" ] && [ "$s" = "${h:?set h first}" ]; then
+     sudo security add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain "$t/unknown.pem"
+   else
+     echo "no certificate with the SHA-1 $h in $t/unknown.pem"
+   fi
+   ```
+
+   For a certificate in no keychain, ask your organization for it.
+
+   Then run `rm -rf "$t"` and the first block again: the entry is no longer in the list, or says `adds no trust` if you set Never Trust again. The certificate itself stays in its keychain; delete it there too if you do not need it.
 
 ### Change an Apple profile
 
