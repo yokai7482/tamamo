@@ -631,14 +631,16 @@ func TestWebSocketHeadersFromPython(t *testing.T) {
 // server reads nothing, no write time limit) does not block Read: the pong waits a
 // bounded time for the connection and is dropped, and Read returns the next message.
 func TestWebSocketPingDuringStalledWrite(t *testing.T) {
-	stalled := make(chan struct{})
+	begun := make(chan struct{})
 	release := make(chan struct{})
 	base, _ := wsServer(t, nil, func(p *wsPeer) {
 		buf := make([]byte, 1024)
-		if _, err := io.ReadFull(p.br, buf); err != nil { // the Write has begun
+		if _, err := io.ReadFull(p.br, buf); err != nil {
 			return
 		}
-		<-stalled
+		// the Write's frame is going out: it holds the connection, and it cannot end,
+		// as nothing more is read
+		close(begun)
 		_ = p.writeFrame(true, false, opPing, []byte("hi"))
 		_ = p.writeFrame(true, false, opText, []byte("after"))
 		<-release
@@ -651,19 +653,26 @@ func TestWebSocketPingDuringStalledWrite(t *testing.T) {
 	}
 	wrote := make(chan error, 1)
 	go func() { wrote <- ws.Write(context.Background(), BinaryMessage, make([]byte, 256<<20)) }()
-	time.Sleep(500 * time.Millisecond) // the socket buffers fill: the Write holds the connection
+	// the frame is built (256 MiB copied and masked: seconds under -race and more on a
+	// busy CPU) before its first byte goes out: the time limit starts after that
 	select {
+	case <-begun:
 	case err := <-wrote:
-		t.Fatalf("the Write did not stall: %v", err)
-	default:
+		t.Fatalf("the Write ended before its frame went out: %v", err)
+	case <-time.After(2 * time.Minute):
+		t.Fatal("the Write's frame did not go out within 2 minutes")
 	}
-	close(stalled)
 	within(t, 15*time.Second, "Read after a ping during a stalled Write", func() {
 		typ, data, err := ws.Read(context.Background())
 		if err != nil || typ != TextMessage || string(data) != "after" {
 			t.Errorf("%v %q %v", typ, data, err)
 		}
 	})
+	select {
+	case err := <-wrote:
+		t.Fatalf("the Write did not stall: %v", err)
+	default: // Read returned while the Write held the connection
+	}
 	_ = s.Close() // ends the Write
 	<-wrote
 }
