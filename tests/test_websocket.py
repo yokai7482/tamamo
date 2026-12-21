@@ -1,7 +1,7 @@
 """WebSocket: the opening handshake of each family (headers and order, ALPN, the
-Firefox redial after HTTP/2), frames with and without permessage-deflate, pings,
-closing from either side, refused handshakes, and the async receive queue, against a
-small WebSocket server in this file."""
+Firefox redial after HTTP/2, WebSocket over HTTP/2), frames with and without
+permessage-deflate, pings, closing from either side, refused handshakes, and the async
+receive queue, against a small WebSocket server in this file."""
 from __future__ import annotations
 
 import asyncio
@@ -35,13 +35,19 @@ def native():
 
 
 class WsServer:
-    """Echo server. tls: wss with the test certificate; alpn: the server's ALPN list
-    (a connection that selects h2 is closed, as a server would refuse it here).
-    Records the ClientHello, the request head, and every frame received."""
+    """Echo server. tls: wss with the test certificate; alpn: the server's ALPN list.
+    A connection that selects h2 is closed when h2ws is None; else it is an HTTP/2
+    server (h2) that answers a GET with "ok" and, when h2ws is True, allows extended
+    CONNECT (RFC 8441) and carries a WebSocket on its stream. Records the ClientHello,
+    the request head (over HTTP/2: h2heads, pseudo-header fields first), how the
+    client ended each WebSocket stream (h2ends: "end" or "rst:<code>"), and every frame
+    received."""
 
     def __init__(self, tls: bool = False, alpn: list[str] | None = None, deflate: bool = True,
-                 status: int = 101, protocol: str | None = None):
-        self.deflate, self.status, self.protocol = deflate, status, protocol
+                 status: int = 101, protocol: str | None = None, h2ws: bool | None = None):
+        self.deflate, self.status, self.protocol, self.h2ws = deflate, status, protocol, h2ws
+        self.h2heads: list[list[tuple[str, str]]] = []
+        self.h2ends: list[str] = []
         self.ctx = None
         if tls:
             fd, pem = tempfile.mkstemp(suffix=".pem")
@@ -81,6 +87,7 @@ class WsServer:
                 self.hellos.append(parse_hello(rec))
                 conn = self.ctx.wrap_socket(conn, server_side=True)
                 if conn.selected_alpn_protocol() == "h2":
+                    if self.h2ws is not None: self._serveH2(conn)
                     conn.close(); return
             buf = b""
             while b"\r\n\r\n" not in buf:
@@ -110,6 +117,103 @@ class WsServer:
             self.done.set()
             try: conn.close()
             except OSError: pass
+
+    def _serveH2(self, conn) -> None:
+        """HTTP/2 (h2): a WebSocket's stream is bridged to _frames through a socket
+        pair; the stream ends when _frames does (after the closing handshake)."""
+        import h2.config, h2.connection, h2.events, h2.settings
+        h2c = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False, header_encoding="utf-8"))
+        codes = h2.settings.SettingCodes
+        values = {codes.MAX_CONCURRENT_STREAMS: 100}
+        if self.h2ws: values[codes.ENABLE_CONNECT_PROTOCOL] = 1
+        h2c.local_settings = h2.settings.Settings(client=False, initial_values=values)
+        lock = threading.Condition()  # notified on WINDOW_UPDATE and at the end
+        pipes: dict[int, socket.socket] = {}  # a WebSocket stream's end of its socket pair
+        wsIds: set[int] = set()
+
+        def flush() -> None:
+            data = h2c.data_to_send()
+            if data: conn.sendall(data)
+
+        def pump(sid: int, side: socket.socket) -> None:  # _frames' bytes out as DATA
+            while True:
+                try: data = side.recv(65536)
+                except OSError: data = b""
+                eof = not data
+                with lock:
+                    try:
+                        while data and sid in pipes:  # in frames the client's windows allow
+                            n = min(len(data), h2c.local_flow_control_window(sid), h2c.max_outbound_frame_size)
+                            if n <= 0:
+                                lock.wait(5); continue
+                            h2c.send_data(sid, data[:n]); data = data[n:]
+                            flush()
+                        if eof and pipes.pop(sid, None) is not None: h2c.end_stream(sid)
+                        flush()
+                    except Exception:
+                        return
+                if eof: return
+
+        def bridge(side: socket.socket, deflate: bool) -> None:
+            try: self._frames(side, bytearray(), deflate)
+            except OSError: pass
+            finally: side.close()
+
+        with lock:
+            h2c.initiate_connection(); flush()
+        conn.settimeout(10)
+        while True:
+            try: data = conn.recv(65536)
+            except (OSError, ssl.SSLError): data = b""
+            if not data: break
+            out: list[tuple[socket.socket, bytes | None]] = []  # to the bridges, outside the lock
+            with lock:
+                for ev in h2c.receive_data(data):
+                    if isinstance(ev, h2.events.RequestReceived):
+                        head = list(ev.headers)
+                        fields = dict(head)
+                        if fields.get(":method") != "CONNECT":
+                            h2c.send_headers(ev.stream_id, [(":status", "200")])
+                            h2c.send_data(ev.stream_id, b"ok", end_stream=True)
+                            continue
+                        self.h2heads.append(head)
+                        wsIds.add(ev.stream_id)
+                        if self.status != 101:
+                            h2c.send_headers(ev.stream_id, [(":status", str(self.status))])
+                            h2c.send_data(ev.stream_id, b"go away", end_stream=True)
+                            continue
+                        resp = [(":status", "200"), ("set-cookie", "ws=1; Path=/")]
+                        deflate = self.deflate and "permessage-deflate" in fields.get("sec-websocket-extensions", "")
+                        if deflate: resp.append(("sec-websocket-extensions", "permessage-deflate"))
+                        if self.protocol: resp.append(("sec-websocket-protocol", self.protocol))
+                        h2c.send_headers(ev.stream_id, resp)
+                        mine, theirs = socket.socketpair()
+                        pipes[ev.stream_id] = mine
+                        threading.Thread(target=bridge, args=(theirs, deflate), daemon=True).start()
+                        threading.Thread(target=pump, args=(ev.stream_id, mine), daemon=True).start()
+                    elif isinstance(ev, h2.events.DataReceived):
+                        if ev.flow_controlled_length:
+                            h2c.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                        if ev.stream_id in pipes and ev.data: out.append((pipes[ev.stream_id], ev.data))
+                    elif isinstance(ev, h2.events.StreamEnded):
+                        if ev.stream_id in wsIds: self.h2ends.append("end")
+                        if ev.stream_id in pipes: out.append((pipes[ev.stream_id], None))
+                    elif isinstance(ev, h2.events.StreamReset):
+                        if ev.stream_id in wsIds: self.h2ends.append(f"rst:{int(ev.error_code)}")
+                        side = pipes.pop(ev.stream_id, None)
+                        if side is not None: out.append((side, b""))
+                flush()
+                lock.notify_all()
+            for side, chunk in out:
+                try:
+                    if chunk is None: side.shutdown(socket.SHUT_WR)
+                    elif chunk: side.sendall(chunk)
+                    else: side.close()
+                except OSError:
+                    pass
+        with lock:
+            for side in pipes.values(): side.close()
+            pipes.clear(); lock.notify_all()
 
     @staticmethod
     def _send(conn, opcode: int, payload: bytes, rsv1: bool = False) -> None:
@@ -198,15 +302,105 @@ def test_handshake_is_the_browsers(native, ident, order, offer):
         srv.close()
 
 
-def test_firefox_redials_http1_after_h2(native):
-    srv = WsServer(tls=True, alpn=["h2", "http/1.1"])
+@pytest.mark.parametrize("h2ws", [False, None])
+def test_firefox_redials_http1_after_h2(native, h2ws):
+    # an HTTP/2 server without extended CONNECT (RFC 8441), or one that ends the
+    # connection before its SETTINGS
+    srv = WsServer(tls=True, alpn=["h2", "http/1.1"], h2ws=h2ws)
     try:
         with Session(client_identifier="firefox_162", verify=False, timeout=5) as s:
             with s.ws_connect(srv.url()) as ws:
+                assert ws.response.status_code == 101 and ws.response.http_version == "1.1"
                 ws.send("hi"); assert ws.recv(timeout=5) == "hi"
         first, second = srv.hellos[-2:]
         assert "h2" in first["alpn_list"] and second["alpn_list"] == ["http/1.1"]
         assert 27 in first["exts"] and 27 not in second["exts"]  # no compress_certificate
+        assert not srv.h2heads
+    finally:
+        srv.close()
+
+
+def _h2Order(order: list[str]) -> list[str]:
+    """The HTTP/2 handshake's regular fields: the HTTP/1.1 head's without Host,
+    Connection, Upgrade and Sec-WebSocket-Key, in lowercase, with Cookie last."""
+    dropped = {"host", "connection", "upgrade", "sec-websocket-key", "cookie"}
+    return [k.lower() for k in order if k.lower() not in dropped] + ["cookie"]
+
+
+def _waitFor(check, seconds: float = 3.0) -> None:
+    end = time.monotonic() + seconds
+    while not check() and time.monotonic() < end: time.sleep(0.02)
+
+
+@pytest.mark.parametrize("ident,order", [("chrome_160", CHROME), ("firefox_162", FIREFOX)])
+def test_websocket_over_http2(native, ident, order):
+    srv = WsServer(tls=True, alpn=["h2", "http/1.1"], h2ws=True, protocol="chat")
+    chrome = ident.startswith("chrome")
+    try:
+        with Session(client_identifier=ident, verify=False, timeout=5) as s:
+            s.cookies.set("sid", "abc", domain="localhost")
+            if chrome:  # Chrome takes an HTTP/2 connection that the session has
+                assert s.get(f"https://localhost:{srv.port}/").http_version == "2"
+            with s.ws_connect(srv.url(), subprotocols=["chat", "x"], headers={"Authorization": "t"}) as ws:
+                assert ws.response.status_code == 200 and ws.response.http_version == "2"
+                assert ws.subprotocol == "chat" and ws.extensions == "permessage-deflate"
+                ws.send("hi"); assert ws.recv(timeout=5) == "hi"
+                big = os.urandom(200_000)
+                ws.send(big); assert ws.recv(timeout=5) == big
+                sent = ws.response._request  # what went out (diagnostics.trace): the HTTP/2 fields
+                assert sent["method"] == "CONNECT" and [k for k, _ in sent["headers"]][-1] == "cookie"
+            assert ws.close_code == 1000
+            assert s.cookies.get("ws") == "1"  # Set-Cookie of the 200 goes into the jar
+        assert len(srv.hellos) == 1 and "h2" in srv.hellos[0]["alpn_list"]  # one connection
+        head = srv.h2heads[-1]
+        pseudo = [k for k, _ in head if k.startswith(":")]
+        assert pseudo == ([":method", ":authority", ":scheme", ":path", ":protocol"] if chrome
+                          else [":method", ":path", ":authority", ":scheme", ":protocol"])
+        values = dict(head)
+        assert values[":protocol"] == "websocket" and values[":path"] == "/ws"
+        assert [k for k, _ in head if not k.startswith(":")] == _h2Order(order + ["Authorization"])
+        assert values["cookie"] == "sid=abc" and values["sec-websocket-protocol"] == "chat, x"
+        assert values["origin"] == f"https://localhost:{srv.port}"
+        # Chrome ends its side of the stream, Firefox resets it (CANCEL)
+        _waitFor(lambda: srv.h2ends)
+        time.sleep(0.2)
+        assert srv.h2ends == (["end"] if chrome else ["rst:8"])
+    finally:
+        srv.close()
+
+
+def test_chrome_opens_http1_without_an_http2_connection(native):
+    srv = WsServer(tls=True, alpn=["h2", "http/1.1"], h2ws=True)
+    try:
+        with Session(client_identifier="chrome_160", verify=False, timeout=5) as s:
+            with s.ws_connect(srv.url()) as ws:
+                assert ws.response.status_code == 101
+                ws.send("hi"); assert ws.recv(timeout=5) == "hi"
+        assert [h["alpn_list"] for h in srv.hellos] == [["http/1.1"]] and not srv.h2heads
+    finally:
+        srv.close()
+
+
+def test_refused_handshake_over_http2(native):
+    srv = WsServer(tls=True, alpn=["h2", "http/1.1"], h2ws=True, status=403)
+    try:
+        with Session(client_identifier="firefox_162", verify=False, timeout=5) as s:
+            with pytest.raises(WebSocketHandshakeError) as info:
+                s.ws_connect(srv.url())
+            response = info.value.response
+            assert response.status_code == 403 and response.text == "go away" and response.http_version == "2"
+    finally:
+        srv.close()
+
+
+def test_force_http1_keeps_websocket_on_http1(native):
+    srv = WsServer(tls=True, alpn=["h2", "http/1.1"], h2ws=True)
+    try:
+        with Session(client_identifier="firefox_162", verify=False, timeout=5, force_http1=True) as s:
+            with s.ws_connect(srv.url()) as ws:
+                assert ws.response.status_code == 101
+                ws.send("hi"); assert ws.recv(timeout=5) == "hi"
+        assert not srv.h2heads
     finally:
         srv.close()
 

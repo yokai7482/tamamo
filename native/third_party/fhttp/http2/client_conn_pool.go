@@ -51,6 +51,31 @@ func (p *clientConnPool) GetClientConn(req *http.Request, addr string) (*ClientC
 	return p.getClientConn(req, addr, dialOnMiss)
 }
 
+// IdleClientConn (tamamo) returns a connection of the Transport's pool to addr
+// (host:port) that can take a new request, or nil: what a request would take
+// without a dial.
+func (t *Transport) IdleClientConn(addr string) *ClientConn {
+	p, ok := t.connPool().(*clientConnPool)
+	if !ok {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, cc := range p.conns[addr] {
+		if cc.idleState().canTakeNewRequest {
+			return cc
+		}
+	}
+	return nil
+}
+
+// ClientConnFor (tamamo) returns a connection of the Transport's pool to addr
+// (host:port) that can take a new request, and dials one into the pool when there
+// is none, as req would (its context, its trace).
+func (t *Transport) ClientConnFor(req *http.Request, addr string) (*ClientConn, error) {
+	return t.connPool().GetClientConn(req, addr)
+}
+
 const (
 	dialOnMiss   = true
 	noDialOnMiss = false

@@ -564,6 +564,48 @@ func (rt *roundTripper) handshakeTLS(ctx context.Context, network, addr string) 
 	return rt.handshakeTLSWith(ctx, network, addr, rt.forceHttp1, false, false)
 }
 
+// tamamo: webSocketTransport returns the session's HTTP/2 transport for addr (host:
+// port), nil when there is none, for a WebSocket over HTTP/2 (RFC 8441). With dial,
+// an address without a transport gets one as a request's first dial does
+// (getTransport: the profile's ClientHello, and the connection stashed for the
+// transport); when the server negotiated HTTP/1.1 on it, that connection is
+// returned too, taken from the stash, for the WebSocket's opening handshake (Firefox
+// opens a WebSocket with the profile's ALPN, and keeps a connection that came out
+// http/1.1).
+func (rt *roundTripper) webSocketTransport(ctx context.Context, addr string, dial bool) (*http2.Transport, net.Conn, error) {
+	rt.cachedTransportsLck.Lock()
+	defer rt.cachedTransportsLck.Unlock()
+	if !dial {
+		if rt.closed {
+			return nil, nil, errClosed
+		}
+		t2, _ := rt.cachedTransports[addr].(*http2.Transport)
+		return t2, nil, nil
+	}
+	req := (&http.Request{Method: http.MethodGet, URL: &url.URL{Scheme: "https", Host: addr}, Header: http.Header{}}).WithContext(ctx)
+	t, dialed, err := rt.getTransport(req, addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	if t2, ok := t.(*http2.Transport); ok {
+		return t2, nil, nil
+	}
+	if dialed {
+		return nil, rt.takeCachedConnection(addr, t), nil
+	}
+	return nil, nil, nil
+}
+
+// webSocketTransportFailed (tamamo): t, the transport webSocketTransport gave for
+// addr, got no connection with err; a server that negotiates another protocol now
+// drops it, as a request's RoundTrip does, so that the next request or WebSocket
+// gets a transport of that protocol
+func (rt *roundTripper) webSocketTransportFailed(addr string, t *http2.Transport, err error) {
+	if errors.Is(err, errProtocolChanged) {
+		rt.dropCachedTransport(addr, t)
+	}
+}
+
 // tamamo: dialWebSocket dials addr for a WebSocket's opening handshake through the
 // session's dialer (its proxy), with the session's TLS session cache and pins:
 // secure, the profile's ClientHello, with ALPN http/1.1 only when h1Only and without

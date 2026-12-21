@@ -268,6 +268,7 @@ typ, data, err := ws.Read(ctx)
 * `Write` sends a message, `Ping` sends a ping, and `Close(code, reason)` closes the WebSocket with a code of 1000 or 3000-4999. One goroutine can read while others write.
 * `WebSocketSubprotocols`, `WebSocketOrigin`, `WebSocketCompression`, and `WebSocketMaxMessageSize` set the options of the Python `ws_connect`. The default maximum message size is 64 MiB.
 * A server that refuses the handshake returns an `*Error` of kind `websocket_handshake` whose `Response` holds its answer.
+* A `wss://` WebSocket of a Chromium or Firefox profile goes over HTTP/2 when the server allows it, as in the browser: `ws.Response()` is then a 200 to a `CONNECT` request, with `ProtoMajor` 2. `WithForceHTTP1` keeps it on HTTP/1.1.
 
 The `header` argument adds headers to the handshake or replaces the browser's. For more information about the handshake, see [WebSocket](websocket.md).
 

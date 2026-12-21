@@ -13,6 +13,7 @@ import (
 	"time"
 
 	http "github.com/yokai7482/tamamo/native/third_party/fhttp"
+	"github.com/yokai7482/tamamo/native/third_party/fhttp/http2"
 	"github.com/yokai7482/tamamo/native/third_party/fhttp/httputil"
 	"github.com/yokai7482/tamamo/native/third_party/tls-client/bandwidth"
 	"github.com/yokai7482/tamamo/native/third_party/tls-client/profiles"
@@ -303,6 +304,39 @@ func (c *httpClient) DialWebSocket(ctx context.Context, addr string, secure, h1O
 			t = tt.Unwrap()
 		default:
 			return nil, "", fmt.Errorf("websocket: the client's transport is %T", c.Transport)
+		}
+	}
+}
+
+// tamamo: WebSocketTransport is the session's HTTP/2 transport for addr (host:port),
+// for a WebSocket over HTTP/2; see roundTripper.webSocketTransport.
+func (c *httpClient) WebSocketTransport(ctx context.Context, addr string, dial bool) (*http2.Transport, net.Conn, error) {
+	t := c.Transport
+	for {
+		switch tt := t.(type) {
+		case *roundTripper:
+			return tt.webSocketTransport(ctx, addr, dial)
+		case interface{ Unwrap() http.RoundTripper }: // a wrapping transport
+			t = tt.Unwrap()
+		default:
+			return nil, nil, fmt.Errorf("websocket: the client's transport is %T", c.Transport)
+		}
+	}
+}
+
+// tamamo: WebSocketTransportFailed tells that t, the transport WebSocketTransport
+// gave for addr, got no connection (err); see roundTripper.webSocketTransportFailed.
+func (c *httpClient) WebSocketTransportFailed(addr string, t *http2.Transport, err error) {
+	rt := c.Transport
+	for {
+		switch tt := rt.(type) {
+		case *roundTripper:
+			tt.webSocketTransportFailed(addr, t, err)
+			return
+		case interface{ Unwrap() http.RoundTripper }:
+			rt = tt.Unwrap()
+		default:
+			return
 		}
 	}
 }

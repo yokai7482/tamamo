@@ -28,7 +28,8 @@ import (
 // with the profile's ALPN first and, when the server selects h2, again on a connection
 // with http/1.1 only and without compress_certificate. The request head is written as
 // Python orders it; after 101 the connection carries the frames, which Python builds
-// and parses (tamamo/websocket.py): here it is a byte pipe.
+// and parses (tamamo/websocket.py): here it is a byte pipe. With wsH2 the handshake
+// may go over HTTP/2 instead (RFC 8441, websocket_h2.go), and the stream is the pipe.
 
 type wsOptions struct {
 	// Headers: the request head in order; a Host or Cookie entry with an empty value
@@ -36,6 +37,9 @@ type wsOptions struct {
 	Headers [][2]string `json:"wsHeaders"`
 	// ALPN: "h1" (http/1.1 only) or "firefox"
 	ALPN string `json:"wsAlpn"`
+	// H2: "chrome" or "firefox", a WebSocket over HTTP/2 as that browser opens it
+	// (websocket_h2.go); empty: HTTP/1.1 only
+	H2 string `json:"wsH2"`
 }
 
 type wsConn struct {
@@ -202,7 +206,38 @@ func runWsConnect(rawInput []byte) map[string]any {
 	ctl.hopStart = time.Now()
 	ctl.mu.Unlock()
 	ctl.arm("connect", ctl.connect)
-	conn, proto, err := wsDial(ctl.ctx, client, addr, secure, ws.ALPN)
+	var route wsRoute
+	if secure && !in.ForceHttp1 && (ws.H2 == "chrome" || ws.H2 == "firefox") {
+		if route, err = wsRouteH2(ctl.ctx, client, addr, ws.H2); err != nil {
+			return errorPayload(err, ctl)
+		}
+	}
+	var conn net.Conn
+	var proto string
+	if route.cc != nil {
+		payload, again := wsOpenH2(ctl, route.cc, target, ws, session, withSession, &opened)
+		if !again {
+			return payload
+		}
+		// the stream did not go out: a connection of its own, as without HTTP/2
+		ctl.arm("connect", ctl.connect)
+		route = wsRoute{h1Only: ws.H2 == "firefox"}
+	}
+	switch {
+	case route.conn != nil:
+		conn = route.conn
+		if cs, ok := conn.(interface{ ConnectionState() utls.ConnectionState }); ok {
+			proto = cs.ConnectionState().NegotiatedProtocol
+		}
+	case route.h1Only:
+		d, ok := client.(wsDialer)
+		if !ok {
+			return errorPayload(errors.New("websocket: the session client cannot dial a WebSocket"), ctl)
+		}
+		conn, proto, err = d.DialWebSocket(ctl.ctx, addr, true, true, true)
+	default:
+		conn, proto, err = wsDial(ctl.ctx, client, addr, secure, ws.ALPN)
+	}
 	if err != nil {
 		return errorPayload(err, ctl)
 	}
@@ -305,19 +340,29 @@ func runWsConnect(rawInput []byte) map[string]any {
 	info["timings"] = timings
 	payload["connectionInfo"] = info
 
+	payload["wsId"] = registerWs(conn, br, ctl)
+	opened = true
+	return payload
+}
+
+// registerWs registers an open WebSocket's connection (br reads it), and returns its id
+func registerWs(conn net.Conn, br *bufio.Reader, ctl *reqControl) string {
 	w := &wsConn{conn: conn, br: br, ctl: ctl}
-	// tamamo_cancel, the end of the WebSocket (ctl.finish): the connection closes
+	// tamamo_cancel, the end of the WebSocket (ctl.finish): the connection closes (an
+	// HTTP/2 stream is reset; after Close, which ends it, this does nothing)
 	w.stop = context.AfterFunc(ctl.ctx, func() {
 		w.closed.Store(true)
+		if s, ok := conn.(*h2Stream); ok {
+			s.abort()
+			return
+		}
 		_ = conn.Close()
 	})
 	id := "ws" + itoa(wsSeq.Add(1))
 	wsConns.Lock()
 	wsConns.m[id] = w
 	wsConns.Unlock()
-	payload["wsId"] = id
-	opened = true
-	return payload
+	return id
 }
 
 func lookupWs(id string) *wsConn {
@@ -371,7 +416,16 @@ func closeWs(id string) {
 		return
 	}
 	w.closed.Store(true)
+	release := func() {
+		unregisterRequest(w.ctl)
+		w.ctl.finish()
+	}
+	// a stream over HTTP/2 that ends after Close (Chrome's END_STREAM waits for the
+	// server's) holds the session till then
+	if s, ok := w.conn.(interface{ closeThen(func()) }); ok {
+		s.closeThen(release)
+		return
+	}
 	_ = w.conn.Close()
-	unregisterRequest(w.ctl)
-	w.ctl.finish()
+	release()
 }

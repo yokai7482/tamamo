@@ -112,9 +112,9 @@ The connection to an `https://` proxy renegotiates once too, under every profile
 
 HTTP/2 over plain HTTP works only with prior knowledge (`http_version="2"` on an `http://` URL). Upgrading through an `Upgrade: h2c` header is not supported. Without `http_version="2"`, `http://` requests always use HTTP/1.1, as in browsers.
 
-### Server push, pipelining, and WebSocket over HTTP/2 are not supported
+### Server push, pipelining, and WebSocket over HTTP/3 are not supported
 
-tamamo does not support HTTP/2 server push or HTTP/1.1 pipelining. A [WebSocket](websocket.md) always goes on its own HTTP/1.1 connection: WebSocket over HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220), which Chrome and Firefox use when the server enables it, is not supported.
+tamamo does not support HTTP/2 server push or HTTP/1.1 pipelining. A [WebSocket](websocket.md) goes over HTTP/2 (RFC 8441) when the server allows it, as in Chrome and Firefox, but never over HTTP/3 (RFC 9220).
 
 ### dns is simpler than Chrome's resolver
 

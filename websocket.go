@@ -334,6 +334,8 @@ type wsResult struct {
 	callResult
 	WsID string `json:"wsId"`
 	Body string `json:"body"`
+	// RequestHeaders: over HTTP/2, the handshake's fields as they went out
+	RequestHeaders [][2]string `json:"requestHeaders"`
 }
 
 // requestTimeouts are the time limits of a request: the session's, or the context's
@@ -361,15 +363,19 @@ func (s *Session) requestTimeouts(ctx context.Context) (timeouts, configured Tim
 // out on a new connection with the session's TLS fingerprint, proxy and cookies, with
 // HTTP/1.1, and its request head has the browser's headers in the browser's order
 // (Host, Connection, Pragma, Cache-Control, User-Agent, Upgrade, Origin, ... for
-// Chrome). header adds headers or replaces the browser's (an empty value list
+// Chrome). Chrome and Firefox open a wss:// WebSocket over HTTP/2 instead (RFC 8441)
+// when the server allows it on its HTTP/2 connection: Chrome on one the session
+// already has, Firefox also on the one it opens; the handshake is then an extended
+// CONNECT with the same fields (without Host, Connection, Upgrade and
+// Sec-WebSocket-Key, Cookie last), answered with 200. header adds headers or replaces the browser's (an empty value list
 // removes one; Sec-WebSocket-Key, Sec-WebSocket-Version, Upgrade and Connection stay
 // the browser's); a Cookie header replaces the jar's cookies.
 //
 // ctx bounds the handshake only (as do WithTimeout and ContextWithTimeouts); the
 // write time limit of the session or of ContextWithTimeouts (Write, else Total)
 // also bounds every write of the connection. A server that does not answer with a
-// valid 101 fails with an *Error of kind "websocket_handshake" whose Response is its
-// answer.
+// valid 101 (over HTTP/2, a valid 200) fails with an *Error of kind
+// "websocket_handshake" whose Response is its answer.
 func (s *Session) DialWebSocket(ctx context.Context, rawURL string, header http.Header,
 	opts ...WebSocketOption) (*WebSocket, error) {
 	cfg := wsConfig{maxMessageSize: DefaultMaxMessageSize}
@@ -434,8 +440,12 @@ func (s *Session) DialWebSocket(ctx context.Context, rawURL string, header http.
 	}
 	p["wsHeaders"] = wsHeaders
 	p["wsAlpn"] = "h1"
-	if s.wsFamily() == "firefox" {
+	family := s.wsFamily()
+	if family == "firefox" {
 		p["wsAlpn"] = "firefox"
+	}
+	if family == "chrome" || family == "firefox" {
+		p["wsH2"] = family // wss:// without ForceHTTP1 (native/websocket.go)
 	}
 	p["jar"] = s.jar.snapshot()
 	input, err := json.Marshal(p)
@@ -465,7 +475,14 @@ func (s *Session) DialWebSocket(ctx context.Context, rawURL string, header http.
 	}
 	s.jar.apply(r.JarDelta)
 	info := newResponseInfo(&r.callResult, plan)
-	for _, h := range wsHeaders {
+	// RFC 8441: an extended CONNECT, answered with 200 and without Upgrade, Connection
+	// and Sec-WebSocket-Accept
+	h2 := r.UsedProtocol == "HTTP/2.0"
+	sent := wsHeaders
+	if h2 {
+		req.Method, sent = http.MethodConnect, r.RequestHeaders
+	}
+	for _, h := range sent {
 		if h[1] != "" {
 			req.Header.Add(h[0], h[1])
 		}
@@ -473,7 +490,11 @@ func (s *Session) DialWebSocket(ctx context.Context, rawURL string, header http.
 	resp := buildResponse(req, &r.callResult, info, s.serverName)
 	body, _ := base64.StdEncoding.DecodeString(r.Body)
 	resp.Body = handshakeBody{Reader: bytes.NewReader(body), info: info}
-	if r.Status != http.StatusSwitchingProtocols {
+	opened := http.StatusSwitchingProtocols
+	if h2 {
+		opened = http.StatusOK
+	}
+	if r.Status != opened {
 		resp.ContentLength = int64(len(body))
 	}
 
@@ -486,7 +507,7 @@ func (s *Session) DialWebSocket(ctx context.Context, rawURL string, header http.
 		e.Final = true
 		return e
 	}
-	if r.Status != http.StatusSwitchingProtocols || r.WsID == "" {
+	if r.Status != opened || r.WsID == "" {
 		return nil, refuse("the server answered the WebSocket handshake with %d", r.Status)
 	}
 	field := func(name string) (string, bool) {
@@ -503,20 +524,22 @@ func (s *Session) DialWebSocket(ctx context.Context, rawURL string, header http.
 		}
 		return "None"
 	}
-	if v, _ := field("upgrade"); !strings.EqualFold(v, "websocket") {
-		return nil, refuse("Upgrade: %s instead of websocket", reprField("upgrade"))
-	}
-	connection, _ := field("connection")
-	upgrade := false
-	for _, t := range strings.Split(connection, ",") {
-		upgrade = upgrade || strings.EqualFold(strings.TrimSpace(t), "upgrade")
-	}
-	if !upgrade {
-		return nil, refuse("Connection: %s without upgrade", reprField("connection"))
-	}
-	sum := sha1.Sum([]byte(key + wsGUID))
-	if v, _ := field("sec-websocket-accept"); v != base64.StdEncoding.EncodeToString(sum[:]) {
-		return nil, refuse("Sec-WebSocket-Accept does not match the key")
+	if !h2 {
+		if v, _ := field("upgrade"); !strings.EqualFold(v, "websocket") {
+			return nil, refuse("Upgrade: %s instead of websocket", reprField("upgrade"))
+		}
+		connection, _ := field("connection")
+		upgrade := false
+		for _, t := range strings.Split(connection, ",") {
+			upgrade = upgrade || strings.EqualFold(strings.TrimSpace(t), "upgrade")
+		}
+		if !upgrade {
+			return nil, refuse("Connection: %s without upgrade", reprField("connection"))
+		}
+		sum := sha1.Sum([]byte(key + wsGUID))
+		if v, _ := field("sec-websocket-accept"); v != base64.StdEncoding.EncodeToString(sum[:]) {
+			return nil, refuse("Sec-WebSocket-Accept does not match the key")
+		}
 	}
 	protocol, _ := field("sec-websocket-protocol")
 	if protocol != "" && !contains(cfg.subprotocols, protocol) {
@@ -551,7 +574,8 @@ func (s *Session) DialWebSocket(ctx context.Context, rawURL string, header http.
 	return ws, nil
 }
 
-// Response returns the handshake's 101 response (headers, Info).
+// Response returns the handshake's 101 response, or its 200 over HTTP/2 (headers,
+// Info).
 func (ws *WebSocket) Response() *http.Response { return ws.resp }
 
 // Subprotocol returns the subprotocol the server selected, or "".

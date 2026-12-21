@@ -4,9 +4,12 @@
 session's browser opens it: a new connection of the session (its proxy, ClientHello,
 TLS session cache, certificate pins and cookie jar) with ALPN http/1.1 only (Chromium,
 Safari, okhttp), or (Firefox) with the profile's ALPN, again with http/1.1 only and
-without compress_certificate when the server selects HTTP/2. The handshake carries
-the browser's headers in its order (native/websocket.go writes them); the frames are
-built and parsed here, the native side moves the bytes.
+without compress_certificate when the server selects HTTP/2. Chrome and Firefox open a
+wss:// WebSocket over HTTP/2 instead (RFC 8441) when the server allows it on its
+HTTP/2 connection: Chrome on one the session already has, Firefox also on the one it
+opens (native/websocket_h2.go). The handshake carries the browser's headers in its
+order (native/websocket.go writes them); the frames are built and parsed here, the
+native side moves the bytes.
 """
 from __future__ import annotations
 
@@ -45,7 +48,8 @@ class WebSocketError(RequestError):
 
 class WebSocketHandshakeError(WebSocketError):
     """The server did not accept the WebSocket: ``response`` is its answer (status,
-    headers, body), as a browser's handshake fails on anything but a valid 101."""
+    headers, body), as a browser's handshake fails on anything but a valid 101 (over
+    HTTP/2, a valid 200)."""
     response: Response | None = None
 
 
@@ -354,7 +358,10 @@ def _connect(core: "_Core", url: str, *, headers: Any = None, cookies: Any = Non
         if agent: payload["proxyUserAgent"] = agent
     payload["requestId"] = handle.id
     payload["wsHeaders"] = wsHeaders
-    payload["wsAlpn"] = "firefox" if _family(core) == "firefox" else "h1"
+    family = _family(core)
+    payload["wsAlpn"] = "firefox" if family == "firefox" else "h1"
+    if family in ("chrome", "firefox"):
+        payload["wsH2"] = family  # wss:// without force_http1 (native/websocket.go)
     payload["jar"] = core.cookies._snapshot()
     lib = _setupNative()
     with core._state: core._inflight[handle.id] = handle
@@ -382,8 +389,12 @@ def _connect(core: "_Core", url: str, *, headers: Any = None, cookies: Any = Non
     response.connection_info = result.get("connectionInfo")
     response.request_id = handle.id
     response._method = "GET"
-    response._request = {"method": "GET", "url": result.get("target", url), "headers": [tuple(h) for h in wsHeaders],
-                         "body": None}
+    # RFC 8441: an extended CONNECT, answered with 200 and without Upgrade, Connection
+    # and Sec-WebSocket-Accept; the request's fields are the HTTP/2 ones that went out
+    h2 = result.get("usedProtocol") == "HTTP/2.0"
+    sent = result.get("requestHeaders") if h2 else None
+    response._request = {"method": "CONNECT" if h2 else "GET", "url": result.get("target", url),
+                         "headers": [tuple(h) for h in ((sent or []) if h2 else wsHeaders)], "body": None}
 
     def refuse(message: str) -> WebSocketHandshakeError:
         if native is not None: native.close()
@@ -393,19 +404,20 @@ def _connect(core: "_Core", url: str, *, headers: Any = None, cookies: Any = Non
         error.response = response
         return error
 
-    if response.status_code != 101 or native is None:
+    if response.status_code != (200 if h2 else 101) or native is None:
         raise refuse(f"the server answered the WebSocket handshake with {response.status_code}")
     def header(name: str) -> str | None:
         values = next((v for k, v in response.headers.items() if k.lower() == name), None)
         return ", ".join(values) if values else None
 
-    if (header("upgrade") or "").lower() != "websocket":
-        raise refuse(f"Upgrade: {header('upgrade')!r} instead of websocket")
-    if "upgrade" not in [t.strip().lower() for t in (header("connection") or "").split(",")]:
-        raise refuse(f"Connection: {header('connection')!r} without upgrade")
-    accept = base64.b64encode(hashlib.sha1((key + _GUID).encode()).digest()).decode()
-    if header("sec-websocket-accept") != accept:
-        raise refuse("Sec-WebSocket-Accept does not match the key")
+    if not h2:
+        if (header("upgrade") or "").lower() != "websocket":
+            raise refuse(f"Upgrade: {header('upgrade')!r} instead of websocket")
+        if "upgrade" not in [t.strip().lower() for t in (header("connection") or "").split(",")]:
+            raise refuse(f"Connection: {header('connection')!r} without upgrade")
+        accept = base64.b64encode(hashlib.sha1((key + _GUID).encode()).digest()).decode()
+        if header("sec-websocket-accept") != accept:
+            raise refuse("Sec-WebSocket-Accept does not match the key")
     protocol = header("sec-websocket-protocol") or None
     if protocol is not None and protocol not in subprotocols:
         raise refuse(f"the server selected the subprotocol {protocol!r}, which was not offered")
@@ -444,7 +456,8 @@ class WebSocket:
     ends the connection (:class:`WebSocketClosed`). Iteration yields messages until a
     normal close. Thread-safe: one thread may receive while others send.
 
-    ``response`` is the handshake's 101 (headers, cookies, ``connection_info``),
+    ``response`` is the handshake's 101, or 200 over HTTP/2 (headers, cookies,
+    ``connection_info``; ``http_version`` tells which),
     ``subprotocol`` the protocol the server selected (or None), ``extensions`` the
     negotiated Sec-WebSocket-Extensions."""
 

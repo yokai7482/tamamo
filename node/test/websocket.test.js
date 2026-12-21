@@ -2,13 +2,15 @@
 // WebSocket (lib/websocket.js) against a small RFC 6455 server in this file (node:http
 // 'upgrade', permessage-deflate with node:zlib): the chrome_160 handshake, echo, large and
 // fragmented messages, compression, ping/pong, closes from either side, timeouts, a
-// refused handshake, cookies of the 101, session.close(), wss:// and abort.
+// refused handshake, cookies of the 101, session.close(), wss:// and abort; and wss:// over
+// HTTP/2 (RFC 8441) against node:http2 with enableConnectProtocol.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
+const http2 = require('node:http2');
 const https = require('node:https');
 const path = require('node:path');
 const zlib = require('node:zlib');
@@ -186,6 +188,52 @@ function serveFrames(srv, socket, first, compress) {
       frame(b0, payload);
     }
   });
+}
+
+/**
+ * An HTTP/2 server (TLS, test CA) that allows extended CONNECT (RFC 8441): a WebSocket's
+ * CONNECT gets 200 and the echo of serveFrames on its stream, a GET gets "ok". heads: the
+ * CONNECTs' fields in their order; ends: how each WebSocket stream ended ("end", or
+ * "rst:<code>"); connections: the HTTP/2 connections.
+ */
+async function h2WsServer() {
+  const srv = {
+    heads: [], ends: [], frames: [], pings: [], pongs: [], closes: [], sessions: new Set(), connections: 0,
+  };
+  const server = http2.createSecureServer({
+    cert: fs.readFileSync(path.join(FIXTURES, 'server.pem')), key: fs.readFileSync(path.join(FIXTURES, 'server-key.pem')),
+    settings: { enableConnectProtocol: true },
+  });
+  server.on('session', (h2session) => {
+    srv.connections += 1;
+    srv.sessions.add(h2session);
+    h2session.on('close', () => srv.sessions.delete(h2session));
+  });
+  server.on('stream', (stream, headers, flags, rawHeaders) => {
+    stream.on('error', () => {});
+    if (headers[':method'] !== 'CONNECT') {
+      stream.respond({ ':status': 200 });
+      stream.end('ok');
+      return;
+    }
+    srv.heads.push(rawHeaders.filter((_, i) => i % 2 === 0).map((name, i) => [name, rawHeaders[2 * i + 1]]));
+    let ended = false;
+    stream.on('end', () => { ended = true; });
+    stream.on('close', () => { srv.ends.push(stream.rstCode ? `rst:${stream.rstCode}` : ended ? 'end' : 'closed'); });
+    const compress = /permessage-deflate/.test(headers['sec-websocket-extensions'] || '');
+    const out = { ':status': 200, 'set-cookie': 'ws=1; Path=/' };
+    if (compress) out['sec-websocket-extensions'] = 'permessage-deflate';
+    stream.respond(out);
+    serveFrames(srv, stream, null, compress);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  srv.port = server.address().port;
+  srv.url = (p = '/ws', scheme = 'wss') => `${scheme}://localhost:${srv.port}${p}`;
+  srv.close = async () => {
+    for (const h2session of srv.sessions) h2session.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  };
+  return srv;
 }
 
 /** A Session, a server and a cleanup. */
@@ -443,6 +491,76 @@ test('wss:// with the test CA', async () => {
     await ws.close();
     assert.equal(ws.closeCode, 1000);
   } finally { await done(); }
+});
+
+for (const profile of ['chrome_160', 'firefox_162']) {
+  test(`${profile}: wss:// over HTTP/2 when the server allows it (RFC 8441)`, async () => {
+    const srv = await h2WsServer();
+    const session = new Session({ profile, timeout: 10000, trustEnv: false, verify: path.join(FIXTURES, 'ca.pem') });
+    const chrome = profile.startsWith('chrome');
+    try {
+      session.cookies.set('sid', 'abc', { domain: 'localhost' });
+      if (chrome) { // Chrome takes an HTTP/2 connection that the session has
+        const r = await session.get(srv.url('/', 'https'));
+        assert.equal(r.httpVersion, '2');
+      }
+      const ws = await session.websocket(srv.url(), { subprotocols: ['chat'], headers: { Authorization: 't' } });
+      assert.equal(ws.response.status, 200);
+      assert.equal(ws.response.httpVersion, '2');
+      assert.equal(ws.response.connectionInfo.alpn, 'h2');
+      assert.equal(ws.extensions, 'permessage-deflate');
+      assert.equal(srv.connections, 1);
+      const head = srv.heads[0];
+      const names = head.map(([k]) => k);
+      assert.deepEqual(names.filter((n) => n.startsWith(':')), chrome
+        ? [':method', ':authority', ':scheme', ':path', ':protocol']
+        : [':method', ':path', ':authority', ':scheme', ':protocol']);
+      const fields = Object.fromEntries(head);
+      assert.equal(fields[':protocol'], 'websocket');
+      assert.equal(fields[':path'], '/ws');
+      assert.equal(fields.cookie, 'sid=abc');
+      assert.equal(fields.authorization, 't');
+      assert.equal(fields.origin, `https://localhost:${srv.port}`);
+      for (const gone of ['host', 'connection', 'upgrade', 'sec-websocket-key']) assert.ok(!names.includes(gone), gone);
+      assert.equal(names[names.length - 2], 'authorization');
+      assert.equal(names[names.length - 1], 'cookie');
+      // the fields as they went out, for diagnostics
+      assert.equal(ws.response._request.method, 'CONNECT');
+      assert.deepEqual(ws.response._request.headers.map(([k]) => k), names.filter((n) => !n.startsWith(':')));
+      await ws.send('hi');
+      assert.equal(await ws.receive(), 'hi');
+      const big = crypto.randomBytes(300000);
+      await ws.send(big);
+      assert.deepEqual(await ws.receive(), big);
+      await ws.send('big:200000');
+      assert.equal((await ws.receive()).length, 200000);
+      assert.equal(session.cookies.get('ws'), '1');
+      await ws.close();
+      assert.equal(ws.closeCode, 1000);
+      // Chrome ends its side of the stream, Firefox resets it (CANCEL)
+      await until(() => srv.ends.length === 1);
+      assert.deepEqual(srv.ends, [chrome ? 'end' : 'rst:8']);
+    } finally {
+      await session.close();
+      await srv.close();
+    }
+  });
+}
+
+test('forceHttp1 keeps a WebSocket off HTTP/2', async () => {
+  const srv = await h2WsServer();
+  const session = new Session({
+    profile: 'firefox_162', timeout: 10000, trustEnv: false, verify: path.join(FIXTURES, 'ca.pem'), forceHttp1: true,
+  });
+  try {
+    // the hello offers only http/1.1, which this server refuses (no_application_protocol)
+    await assert.rejects(session.websocket(srv.url()), /no application protocol/);
+    assert.equal(srv.connections, 0);
+    assert.equal(srv.heads.length, 0);
+  } finally {
+    await session.close();
+    await srv.close();
+  }
 });
 
 test('abort during connect: RequestCancelled', async () => {

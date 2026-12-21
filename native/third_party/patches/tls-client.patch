@@ -22,7 +22,15 @@ diff --git a/cffi_src/factory.go b/cffi_src/factory.go
 diff --git a/client.go b/client.go
 --- a/client.go
 +++ b/client.go
-@@ -164,7 +164,7 @@
+@@ -13,6 +13,7 @@
+ 	"time"
+ 
+ 	http "github.com/bogdanfinn/fhttp"
++	"github.com/bogdanfinn/fhttp/http2"
+ 	"github.com/bogdanfinn/fhttp/httputil"
+ 	"github.com/bogdanfinn/tls-client/bandwidth"
+ 	"github.com/bogdanfinn/tls-client/profiles"
+@@ -164,7 +165,7 @@
  		return fmt.Errorf("invalid config: WithDialContext overrides the built-in proxy logic. If you use a custom dialer, you must handle the proxy connection (CONNECT handshake) yourself inside that dialer.")
  	}
  
@@ -31,7 +39,7 @@ diff --git a/client.go b/client.go
  		return err
  	}
  
-@@ -262,7 +262,7 @@
+@@ -262,7 +263,7 @@
  
  	clientProfile := config.clientProfile
  
@@ -40,7 +48,7 @@ diff --git a/client.go b/client.go
  	if err != nil {
  		return nil, nil, nil, clientProfile, err
  	}
-@@ -288,6 +288,23 @@
+@@ -288,6 +289,56 @@
  // GetDialer() returns the underlying Dialer
  func (c *httpClient) GetDialer() proxy.ContextDialer {
  	return c.dialer
@@ -61,10 +69,43 @@ diff --git a/client.go b/client.go
 +			return nil, "", fmt.Errorf("websocket: the client's transport is %T", c.Transport)
 +		}
 +	}
++}
++
++// tamamo: WebSocketTransport is the session's HTTP/2 transport for addr (host:port),
++// for a WebSocket over HTTP/2; see roundTripper.webSocketTransport.
++func (c *httpClient) WebSocketTransport(ctx context.Context, addr string, dial bool) (*http2.Transport, net.Conn, error) {
++	t := c.Transport
++	for {
++		switch tt := t.(type) {
++		case *roundTripper:
++			return tt.webSocketTransport(ctx, addr, dial)
++		case interface{ Unwrap() http.RoundTripper }: // a wrapping transport
++			t = tt.Unwrap()
++		default:
++			return nil, nil, fmt.Errorf("websocket: the client's transport is %T", c.Transport)
++		}
++	}
++}
++
++// tamamo: WebSocketTransportFailed tells that t, the transport WebSocketTransport
++// gave for addr, got no connection (err); see roundTripper.webSocketTransportFailed.
++func (c *httpClient) WebSocketTransportFailed(addr string, t *http2.Transport, err error) {
++	rt := c.Transport
++	for {
++		switch tt := rt.(type) {
++		case *roundTripper:
++			tt.webSocketTransportFailed(addr, t, err)
++			return
++		case interface{ Unwrap() http.RoundTripper }:
++			rt = tt.Unwrap()
++		default:
++			return
++		}
++	}
  }
  
  // GetTLSDialer returns a TLS dialer function that uses the same TLS fingerprinting
-@@ -347,7 +364,11 @@
+@@ -347,7 +398,11 @@
  	// validateConfig only runs when the client is built, so the proxy related checks have
  	// to be repeated here. Otherwise a client created without a proxy could be switched to
  	// a TCP only proxy at runtime and silently bypass them.
@@ -77,7 +118,7 @@ diff --git a/client.go b/client.go
  		return err
  	}
  
-@@ -402,7 +423,7 @@
+@@ -402,7 +457,7 @@
  		}
  	}
  
@@ -2237,7 +2278,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  
  	resp, err := t.RoundTrip(req)
  	if err != nil && errors.Is(err, errProtocolChanged) {
-@@ -345,41 +387,211 @@
+@@ -345,41 +387,253 @@
  	return resp, err
  }
  
@@ -2447,6 +2488,48 @@ diff --git a/roundtripper.go b/roundtripper.go
 +	return rt.handshakeTLSWith(ctx, network, addr, rt.forceHttp1, false, false)
 +}
 +
++// tamamo: webSocketTransport returns the session's HTTP/2 transport for addr (host:
++// port), nil when there is none, for a WebSocket over HTTP/2 (RFC 8441). With dial,
++// an address without a transport gets one as a request's first dial does
++// (getTransport: the profile's ClientHello, and the connection stashed for the
++// transport); when the server negotiated HTTP/1.1 on it, that connection is
++// returned too, taken from the stash, for the WebSocket's opening handshake (Firefox
++// opens a WebSocket with the profile's ALPN, and keeps a connection that came out
++// http/1.1).
++func (rt *roundTripper) webSocketTransport(ctx context.Context, addr string, dial bool) (*http2.Transport, net.Conn, error) {
++	rt.cachedTransportsLck.Lock()
++	defer rt.cachedTransportsLck.Unlock()
++	if !dial {
++		if rt.closed {
++			return nil, nil, errClosed
++		}
++		t2, _ := rt.cachedTransports[addr].(*http2.Transport)
++		return t2, nil, nil
++	}
++	req := (&http.Request{Method: http.MethodGet, URL: &url.URL{Scheme: "https", Host: addr}, Header: http.Header{}}).WithContext(ctx)
++	t, dialed, err := rt.getTransport(req, addr)
++	if err != nil {
++		return nil, nil, err
++	}
++	if t2, ok := t.(*http2.Transport); ok {
++		return t2, nil, nil
++	}
++	if dialed {
++		return nil, rt.takeCachedConnection(addr, t), nil
++	}
++	return nil, nil, nil
++}
++
++// webSocketTransportFailed (tamamo): t, the transport webSocketTransport gave for
++// addr, got no connection with err; a server that negotiates another protocol now
++// drops it, as a request's RoundTrip does, so that the next request or WebSocket
++// gets a transport of that protocol
++func (rt *roundTripper) webSocketTransportFailed(addr string, t *http2.Transport, err error) {
++	if errors.Is(err, errProtocolChanged) {
++		rt.dropCachedTransport(addr, t)
++	}
++}
++
 +// tamamo: dialWebSocket dials addr for a WebSocket's opening handshake through the
 +// session's dialer (its proxy), with the session's TLS session cache and pins:
 +// secure, the profile's ClientHello, with ALPN http/1.1 only when h1Only and without
@@ -2478,7 +2561,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  	if network == "tcp" && rt.disableIPV6 {
  		network = "tcp4"
  	}
-@@ -392,9 +604,14 @@
+@@ -392,9 +646,14 @@
  	if err != nil {
  		return nil, err
  	}
@@ -2496,7 +2579,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  		host = addr
  	}
  
-@@ -402,61 +619,43 @@
+@@ -402,61 +661,43 @@
  		host = rt.serverNameOverwrite
  	}
  
@@ -2580,7 +2663,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  		utlsConfig := &tls.Config{ClientSessionCache: rt.clientSessionCache, InsecureSkipVerify: rt.insecureSkipVerify, OmitEmptyPsk: true}
  		if rt.transportOptions != nil {
  			utlsConfig.RootCAs = rt.transportOptions.RootCAs
-@@ -473,14 +672,24 @@
+@@ -473,14 +714,24 @@
  			idleConnectionTimeout = *rt.transportOptions.IdleConnTimeout
  		}
  
@@ -2607,7 +2690,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  		}
  
  		if rt.transportOptions != nil {
-@@ -537,10 +746,9 @@
+@@ -537,10 +788,9 @@
  		t2.Priorities = rt.priorities
  
  		t2.PushHandler = &http2.DefaultPushHandler{}
@@ -2621,7 +2704,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  			clientSessionCache:     rt.clientSessionCache,
  			insecureSkipVerify:     rt.insecureSkipVerify,
  			serverNameOverwrite:    rt.serverNameOverwrite,
-@@ -550,23 +758,12 @@
+@@ -550,23 +800,12 @@
  			http3PriorityParam:     rt.http3PriorityParam,
  			http3PseudoHeaderOrder: rt.http3PseudoHeaderOrder,
  			http3SendGreaseFrames:  rt.http3SendGreaseFrames,
@@ -2648,7 +2731,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  }
  
  func (rt *roundTripper) dial(ctx context.Context, network, addr string) (net.Conn, error) {
-@@ -593,7 +790,11 @@
+@@ -593,7 +832,11 @@
  		idleConnectionTimeout = *rt.transportOptions.IdleConnTimeout
  	}
  
@@ -2661,7 +2744,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  
  	if rt.transportOptions != nil {
  		t.DisableKeepAlives = rt.transportOptions.DisableKeepAlives
-@@ -612,12 +813,8 @@
+@@ -612,12 +855,8 @@
  	return t
  }
  
@@ -2675,7 +2758,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  // it simply performs the TLS handshake with the same fingerprinting configuration.
  func (rt *roundTripper) dialTLSForWebsocket(ctx context.Context, network, addr string) (net.Conn, error) {
  	if network == "tcp" && rt.disableIPV6 {
-@@ -643,15 +840,17 @@
+@@ -643,15 +882,17 @@
  	}
  
  	tlsConfig := &tls.Config{
@@ -2697,7 +2780,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  	}
  
  	rawConn = rt.bandwidthTracker.TrackConnection(ctx, rawConn)
-@@ -681,7 +880,7 @@
+@@ -681,7 +922,7 @@
  	return net.JoinHostPort(host, "443")
  }
  
@@ -2706,7 +2789,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  	pinner, err := NewCertificatePinner(certificatePins)
  	if err != nil {
  		return nil, fmt.Errorf("can not instantiate certificate pinner: %w", err)
-@@ -692,7 +891,8 @@
+@@ -692,7 +933,8 @@
  	withSessionResumption := !disableSessionTickets && supportsSessionResumption(clientProfile.GetClientHelloId())
  
  	if withSessionResumption {
@@ -2716,7 +2799,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  	}
  
  	rt := &roundTripper{
-@@ -714,8 +914,8 @@
+@@ -714,8 +956,8 @@
  		connectionFlow:              clientProfile.GetConnectionFlow(),
  		clientHelloId:               clientProfile.GetClientHelloId(),
  		cachedTransports:            make(map[string]http.RoundTripper),
@@ -2727,7 +2810,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  		disableIPV6:                 disableIPV6,
  		disableIPV4:                 disableIPV4,
  		bandwidthTracker:            bandwidthTracker,
-@@ -726,6 +926,10 @@
+@@ -726,6 +968,10 @@
  		http3PriorityParam:          clientProfile.GetHttp3PriorityParam(),
  		http3PseudoHeaderOrder:      clientProfile.GetHttp3PseudoHeaderOrder(),
  		http3SendGreaseFrames:       clientProfile.GetHttp3SendGreaseFrames(),
@@ -2738,7 +2821,7 @@ diff --git a/roundtripper.go b/roundtripper.go
  		proxyURL:                    proxyURL,
  	}
  
-@@ -750,6 +954,8 @@
+@@ -750,6 +996,8 @@
  			clientProfile.GetHttp3SendGreaseFrames(),
  			proxyURL,
  		)

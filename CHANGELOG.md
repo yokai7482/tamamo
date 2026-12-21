@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- WebSocket over HTTP/2 (RFC 8441): when a server allows it, a `wss://` WebSocket of a Chromium or Firefox profile goes as a stream of an HTTP/2 connection, as in Chrome and Firefox. A Chromium session takes an HTTP/2 connection that it already has to the host; a Firefox session also takes the one it opens for the WebSocket and keeps it for its requests. The handshake is an extended `CONNECT` answered with 200, with the browser's header fields, pseudo-header order, stream priority, and end of the stream, compared with Chrome 160 and Firefox 162. `force_http1=True`, `http_version="1.1"`, `ws://`, and the Safari and OkHttp handshakes keep the HTTP/1.1 handshake. The same holds for the Go and Node.js packages. For more information, see [WebSocket over HTTP/2](docs/websocket.md#websocket-over-http2).
+
+### Changed
+- A cancelled HTTP/2 request resets its stream with one `RST_STREAM` (`CANCEL`), as Chrome and Firefox do. Before, no frame went out, and the stream counted against the server's limit of concurrent streams until the server ended it.
+- A Firefox session whose server selects HTTP/2 without allowing WebSocket over it keeps that connection for its requests and opens the WebSocket on a new HTTP/1.1 connection, as Firefox does; before, it closed the HTTP/2 connection.
+
 ## [0.6.1] — 2026-12-20
 
 ### Changed
@@ -281,4 +290,5 @@ First release.
 - The JA3, JA4, and Akamai fingerprints of every request on its response.
 - Wheels for Windows x64, Linux x86_64 and aarch64, and macOS (universal2), for Python 3.11 and later.
 
+[Unreleased]: https://github.com/yokai7482/tamamo/compare/v0.6.1...HEAD
 [0.6.1]: https://github.com/yokai7482/tamamo/releases/tag/v0.6.1

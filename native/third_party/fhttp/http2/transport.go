@@ -417,6 +417,14 @@ type ClientConn struct {
 	// request, no other GOAWAY. Atomic: a connection that a failed PING closes
 	// waits for no other lock (pingFailed).
 	goingAway atomic.Bool
+
+	// tamamo: the server's first SETTINGS frame, as x/net's: seenSettings once it
+	// came; seenSettingsChan closed then, or when the connection ended before it;
+	// extendedConnectAllowed, its SETTINGS_ENABLE_CONNECT_PROTOCOL (RFC 8441), which
+	// a later SETTINGS frame does not change. Guarded by mu.
+	seenSettings           bool
+	seenSettingsChan       chan struct{}
+	extendedConnectAllowed bool
 }
 
 // clientStream is the state for a single HTTP/2 stream. One of these
@@ -462,6 +470,15 @@ type clientStream struct {
 	refuseErr error
 	sentReset bool
 
+	// tamamo: tunnel: an extended CONNECT's stream (RFC 8441), which the server's
+	// END_STREAM half-closes (RFC 9113 5.1) and this side ends too, with its own
+	// END_STREAM (bodyStopped) or a RST_STREAM (transportResponseBody.Close);
+	// peerEnded: the server's END_STREAM came; sentEndStream: this side's END_STREAM
+	// goes out. Both guarded by cc.mu.
+	tunnel        bool
+	peerEnded     bool
+	sentEndStream bool
+
 	trailer http.Header // accumulated trailers
 }
 
@@ -501,28 +518,50 @@ func (cs *clientStream) get1xxTraceFunc() func(int, textproto.MIMEHeader) error 
 // etc). If the request is canceled, then cs will be canceled and closed.
 func (cs *clientStream) awaitRequestCancel(req *http.Request) {
 	if err := awaitRequestCancel(req, cs.done); err != nil {
+		select {
+		case <-cs.done:
+			return // tamamo: the stream was done as the request ended (its select chose at random)
+		default:
+		}
 		cs.cancelStream()
 		cs.bufPipe.CloseWithError(err)
 	}
 }
 
+// tamamo: one RST_STREAM, as x/net (upstream sent it only when the stream had
+// been reset already: none for a cancelled request, or a second one), and the
+// stream is forgotten either way
 func (cs *clientStream) cancelStream() {
 	cc := cs.cc
 	cc.mu.Lock()
-	didReset := cs.didReset
-	cs.didReset = true
+	sent := cs.didReset || cs.sentReset || cs.peerResetLocked()
+	cs.didReset, cs.sentReset = true, true
 	cc.mu.Unlock()
 
-	if didReset {
+	if !sent {
 		cc.writeStreamReset(cs.ID, ErrCodeCancel, nil)
-		cc.forgetStreamID(cs.ID)
+	}
+	cc.forgetStreamID(cs.ID)
+}
+
+// peerResetLocked (tamamo): the server reset the stream, which gets no RST_STREAM
+// back (RFC 9113 5.4.2). Requires cc.mu.
+func (cs *clientStream) peerResetLocked() bool {
+	select {
+	case <-cs.peerReset:
+		return true
+	default:
+		return false
 	}
 }
 
 // bodyStopped (tamamo) tells why the request body's writer, which holds cc.wmu,
 // writes no more: the request stopped it (stopBodyWrite), the stream was reset or
 // is done. A frame of the stream after its RST_STREAM would be a protocol error.
-func (cs *clientStream) bodyStopped() error {
+// end: the frame ends the stream, which a tunnel's END_STREAM may do after the
+// server's (half-closed (remote), RFC 9113 5.1); it is marked as it goes, under
+// cc.mu, so that the response body's Close resets the stream only if it does not.
+func (cs *clientStream) bodyStopped(end bool) error {
 	cs.cc.mu.Lock()
 	defer cs.cc.mu.Unlock()
 	if cs.stopReqBody != nil {
@@ -531,7 +570,20 @@ func (cs *clientStream) bodyStopped() error {
 	if cs.sentReset {
 		return errStreamClosed
 	}
-	return cs.checkResetOrDone()
+	var err error
+	if end && cs.tunnel && cs.peerEnded {
+		select {
+		case <-cs.peerReset:
+			err = cs.resetErr
+		default:
+		}
+	} else {
+		err = cs.checkResetOrDone()
+	}
+	if err == nil && end {
+		cs.sentEndStream = true
+	}
+	return err
 }
 
 // checkResetOrDone reports any error sent in a RST_STREAM frame by the
@@ -1148,6 +1200,7 @@ func (t *Transport) newClientConn(c net.Conn, addr string, singleUse bool) (*Cli
 		singleUse:             singleUse,
 		wantSettingsAck:       true,
 		pings:                 make(map[[8]byte]chan struct{}),
+		seenSettingsChan:      make(chan struct{}),
 	}
 	// tamamo: the browser's limit until the server's SETTINGS set one
 	if b := t.Streams.Before; b > 0 {
@@ -1571,7 +1624,7 @@ func (cs *clientStream) openStream(trailers string, contentLen int64, endStream 
 	cc.mu.Unlock()
 	// hdrs is cc.hbuf's, which only an encoder under cc.wmu takes (openStream,
 	// writeRequestBody's trailers)
-	err = cc.writeHeaders(cs.ID, endStream, maxFrameSize, hdrs)
+	err = cc.writeHeaders(cs.req.Context(), cs.ID, endStream, maxFrameSize, hdrs)
 	if err == nil {
 		cc.maybePrefacePing() // Chrome's PING after the HEADERS frame
 	}
@@ -1647,8 +1700,10 @@ func (cs *clientStream) resetRequest(hasBody bool, bodyWriter bodyWriterState) {
 func (cs *clientStream) resetStream(code ErrCode, err error) {
 	cc := cs.cc
 	cc.mu.Lock()
-	sent := cs.sentReset
-	cs.sentReset = true
+	// tamamo: one RST_STREAM whichever path sends it (cancelStream and the
+	// response body's Close mark didReset), none back to the server's
+	sent := cs.sentReset || cs.didReset || cs.peerResetLocked()
+	cs.sentReset, cs.didReset = true, true
 	cc.mu.Unlock()
 	if !sent {
 		cc.writeStreamReset(cs.ID, code, err)
@@ -1850,9 +1905,18 @@ func (cc *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if hw, ok := err.(headersNotWritten); ok {
 		err = hw.err
+		if hw.resend {
+			// tamamo: the connection was lost before the HEADERS went out
+			err = &NotSentError{Err: err}
+		}
 	}
 	if unprocessed, ok := err.(http11Unprocessed); ok {
 		err = unprocessed.notProcessed()
+	}
+	if canRetryError(err) {
+		// tamamo: the connection could not take the stream, or the server
+		// refused it (REFUSED_STREAM): the request may go on another connection
+		err = &NotSentError{Err: err}
 	}
 
 	return resp, err
@@ -1861,6 +1925,18 @@ func (cc *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
 func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAfterReqBodyWrite bool, err error) {
 	if err := checkConnHeaders(req); err != nil {
 		return nil, false, err
+	}
+
+	// tamamo: an extended CONNECT goes out once the server's first SETTINGS frame
+	// allowed it, as x/net's writeRequest
+	if isExtendedConnect(req) {
+		allowed, err := cc.AwaitExtendedConnect(req.Context())
+		if err != nil {
+			return nil, false, err
+		}
+		if !allowed {
+			return nil, false, errExtendedConnectNotSupported
+		}
 	}
 
 	if cc.idleTimer != nil {
@@ -1902,6 +1978,7 @@ func (cc *ClientConn) roundTrip(req *http.Request) (res *http.Response, gotErrAf
 
 	cs := cc.newQueuedStream()
 	cs.req = req
+	cs.tunnel = isExtendedConnect(req)
 	cs.trace = httptrace.ContextClientTrace(req.Context())
 	cs.requestedGzip = requestedGzip
 	bodyWriter := cc.t.getBodyWriterState(cs, body)
@@ -2173,7 +2250,9 @@ func (cc *ClientConn) leaveSlotQueueLocked(turn *slotTurn) {
 }
 
 // requires cc.wmu be held
-func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize int, hdrs []byte) error {
+// tamamo: ctx is the request's, which may name the HEADERS frame's priority
+// (WithHeaderPriority).
+func (cc *ClientConn) writeHeaders(ctx context.Context, streamID uint32, endStream bool, maxFrameSize int, hdrs []byte) error {
 	first := true // first frame written (HEADERS is first, then CONTINUATION)
 	for len(hdrs) > 0 && cc.werr == nil {
 		chunk := hdrs
@@ -2191,6 +2270,9 @@ func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize
 
 			if cc.t.HeaderPriority != nil {
 				defaultHeaderPriorityParam = *cc.t.HeaderPriority
+			}
+			if p, ok := ctx.Value(headerPriorityKey{}).(PriorityParam); ok && !defaultHeaderPriorityParam.IsZero() {
+				defaultHeaderPriorityParam = p // tamamo: in place of the profile's, none without it
 			}
 
 			cc.fr.WriteHeaders(HeadersFrameParam{
@@ -2220,6 +2302,7 @@ func (cc *ClientConn) requestGzip(req *http.Request) bool {
 	_, omitAE := req.Header["Accept-Encoding"]
 	if !cc.t.disableCompression() &&
 		!omitAE &&
+		req.Method != "CONNECT" && // tamamo: a tunnel, a WebSocket's stream: no content
 		req.Header.Get("Accept-Encoding") == "" &&
 		req.Header.Get("Range") == "" &&
 		req.Method != "HEAD" {
@@ -2280,6 +2363,16 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 	sentEnd := false // whether we sent the final DATA frame w/ END_STREAM
 
 	defer func() {
+		// tamamo: a tunnel that the server ended first (peerEndedStream) is done
+		// once this side's END_STREAM went out
+		if err == nil && cs.tunnel {
+			cc.mu.Lock()
+			done := cs.peerEnded && cs.sentEndStream
+			cc.mu.Unlock()
+			if done {
+				cc.forgetStreamID(cs.ID)
+			}
+		}
 		traceWroteRequest(cs.trace, err)
 		// TODO: write h12Compare test showing whether
 		// Request.Body is closed by the Transport,
@@ -2358,8 +2451,10 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 			if err != nil {
 				return err
 			}
+			data := remain[:allowed]
+			end := sawEOF && len(remain) == len(data) && !hasTrailers
 			cc.lockWrite() // tamamo: the queued frames first (frameQueue)
-			if err = cs.bodyStopped(); err != nil {
+			if err = cs.bodyStopped(end); err != nil {
 				cc.wmu.Unlock()
 				// the window it took and does not use is the connection's again
 				cc.mu.Lock()
@@ -2368,9 +2463,8 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 				cc.mu.Unlock()
 				return err
 			}
-			data := remain[:allowed]
 			remain = remain[allowed:]
-			sentEnd = sawEOF && len(remain) == 0 && !hasTrailers
+			sentEnd = end
 			err = cc.fr.WriteData(cs.ID, sentEnd, data)
 			if err == nil {
 				// TODO(bradfitz): this flush is for latency, not bandwidth.
@@ -2399,7 +2493,7 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 	}
 
 	cc.lockWrite()
-	if err = cs.bodyStopped(); err != nil {
+	if err = cs.bodyStopped(true); err != nil {
 		cc.wmu.Unlock()
 		return err
 	}
@@ -2424,7 +2518,7 @@ func (cs *clientStream) writeRequestBody(body io.Reader, bodyCloser io.Closer) (
 	// Two ways to send END_STREAM: either with trailers, or
 	// with an empty DATA frame.
 	if len(trls) > 0 {
-		err = cc.writeHeaders(cs.ID, true, maxFrameSize, trls)
+		err = cc.writeHeaders(cs.req.Context(), cs.ID, true, maxFrameSize, trls)
 	} else {
 		err = cc.fr.WriteData(cs.ID, true, nil)
 	}
@@ -2475,6 +2569,54 @@ func (cs *clientStream) awaitFlowControl(maxBytes int) (taken int32, err error) 
 
 func isNormalConnect(req *http.Request) bool {
 	return req.Method == "CONNECT" && req.Header.Get(":protocol") == ""
+}
+
+// isExtendedConnect (tamamo): a CONNECT with a :protocol (RFC 8441), which has
+// :scheme and :path, unlike a CONNECT to a proxy.
+func isExtendedConnect(req *http.Request) bool {
+	return req.Method == "CONNECT" && req.Header.Get(":protocol") != ""
+}
+
+// errExtendedConnectNotSupported (tamamo): the server's first SETTINGS frame did not
+// allow extended CONNECT.
+var errExtendedConnectNotSupported = errors.New("http2: extended CONNECT not supported by the server")
+
+// ExtendedConnect (tamamo) tells whether the server's first SETTINGS frame allowed
+// extended CONNECT (RFC 8441); known is false until that frame came.
+func (cc *ClientConn) ExtendedConnect() (allowed, known bool) {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	return cc.extendedConnectAllowed, cc.seenSettings
+}
+
+// AwaitExtendedConnect (tamamo) waits for the server's first SETTINGS frame, and
+// tells whether it allowed extended CONNECT (RFC 8441). An error: ctx ended first,
+// or the connection did (errClientConnClosed).
+func (cc *ClientConn) AwaitExtendedConnect(ctx context.Context) (bool, error) {
+	select {
+	case <-cc.seenSettingsChan:
+	case <-ctx.Done():
+		return false, context.Cause(ctx)
+	}
+	allowed, known := cc.ExtendedConnect()
+	if !known {
+		return false, errClientConnClosed
+	}
+	return allowed, nil
+}
+
+// NetConn (tamamo): the connection under cc.
+func (cc *ClientConn) NetConn() net.Conn { return cc.tconn }
+
+// headerPriorityKey: see WithHeaderPriority (tamamo).
+type headerPriorityKey struct{}
+
+// WithHeaderPriority returns a context whose HTTP/2 requests send p in their HEADERS
+// frame instead of the Transport's HeaderPriority (a WebSocket's stream: Chrome
+// weighs it as the lowest priority); a Transport that sends no priority sends none,
+// and a zero p none either. (tamamo)
+func WithHeaderPriority(ctx context.Context, p PriorityParam) context.Context {
+	return context.WithValue(ctx, headerPriorityKey{}, p)
 }
 
 // requires cc.mu be held.
@@ -2562,6 +2704,9 @@ func (cc *ClientConn) encodeHeadersOpt(req *http.Request, addGzipHeader bool, tr
 	// potentially pollute our hpack state. (We want to be able to
 	// continue to reuse the hpack encoder for future requests)
 	for k, vv := range req.Header {
+		if k == ":protocol" && req.Method != "CONNECT" { // tamamo: as x/net
+			return nil, errors.New("invalid :protocol header in non-CONNECT request")
+		}
 		if !httpguts.ValidHeaderFieldName(k) && k != ":protocol" {
 			// If the header is magic key, the headers would have been ordered
 			// by this step. It is ok to delete and not raise an error
@@ -2596,6 +2741,15 @@ func (cc *ClientConn) encodeHeadersOpt(req *http.Request, addGzipHeader bool, tr
 		if m == "" {
 			m = http.MethodGet
 		}
+		// tamamo: an extended CONNECT's :protocol (RFC 8441) goes in its slot when
+		// the pseudo-header order names it, last otherwise (Chrome and Firefox send
+		// it after the others); upstream left it out, or (named) among the regular
+		// fields. Its :path and :scheme go out, as a request's: only a CONNECT to a
+		// proxy has none.
+		protocol := ""
+		if req.Method == "CONNECT" {
+			protocol = req.Header.Get(":protocol")
+		}
 		if ok {
 			// follow based on pseudo header order
 			for _, p := range pHeaderOrder {
@@ -2605,12 +2759,17 @@ func (cc *ClientConn) encodeHeadersOpt(req *http.Request, addGzipHeader bool, tr
 				case ":method":
 					f(":method", m)
 				case ":path":
-					if req.Method != "CONNECT" {
+					if !isNormalConnect(req) {
 						f(":path", path)
 					}
 				case ":scheme":
-					if req.Method != "CONNECT" {
+					if !isNormalConnect(req) {
 						f(":scheme", req.URL.Scheme)
+					}
+				case ":protocol":
+					if protocol != "" {
+						f(":protocol", protocol)
+						protocol = ""
 					}
 
 				// (zMrKrabz): Currently skips over unrecognized pheader fields,
@@ -2626,6 +2785,9 @@ func (cc *ClientConn) encodeHeadersOpt(req *http.Request, addGzipHeader bool, tr
 				f(":path", path)
 				f(":scheme", req.URL.Scheme)
 			}
+		}
+		if protocol != "" {
+			f(":protocol", protocol)
 		}
 		if trailers != "" {
 			f("trailer", trailers)
@@ -2681,6 +2843,9 @@ func (cc *ClientConn) encodeHeadersOpt(req *http.Request, addGzipHeader bool, tr
 				continue
 			} else if strings.EqualFold(kv.Key, "host") {
 				// Host is :authority, already sent.
+				continue
+			} else if kv.Key == ":protocol" {
+				// tamamo: a pseudo-header, sent above (a CONNECT's) or not at all
 				continue
 			} else if strings.EqualFold(kv.Key, "connection") || strings.EqualFold(kv.Key, "proxy-connection") ||
 				strings.EqualFold(kv.Key, "transfer-encoding") || strings.EqualFold(kv.Key, "upgrade") ||
@@ -2901,9 +3066,31 @@ func (cc *ClientConn) forgetStreamID(id uint32) {
 	}
 }
 
+// peerEndedStream (tamamo): streamByID(id, true) for the server's END_STREAM,
+// which marks the stream peerEnded as it is done (bodyStopped). A tunnel whose
+// END_STREAM this side has not sent stays: half-closed (remote) (RFC 9113 5.1), it
+// still sends DATA (a WebSocket's closing frame) and takes the server's
+// WINDOW_UPDATEs, and is done once its END_STREAM goes out (writeRequestBody) or
+// its response body is closed.
+func (cc *ClientConn) peerEndedStream(id uint32) *clientStream {
+	cc.mu.Lock()
+	defer cc.mu.Unlock()
+	if cs := cc.streams[id]; cs != nil {
+		cs.peerEnded = true
+		if cs.tunnel && !cs.sentEndStream {
+			return cs
+		}
+	}
+	return cc.streamByIDLocked(id, true)
+}
+
 func (cc *ClientConn) streamByID(id uint32, andRemove bool) *clientStream {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
+	return cc.streamByIDLocked(id, andRemove)
+}
+
+func (cc *ClientConn) streamByIDLocked(id uint32, andRemove bool) *clientStream {
 	cs := cc.streams[id]
 	if andRemove && cs != nil && !cc.closed {
 		cc.lastActive = time.Now()
@@ -3099,6 +3286,9 @@ func (rl *clientConnReadLoop) cleanup() {
 	for cs := range cc.unsent {
 		cc.refuseLocked(cs, headersNotWritten{err: err, resend: resend})
 	}
+	if !cc.seenSettings {
+		close(cc.seenSettingsChan) // tamamo: no SETTINGS frame will come
+	}
 	cc.cond.Broadcast()
 	cc.mu.Unlock()
 }
@@ -3212,6 +3402,9 @@ func (rl *clientConnReadLoop) processHeaders(f *MetaHeadersFrame) error {
 	}
 	if f.StreamEnded() {
 		cs.gotEndStream = true
+		cc.mu.Lock()
+		cs.peerEnded = true // tamamo: before the stream is done (bodyStopped)
+		cc.mu.Unlock()
 		// Issue 20521: If the stream has ended, streamByID() causes
 		// clientStream.done to be closed, which causes the request's bodyWriter
 		// to be closed with an errStreamClosed, which may be received by
@@ -3363,6 +3556,12 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 		}
 	}
 
+	if cs.tunnel && res.StatusCode/100 == 2 {
+		// tamamo: the stream of a successful CONNECT carries the tunnel: its
+		// Content-Length is ignored (RFC 9110 9.3.6)
+		res.ContentLength = -1
+	}
+
 	if streamEnded || isHead {
 		res.Body = noBody
 
@@ -3376,7 +3575,8 @@ func (rl *clientConnReadLoop) handleResponse(cs *clientStream, f *MetaHeadersFra
 
 	// Make the behavior similar to http1. If DisableCompression is true,
 	// requestedGzip will be set to false
-	if !cs.cc.t.DisableCompression {
+	// tamamo: not a tunnel's: its bytes are the tunnel's (a WebSocket's frames)
+	if !cs.cc.t.DisableCompression && !cs.tunnel {
 		res.Body = http.DecompressBody(res)
 	}
 
@@ -3519,10 +3719,18 @@ func (b transportResponseBody) Close() error {
 	serverSentStreamEnd := cs.bufPipe.Err() == io.EOF
 	unread := cs.bufPipe.Len()
 
-	if unread > 0 || !serverSentStreamEnd {
-		cc.mu.Lock()
-		if !serverSentStreamEnd {
-			cs.didReset = true
+	cc.mu.Lock()
+	// tamamo: a tunnel whose server ended its side first is reset too unless this
+	// side's END_STREAM goes out (bodyStopped), as x/net's cleanupWriteRequest: the
+	// server would keep the stream half-closed otherwise
+	halfOpen := serverSentStreamEnd && cs.tunnel && !cs.sentEndStream
+	if unread > 0 || !serverSentStreamEnd || halfOpen {
+		// tamamo: one RST_STREAM (resetStream, cancelStream), none back to the
+		// server's
+		sendReset := false
+		if !serverSentStreamEnd || halfOpen {
+			sendReset = !cs.didReset && !cs.sentReset && !cs.peerResetLocked()
+			cs.didReset, cs.sentReset = true, true
 		}
 		// Return connection-level flow control.
 		if unread > 0 {
@@ -3531,7 +3739,7 @@ func (b transportResponseBody) Close() error {
 		// tamamo: queued under mu, after the stream's WINDOW_UPDATEs, and written
 		// without it (frameQueue)
 		cc.queueWrite(func() error {
-			if !serverSentStreamEnd {
+			if sendReset {
 				cc.fr.WriteRSTStream(cs.ID, ErrCodeCancel)
 			}
 			if unread > 0 {
@@ -3539,8 +3747,8 @@ func (b transportResponseBody) Close() error {
 			}
 			return nil
 		}, false)
-		cc.mu.Unlock()
 	}
+	cc.mu.Unlock()
 
 	cs.bufPipe.BreakWithError(errClosedResponseBody)
 	cc.forgetStreamID(cs.ID)
@@ -3550,7 +3758,12 @@ func (b transportResponseBody) Close() error {
 
 func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 	cc := rl.cc
-	cs := cc.streamByID(f.StreamID, f.StreamEnded())
+	var cs *clientStream
+	if f.StreamEnded() {
+		cs = cc.peerEndedStream(f.StreamID)
+	} else {
+		cs = cc.streamByID(f.StreamID, false)
+	}
 	data := f.Data()
 	if cs == nil {
 		cc.mu.Lock()
@@ -3578,6 +3791,22 @@ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
 			// tamamo: the read loop waits for no write (frameQueue)
 			cc.queueWrite(func() error { return cc.fr.WriteWindowUpdate(0, uint32(f.Length)) }, false)
 		}
+
+		return nil
+	}
+	if cs.gotEndStream {
+		// tamamo: a tunnel kept after the server's END_STREAM (peerEndedStream):
+		// a frame of the server's after it is a stream error STREAM_CLOSED (RFC
+		// 9113 5.1); its data is the connection's window again
+		cc.logf("protocol error: received DATA after END_STREAM")
+		if f.Length > 0 {
+			cc.mu.Lock()
+			cc.inflow.add(int32(f.Length))
+			cc.mu.Unlock()
+			cc.queueWrite(func() error { return cc.fr.WriteWindowUpdate(0, uint32(f.Length)) }, false)
+		}
+		cs.resetStream(ErrCodeStreamClosed, errStreamClosed)
+		cc.forgetStreamID(cs.ID)
 
 		return nil
 	}
@@ -3778,6 +4007,12 @@ func (rl *clientConnReadLoop) processSettings(f *SettingsFrame) error {
 			if err := s.Valid(); err != nil {
 				return err
 			}
+			// tamamo: as x/net, only the first SETTINGS frame counts (RFC 8441
+			// lets a server enable it later, never disable it; a request that
+			// waited for the first frame would see another answer than one after)
+			if !cc.seenSettings {
+				cc.extendedConnectAllowed = s.Val == 1
+			}
 		default:
 			// TODO(bradfitz): handle more settings?
 			cc.vlogf("Unhandled Setting: %v", s)
@@ -3787,6 +4022,11 @@ func (rl *clientConnReadLoop) processSettings(f *SettingsFrame) error {
 	})
 	if err != nil {
 		return err
+	}
+
+	if !cc.seenSettings { // tamamo: the server's first SETTINGS frame
+		cc.seenSettings = true
+		close(cc.seenSettingsChan)
 	}
 
 	// tamamo: the read loop waits for no write; queued under mu, after the HEADERS

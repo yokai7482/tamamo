@@ -5,9 +5,12 @@
 // Session.websocket() opens the connection as the session's browser opens it: a new
 // connection of the session (its proxy, ClientHello, TLS session cache, certificate pins
 // and cookie jar) with ALPN http/1.1 only (Chromium, Safari, okhttp), or (Firefox) with the
-// profile's ALPN, again with http/1.1 only when the server selects HTTP/2. The handshake
-// carries the browser's headers in its order (native/websocket.go writes them); the frames
-// are built and parsed here, the native side moves the bytes.
+// profile's ALPN, again with http/1.1 only when the server selects HTTP/2 without allowing
+// WebSocket over it. A wss:// WebSocket of Chrome and Firefox goes over HTTP/2 (RFC 8441)
+// when the server allows it: Chrome on an HTTP/2 connection the session has, Firefox also
+// on the one it opens; the handshake is then an extended CONNECT answered with 200. The
+// handshake carries the browser's headers in its order (native/websocket.go writes them);
+// the frames are built and parsed here, the native side moves the bytes.
 //
 // Threads: tamamo_ws_connect and tamamo_ws_write run in the shared pool (lib/threads.js),
 // tamamo_ws_read in a thread of the WebSocket's own (a read blocks up to a second), so a
@@ -915,7 +918,7 @@ class WebSocket {
   /** The URL as given. */
   get url() { return this._conn.url; }
 
-  /** The handshake's 101 (headers, cookies, connectionInfo). */
+  /** The handshake's 101, or its 200 over HTTP/2 (headers, cookies, connectionInfo). */
   get response() { return this._conn.response; }
 
   /** The subprotocol the server selected, or null. */
@@ -1120,7 +1123,10 @@ async function connect(session, url, options = {}) {
   }
   payload.requestId = handle.id;
   payload.wsHeaders = wsHeaders;
-  payload.wsAlpn = family(session) === 'firefox' ? 'firefox' : 'h1';
+  const browser = family(session);
+  payload.wsAlpn = browser === 'firefox' ? 'firefox' : 'h1';
+  // wss:// without forceHttp1: over HTTP/2 when the server allows it (native/websocket.go)
+  if (browser === 'chrome' || browser === 'firefox') payload.wsH2 = browser;
   payload.jar = session._cookies.snapshot();
 
   session._inflight.set(handle.id, handle);
@@ -1155,7 +1161,11 @@ async function connect(session, url, options = {}) {
   const response = parseResponse(result, null, url, elapsed, 'GET');
   response.connectionInfo = result.connectionInfo || null;
   response.requestId = handle.id;
-  response._request = { method: 'GET', url: result.target || url, headers: wsHeaders.map((h) => [...h]), body: null };
+  // RFC 8441: an extended CONNECT, answered with 200 and without Upgrade, Connection and
+  // Sec-WebSocket-Accept; requestHeaders are its fields as they went out
+  const h2 = result.usedProtocol === 'HTTP/2.0';
+  const sent = h2 ? (result.requestHeaders || []) : wsHeaders;
+  response._request = { method: h2 ? 'CONNECT' : 'GET', url: result.target || url, headers: sent.map((h) => [...h]), body: null };
 
   const refuse = (message) => {
     if (nativeWs !== null) nativeWs.close();
@@ -1163,18 +1173,20 @@ async function connect(session, url, options = {}) {
       kind: 'websocket_handshake', stage: 'websocket', method: 'GET', url: safeUrl(url), requestId: handle.id, response,
     });
   };
-  if (response.status !== 101 || nativeWs === null) {
+  if (response.status !== (h2 ? 200 : 101) || nativeWs === null) {
     throw refuse(`the server answered the WebSocket handshake with ${response.status}`);
   }
   const header = (name) => response.headers.get(name) || null;
-  if ((header('upgrade') || '').toLowerCase() !== 'websocket') {
-    throw refuse(`Upgrade: ${pyRepr(header('upgrade'))} instead of websocket`);
+  if (!h2) {
+    if ((header('upgrade') || '').toLowerCase() !== 'websocket') {
+      throw refuse(`Upgrade: ${pyRepr(header('upgrade'))} instead of websocket`);
+    }
+    if (!(header('connection') || '').split(',').map((t) => t.trim().toLowerCase()).includes('upgrade')) {
+      throw refuse(`Connection: ${pyRepr(header('connection'))} without upgrade`);
+    }
+    const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
+    if (header('sec-websocket-accept') !== accept) throw refuse('Sec-WebSocket-Accept does not match the key');
   }
-  if (!(header('connection') || '').split(',').map((t) => t.trim().toLowerCase()).includes('upgrade')) {
-    throw refuse(`Connection: ${pyRepr(header('connection'))} without upgrade`);
-  }
-  const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
-  if (header('sec-websocket-accept') !== accept) throw refuse('Sec-WebSocket-Accept does not match the key');
   const protocol = header('sec-websocket-protocol');
   if (protocol !== null && !subprotocols.includes(protocol)) {
     throw refuse(`the server selected the subprotocol ${pyRepr(protocol)}, which was not offered`);

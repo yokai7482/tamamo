@@ -367,7 +367,7 @@ export class CookieJar implements Iterable<JarCookie> {
 
 export class WebSocket implements AsyncIterable<string | Buffer> {
   readonly url: string;
-  /** The handshake's 101 response. */
+  /** The handshake's 101 response, or its 200 over HTTP/2 (RFC 8441). */
   readonly response: Response;
   readonly subprotocol: string | null;
   readonly extensions: string | null;
