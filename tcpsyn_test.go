@@ -28,6 +28,7 @@ func TestTCPSynOption(t *testing.T) {
 		{"chrome_160", "profile", "windows"},
 		{"safari_ios_26_0", "Profile", "ios"},
 		{"chrome_160", " LINUX ", "linux"},
+		{"chrome_160", "\tMacOS\r\n", "macos"},
 		{"okhttp4_android_13", "profile", "android"},
 		{"chrome_160", "-", ""}, // "-": no WithTCPSyn
 	} {
@@ -56,6 +57,12 @@ func TestTCPSynOption(t *testing.T) {
 	}{
 		{[]Option{WithTCPSyn("bsd")}, "tcp_syn must be 'profile', one of android, ios, linux, macos, windows"},
 		{[]Option{WithTCPSyn(" ")}, "tcp_syn must be 'profile', one of"},
+		// Python and Node.js refuse these too: only space, tab, CR and LF are trimmed and
+		// only A-Z lowered (strings.ToLower would make U+0130 an "i")
+		{[]Option{WithTCPSyn("WİNDOWS")}, "tcp_syn must be 'profile', one of"},
+		{[]Option{WithTCPSyn("\ufeffprofile")}, "tcp_syn must be 'profile', one of"},
+		{[]Option{WithTCPSyn("\x1cprofile")}, "tcp_syn must be 'profile', one of"},
+		{[]Option{WithTCPSyn("\u00a0linux")}, "tcp_syn must be 'profile', one of"},
 		{[]Option{WithTCPSyn("windows"), WithProxy("http://127.0.0.1:9")}, "needs a direct connection"},
 		{[]Option{WithJA3(CustomTLS{JA3: "771,4865,0,29,0"}), WithTCPSyn("profile")}, "tcp_syn='profile' needs a client_identifier"},
 	} {

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -19,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -434,7 +436,7 @@ func TestSynDivertOwner(t *testing.T) {
 		{synPacket(5000, 7)[:30], nil}, // too short
 		{nil, nil},
 	} {
-		if got := d.owner(tc.pkt); got != tc.want {
+		if got, _ := d.owner(tc.pkt); got != tc.want {
 			t.Errorf("packet %d: the wrong attempt", i)
 		}
 	}
@@ -541,6 +543,219 @@ func TestSynDivertForward(t *testing.T) {
 	d.forward(again, addr, w)
 	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], again) {
 		t.Errorf("the SYN sent again: %d packets", len(w.pkts))
+	}
+}
+
+// The reviewer's probe: a dial cancelled right after ConnectEx. Go closes the socket
+// before anything read its port, and its SYN waits in the handle. Released with its port
+// unknown, the attempt makes the handle drop every SYN that no attempt sent, for
+// synSettleWait: that SYN does not leave as this host's. Another handle is unaffected.
+func TestSynDivertUnknownPort(t *testing.T) {
+	addr := new([winDivertAddressSize]byte)
+	conn := loopbackConn(t)
+	port := conn.LocalAddr().(*net.TCPAddr).Port
+	rc, err := conn.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close() // before its port was read
+	ended := &winSynAttempt{conn: rc, dial: &synDial{}}
+	live := testAttempt(6000, false) // another dial to the address keeps the handle open
+	d := &synDivert{attempts: map[*winSynAttempt]struct{}{ended: {}, live: {}}, live: 2}
+	ended.div, live.div = d, d
+	ended.release()
+	if ended.localPort() != 0 {
+		t.Fatal("the port of a closed socket was read")
+	}
+	w := &fakeSender{}
+	d.forward(kernelSyn(port), addr, w)
+	if len(w.pkts) != 0 {
+		t.Errorf("the queued SYN of the ended attempt (port %d) went out unchanged", port)
+	}
+	// another program's SYN to the address meanwhile: dropped too (its kernel sends it again)
+	d.forward(kernelSyn(port+1), addr, w)
+	if len(w.pkts) != 0 {
+		t.Error("a SYN that no attempt sent went out while the handle is blind")
+	}
+
+	// the handle of another address, with an attempt of its own: unaffected
+	other := &synDivert{attempts: map[*winSynAttempt]struct{}{testAttempt(6001, false): {}}, live: 1}
+	pkt := kernelSyn(7000)
+	copy(pkt[16:20], []byte{203, 0, 113, 9})
+	other.forward(pkt, addr, w)
+	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], pkt) {
+		t.Errorf("another address's SYN from another port: %d packets", len(w.pkts))
+	}
+
+	// synSettleWait after the release: another program's SYNs go out again
+	synDiverts.Lock()
+	if ended.blindUntil.After(time.Now().Add(synSettleWait)) || ended.blindUntil.Before(time.Now()) {
+		t.Errorf("blind until %v, want up to %v from the release", ended.blindUntil, synSettleWait)
+	}
+	ended.blindUntil = time.Now().Add(-time.Millisecond)
+	synDiverts.Unlock()
+	again := kernelSyn(port + 1)
+	d.forward(again, addr, w)
+	if len(w.pkts) != 2 || !bytes.Equal(w.pkts[1], again) {
+		t.Errorf("after synSettleWait: %d packets", len(w.pkts))
+	}
+
+	// the last attempt released, the handle closes: settle can take synSettleWait, and the
+	// drain after it still forwards what the driver holds, the ended attempt's SYN too
+	synDiverts.Lock()
+	d.closing = true
+	synDiverts.Unlock()
+	d.forward(kernelSyn(port), addr, w)
+	if len(w.pkts) != 2 {
+		t.Errorf("the ended attempt's SYN went out unchanged in the closing handle's drain")
+	}
+}
+
+// sockConn: a syscall.RawConn of a socket made here (bound or not when the test says).
+type sockConn struct{ fd syscall.Handle }
+
+func (c *sockConn) Control(f func(fd uintptr)) error    { f(uintptr(c.fd)); return nil }
+func (c *sockConn) Read(f func(fd uintptr) bool) error  { return errors.ErrUnsupported }
+func (c *sockConn) Write(f func(fd uintptr) bool) error { return errors.ErrUnsupported }
+
+// A socket not bound yet when its dial ended: the handle is blind until its port is
+// read; pending (which settle polls) reads it, and the blindness ends.
+func TestSynDivertPortLearned(t *testing.T) {
+	addr := new([winDivertAddressSize]byte)
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM, syscall.IPPROTO_TCP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Closesocket(fd)
+	ended := &winSynAttempt{conn: &sockConn{fd: fd}, dial: &synDial{}}
+	live := testAttempt(6000, false)
+	d := &synDivert{attempts: map[*winSynAttempt]struct{}{ended: {}, live: {}}, live: 2}
+	ended.div, live.div = d, d
+	ended.release()
+	w := &fakeSender{}
+	d.forward(kernelSyn(9999), addr, w)
+	if len(w.pkts) != 0 {
+		t.Error("a SYN that no attempt sent went out while the port of an ended attempt is not known")
+	}
+	// Go binds the socket inside its connect
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if !ended.pending() {
+		t.Error("a socket bound and not connected is not pending")
+	}
+	port := int(ended.port.Load())
+	if port == 0 {
+		t.Fatal("pending did not keep the port")
+	}
+	other := kernelSyn(9999)
+	d.forward(other, addr, w)
+	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], other) {
+		t.Errorf("another program's SYN once the port is known: %d packets", len(w.pkts))
+	}
+	// the ended attempt's own SYN: dropped
+	d.forward(kernelSyn(port), addr, w)
+	if len(w.pkts) != 1 {
+		t.Error("the SYN of the ended attempt went out")
+	}
+}
+
+// A junction to another drive: the drive of the files themselves is checked, not only the
+// drive of TAMAMO_WINDIVERT.
+func TestLoadWinDivertChecksFinalDrive(t *testing.T) {
+	winDivertLoad.Lock()
+	loaded := winDivertLoad.api != nil
+	winDivertLoad.Unlock()
+	if loaded {
+		t.Skip("WinDivert is already loaded in this process")
+	}
+	dir := t.TempDir()
+	target, link := filepath.Join(dir, "real"), filepath.Join(dir, "link")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"WinDivert.dll", "WinDivert64.sys"} {
+		if err := os.WriteFile(filepath.Join(target, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out, err := exec.Command("cmd", "/c", "mklink", "/J", link, target).CombinedOutput(); err != nil {
+		t.Skipf("mklink /J: %v %s", err, out)
+	}
+	// the real volume of a file in TEMP: a fixed drive
+	if root, err := volumeRoot(filepath.Join(target, "WinDivert.dll")); err != nil || driveKind(root) != "" {
+		t.Fatalf("the volume of %s: %q %v (%s)", target, root, err, driveKind(root))
+	}
+	// the junction's target as if on a drive letter that names no drive (a USB stick taken out)
+	free := ""
+	if drives, err := windows.GetLogicalDrives(); err == nil {
+		for c := 'Z'; c >= 'D'; c-- {
+			if drives&(1<<(c-'A')) == 0 {
+				free = string(c) + `:\`
+				break
+			}
+		}
+	}
+	if free == "" {
+		t.Skip("no free drive letter")
+	}
+	root := volumeRoot
+	volumeRoot = func(path string) (string, error) {
+		if strings.HasPrefix(strings.ToLower(path), strings.ToLower(target)+`\`) {
+			return free, nil
+		}
+		return root(path)
+	}
+	t.Cleanup(func() { volumeRoot = root })
+	t.Setenv("TAMAMO_WINDIVERT", link)
+	_, err := loadWinDivert()
+	if err == nil || !strings.Contains(err.Error(), "must be on a local drive; the drive of WinDivert.dll, past links, is not a fixed drive") {
+		t.Errorf("a junction to another drive: %v", err)
+	} else if strings.Contains(err.Error(), dir) {
+		t.Errorf("the error names the path: %v", err)
+	}
+	if err := os.Remove(filepath.Join(target, "WinDivert.dll")); err != nil {
+		t.Errorf("the files were not let go: %v", err)
+	}
+}
+
+// ERROR_ACCESS_DENIED from the namespace of a process whose token has the Administrators
+// group: reported as it is, not kept as errNotAdministrator.
+func TestProcessPriorityAccessDenied(t *testing.T) {
+	c := &winDivertPriorityClaim
+	c.Lock()
+	if c.mutex != 0 {
+		c.Unlock()
+		t.Skip("this process has claimed its priority")
+	}
+	savedErr, savedNS := c.err, c.namespace
+	c.err, c.namespace = nil, 0
+	c.Unlock()
+	isAdmin, open := tokenIsAdmin, openNamespace
+	tokenIsAdmin = func(*windows.SID) (bool, error) { return true, nil }
+	openNamespace = func(string, *windows.SID, *windows.SecurityAttributes) (windows.Handle, error) {
+		return 0, windows.ERROR_ACCESS_DENIED
+	}
+	t.Cleanup(func() {
+		tokenIsAdmin, openNamespace = isAdmin, open
+		c.Lock()
+		c.err, c.namespace = savedErr, savedNS
+		c.Unlock()
+	})
+	_, err := processPriority()
+	if err == nil || err == errNotAdministrator || !strings.Contains(err.Error(), "the WinDivert priority of this process") {
+		t.Errorf("an administrator's access denied: %v", err)
+	}
+	c.Lock()
+	kept := c.err
+	c.Unlock()
+	if kept != nil {
+		t.Errorf("kept for the process: %v", kept)
+	}
+	// the token without the group: errNotAdministrator, kept
+	tokenIsAdmin = func(*windows.SID) (bool, error) { return false, nil }
+	if _, err := processPriority(); err != errNotAdministrator {
+		t.Errorf("not an administrator: %v", err)
 	}
 }
 

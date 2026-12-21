@@ -20,11 +20,16 @@ package native
 // while a dial to it runs: the dials to one address share it, and each SYN goes to the
 // attempt whose socket has its source port (and then its sequence number). A SYN of
 // another program to that address is sent on unchanged. A SYN of an attempt whose dial
-// has ended is dropped, not sent as this host's: the handle stays open until the sockets
-// of such attempts are connected or closed (synSettleWait at most), and an attempt whose
-// SYN the handle has not seen keeps the first SYN from its port for synRetransmitWindow,
-// so a SYN that another program sends from that port in that time is dropped once (and
-// then sent again by its kernel).
+// has ended is dropped, not sent as this host's, while the handle is open: it stays open
+// while an attempt to the address dials, and after the last one until the sockets of the
+// ended attempts are connected or closed (synSettleWait at most) and the SYNs already
+// taken are handled. Meanwhile an ended attempt whose SYN the handle has not seen takes
+// the first SYN from its port (synRetransmitWindow at most), so a SYN that another
+// program sends from that port to that address then is dropped once (and sent again by
+// its kernel). An ended attempt whose port was never read (its socket closed first) may
+// have left its SYN in the handle: for synSettleWait after its release, and while the
+// handle closes, every SYN to the address that no attempt sent is dropped, another
+// program's too.
 
 import (
 	"context"
@@ -128,6 +133,12 @@ func loadWinDivert() (*winDivertAPI, error) {
 		windows.CloseHandle(sys)
 		return nil, err
 	}
+	// the files themselves, past links and junctions: a junction on C: can lead to a USB stick
+	for _, f := range [...]struct{ name, path string }{{"WinDivert.dll", final}, {"WinDivert64.sys", sysFinal}} {
+		if err := fixedVolume(f.name, f.path); err != nil {
+			return fail(err)
+		}
+	}
 	// adminOnly checks the directories of WinDivert.dll, so they must be the driver's too
 	if !strings.EqualFold(filepath.Dir(sysFinal), filepath.Dir(final)) {
 		return fail(synErrorf("WinDivert64.sys is a link to another directory; put the file itself next to WinDivert.dll"))
@@ -170,19 +181,59 @@ func localDrive(path string) string {
 
 // fixedDrive: nil when drive ("C:") is a fixed local drive, not a mapped network drive.
 func fixedDrive(drive string) error {
-	root, err := windows.UTF16PtrFromString(drive + `\`)
+	if kind := driveKind(drive + `\`); kind != "" {
+		return synErrorf("TAMAMO_WINDIVERT must be on a local drive; %s is %s", drive, kind)
+	}
+	return nil
+}
+
+// driveKind: "" when root ("C:\", or a folder that a volume is mounted on) is a fixed
+// drive as Windows reports it (a USB disk can report one too); what it is otherwise.
+func driveKind(root string) string {
+	p, err := windows.UTF16PtrFromString(root)
 	if err != nil {
-		return synErrorf("TAMAMO_WINDIVERT: %v", err)
+		return "not a drive"
 	}
-	switch windows.GetDriveType(root) {
+	switch windows.GetDriveType(p) {
 	case windows.DRIVE_FIXED:
-		return nil
+		return ""
 	case windows.DRIVE_REMOTE:
-		return synErrorf("TAMAMO_WINDIVERT must be on a local drive; %s is a network drive", drive)
+		return "a network drive"
 	case windows.DRIVE_REMOVABLE:
-		return synErrorf("TAMAMO_WINDIVERT must be on a local drive; %s is a removable drive", drive)
+		return "a removable drive"
 	}
-	return synErrorf("TAMAMO_WINDIVERT must be on a local drive; %s is not a fixed drive", drive)
+	return "not a fixed drive"
+}
+
+// volumeRoot: the root of the volume of path ("C:\", or the folder it is mounted on); a
+// variable for the tests.
+var volumeRoot = func(path string) (string, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return "", err
+	}
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	if err := windows.GetVolumePathName(p, &buf[0], uint32(len(buf))); err != nil {
+		return "", err
+	}
+	return windows.UTF16ToString(buf), nil
+}
+
+// fixedVolume: nil when the file name, at its own path (links resolved, from
+// openPinned), is on a fixed local drive. The error names neither path: a folder that a
+// volume is mounted on can hold the user name.
+func fixedVolume(name, path string) error {
+	if localDrive(path) == "" {
+		return synErrorf("TAMAMO_WINDIVERT must be on a local drive; %s, past links, is on a volume without a drive letter", name)
+	}
+	root, err := volumeRoot(path)
+	if err != nil {
+		return synErrorf("the drive of %s: %v", name, err)
+	}
+	if kind := driveKind(root); kind != "" {
+		return synErrorf("TAMAMO_WINDIVERT must be on a local drive; the drive of %s, past links, is %s", name, kind)
+	}
+	return nil
 }
 
 // withoutPath: err without the path that os puts in it (a path can hold the user name).
@@ -375,6 +426,12 @@ var (
 // enabled; the driver refuses it as well.
 var errNotAdministrator = synErrorf("access denied; the driver needs a process that runs as administrator")
 
+// The token check and the namespace of processPriority (variables for the tests).
+var (
+	tokenIsAdmin  = func(admins *windows.SID) (bool, error) { return windows.Token(0).IsMember(admins) }
+	openNamespace = privateNamespace
+)
+
 // winDivertPriorityClaim: the priority of this process's handles, once claimed.
 var winDivertPriorityClaim struct {
 	sync.Mutex
@@ -403,7 +460,8 @@ func processPriority() (int16, error) {
 	if err != nil {
 		return 0, synErrorf("the WinDivert priority of this process: %v", err)
 	}
-	if member, err := windows.Token(0).IsMember(admins); err == nil && !member {
+	// the token's groups do not change while the process runs: a missing one is kept
+	if member, err := tokenIsAdmin(admins); err == nil && !member {
 		c.err = errNotAdministrator
 		return 0, c.err
 	}
@@ -412,11 +470,10 @@ func processPriority() (int16, error) {
 		return 0, synErrorf("the WinDivert priority of this process: %v", err)
 	}
 	if c.namespace == 0 {
-		ns, err := privateNamespace(winDivertNamespace, admins, sa)
-		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			c.err = errNotAdministrator
-			return 0, c.err
-		}
+		// ERROR_ACCESS_DENIED here, with the group enabled or not known, has another cause
+		// (a namespace object of that name made by someone else, a restricted token): it is
+		// reported as it is, and the next session tries again
+		ns, err := openNamespace(winDivertNamespace, admins, sa)
 		if err != nil {
 			return 0, synErrorf("the WinDivert priority of this process: %v", err)
 		}
@@ -572,7 +629,9 @@ func (w *winDivertAPI) checksum(pkt []byte, addr *[winDivertAddressSize]byte) er
 // synDivert: one handle, the SYNs to one address, shared by the attempts that dial it.
 // An attempt stays in attempts after its dial has ended (released) while a SYN of it may
 // still come, so that the handle drops that SYN: until its socket is connected or closed
-// once its SYN was seen, otherwise for synRetransmitWindow (or until it drops one).
+// once its SYN was seen, otherwise for synRetransmitWindow (or until it drops one). One
+// whose port is not known keeps the handle blind (blindUntil) for synSettleWait, and
+// while the handle closes.
 type synDivert struct {
 	key      string
 	h        uintptr // once ready, unless err
@@ -595,15 +654,19 @@ var synDiverts = struct {
 type winSynAttempt struct {
 	api      *winDivertAPI
 	conn     syscall.RawConn // the socket, through Control: only while it is open
+	dst      netip.AddrPort  // the address it dials
 	target   synTarget
 	dial     *synDial
 	div      *synDivert
 	released atomic.Bool // its dial has ended
 	expires  time.Time   // once released, under synDiverts: when it leaves attempts
-	port     atomic.Int32
-	seq      uint32 // the sequence number of its SYN, once seqKnown (under synDiverts)
-	seqKnown bool
-	sent     atomic.Bool
+	// once released with its port not known, under synDiverts: until then a SYN that no
+	// attempt sent may be its own, from a socket that closed before its port was read
+	blindUntil time.Time
+	port       atomic.Int32
+	seq        uint32 // the sequence number of its SYN, once seqKnown (under synDiverts)
+	seqKnown   bool
+	sent       atomic.Bool
 }
 
 func synFilter(dst netip.AddrPort) string {
@@ -684,9 +747,11 @@ func (a *winSynAttempt) divert(ctx context.Context, dst netip.AddrPort) error {
 
 // release: a's dial has ended; the last attempt to an address closes its handle. An
 // attempt whose SYN the handle has seen leaves attempts once its socket is connected or
-// closed: it sends no SYN after that.
+// closed: it sends no SYN after that. One with a socket whose port is still not known
+// (closed before it was read, or not bound yet) may have sent a SYN that owner cannot
+// tell from another program's: for synSettleWait, the handle drops those (forward).
 func (a *winSynAttempt) release() {
-	a.localPort() // the port of a socket still open (the dial's connection), for finish
+	// the port of a socket still open (the dial's connection, for finish), read with it
 	pending := a.pending()
 	synDiverts.Lock()
 	d := a.div
@@ -698,7 +763,11 @@ func (a *winSynAttempt) release() {
 	if a.seqKnown && !pending {
 		delete(d.attempts, a)
 	} else {
-		a.expires = time.Now().Add(synRetransmitWindow)
+		now := time.Now()
+		a.expires = now.Add(synRetransmitWindow)
+		if a.conn != nil && a.port.Load() == 0 {
+			a.blindUntil = now.Add(synSettleWait)
+		}
 	}
 	d.live--
 	last := d.live == 0 && !d.closing
@@ -769,52 +838,56 @@ func (d *synDivert) broke(err error) {
 	go d.close()
 }
 
-// localPort: the socket's port, kept once known (0: not known, and the socket closed).
+// localPort: the socket's port, kept once known (0: not known: not bound yet, or the
+// socket closed before it was read).
 func (a *winSynAttempt) localPort() int {
 	if p := a.port.Load(); p != 0 {
 		return int(p)
 	}
-	if a.conn == nil {
-		return 0
-	}
-	port := 0
-	// Control runs only while the socket is open, and keeps it open meanwhile: never
-	// on a handle number that another socket has by now
-	a.conn.Control(func(fd uintptr) {
-		sa, err := syscall.Getsockname(syscall.Handle(fd))
-		if err != nil {
-			return
-		}
-		switch s := sa.(type) {
-		case *syscall.SockaddrInet4:
-			port = s.Port
-		case *syscall.SockaddrInet6:
-			port = s.Port
-		}
-	})
-	if port != 0 {
-		a.port.Store(int32(port))
-	}
-	return port
+	a.probe()
+	return int(a.port.Load())
 }
 
-// pending: a's socket is open and not connected, so it can still send a SYN.
-func (a *winSynAttempt) pending() bool {
+// pending: a's socket is open and not connected, so it can still send a SYN. It reads
+// and keeps the port too (settle polls it while the socket is still open).
+func (a *winSynAttempt) pending() bool { return a.probe() }
+
+// probe: in one Control, a's local port, kept once the socket is bound (Go binds it
+// inside its connect, after ControlContext), and whether the socket is open and not
+// connected. Control runs only while the socket is open, and keeps it open meanwhile:
+// never on a handle number that another socket has by now.
+func (a *winSynAttempt) probe() (pending bool) {
 	if a.conn == nil {
 		return false
 	}
-	pending := false
+	known := a.port.Load() != 0
+	port := 0
 	if err := a.conn.Control(func(fd uintptr) {
+		if !known {
+			if sa, err := syscall.Getsockname(syscall.Handle(fd)); err == nil {
+				switch s := sa.(type) {
+				case *syscall.SockaddrInet4:
+					port = s.Port
+				case *syscall.SockaddrInet6:
+					port = s.Port
+				}
+			}
+		}
 		// a connected socket has a peer once Go has set SO_UPDATE_CONNECT_CONTEXT
 		_, err := syscall.Getpeername(syscall.Handle(fd))
 		pending = err != nil
 	}); err != nil {
 		return false // closed
 	}
+	if port != 0 {
+		a.port.Store(int32(port))
+	}
 	return pending
 }
 
 func (a *winSynAttempt) rewritten() bool { return a.sent.Load() }
+
+func (a *winSynAttempt) remote() netip.AddrPort { return a.dst }
 
 // fail: a's SYN cannot go out as the target's: the dial reports err, and its connect
 // is cancelled rather than left to time out.
@@ -849,10 +922,16 @@ type synSender interface {
 
 // forward: a SYN that the handle took, sent on as the target's when an attempt that
 // still dials sent it, unchanged when no attempt did (another program's), dropped when
-// the attempt's dial has ended.
+// the attempt's dial has ended, and dropped too, when no attempt sent it, while the
+// handle is blind (a released attempt's port was never read).
 func (d *synDivert) forward(pkt []byte, addr *[winDivertAddressSize]byte, w synSender) {
-	a := d.owner(pkt)
+	a, blind := d.owner(pkt)
 	if a == nil {
+		if blind {
+			// it may be the SYN of an ended attempt whose socket closed before its port
+			// was read; another program's SYN is sent again by its kernel
+			return
+		}
 		w.sendPacket(d.h, pkt, addr) // another program's SYN
 		return
 	}
@@ -887,30 +966,35 @@ func (d *synDivert) forward(pkt []byte, addr *[winDivertAddressSize]byte, w synS
 // port, and after the first one also by the sequence number, which a retransmission
 // keeps and a new connection from the same port does not. Each SYN reads the port of
 // every attempt not known yet, while their sockets are open; released attempts whose
-// time is up leave attempts.
-func (d *synDivert) owner(pkt []byte) *winSynAttempt {
+// time is up leave attempts. blind: a released attempt's port is still not known and
+// its blindUntil has not passed, or the handle closes (settle, then the drain of what
+// the driver still holds, close), so a SYN that no attempt sent may be its own.
+func (d *synDivert) owner(pkt []byte) (found *winSynAttempt, blind bool) {
 	if len(pkt) < 1 {
-		return nil
+		return nil, false
 	}
 	ipLen := 40
 	if pkt[0]>>4 == 4 {
 		ipLen = int(pkt[0]&0x0f) * 4
 	}
 	if len(pkt) < ipLen+20 {
-		return nil
+		return nil, false
 	}
 	port := int(binary.BigEndian.Uint16(pkt[ipLen : ipLen+2]))
 	seq := binary.BigEndian.Uint32(pkt[ipLen+4 : ipLen+8])
 	now := time.Now()
 	synDiverts.Lock()
 	defer synDiverts.Unlock()
-	var found *winSynAttempt
 	for a := range d.attempts {
 		if a.released.Load() && now.After(a.expires) {
 			delete(d.attempts, a)
 			continue
 		}
-		if a.localPort() != port || (a.seqKnown && a.seq != seq) {
+		p := a.localPort()
+		if p == 0 && a.released.Load() && !a.blindUntil.IsZero() && (now.Before(a.blindUntil) || d.closing) {
+			blind = true
+		}
+		if p != port || (a.seqKnown && a.seq != seq) {
 			continue
 		}
 		// an attempt that still dials before one that has ended
@@ -921,7 +1005,7 @@ func (d *synDivert) owner(pkt []byte) *winSynAttempt {
 	if found != nil && !found.seqKnown {
 		found.seq, found.seqKnown = seq, true
 	}
-	return found
+	return found, blind
 }
 
 // setSynSockopts: the TTL of every packet of sock and its TCP timestamps, as t's.
@@ -968,7 +1052,7 @@ func (s *tcpSyn) control(ctx context.Context, network, address string, c syscall
 		return optErr
 	}
 	return sd.add(func() (synAttempt, error) {
-		a := &winSynAttempt{api: api, conn: c, target: s.target, dial: sd}
+		a := &winSynAttempt{api: api, conn: c, dst: dst, target: s.target, dial: sd}
 		if err := a.divert(ctx, dst); err != nil {
 			return nil, err
 		}

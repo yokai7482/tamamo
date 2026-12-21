@@ -22,7 +22,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
-	"strings"
+	"net/netip"
 	"sync"
 
 	proxy "golang.org/x/net/proxy"
@@ -76,11 +76,24 @@ func synTargetFrom(rawPayload []byte) (*synTarget, error) {
 	if env.TcpSyn == "" {
 		return nil, nil
 	}
-	t, ok := synTargets[strings.ToLower(env.TcpSyn)]
+	t, ok := synTargets[asciiLower(env.TcpSyn)]
 	if !ok {
 		return nil, fmt.Errorf("tcp_syn: unknown OS %q; expected one of: android, ios, linux, macos, windows", env.TcpSyn)
 	}
 	return &t, nil
+}
+
+// asciiLower: s with A-Z lowered and every other byte kept, as tamamo._tcpSyn and the
+// Node.js tcpSyn lower a value: a non-ASCII letter (U+0130 "İ" among them, which
+// strings.ToLower makes "i") never turns into an OS name.
+func asciiLower(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 // synError: a SYN that cannot be sent as the target's; the connection is not made.
@@ -305,6 +318,8 @@ type synAttempt interface {
 	release()
 	// localPort: the attempt's local port (0: not known)
 	localPort() int
+	// remote: the address it dials (an IPv4 one unmapped, without a zone)
+	remote() netip.AddrPort
 	// rewritten: its SYN went out as the target's (true from just before the send: the
 	// SYN-ACK can come first; a send that fails fails the dial, which finish reads first)
 	rewritten() bool
@@ -312,21 +327,35 @@ type synAttempt interface {
 
 // synDial: the attempts of one DialContext (Happy Eyeballs makes several); the
 // dialer's ControlContext finds it in the context.
+//
+// Locks: mu, then synDiverts (add holds mu while divert waits for a handle, up to
+// synSettleWait and more). errMu is taken with no other lock held and holds none: fail
+// runs on a handle's run goroutine, which must never wait for mu, since every SYN to its
+// address waits in the driver meanwhile.
 type synDial struct {
 	mu       sync.Mutex
 	finished bool
 	attempts []synAttempt
-	err      error // the first SYN that could not be sent as the target's
+
+	errMu sync.Mutex
+	err   error // the first SYN that could not be sent as the target's
 }
 
 type synDialKey struct{}
 
 func (sd *synDial) fail(err error) {
-	sd.mu.Lock()
+	sd.errMu.Lock()
 	if sd.err == nil {
 		sd.err = err
 	}
-	sd.mu.Unlock()
+	sd.errMu.Unlock()
+}
+
+// failure: the error of fail, if any.
+func (sd *synDial) failure() error {
+	sd.errMu.Lock()
+	defer sd.errMu.Unlock()
+	return sd.err
 }
 
 // add: a, unless the dial has returned (a late Happy Eyeballs attempt: refused).
@@ -345,19 +374,26 @@ func (sd *synDial) add(start func() (synAttempt, error)) error {
 }
 
 // finish: every attempt released; conn, if its SYN went out as the target's, or the error.
+// conn is the attempt's with its local port and its remote address: the attempts to
+// another address (Happy Eyeballs) can have the same local port.
 func (sd *synDial) finish(conn net.Conn, err error, network, address string) (net.Conn, error) {
 	sd.mu.Lock()
 	sd.finished = true
-	attempts, synErr := sd.attempts, sd.err
+	attempts := sd.attempts
 	sd.mu.Unlock()
+	synErr := sd.failure()
 	for _, a := range attempts {
 		a.release()
 	}
 	if synErr == nil && conn != nil {
 		rewritten := false
-		if local, ok := conn.LocalAddr().(*net.TCPAddr); ok {
+		local, okLocal := conn.LocalAddr().(*net.TCPAddr)
+		peer, okPeer := conn.RemoteAddr().(*net.TCPAddr)
+		if okLocal && okPeer {
+			dst := peer.AddrPort()
+			dst = netip.AddrPortFrom(dst.Addr().Unmap().WithZone(""), dst.Port())
 			for _, a := range attempts {
-				if a.localPort() == local.Port && a.rewritten() {
+				if a.localPort() == local.Port && a.remote() == dst && a.rewritten() {
 					rewritten = true
 				}
 			}

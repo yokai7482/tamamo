@@ -478,7 +478,7 @@ class _Transfer:
         if args.cert: options["cert"] = (args.cert, args.key) if args.key else args.cert
         if args.resolve: options["resolve"] = _resolveMap(args.resolve)
         if args.doh_url: options["dns"] = args.doh_url
-        if args.tcp_syn: options["tcp_syn"] = args.tcp_syn
+        if args.tcp_syn is not None: options["tcp_syn"] = args.tcp_syn  # "" too: refused, not left out
         if args.max_filesize: options["max_content_size"] = args.max_filesize
         return options
 

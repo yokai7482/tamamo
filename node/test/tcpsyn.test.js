@@ -22,6 +22,7 @@ test('values', { skip: !WINDOWS && 'tcpSyn is Windows only' }, async () => {
     [{ profile: 'safari_ios_26_0', tcpSyn: ' Profile ' }, 'ios'],
     [{ profile: 'okhttp4_android_13', tcpSyn: 'profile' }, 'android'],
     [{ profile: 'chrome_160', tcpSyn: 'LINUX' }, 'linux'],
+    [{ profile: 'chrome_160', tcpSyn: '\tMacOS\r\n' }, 'macos'],
     [{ ja3String: '771,4865,0,29,0', tcpSyn: 'macos' }, 'macos'],
     [{ profile: 'chrome_160' }, null],
   ];
@@ -33,6 +34,11 @@ test('values', { skip: !WINDOWS && 'tcpSyn is Windows only' }, async () => {
   for (const [options, message] of [
     [{ tcpSyn: 'bsd' }, /tcpSyn must be 'profile', one of android, ios, linux, macos, windows, or null; got 'bsd'/],
     [{ tcpSyn: 1 }, /tcpSyn must be/],
+    // as Go and Python read it: only space, tab, CR and LF trimmed, only A-Z lowered
+    [{ tcpSyn: 'W\u0130NDOWS' }, /tcpSyn must be 'profile', one of/],
+    [{ tcpSyn: '\ufeffprofile' }, /tcpSyn must be 'profile', one of/],
+    [{ tcpSyn: '\x1cprofile' }, /tcpSyn must be 'profile', one of/],
+    [{ tcpSyn: '\u00a0linux' }, /tcpSyn must be 'profile', one of/],
     [{ tcpSyn: 'windows', proxy: 'socks5://127.0.0.1:1080' }, /needs a direct connection/],
     [{ ja3String: '771,4865,0,29,0', tcpSyn: 'profile' }, /'profile' needs a profile/],
   ]) {

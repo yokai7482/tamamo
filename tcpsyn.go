@@ -19,7 +19,7 @@ func tcpSynTarget(option *string, hasProfile bool, os string) (string, error) {
 		return "", nil
 	}
 	value := *option
-	name := strings.ToLower(strings.TrimSpace(value))
+	name := synName(value)
 	if name != "profile" && !contains(synOSes, name) {
 		return "", configError("tcp_syn must be 'profile', one of %s, or None; got %q", strings.Join(synOSes, ", "), value)
 	}
@@ -35,6 +35,19 @@ func tcpSynTarget(option *string, hasProfile bool, os string) (string, error) {
 			"e.g. tcp_syn='windows'")
 	}
 	return os, nil
+}
+
+// synName: value as tamamo._tcpSyn and the Node.js tcpSyn read it: space, tab, CR and
+// LF trimmed, A-Z lowered, nothing else touched (strings.ToLower makes U+0130 an "i",
+// strings.TrimSpace takes U+0085 and U+00A0): one input is taken or refused alike.
+func synName(value string) string {
+	b := []byte(strings.Trim(value, " \t\r\n"))
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
 }
 
 // checkSynRoute: a route through a proxy cannot carry a tcp_syn session's requests.

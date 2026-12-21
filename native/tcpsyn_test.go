@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
+	"time"
 )
 
 // testSyn: a SYN as a Windows kernel sends it: IPv4 (or IPv6) from 192.0.2.1:50000 to
@@ -255,6 +257,10 @@ func TestSynTargetFrom(t *testing.T) {
 	if _, err := synTargetFrom([]byte(`{"tcpSyn":"bsd"}`)); err == nil || !strings.Contains(err.Error(), "unknown OS") {
 		t.Errorf("bsd: %v", err)
 	}
+	// only A-Z are lowered, as in Python and Node.js: strings.ToLower makes U+0130 an "i"
+	if _, err := synTargetFrom([]byte(`{"tcpSyn":"WİNDOWS"}`)); err == nil || !strings.Contains(err.Error(), "unknown OS") {
+		t.Errorf("WİNDOWS: %v", err)
+	}
 }
 
 // the layouts are those of tamamo/_tcpfp.py TCP_SIGNATURES, and fit in the TCP header
@@ -291,13 +297,21 @@ func TestSessionSynFrom(t *testing.T) {
 // fakeAttempt: a synAttempt without a driver.
 type fakeAttempt struct {
 	port     int
+	dst      netip.AddrPort
 	sent     bool
 	released bool
 }
 
-func (a *fakeAttempt) release()        { a.released = true }
-func (a *fakeAttempt) localPort() int  { return a.port }
-func (a *fakeAttempt) rewritten() bool { return a.sent }
+func (a *fakeAttempt) release()               { a.released = true }
+func (a *fakeAttempt) localPort() int         { return a.port }
+func (a *fakeAttempt) remote() netip.AddrPort { return a.dst }
+func (a *fakeAttempt) rewritten() bool        { return a.sent }
+
+// connAddrs: conn's local port and remote address, as an attempt has them.
+func connAddrs(conn net.Conn) (int, netip.AddrPort) {
+	dst := conn.RemoteAddr().(*net.TCPAddr).AddrPort()
+	return conn.LocalAddr().(*net.TCPAddr).Port, netip.AddrPortFrom(dst.Addr().Unmap(), dst.Port())
+}
 
 // loopbackConn: a connection to a listener that accepts and holds it.
 func loopbackConn(t *testing.T) net.Conn {
@@ -324,9 +338,9 @@ func TestSynDialFinish(t *testing.T) {
 	start := func(a *fakeAttempt) func() (synAttempt, error) { return func() (synAttempt, error) { return a, nil } }
 
 	conn := loopbackConn(t)
-	port := conn.LocalAddr().(*net.TCPAddr).Port
+	port, dst := connAddrs(conn)
 	sd := &synDial{}
-	other, mine := &fakeAttempt{port: port + 1, sent: true}, &fakeAttempt{port: port, sent: true}
+	other, mine := &fakeAttempt{port: port + 1, dst: dst, sent: true}, &fakeAttempt{port: port, dst: dst, sent: true}
 	sd.add(start(other))
 	sd.add(start(mine))
 	if got, err := sd.finish(conn, nil, "tcp4", "a.test:443"); got != conn || err != nil {
@@ -341,10 +355,10 @@ func TestSynDialFinish(t *testing.T) {
 
 	// the connection's own SYN was not rewritten (another attempt's was): refused, closed
 	conn = loopbackConn(t)
-	port = conn.LocalAddr().(*net.TCPAddr).Port
+	port, dst = connAddrs(conn)
 	sd = &synDial{}
-	sd.add(start(&fakeAttempt{port: port}))
-	sd.add(start(&fakeAttempt{port: port + 1, sent: true}))
+	sd.add(start(&fakeAttempt{port: port, dst: dst}))
+	sd.add(start(&fakeAttempt{port: port + 1, dst: dst, sent: true}))
 	_, err := sd.finish(conn, nil, "tcp4", "a.test:443")
 	var se *synError
 	if !errors.As(err, &se) || !strings.Contains(err.Error(), "did not pass through the filter driver") {
@@ -352,6 +366,19 @@ func TestSynDialFinish(t *testing.T) {
 	}
 	if _, werr := conn.Write([]byte("x")); werr == nil {
 		t.Error("the refused connection is still open")
+	}
+
+	// an attempt to another address (Happy Eyeballs) from the same local port whose SYN
+	// was rewritten is not the connection's: refused
+	conn = loopbackConn(t)
+	port, dst = connAddrs(conn)
+	elsewhere := netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), dst.Port())
+	sd = &synDial{}
+	sd.add(start(&fakeAttempt{port: port, dst: dst}))
+	sd.add(start(&fakeAttempt{port: port, dst: elsewhere, sent: true}))
+	if _, err := sd.finish(conn, nil, "tcp4", "a.test:443"); !errors.As(err, &se) ||
+		!strings.Contains(err.Error(), "did not pass through the filter driver") {
+		t.Errorf("another address's attempt from the same port: %v", err)
 	}
 
 	// a rewrite failure wins over the dial's own error
@@ -368,5 +395,28 @@ func TestSynDialFinish(t *testing.T) {
 	dialErr := errors.New("connection refused")
 	if _, err := sd.finish(nil, dialErr, "tcp4", "a.test:443"); err != dialErr {
 		t.Errorf("dial error: %v", err)
+	}
+}
+
+// fail does not wait for mu, which add holds while divert waits for a handle: fail runs
+// on a handle's run goroutine, and every SYN to its address waits meanwhile.
+func TestSynDialFailWithoutMu(t *testing.T) {
+	sd := &synDial{}
+	sd.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		sd.fail(synErrorf("WinDivertSend: test"))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		sd.mu.Unlock()
+		<-done
+		t.Fatal("fail waited for mu")
+	}
+	sd.mu.Unlock()
+	if err := sd.failure(); err == nil || !strings.Contains(err.Error(), "WinDivertSend: test") {
+		t.Errorf("failure: %v", err)
 	}
 }

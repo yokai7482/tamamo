@@ -225,6 +225,7 @@ def _resolveMap(resolve: Any) -> dict[str, list[str]] | None:
 
 
 _SYN_OSES = ("android", "ios", "linux", "macos", "windows")
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 # the same words as native/tcpsyn.go errSynProxy
 _SYN_PROXY = "tcp_syn: the target sees the SYN of the proxy, not this host's; tcp_syn needs a direct connection"
 
@@ -234,7 +235,9 @@ def _tcpSyn(value: Any, *, identifier: str | None, client_os: str) -> str | None
     "profile" (the profile's client_os), an OS name, or None (this host's own SYN).
     identifier: the session's profile, None for ja3_string."""
     if value is None: return None
-    name = value.strip().lower() if isinstance(value, str) else None
+    # as Go's WithTCPSyn and Node.js read it: only space, tab, CR and LF trimmed and only A-Z
+    # lowered (str.strip takes \x1c-\x1f, U+0085 and U+00A0; str.lower other letters too)
+    name = value.strip(" \t\r\n").translate(_ASCII_LOWER) if isinstance(value, str) else None
     if name not in (*_SYN_OSES, "profile"):
         raise SessionConfigurationError(f"tcp_syn must be 'profile', one of {', '.join(_SYN_OSES)}, or None; got {value!r}")
     if sys.platform != "win32":

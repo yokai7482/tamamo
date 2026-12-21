@@ -163,7 +163,11 @@ const SYN_PROXY = "tcpSyn: the target sees the SYN of the proxy, not this host's
  * own SYN). profile: the session's profile, null for ja3String. */
 function tcpSyn(value, { profile, clientOs }) {
   if (value === null || value === undefined) return null;
-  const name = typeof value === 'string' ? value.trim().toLowerCase() : null;
+  // as Go's WithTCPSyn and tamamo._tcpSyn read it: only space, tab, CR and LF trimmed and
+  // only A-Z lowered (trim() takes U+FEFF and U+00A0; toLowerCase() other letters too)
+  const name = typeof value === 'string'
+    ? value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '').replace(/[A-Z]/g, (c) => c.toLowerCase())
+    : null;
   if (name !== 'profile' && !SYN_OSES.includes(name)) {
     throw new SessionConfigurationError(`tcpSyn must be 'profile', one of ${SYN_OSES.join(', ')}, or null; got ${repr(value)}`);
   }

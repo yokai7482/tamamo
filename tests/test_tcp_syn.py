@@ -52,6 +52,29 @@ def test_values_and_os(monkeypatch):
     assert tamamo._tcpSyn(None, identifier="chrome_160", client_os="windows") is None
 
 
+def test_values_as_go_and_node_read_them(monkeypatch):
+    """Only space, tab, CR and LF are trimmed and only A-Z lowered, as Go's WithTCPSyn and
+    Node.js tcpSyn do: one input is taken or refused alike by the three."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert tamamo._tcpSyn("\tMacOS\r\n", identifier=None, client_os="windows") == "macos"
+    for bad in ("W\u0130NDOWS", "\ufeffprofile", "\x1cprofile", "\xa0linux", "linux\x85"):
+        with pytest.raises(tamamo.SessionConfigurationError, match="tcp_syn must be 'profile', one of"):
+            tamamo._tcpSyn(bad, identifier="chrome_160", client_os="windows")
+
+
+def test_cli_refuses_an_empty_value(capsys):
+    """--tcp-syn "" is a value, refused as tcp_syn="" is: not left out, which would send
+    this host's SYN."""
+    from tamamo.__main__ import main
+    try:
+        code = main(["--tcp-syn", "", "-m", "5", "http://127.0.0.1:9/"])
+    except tamamo.TLSClientError as exc:  # pragma: no cover - no native library
+        pytest.skip(f"native library unavailable: {exc}")
+    err = capsys.readouterr().err
+    assert code == 2, err
+    assert "tcp_syn must be 'profile', one of" in err
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="the refusal off Windows")
 def test_refused_off_windows():
     with pytest.raises(tamamo.SessionConfigurationError, match="Windows only"):
