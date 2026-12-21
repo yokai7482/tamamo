@@ -24,6 +24,8 @@ type streamBody struct {
 	ctx      context.Context
 	stop     func() bool // stops the context's cancel hook
 	info     *ResponseInfo
+	// endUpload ends a streamed request body's upload (nil without one)
+	endUpload func()
 
 	closed  atomic.Bool
 	eof     atomic.Bool
@@ -37,6 +39,9 @@ type streamBody struct {
 func (b *streamBody) abort() {
 	b.aborted.Store(true)
 	native.StreamClose(b.streamID)
+	if b.endUpload != nil {
+		b.endUpload() // the caller may never read or close the body
+	}
 }
 
 func (b *streamBody) Read(p []byte) (int, error) {

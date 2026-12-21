@@ -3,6 +3,7 @@ package tamamo
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -320,6 +321,45 @@ func TestStreamedUploadDuplex(t *testing.T) {
 				t.Fatalf("body %q, error %v (kind %q), want %q", b, err, kindOf(err), want)
 			}
 			// the response's end ends the upload: its body is closed
+			var perr error
+			within(t, 5*time.Second, "a Read of the request body", func() { _, perr = pr.Read(make([]byte, 1)) })
+			if !errors.Is(perr, io.ErrClosedPipe) {
+				t.Errorf("the request body is not closed: %v", perr)
+			}
+		})
+	}
+}
+
+// TestStreamedUploadEndsOnCancel: a cancel or Session.Close ends the upload of a request
+// whose response body the caller neither reads nor closes.
+func TestStreamedUploadEndsOnCancel(t *testing.T) {
+	for _, mode := range []string{"cancel", "close"} {
+		t.Run(mode, func(t *testing.T) {
+			srv := newTLSServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(200)
+				w.(http.Flusher).Flush()
+				select { // the body is not read
+				case <-r.Context().Done():
+				case <-time.After(10 * time.Second):
+				}
+			}))
+			s := insecureSession(t, WithTrustEnv(false), WithHTTPVersion("2"), WithTimeout(Timeouts{Total: 30 * time.Second}))
+			pr, pw := io.Pipe()
+			defer pw.Close()
+			go func() { _, _ = pw.Write([]byte("first")) }()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			req, _ := http.NewRequestWithContext(ctx, "POST", srv.URL, pr)
+			var err error
+			within(t, 10*time.Second, "the request", func() { _, err = s.Do(req) })
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode == "cancel" {
+				cancel()
+			} else {
+				_ = s.Close()
+			}
 			var perr error
 			within(t, 5*time.Second, "a Read of the request body", func() { _, perr = pr.Read(make([]byte, 1)) })
 			if !errors.Is(perr, io.ErrClosedPipe) {

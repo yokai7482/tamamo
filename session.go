@@ -466,15 +466,8 @@ func (s *Session) do(req *http.Request) (*http.Response, error) {
 		native.UploadOpen(requestID)
 		go pumpUpload(requestID, stream)
 	}
-	s.requests.Store(requestID, struct{}{})
-	if s.closed.Load() {
-		native.Cancel(requestID) // Close ran before the request was registered
-	}
-	stop := context.AfterFunc(ctx, func() { native.Cancel(requestID) })
-	res := native.CallRaw(input, body.data)
-	s.requests.Delete(requestID)
 	// endUpload: the request no longer reads its body; closing it (as a RoundTripper
-	// must) ends a Read of pumpUpload that still waits
+	// must) ends a Read of pumpUpload that still waits. It may run more than once.
 	endUpload := func() {}
 	if stream != nil {
 		endUpload = func() {
@@ -482,6 +475,18 @@ func (s *Session) do(req *http.Request) (*http.Response, error) {
 			_ = stream.Close()
 		}
 	}
+	s.requests.Store(requestID, struct{}{})
+	if s.closed.Load() {
+		native.Cancel(requestID) // Close ran before the request was registered
+	}
+	// a cancel also ends the upload while the response's body is still open, which the
+	// caller may never read or close
+	stop := context.AfterFunc(ctx, func() {
+		native.Cancel(requestID)
+		endUpload()
+	})
+	res := native.CallRaw(input, body.data)
+	s.requests.Delete(requestID)
 	if _, failed := res["errorKind"]; failed {
 		endUpload()
 		stop()
@@ -514,6 +519,7 @@ func (s *Session) do(req *http.Request) (*http.Response, error) {
 			endUpload()
 			return stop()
 		}
+		sb.endUpload = endUpload
 	}
 	if r.StreamID != "" {
 		s.streams.Store(r.StreamID, sb)

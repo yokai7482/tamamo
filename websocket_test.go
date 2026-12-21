@@ -204,7 +204,8 @@ func TestWebSocketHandshake(t *testing.T) {
 	if err := s.SetCookie(Cookie{Name: "sid", Value: "1", Domain: u.Hostname()}); err != nil {
 		t.Fatal(err)
 	}
-	ws, err := s.DialWebSocket(context.Background(), base+"/chat?room=1", http.Header{"Authorization": {"Bearer x"}})
+	ws, err := s.DialWebSocket(context.Background(), base+"/chat?room=1",
+		http.Header{"Authorization": {"Bearer x"}, "Proxy-Authorization": {"Basic c2VjcmV0"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,6 +226,10 @@ func TestWebSocketHandshake(t *testing.T) {
 	}
 	if ws.Response().StatusCode != 101 || Info(ws.Response()) == nil || ws.Response().Request.Header.Get("Origin") == "" {
 		t.Fatalf("%+v", ws.Response())
+	}
+	// the record is the head that went out, so without the proxy's credential
+	if got := ws.Response().Request.Header.Get("Proxy-Authorization"); got != "" {
+		t.Fatalf("the request record has Proxy-Authorization %q, which did not go out", got)
 	}
 
 	// a Firefox handshake, with a subprotocol and no compression or origin

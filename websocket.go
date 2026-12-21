@@ -478,12 +478,14 @@ func (s *Session) DialWebSocket(ctx context.Context, rawURL string, header http.
 	// RFC 8441: an extended CONNECT, answered with 200 and without Upgrade, Connection
 	// and Sec-WebSocket-Accept
 	h2 := r.UsedProtocol == "HTTP/2.0"
+	// the record is the head that went out: on HTTP/1.1 the engine leaves the caller's
+	// Proxy-Authorization out (a proxy's credential, not the server's)
 	sent := wsHeaders
 	if h2 {
 		req.Method, sent = http.MethodConnect, r.RequestHeaders
 	}
 	for _, h := range sent {
-		if h[1] != "" {
+		if h[1] != "" && (h2 || !strings.EqualFold(h[0], "Proxy-Authorization")) {
 			req.Header.Add(h[0], h[1])
 		}
 	}

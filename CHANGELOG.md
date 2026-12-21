@@ -16,7 +16,7 @@ All notable changes to this project are documented in this file. The format foll
 
 ### Fixed
 - An HTTP/2 request whose streamed body fails after the response has started ends its response body with an error that names the body's error, also when the server's last data arrives as the stream is reset. Before, the reset stream's response body waited for data that the server would not send, until the read timeout.
-- In the Go package, a request with a streamed body keeps sending it until its response body ends, as in Python and Node.js: an HTTP/2 server that answers before it has read the whole body gets all of it. Before, the upload stopped when the response arrived, and the response body waited until the read timeout.
+- In the Go package, a request with a streamed body keeps sending it until its response body ends, as in Python and Node.js: an HTTP/2 server that answers before it has read the whole body gets all of it. A cancel of the request's context, or `Session.Close`, ends the upload and closes the request body also while the response body is open and not read. Before, the upload stopped when the response arrived, and the response body waited until the read timeout.
 - A request cancelled just as the server's last HTTP/2 data arrives ends its response body with the cancel's error. Before, the body could end as complete without that data.
 
 ### Security
