@@ -21,7 +21,8 @@
 #
 # Needs Xcode with simulator runtimes, python3 with aioquic h2 hpack cryptography,
 # openssl, and sudo. It changes the Mac for the run and undoes the changes on exit, also
-# after an error or Ctrl+C (signals during the undo are ignored): it adds
+# after an error or Ctrl+C (during the undo a closed output pipe is ignored, and so is
+# Ctrl+C until the System keychain, the rule and /etc/hosts are restored): it adds
 # "127.0.0.1 tamamo-capture.test" to /etc/hosts and, for the macOS rounds, adds the CA
 # to the System keychain as a trusted root (unless the keychain has it already, from an
 # earlier run with --state: then it stays as it is). For that one command it sets the
@@ -32,7 +33,9 @@
 # stays if its trust setting could not be removed), removes the line it added from
 # /etc/hosts (other changes to the file stay), and, last, deletes the simulator it was
 # recording in. If a step cannot be undone, it says so and keeps its work directory with
-# the saved rule, the CA and a copy of /etc/hosts from before. Run it on a Mac where
+# the saved rule, the CA and a copy of /etc/hosts from before. If the rule was allow
+# already before the run (for example, left so by tamamo 0.6.1's apple_capture.sh), it says
+# so and prints the commands that restore the system default. Run it on a Mac where
 # that is acceptable, such as a CI runner. A Safari round on macOS that does not finish
 # gets a screenshot only in CI ($CI set): on a Mac of your own it would hold the screen.
 set -uo pipefail
@@ -83,6 +86,16 @@ rule_allow() {
         echo "could not read the rule com.apple.trust-settings.admin: left as it is"
         return 1
       }
+    # written back as it was found, but not silently: tamamo 0.6.1's apple_capture.sh set
+    # it to allow and never restored it, and a run ended by SIGKILL leaves it so too
+    if grep -qF '<string>allow</string>' "$WORK/rule.plist"; then
+      echo "::warning::the rule com.apple.trust-settings.admin was allow already before this run" \
+        "(left, for example, by tamamo 0.6.1's apple_capture.sh); this run writes it back as allow." \
+        "To restore the system default, run:"
+      echo "/usr/libexec/PlistBuddy -x -c 'Print :rights:com.apple.trust-settings.admin'" \
+        "/System/Library/Security/authorization.plist > /tmp/trust-admin.plist &&" \
+        "sudo security authorizationdb write com.apple.trust-settings.admin < /tmp/trust-admin.plist"
+    fi
   fi
   RULE=1
   sudo security authorizationdb write com.apple.trust-settings.admin allow
@@ -92,7 +105,8 @@ rule_restore() {
   if sudo security authorizationdb write com.apple.trust-settings.admin < "$WORK/rule.plist"; then
     RULE=0
   else
-    undo_failed "the rule com.apple.trust-settings.admin: write back $WORK/rule.plist"
+    undo_failed "the rule com.apple.trust-settings.admin, which may still be allow; to write the saved rule back, run:
+sudo security authorizationdb write com.apple.trust-settings.admin < \"$WORK/rule.plist\""
   fi
 }
 # the simulator of this run, by its UDID, or by its name if simctl create was interrupted
@@ -115,7 +129,10 @@ for devices in json.load(sys.stdin)["devices"].values():
   UDID= SIM_NAME=
 }
 cleanup() {  # undoes what the steps below did; each step sets its flag first
-  trap '' INT TERM HUP  # a second Ctrl+C must not end the shell halfway through the undo
+  # a second Ctrl+C must not end the shell halfway through the undo, nor a write to a
+  # closed pipe (bash script 2>&1 | tee log: Ctrl+C ends tee too); children inherit the
+  # ignored SIGPIPE and get EPIPE instead
+  trap '' INT TERM HUP PIPE
   [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null
   if [ -n "$CA_SHA1" ]; then
     local certs
@@ -153,6 +170,8 @@ cleanup() {  # undoes what the steps below did; each step sets its flag first
   elif [ -n "$WORK" ]; then
     rm -rf "$WORK"
   fi
+  # the keychain, the rule and /etc/hosts are done with: Ctrl+C may end the slow step below
+  trap - INT TERM HUP
   sim_delete  # last: the slowest step, after everything that touches the Mac's security
 }
 trap cleanup EXIT
@@ -284,7 +303,11 @@ if [ "$MAC" = 1 ]; then
     echo "the CA is in the System keychain already: left as it is"
   else
     CA_SHA1=$SHA1  # first: cleanup removes it, also after Ctrl+C during the next lines
-    rule_allow  # for the next command only: meanwhile any process may change the admin trust settings
+    # allow for the next command only: meanwhile any process may change the admin trust settings
+    rule_allow || {
+      echo "::error::could not set the rule com.apple.trust-settings.admin to allow: the CA is not added, stopping"
+      exit 1
+    }
     sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$WORK/ca.pem" ||
       echo "could not add the CA as a trusted root"
     rule_restore

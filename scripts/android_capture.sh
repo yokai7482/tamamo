@@ -37,7 +37,8 @@
 # cryptography, openssl, curl, timeout (GNU coreutils; on macOS gtimeout, from
 # Homebrew's coreutils) for OkCapture, and a JDK and $ANDROID_HOME to build OkCapture.
 # Runs only on an emulator ($ANDROID_SERIAL, or the one device adb sees), and on exit
-# undoes what it changed on the device (signals during the undo are ignored): it
+# undoes what it changed on the device (signals and a closed output pipe during the undo
+# are ignored; with timeout, each adb command of the undo is given up after 30 s): it
 # removes the user CA, Chrome's command line and its files in /data/local/tmp, clears
 # the debug app, puts the stay-awake setting back, revokes the notification permission
 # it granted, uninstalls the Chromium snapshot if it was not installed before, and ends
@@ -74,11 +75,19 @@ FAILED=0 SERVER= HASH= TOUCHED=0 STATE= WORK=
 # installed
 UNROOT=0 STAYON= GRANTED= UNINSTALL=0
 
-dsh() { adb shell "$@" | tr -d '\r'; }
+ADB=(adb)  # cleanup puts timeout in front
+# stdin from /dev/null: timeout runs adb in a process group of its own, where reading the
+# terminal would stop it
+dsh() { "${ADB[@]}" shell "$@" < /dev/null | tr -d '\r'; }
 cleanup() {
-  trap '' INT TERM HUP  # a second Ctrl+C must not end the shell halfway through the undo
+  # a second Ctrl+C must not end the shell halfway through the undo, nor a write to a
+  # closed pipe (bash script 2>&1 | tee log: Ctrl+C ends tee too); children inherit the
+  # ignored SIGPIPE and get EPIPE instead
+  trap '' INT TERM HUP PIPE
   [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null
   if [ "$TOUCHED" = 1 ]; then
+    # Ctrl+C is ignored now: an emulator that stopped answering must not hold the shell
+    [ -n "$TIMEOUT" ] && ADB=("$TIMEOUT" 30 adb)
     dsh am clear-debug-app
     for p in $GRANTED; do dsh pm revoke "$p" android.permission.POST_NOTIFICATIONS; done
     case $STAYON in
@@ -88,8 +97,8 @@ cleanup() {
     esac
     dsh rm -f "$DEV/chrome-command-line" "$DEV/tamamo-ca.pem" "$DEV/okcap.jar"
     [ -n "$HASH" ] && dsh rm -f "/data/misc/user/0/cacerts-added/$HASH.0"
-    [ "$UNINSTALL" = 1 ] && adb uninstall "$SNAP_PKG" > /dev/null
-    [ "$UNROOT" = 1 ] && adb unroot > /dev/null  # last: removing the user CA needs root
+    [ "$UNINSTALL" = 1 ] && "${ADB[@]}" uninstall "$SNAP_PKG" < /dev/null > /dev/null
+    [ "$UNROOT" = 1 ] && "${ADB[@]}" unroot < /dev/null > /dev/null  # last: removing the user CA needs root
   fi
   [ -n "$STATE" ] && rm -rf "$STATE"
   [ -n "$WORK" ] && rm -rf "$WORK"
@@ -250,7 +259,9 @@ if [ "$SNAPSHOT" = 1 ]; then
       adb install -r "$APK" && INSTALLED=1
     else
       UNINSTALL=1  # first: cleanup uninstalls it, also after Ctrl+C during the install
-      if adb install -g "$APK"; then
+      # -R: refuses to replace one installed meanwhile, which -g would grant every runtime
+      # permission and cleanup would uninstall
+      if adb install -g -R "$APK"; then
         INSTALLED=1
       else
         UNINSTALL=0  # a failed install leaves nothing installed
@@ -271,7 +282,7 @@ fi
 client() {  # client NAME ARGS...: run OkCapture, 0 if every request succeeded
   local name=android-$SDK-$1; shift
   mark "$name"
-  "$TIMEOUT" 180 adb shell "CLASSPATH=$DEV/okcap.jar app_process $DEV OkCapture --ca $DEV/tamamo-ca.pem $* $BASE" 2>&1 |
+  "$TIMEOUT" 180 adb shell "CLASSPATH=$DEV/okcap.jar app_process $DEV OkCapture --ca $DEV/tamamo-ca.pem $* $BASE" < /dev/null 2>&1 |
     tr -d '\r' | tee "$OUT/$name.txt"
   if [ "$(tail -1 "$OUT/$name.txt")" = ok ]; then
     echo "$name: ok" >> "$OUT/result.txt"
