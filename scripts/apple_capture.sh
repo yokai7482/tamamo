@@ -131,7 +131,8 @@ sim_delete() {
   local d ids=$UDID
   if [ -z "$ids" ] && [ -n "$SIM_NAME" ]; then
     # a list that failed or that Ctrl+C ended (xcrun too: pipefail) is not one without the
-    # simulator: it may be left
+    # simulator: it may be left. LEFT only, not KEEP: $WORK holds nothing that deletes it,
+    # and in cleanup it is already removed
     if ! ids=$(set -o pipefail; xcrun simctl list devices -j | python3 -c '
 import json, sys
 for devices in json.load(sys.stdin)["devices"].values():
@@ -140,8 +141,9 @@ for devices in json.load(sys.stdin)["devices"].values():
             print(d["udid"])
 ' "$SIM_NAME"); then
       ids=
-      undo_failed "the simulator $SIM_NAME, if simctl create made it: the simulators could not be listed to look for it; to delete it, run:
+      echo "::warning::could not undo: the simulator $SIM_NAME, if simctl create made it: the simulators could not be listed to look for it; to delete it, run:
 xcrun simctl delete $SIM_NAME"
+      LEFT=1
     fi
   fi
   for d in $ids; do
