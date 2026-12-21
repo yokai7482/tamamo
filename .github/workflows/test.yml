@@ -4,6 +4,8 @@ on:
   pull_request:
   # freshness.yml runs the tests on its pull requests with this
   workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   python:
     strategy:
