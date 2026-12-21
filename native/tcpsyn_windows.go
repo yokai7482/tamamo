@@ -26,10 +26,10 @@ package native
 // taken are handled. Meanwhile an ended attempt whose SYN the handle has not seen takes
 // the first SYN from its port (synRetransmitWindow at most), so a SYN that another
 // program sends from that port to that address then is dropped once (and sent again by
-// its kernel). An ended attempt whose port was never read (its socket closed first) may
-// have left its SYN in the handle: for synSettleWait after its release, and while the
-// handle closes, every SYN to the address that no attempt sent is dropped, another
-// program's too.
+// its kernel). An attempt whose socket closed before its port was read may have left
+// its SYN in the handle: until synSettleWait after its release (and through the close of
+// the handle, if that began before then), every SYN to the address that no attempt sent
+// is dropped, another program's too.
 
 import (
 	"context"
@@ -72,7 +72,7 @@ const (
 )
 
 const (
-	// synRetransmitWindow: how long Windows retransmits a SYN (3 s, 6 s, 12 s); an
+	// synRetransmitWindow: how long Windows retransmits a SYN with its default settings; an
 	// attempt whose SYN the handle has not seen is kept for it after its dial has ended
 	synRetransmitWindow = 21 * time.Second
 	// synSettleWait: how long the last attempt of a handle waits for the sockets of the
@@ -630,8 +630,7 @@ func (w *winDivertAPI) checksum(pkt []byte, addr *[winDivertAddressSize]byte) er
 // An attempt stays in attempts after its dial has ended (released) while a SYN of it may
 // still come, so that the handle drops that SYN: until its socket is connected or closed
 // once its SYN was seen, otherwise for synRetransmitWindow (or until it drops one). One
-// whose port is not known keeps the handle blind (blindUntil) for synSettleWait, and
-// while the handle closes.
+// whose socket closed before its port was read keeps the handle blind (blindUntil).
 type synDivert struct {
 	key      string
 	h        uintptr // once ready, unless err
@@ -639,6 +638,7 @@ type synDivert struct {
 	attempts map[*winSynAttempt]struct{} // under synDiverts
 	live     int                         // attempts not released, under synDiverts
 	closing  bool                        // under synDiverts: no new attempts; they wait for closed
+	closedAt time.Time                   // under synDiverts: when closing began
 	ready    chan struct{}               // the handle is open, or err says why not
 	err      error                       // why the handle did not open, once ready
 	done     chan struct{}               // run has returned
@@ -660,13 +660,15 @@ type winSynAttempt struct {
 	div      *synDivert
 	released atomic.Bool // its dial has ended
 	expires  time.Time   // once released, under synDiverts: when it leaves attempts
-	// once released with its port not known, under synDiverts: until then a SYN that no
-	// attempt sent may be its own, from a socket that closed before its port was read
-	blindUntil time.Time
-	port       atomic.Int32
-	seq        uint32 // the sequence number of its SYN, once seqKnown (under synDiverts)
-	seqKnown   bool
-	sent       atomic.Bool
+	// its socket closed before its port was read: a SYN that no attempt sent may be its
+	// own, until blindUntil (under synDiverts: synSettleWait after the release, or after
+	// the close was seen, whichever is later)
+	closedUnread atomic.Bool
+	blindUntil   time.Time
+	port         atomic.Int32
+	seq          uint32 // the sequence number of its SYN, once seqKnown (under synDiverts)
+	seqKnown     bool
+	sent         atomic.Bool
 }
 
 func synFilter(dst netip.AddrPort) string {
@@ -747,9 +749,10 @@ func (a *winSynAttempt) divert(ctx context.Context, dst netip.AddrPort) error {
 
 // release: a's dial has ended; the last attempt to an address closes its handle. An
 // attempt whose SYN the handle has seen leaves attempts once its socket is connected or
-// closed: it sends no SYN after that. One with a socket whose port is still not known
-// (closed before it was read, or not bound yet) may have sent a SYN that owner cannot
-// tell from another program's: for synSettleWait, the handle drops those (forward).
+// closed: it sends no SYN after that. One whose socket closed before its port was read
+// may have left a SYN that owner cannot tell from another program's: for synSettleWait,
+// the handle drops those (forward). A socket still open sends no SYN before it is bound,
+// and owner reads the port of a bound one.
 func (a *winSynAttempt) release() {
 	// the port of a socket still open (the dial's connection, for finish), read with it
 	pending := a.pending()
@@ -765,14 +768,14 @@ func (a *winSynAttempt) release() {
 	} else {
 		now := time.Now()
 		a.expires = now.Add(synRetransmitWindow)
-		if a.conn != nil && a.port.Load() == 0 {
+		if a.closedUnread.Load() {
 			a.blindUntil = now.Add(synSettleWait)
 		}
 	}
 	d.live--
 	last := d.live == 0 && !d.closing
 	if last {
-		d.closing = true
+		d.closing, d.closedAt = true, time.Now()
 	}
 	synDiverts.Unlock()
 	if last {
@@ -829,7 +832,7 @@ func (d *synDivert) broke(err error) {
 	if d.closing {
 		return
 	}
-	d.closing = true
+	d.closing, d.closedAt = true, time.Now()
 	for a := range d.attempts {
 		if !a.released.Load() {
 			go a.fail(synErrorf("WinDivertRecv: %v", err))
@@ -877,6 +880,9 @@ func (a *winSynAttempt) probe() (pending bool) {
 		_, err := syscall.Getpeername(syscall.Handle(fd))
 		pending = err != nil
 	}); err != nil {
+		if a.port.Load() == 0 {
+			a.closedUnread.Store(true) // its SYN, if it sent one, cannot be told by its port
+		}
 		return false // closed
 	}
 	if port != 0 {
@@ -966,9 +972,10 @@ func (d *synDivert) forward(pkt []byte, addr *[winDivertAddressSize]byte, w synS
 // port, and after the first one also by the sequence number, which a retransmission
 // keeps and a new connection from the same port does not. Each SYN reads the port of
 // every attempt not known yet, while their sockets are open; released attempts whose
-// time is up leave attempts. blind: a released attempt's port is still not known and
-// its blindUntil has not passed, or the handle closes (settle, then the drain of what
-// the driver still holds, close), so a SYN that no attempt sent may be its own.
+// time is up leave attempts. blind: an attempt's socket closed before its port was read,
+// and the attempt still dials, or its blindUntil has not passed, or had not when the
+// handle began to close (settle, then the drain of what the driver still holds): a SYN
+// that no attempt sent may be its own.
 func (d *synDivert) owner(pkt []byte) (found *winSynAttempt, blind bool) {
 	if len(pkt) < 1 {
 		return nil, false
@@ -991,8 +998,14 @@ func (d *synDivert) owner(pkt []byte) (found *winSynAttempt, blind bool) {
 			continue
 		}
 		p := a.localPort()
-		if p == 0 && a.released.Load() && !a.blindUntil.IsZero() && (now.Before(a.blindUntil) || d.closing) {
-			blind = true
+		if p == 0 && a.closedUnread.Load() {
+			released := a.released.Load()
+			if released && a.blindUntil.IsZero() {
+				a.blindUntil = now.Add(synSettleWait) // it closed after its release
+			}
+			if !released || now.Before(a.blindUntil) || (d.closing && d.closedAt.Before(a.blindUntil)) {
+				blind = true
+			}
 		}
 		if p != port || (a.seqKnown && a.seq != seq) {
 			continue
