@@ -9,7 +9,7 @@ On Windows, the `tcp_syn` session option makes every direct connection of a sess
 * Use Windows 10 version 1607 or later.
 * Get WinDivert 2.2 from its [release page](https://github.com/basil00/WinDivert/releases). tamamo doesn't include WinDivert. WinDivert is a separate project, licensed under the LGPL 3.0 or the GPL 2.0. Use the `x64` directory for 64-bit Python and Node.js, and keep `WinDivert64.sys` next to `WinDivert.dll`.
 * Put the WinDivert files in a directory that only administrators can change, such as `C:\Program Files\WinDivert`. A program that runs as administrator loads them, so tamamo refuses them when another account can change `WinDivert.dll`, `WinDivert64.sys`, their directory, or a directory above it. A directory that you create elsewhere, such as under `C:\` or on a second drive, usually lets every signed-in user change it.
-* Set the `TAMAMO_WINDIVERT` environment variable to the absolute path of `WinDivert.dll` or of its directory, on a local drive. tamamo refuses a relative path, because Windows would look for it in directories that other programs can write to, and a network path.
+* Set the `TAMAMO_WINDIVERT` environment variable to the absolute path of `WinDivert.dll` or of its directory, on a local fixed drive, such as `C:`. tamamo refuses a relative path, because Windows would look for it in directories that other programs can write to. It also refuses a network share, a mapped network drive, and a removable drive, before it opens anything there.
 * Run the program as administrator. WinDivert installs its driver the first time a program opens it. The driver stays loaded until the next restart. To remove it earlier, end every program that uses it, and then run `sc stop WinDivert` and `sc delete WinDivert` as administrator.
 * Keep the Windows TCP defaults: SACK turned on and receive window auto-tuning at `normal`. To check them, run `netsh int tcp show global`.
 
@@ -64,7 +64,7 @@ The Windows kernel opens and runs the connection, as it does without the option.
 
 What the connection depends on stays the kernel's own: the MSS, the sequence numbers, and the windows after the SYN. tamamo only lowers the window scale. The server then reads every window that the kernel sends as smaller than it is, which is safe. With the `macos` and `ios` values, the server sees a quarter of the receive window, and with `linux`, half of it. On a fast link with a long round trip, this can lower the download speed. A higher window scale would make the server send more than the kernel can take, so tamamo never raises it.
 
-When the kernel's SYN can't become the SYN of the target OS, tamamo drops it, and the request fails with an error that starts with `tcp_syn:`. tamamo also drops a SYN that WinDivert takes after its connection attempt has ended, such as the attempt that loses a race between IPv6 and IPv4. The first time a program sends the SYN of an OS, tamamo checks the driver and the host settings with one connection to `127.0.0.1`, before the request connects.
+When the kernel's SYN can't become the SYN of the target OS, tamamo drops it, and the request fails with an error that starts with `tcp_syn:`. tamamo also drops a SYN that WinDivert takes after its connection attempt has ended, such as the attempt that loses a race between IPv6 and IPv4. To take such a SYN, tamamo keeps WinDivert on the address until the socket of that attempt closes, for one second at most. The first time a program sends the SYN of an OS, tamamo checks the driver and the host settings with one connection to `127.0.0.1`, before the request connects.
 
 ## What doesn't change
 
@@ -90,9 +90,10 @@ The driver and the host settings raise `InvalidRequestError`. tamamo doesn't ret
 | --- | --- |
 | `set TAMAMO_WINDIVERT to the WinDivert.dll of WinDivert 2.2` | Set `TAMAMO_WINDIVERT`. See [Before you begin](#before-you-begin). |
 | `TAMAMO_WINDIVERT must be an absolute path` | Use the full path, such as `C:\Program Files\WinDivert`. |
-| `TAMAMO_WINDIVERT must be on a local drive` | Copy WinDivert from the network share to a local drive. |
+| `TAMAMO_WINDIVERT must be on a local drive` | Copy WinDivert from the network share, network drive, or removable drive to a local drive, such as `C:\Program Files\WinDivert`. |
 | `WinDivert.dll can be changed by ACCOUNT`, or the same for `WinDivert64.sys` or a directory | Move the WinDivert files to `C:\Program Files\WinDivert`, or remove the access of that account. |
-| `WinDivertOpen: access denied; the driver needs a process that runs as administrator` | Run the program as administrator. |
+| `WinDivert64.sys is a link to another directory` | Copy `WinDivert64.sys` itself next to `WinDivert.dll`. |
+| `access denied; the driver needs a process that runs as administrator` | Run the program as administrator. |
 | `the kernel's SYN has no window scale` or `the kernel's window scale N is below the M of OS` | Run `netsh int tcp set global autotuninglevel=normal` as administrator. |
 | `the kernel's SYN does not permit SACK` | Run `netsh int tcp set global sack=enabled` as administrator. |
 | `TCP_TIMESTAMPS (Windows 10 1607 or later)` | Update Windows. |
@@ -119,5 +120,6 @@ with tamamo.Session(client_identifier="safari_ios_26_0", tcp_syn="profile") as s
 * A program that runs as administrator can change the whole system. Run as administrator only the program that sends the requests, and only code that you trust.
 * tamamo loads WinDivert only when a session with `tcp_syn` sends its first request. Sessions without the option never load it.
 * tamamo keeps `WinDivert.dll` and `WinDivert64.sys` open while the program runs, and nobody can write, rename, or delete them meanwhile.
-* While a connection of the session opens, WinDivert takes the SYNs to the same address and port, including the SYNs of other programs. tamamo sends those on unchanged.
-* Several programs can use `tcp_syn` at the same time: each one takes its own WinDivert priority and sends the SYNs of the others on to them.
+* When the WinDivert driver already runs, or another program has installed the WinDivert service, `WinDivert.dll` uses that driver, not the `WinDivert64.sys` next to it. Only an administrator can load a driver, and Windows loads only a signed one.
+* While a connection of the session opens, WinDivert takes the SYNs to the same address and port, including the SYNs of other programs. tamamo sends those on unchanged. When a connection attempt ends before WinDivert takes its SYN, tamamo drops the next SYN from its local port to that address, if it comes within 21 seconds, the time in which Windows sends a SYN again. If another program uses that port for the same address in that time, its first SYN is dropped, and Windows sends it again.
+* Several programs can use `tcp_syn` at the same time: each one takes its own WinDivert priority and sends the SYNs of the others on to them. Only a program that runs as administrator can take a priority, so other accounts can't block `tcp_syn`.

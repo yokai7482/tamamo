@@ -11,6 +11,12 @@ import (
 // TestTCPSynOption: WithTCPSyn's values and refusals, as tamamo._tcpSyn checks them.
 func TestTCPSynOption(t *testing.T) {
 	var e *Error
+	// "" is a value, as in Python and Node.js, not the option left out: refused on any OS
+	_, err := NewSession(WithProfile("chrome_160"), WithTCPSyn(""))
+	if !errors.As(err, &e) || e.Kind != "session_configuration" ||
+		!strings.Contains(e.Message, `tcp_syn must be 'profile', one of android, ios, linux, macos, windows, or None; got ""`) {
+		t.Fatalf("WithTCPSyn(\"\"): %v", err)
+	}
 	if runtime.GOOS != "windows" {
 		_, err := NewSession(WithProfile("chrome_160"), WithTCPSyn("windows"))
 		if !errors.As(err, &e) || e.Kind != "session_configuration" || !strings.Contains(e.Message, "Windows only") {
@@ -23,9 +29,13 @@ func TestTCPSynOption(t *testing.T) {
 		{"safari_ios_26_0", "Profile", "ios"},
 		{"chrome_160", " LINUX ", "linux"},
 		{"okhttp4_android_13", "profile", "android"},
-		{"chrome_160", "", ""},
+		{"chrome_160", "-", ""}, // "-": no WithTCPSyn
 	} {
-		s, err := NewSession(WithProfile(c.profile), WithTCPSyn(c.value), WithTrustEnv(false))
+		opts := []Option{WithProfile(c.profile), WithTrustEnv(false)}
+		if c.value != "-" {
+			opts = append(opts, WithTCPSyn(c.value))
+		}
+		s, err := NewSession(opts...)
 		if err != nil {
 			t.Fatalf("%+v: %v", c, err)
 		}
@@ -45,6 +55,7 @@ func TestTCPSynOption(t *testing.T) {
 		msg  string
 	}{
 		{[]Option{WithTCPSyn("bsd")}, "tcp_syn must be 'profile', one of android, ios, linux, macos, windows"},
+		{[]Option{WithTCPSyn(" ")}, "tcp_syn must be 'profile', one of"},
 		{[]Option{WithTCPSyn("windows"), WithProxy("http://127.0.0.1:9")}, "needs a direct connection"},
 		{[]Option{WithJA3(CustomTLS{JA3: "771,4865,0,29,0"}), WithTCPSyn("profile")}, "tcp_syn='profile' needs a client_identifier"},
 	} {

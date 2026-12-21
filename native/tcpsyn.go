@@ -305,7 +305,8 @@ type synAttempt interface {
 	release()
 	// localPort: the attempt's local port (0: not known)
 	localPort() int
-	// rewritten: its SYN went out as the target's
+	// rewritten: its SYN went out as the target's (true from just before the send: the
+	// SYN-ACK can come first; a send that fails fails the dial, which finish reads first)
 	rewritten() bool
 }
 

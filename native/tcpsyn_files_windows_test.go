@@ -5,12 +5,23 @@ package native
 // WinDivert's files and the handles' bookkeeping, without the driver.
 
 import (
+	"bufio"
+	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
+	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -33,8 +44,10 @@ func TestChangedBy(t *testing.T) {
 		{"O:SYD:(A;;0x40;;;BU)", unsafeAboveAccess, "Users"},
 		// a deny takes nothing away from the check; OWNER RIGHTS are the owner's
 		{"O:BAD:(D;;FA;;;WD)(A;;FA;;;OW)", unsafeFileAccess, ""},
-		{"O:S-1-5-21-1-2-3-1001D:(A;;FA;;;BA)", unsafeFileAccess, "its owner, an account of this computer"},
-		{"O:BAD:(A;;FA;;;S-1-5-21-1-2-3-1001)", unsafeFileAccess, "an account of this computer"},
+		// an administrator's own account is not the Administrators group
+		{"O:S-1-5-21-1-2-3-1001D:(A;;FA;;;BA)", unsafeFileAccess,
+			"its owner, an account of this computer or its domain other than the Administrators group, which can change it without elevation"},
+		{"O:BAD:(A;;FA;;;S-1-5-21-1-2-3-1001)", unsafeFileAccess, "an account of this computer or its domain other than the Administrators group"},
 		{"O:BAD:", unsafeFileAccess, ""},
 		{"O:BAD:NO_ACCESS_CONTROL", unsafeFileAccess, "everyone"},
 		{"O:BA", unsafeFileAccess, "everyone"},
@@ -142,12 +155,25 @@ func TestLoadWinDivertRefusesPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, tc := range []struct{ env, want string }{
+	cases := []struct{ env, want string }{
 		{`\\host\share\WinDivert.dll`, "must be on a local drive"},
+		{`//host/share/WinDivert.dll`, "must be on a local drive"},
 		{`\\?\C:\WinDivert.dll`, "must be on a local drive"},
 		{`\\.\C:\WinDivert.dll`, "must be on a local drive"},
+		{`\??\C:\WinDivert.dll`, "must be on a local drive"},
+		{`\??\UNC\host\share\WinDivert.dll`, "must be on a local drive"},
 		{dir, "WinDivert.dll can be changed by its owner"},
-	} {
+	}
+	// a drive letter that names no drive
+	if drives, err := windows.GetLogicalDrives(); err == nil {
+		for c := 'Z'; c >= 'D'; c-- {
+			if drives&(1<<(c-'A')) == 0 {
+				cases = append(cases, struct{ env, want string }{string(c) + `:\WinDivert.dll`, "is not a fixed drive"})
+				break
+			}
+		}
+	}
+	for _, tc := range cases {
 		t.Setenv("TAMAMO_WINDIVERT", tc.env)
 		_, err := loadWinDivert()
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -162,19 +188,93 @@ func TestLoadWinDivertRefusesPaths(t *testing.T) {
 	}
 }
 
-func TestProcessPriority(t *testing.T) {
-	p, err := processPriority()
+func TestLocalDrive(t *testing.T) {
+	for path, want := range map[string]string{
+		`C:\Program Files\WinDivert`:       "C:",
+		`d:\WinDivert\WinDivert.dll`:       "d:",
+		`\\host\share\WinDivert.dll`:       "",
+		`//host/share/WinDivert.dll`:       "",
+		`\\?\C:\WinDivert.dll`:             "",
+		`\\.\C:\WinDivert.dll`:             "",
+		`\??\C:\WinDivert.dll`:             "",
+		`\??\UNC\host\share\WinDivert.dll`: "",
+		`\\?\UNC\host\share\WinDivert.dll`: "",
+		`\\.\pipe\WinDivert.dll`:           "",
+		`1:\WinDivert.dll`:                 "",
+		`\WinDivert.dll`:                   "",
+		`WinDivert.dll`:                    "",
+	} {
+		if got := localDrive(path); got != want {
+			t.Errorf("%s: %q, want %q", path, got, want)
+		}
+	}
+}
+
+// WinDivert64.sys that links to another directory: the directories that adminOnly
+// checks would be WinDivert.dll's only.
+func TestLoadWinDivertRefusesSysLink(t *testing.T) {
+	winDivertLoad.Lock()
+	loaded := winDivertLoad.api != nil
+	winDivertLoad.Unlock()
+	if loaded {
+		t.Skip("WinDivert is already loaded in this process")
+	}
+	dir, other := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "WinDivert.dll"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "WinDivert64.sys"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(other, "WinDivert64.sys"), filepath.Join(dir, "WinDivert64.sys")); err != nil {
+		t.Skipf("a symbolic link needs Developer Mode or administrator rights: %v", err)
+	}
+	t.Setenv("TAMAMO_WINDIVERT", dir)
+	_, err := loadWinDivert()
+	if err == nil || !strings.Contains(err.Error(), "WinDivert64.sys is a link to another directory") {
+		t.Errorf("%v", err)
+	} else if strings.Contains(err.Error(), dir) || strings.Contains(err.Error(), other) {
+		t.Errorf("the error names the path: %v", err)
+	}
+}
+
+// isAdministrator: this process has the Administrators group enabled (it runs elevated).
+func isAdministrator(t *testing.T) bool {
+	t.Helper()
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p < winDivertPriority || p >= winDivertPriority+1000 {
+	member, err := windows.Token(0).IsMember(admins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return member
+}
+
+func TestProcessPriority(t *testing.T) {
+	p, err := processPriority()
+	if !isAdministrator(t) {
+		// the driver's own error, and kept
+		if err != errNotAdministrator || !strings.Contains(err.Error(), "access denied; the driver needs a process that runs as administrator") {
+			t.Fatalf("not elevated: %d %v", p, err)
+		}
+		if _, again := processPriority(); again != errNotAdministrator {
+			t.Errorf("a second claim: %v", again)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p < winDivertPriority || p >= winDivertPriority+winDivertPriorities {
 		t.Errorf("priority %d", p)
 	}
 	if again, _ := processPriority(); again != p {
 		t.Errorf("a second claim: %d, then %d", p, again)
 	}
 	// another process with the next free one: the name is taken
-	name, _ := windows.UTF16PtrFromString(fmt.Sprintf(`Global\tamamo-windivert-%d`, int(p)-winDivertPriority))
+	name, _ := windows.UTF16PtrFromString(fmt.Sprintf(`%s\%d`, winDivertNamespace, int(p)-winDivertPriority))
 	h, err := windows.CreateMutex(nil, false, name)
 	if h != 0 {
 		windows.CloseHandle(h)
@@ -182,6 +282,114 @@ func TestProcessPriority(t *testing.T) {
 	if err != windows.ERROR_ALREADY_EXISTS {
 		t.Errorf("the claimed name: %v, want it taken", err)
 	}
+}
+
+var procClosePrivateNamespace = windows.NewLazySystemDLL("kernel32.dll").NewProc("ClosePrivateNamespace")
+
+// userNamespace: the SID of this process's user, and security attributes that give it
+// all access: a private namespace that a process without elevation can create.
+func userNamespace(t *testing.T) (*windows.SID, *windows.SecurityAttributes) {
+	t.Helper()
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;" + user.User.Sid.String() + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return user.User.Sid, &windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+}
+
+// TestPrivateNamespaceHolder: the other process of TestPrivateNamespace. It creates the
+// namespace TAMAMO_TEST_NAMESPACE, takes priorities 0 and 1, and holds them until its
+// input ends.
+func TestPrivateNamespaceHolder(t *testing.T) {
+	name := os.Getenv("TAMAMO_TEST_NAMESPACE")
+	if name == "" {
+		t.Skip("the other process of TestPrivateNamespace")
+	}
+	sid, sa := userNamespace(t)
+	ns, err := privateNamespace(name, sid, sa)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer procClosePrivateNamespace.Call(uintptr(ns), 0)
+	for want := 0; want < 2; want++ {
+		n, h, err := claimPriority(name, sa)
+		if err != nil || n != want {
+			t.Fatalf("priority %d (%v), want %d", n, err, want)
+		}
+		defer windows.CloseHandle(h)
+	}
+	fmt.Println("holding")
+	io.Copy(io.Discard, os.Stdin)
+}
+
+func TestPrivateNamespace(t *testing.T) {
+	name := fmt.Sprintf("tamamo-test-%d", os.Getpid())
+
+	// a boundary with the Administrators SID: only an elevated process gets in
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa, err := adminOnlySecurity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns, err := privateNamespace(name+"-admins", admins, sa)
+	if isAdministrator(t) {
+		if err != nil {
+			t.Fatalf("elevated: %v", err)
+		}
+		procClosePrivateNamespace.Call(uintptr(ns), 1)
+	} else if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Errorf("not elevated: %v, want access denied", err)
+	}
+
+	// another process has created the namespace and holds priorities 0 and 1: this one
+	// opens it and takes 2
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPrivateNamespaceHolder$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "TAMAMO_TEST_NAMESPACE="+name)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		stdin.Close()
+		cmd.Wait()
+	}()
+	var out strings.Builder
+	for lines := bufio.NewScanner(stdout); ; {
+		if !lines.Scan() {
+			t.Fatalf("the other process: %s%s", out.String(), stderr.String())
+		}
+		if lines.Text() == "holding" {
+			break
+		}
+		out.WriteString(lines.Text() + "\n")
+	}
+	sid, usa := userNamespace(t)
+	ns, err = privateNamespace(name, sid, usa)
+	if err != nil {
+		t.Fatalf("the namespace of another process: %v", err)
+	}
+	defer procClosePrivateNamespace.Call(uintptr(ns), 0)
+	n, h, err := claimPriority(name, usa)
+	if err != nil || n != 2 {
+		t.Fatalf("priority %d (%v), want 2", n, err)
+	}
+	windows.CloseHandle(h)
 }
 
 // synPacket: an IPv4 SYN from port with sequence number seq.
@@ -193,32 +401,214 @@ func synPacket(port int, seq uint32) []byte {
 	return pkt
 }
 
-func TestSynDivertOwner(t *testing.T) {
-	attempt := func(port int, released bool) *winSynAttempt {
-		a := &winSynAttempt{}
-		a.port.Store(int32(port))
-		a.released.Store(released)
-		return a
+// testAttempt: an attempt without a socket, from port; a released one is kept for
+// synRetransmitWindow, as release keeps one whose SYN the handle has not seen.
+func testAttempt(port int, released bool) *winSynAttempt {
+	a := &winSynAttempt{dial: &synDial{}}
+	a.port.Store(int32(port))
+	a.released.Store(released)
+	if released {
+		a.expires = time.Now().Add(synRetransmitWindow)
 	}
-	live, ended, late := attempt(5000, false), attempt(5000, true), attempt(6000, true)
+	return a
+}
+
+func TestSynDivertOwner(t *testing.T) {
+	live, ended, late := testAttempt(5000, false), testAttempt(5000, true), testAttempt(6000, true)
 	ended.seq, ended.seqKnown = 1, true
-	d := &synDivert{attempts: map[*winSynAttempt]struct{}{live: {}, ended: {}, late: {}}}
+	expired := testAttempt(8000, true)
+	expired.expires = time.Now().Add(-time.Second)
+	d := &synDivert{attempts: map[*winSynAttempt]struct{}{live: {}, ended: {}, late: {}, expired: {}}}
 	for i, tc := range []struct {
 		pkt  []byte
 		want *winSynAttempt
 	}{
 		{synPacket(5000, 7), live},     // its first SYN
 		{synPacket(5000, 7), live},     // a retransmission
-		{synPacket(5000, 1), ended},    // the SYN of a dial that has ended (dropped by run)
+		{synPacket(5000, 1), ended},    // the SYN of a dial that has ended (dropped by forward)
 		{synPacket(5000, 8), nil},      // another connection from the port
-		{synPacket(6000, 9), late},     // an ended attempt's first SYN, taken late
+		{synPacket(6000, 9), late},     // an ended attempt's first SYN, taken late (forward then forgets it)
 		{synPacket(6000, 10), nil},     //
 		{synPacket(7000, 1), nil},      // another program's
+		{synPacket(8000, 1), nil},      // the port of an attempt whose time is up
 		{synPacket(5000, 7)[:30], nil}, // too short
 		{nil, nil},
 	} {
 		if got := d.owner(tc.pkt); got != tc.want {
 			t.Errorf("packet %d: the wrong attempt", i)
 		}
+	}
+	if _, ok := d.attempts[expired]; ok || len(d.attempts) != 3 {
+		t.Errorf("%d attempts; the one whose time is up is still there: %v", len(d.attempts), ok)
+	}
+}
+
+// release: an attempt whose SYN the handle has seen, and whose socket is connected or
+// closed, leaves the handle; one whose SYN it has not seen stays for synRetransmitWindow.
+func TestSynDivertRelease(t *testing.T) {
+	live, seen, unseen := testAttempt(5000, false), testAttempt(5001, false), testAttempt(5002, false)
+	seen.seq, seen.seqKnown = 1, true
+	d := &synDivert{attempts: map[*winSynAttempt]struct{}{live: {}, seen: {}, unseen: {}}, live: 3}
+	for a := range d.attempts {
+		a.div = d
+	}
+	before := time.Now()
+	seen.release()
+	unseen.release()
+	unseen.release() // a second time: nothing
+	if _, ok := d.attempts[seen]; ok {
+		t.Error("an attempt whose SYN was seen is kept")
+	}
+	if _, ok := d.attempts[unseen]; !ok {
+		t.Error("an attempt whose SYN was not seen is gone")
+	} else if unseen.expires.Before(before.Add(synRetransmitWindow)) || unseen.expires.After(time.Now().Add(synRetransmitWindow)) {
+		t.Errorf("kept until %v, want %v after its release", unseen.expires, synRetransmitWindow)
+	}
+	if d.live != 1 || d.closing || !seen.released.Load() || !unseen.released.Load() {
+		t.Errorf("live %d, closing %v", d.live, d.closing)
+	}
+}
+
+// fakeSender: WinDivert's checksum and send for forward, recorded.
+type fakeSender struct {
+	attempt   *winSynAttempt
+	pkts      [][]byte
+	rewritten []bool // attempt.rewritten() as each packet went out
+	err       error
+}
+
+func (s *fakeSender) checksum(pkt []byte, addr *[winDivertAddressSize]byte) error { return nil }
+
+func (s *fakeSender) sendPacket(h uintptr, pkt []byte, addr *[winDivertAddressSize]byte) error {
+	s.pkts = append(s.pkts, append([]byte(nil), pkt...))
+	s.rewritten = append(s.rewritten, s.attempt != nil && s.attempt.rewritten())
+	return s.err
+}
+
+// kernelSyn: the SYN of testSyn with timestamps, from port.
+func kernelSyn(port int) []byte {
+	pkt := testSyn(false, 0x02, winWithTS...)
+	binary.BigEndian.PutUint16(pkt[20:22], uint16(port))
+	return pkt
+}
+
+func TestSynDivertForward(t *testing.T) {
+	addr := new([winDivertAddressSize]byte)
+	a := testAttempt(5000, false)
+	a.target = synTargets["linux"]
+	d := &synDivert{attempts: map[*winSynAttempt]struct{}{a: {}}, live: 1}
+
+	// the attempt counts its SYN as rewritten before it goes out: the connection can be
+	// up, and a dial that shares the handle can ask, as soon as it is out
+	w := &fakeSender{attempt: a}
+	d.forward(kernelSyn(5000), addr, w)
+	if len(w.pkts) != 1 || !w.rewritten[0] {
+		t.Fatalf("%d packets; rewritten as the SYN went out: %v", len(w.pkts), w.rewritten)
+	}
+	checkSyn(t, w.pkts[0], synTargets["linux"], 5000)
+
+	// another program's SYN: unchanged
+	w = &fakeSender{}
+	other := kernelSyn(5999)
+	d.forward(other, addr, w)
+	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], other) {
+		t.Errorf("another program's SYN: %d packets", len(w.pkts))
+	}
+
+	// a send that fails fails the dial, which finish reads before rewritten
+	failing := testAttempt(5001, false)
+	failing.target = synTargets["linux"]
+	d.attempts[failing] = struct{}{}
+	w = &fakeSender{attempt: failing, err: synErrorf("WinDivertSend: test")}
+	d.forward(kernelSyn(5001), addr, w)
+	if failing.dial.err == nil || !strings.Contains(failing.dial.err.Error(), "WinDivertSend: test") {
+		t.Errorf("the dial of a failed send: %v", failing.dial.err)
+	}
+
+	// an attempt whose dial has ended before its SYN was seen takes the first SYN from
+	// its port, drops it and leaves: the next one (another program's, sent again) goes out
+	ended := testAttempt(5002, true)
+	d.attempts[ended] = struct{}{}
+	w = &fakeSender{}
+	d.forward(kernelSyn(5002), addr, w)
+	if len(w.pkts) != 0 {
+		t.Error("the SYN of an ended attempt went out")
+	}
+	if _, ok := d.attempts[ended]; ok {
+		t.Error("the ended attempt is kept after it dropped a SYN")
+	}
+	again := kernelSyn(5002)
+	d.forward(again, addr, w)
+	if len(w.pkts) != 1 || !bytes.Equal(w.pkts[0], again) {
+		t.Errorf("the SYN sent again: %d packets", len(w.pkts))
+	}
+}
+
+// waitCtx: a context that says when a dial starts to wait on it.
+type waitCtx struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (c *waitCtx) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
+// The first attempt to an address opens its handle without holding synDiverts; the
+// attempts to the address meanwhile wait for it and get its error.
+func TestSynDivertOpening(t *testing.T) {
+	opening, failNow := make(chan struct{}), make(chan struct{})
+	var opens atomic.Int32
+	open := synOpen
+	synOpen = func(*winDivertAPI, netip.AddrPort) (uintptr, error) {
+		if opens.Add(1) == 1 {
+			close(opening)
+		}
+		<-failNow
+		return 0, synErrorf("WinDivertOpen: test")
+	}
+	t.Cleanup(func() { synOpen = open })
+	dst := netip.MustParseAddrPort("192.0.2.1:443")
+
+	first := make(chan error, 1)
+	go func() { first <- (&winSynAttempt{}).divert(context.Background(), dst) }()
+	<-opening
+	if !synDiverts.TryLock() {
+		t.Fatal("synDiverts is held while the handle opens")
+	}
+	synDiverts.Unlock()
+
+	// one that waits, and one whose dial is cancelled meanwhile
+	waiter := &waitCtx{Context: context.Background(), waiting: make(chan struct{})}
+	second := make(chan error, 1)
+	go func() { second <- (&winSynAttempt{}).divert(waiter, dst) }()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := (&winSynAttempt{}).divert(ctx, dst); !errors.Is(err, context.Canceled) {
+		t.Errorf("a cancelled dial: %v", err)
+	}
+	<-waiter.waiting
+
+	close(failNow)
+	for _, c := range []chan error{first, second} {
+		select {
+		case err := <-c:
+			if err == nil || !strings.Contains(err.Error(), "WinDivertOpen: test") {
+				t.Errorf("%v, want the open's error", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("a dial still waits")
+		}
+	}
+	if n := opens.Load(); n != 1 {
+		t.Errorf("%d opens, want 1", n)
+	}
+	synDiverts.Lock()
+	_, left := synDiverts.m[dst.String()]
+	synDiverts.Unlock()
+	if left {
+		t.Error("the failed handle is still in synDiverts")
 	}
 }

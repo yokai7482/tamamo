@@ -281,7 +281,7 @@ func TestTcpSynOtherConnections(t *testing.T) {
 	ln := echoListener(t, "tcp4", "127.0.0.1:0")
 	sniffer := sniffSyns(t, api, ln.Addr().(*net.TCPAddr).Port)
 	held := &winSynAttempt{api: api, target: synTargets["macos"], dial: &synDial{}}
-	err := held.divert(netip.MustParseAddrPort(ln.Addr().String()))
+	err := held.divert(context.Background(), netip.MustParseAddrPort(ln.Addr().String()))
 	skipUnlessAdmin(t, err)
 	if err != nil {
 		t.Fatal(err)

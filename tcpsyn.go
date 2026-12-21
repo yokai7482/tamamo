@@ -11,12 +11,14 @@ var synOSes = []string{"android", "ios", "linux", "macos", "windows"}
 // synProxyMessage: the words of native/tcpsyn.go errSynProxy.
 const synProxyMessage = "tcp_syn: the target sees the SYN of the proxy, not this host's; tcp_syn needs a direct connection"
 
-// tcpSynTarget is _tcpSyn: the OS of WithTCPSyn ("" for none). hasProfile: the session
-// has a profile (not a JA3 session); os: the profile's OS.
-func tcpSynTarget(value string, hasProfile bool, os string) (string, error) {
-	if value == "" {
+// tcpSynTarget is _tcpSyn: the OS of WithTCPSyn ("" for none: option is nil, WithTCPSyn
+// was not given). hasProfile: the session has a profile (not a JA3 session); os: the
+// profile's OS.
+func tcpSynTarget(option *string, hasProfile bool, os string) (string, error) {
+	if option == nil {
 		return "", nil
 	}
+	value := *option
 	name := strings.ToLower(strings.TrimSpace(value))
 	if name != "profile" && !contains(synOSes, name) {
 		return "", configError("tcp_syn must be 'profile', one of %s, or None; got %q", strings.Join(synOSes, ", "), value)
