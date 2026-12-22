@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import plistlib
 import re
 import shutil
 import signal
@@ -976,17 +977,15 @@ CgYIKoZIzj0EAwIDSAAwRQIhANgw7M9MfB+o+VZvSy8RwcMOgKg0jOhzsnXglPml
 n6gIAiBbpxSE8hFbfroM5FNyoyZAWpgysCt3JESCh5DHE2w+8Q==
 -----END CERTIFICATE-----
 """
-# security, sudo, plutil, PlistBuddy and openssl (without the \r of Git's openssl on Windows)
-# for the docs' blocks that check the administrator trust settings. trust-settings-export
-# writes $K/trust.plist. find-certificate -a -Z -p prints the certificates named in
-# $K/search (the search list) or, for the system roots, in $K/roots, each one $K/<name>.pem
-# after its SHA-256 and SHA-1, or before them if $K/after exists. remove-trusted-cert adds
-# the SHA-1 of its file to $K/removed and removes its entry from trust.plist.
-# trust-settings-import replaces trust.plist with its file and writes the keys of its file
-# to $K/imported, or, if $K/cancel exists, fails as a cancelled dialog does and removes it.
-# add-trusted-cert writes its options and the SHA-1 of its file to $K/added. PlistBuddy
-# deletes an entry, which is on one line in trust.plist. plutil -extract walks a key path
-# with Python's plistlib.
+# security, sudo, plutil and openssl (without the \r of Git's openssl on Windows) for the
+# docs' blocks that reset the administrator trust settings. trust-settings-export copies
+# $K/trust.plist, or fails with the message in $K/export-error if that exists.
+# find-certificate -a -Z -p prints the certificates named in $K/search (the search list) or,
+# for the system roots, in $K/roots, each one $K/<name>.pem after its SHA-256 and SHA-1, or
+# before them if $K/after exists. trust-settings-import checks its file as macOS does and
+# replaces trust.plist with it, or, if $K/cancel exists, fails as a cancelled dialog does
+# and removes $K/cancel. add-trusted-cert writes its options and the SHA-1 of its file to
+# $K/added. plutil -extract walks a key path with Python's plistlib.
 DOCS_TRUST_STUBS = r"""
 openssl() { command openssl "$@" | tr -d '\r'; return "${PIPESTATUS[0]}"; }
 fingerprint() { openssl x509 -in "$2" -noout -fingerprint "-$1" | sed 's/.*=//; s/://g'; }
@@ -1002,7 +1001,11 @@ SHA-1 hash: $(fingerprint sha1 "$K/$n.pem")"
 }
 security() {
   case "$1 $2" in
-    "trust-settings-export -d") cp "$K/trust.plist" "$3" ;;
+    "trust-settings-export -d")
+      if [ -e "$K/export-error" ]; then
+        echo "SecTrustSettingsCreateExternalRepresentation: $(cat "$K/export-error")" >&2; return 1
+      fi
+      cp "$K/trust.plist" "$3" ;;
     "find-certificate -a")
       if [ "$*" = "find-certificate -a -Z -p" ]; then items "$K/search"
       elif [ "$*" = "find-certificate -a -Z -p /System/Library/Keychains/SystemRootCertificates.keychain" ]; then
@@ -1010,25 +1013,23 @@ security() {
       else return 1
       fi ;;
     "add-trusted-cert -d") echo "${*:1:$#-1} $(fingerprint sha1 "${@: -1}")" >> "$K/added" ;;
-    "remove-trusted-cert -d")
-      local s
-      s=$(fingerprint sha1 "$3") && echo "$s" >> "$K/removed" &&
-        grep -v "<key>$s</key>" "$K/trust.plist" > "$K/trust.new" && mv "$K/trust.new" "$K/trust.plist" ;;
     "trust-settings-import -d")
       if [ -e "$K/cancel" ]; then
         rm "$K/cancel"
         echo "SecTrustSettingsImportExternalRepresentation: The authorization was canceled by the user." >&2
         return 1
       fi
-      sed -nE 's#^\t\t<key>([0-9A-Za-z]+)</key>.*#\1#p' "$3" > "$K/imported"
-      cp "$3" "$K/trust.plist" ;;
+      "$PYTHON" -c '
+import plistlib, sys
+v = plistlib.load(open(sys.argv[1], "rb"))
+sys.exit(not (v["trustVersion"] == 1 and isinstance(v["trustList"], dict)))
+' "$3" && cp "$3" "$K/trust.plist" ;;
     *) return 1 ;;
   esac
 }
 sudo() { "$@"; }
 plutil() {
   case "$1" in
-    -convert) [ "$1 $2 $3 $4" = "-convert xml1 -o -" ] && cat "$5" ;;
     -extract) [ "$3 $4 $5" = "xml1 -o -" ] && "$PYTHON" -c '
 import plistlib, sys
 v = plistlib.load(open(sys.argv[2], "rb"))
@@ -1042,36 +1043,16 @@ sys.stdout.buffer.write(plistlib.dumps(v, fmt=plistlib.FMT_XML))
     *) return 1 ;;
   esac
 }
-PlistBuddy() {
-  local h=${2#Delete :trustList:}
-  grep -q "<key>$h</key>" "$3" || { echo "Delete: Entry, \":trustList:$h\", Does Not Exist" >&2; return 1; }
-  grep -v "<key>$h</key>" "$3" > "$3.new" && mv "$3.new" "$3"
-}
 """
 NOT_A_KEY = "0123456789ABCDEF0123456789ABCDEF01234567"
-# the trust settings of each certificate in trust.plist, and what the list says of them.
-# a: none, which trusts it as a root; b: two that deny it, one for a policy whose string
-# looks like a result; c: one that trusts it; d: an entry without trustSettings.
-DOCS_TRUST_SETTINGS = {
-    "a": "<key>trustSettings</key><array/>",
-    "b": "<key>trustSettings</key><array><dict><key>kSecTrustSettingsResult</key><integer>3</integer></dict>"
-         "<dict><key>kSecTrustSettingsPolicyString</key><string>&lt;integer&gt;1&lt;/integer&gt;</string>"
-         "<key>kSecTrustSettingsResult</key><integer>3</integer></dict></array>",
-    "c": "<key>trustSettings</key><array><dict><key>kSecTrustSettingsResult</key><integer>2</integer></dict></array>",
-    "d": "",
-}
-DOCS_TRUST_VERDICTS = {"a": "  may add trust", "b": "  adds no trust", "c": "  may add trust",
-                       "d": "  may add trust"}
-VERDICTS = ("  may add trust", "  adds no trust")
+DOCS_0_6_1 = "If you ran apple_capture.sh from tamamo 0.6.1"
 
 
-def docs_trust_blocks() -> tuple[str, str, str, str]:
-    """The docs' blocks that list the administrator trust settings, remove one by its
-    SHA-1 (h='<SHA-1>' first), remove one in no keychain by exporting, deleting and
-    importing, with the stubs' PlistBuddy, and set Never Trust again."""
-    section = "If you ran apple_capture.sh from tamamo 0.6.1"
-    return tuple(docs_block(section, needle).replace("/usr/libexec/PlistBuddy", "PlistBuddy")
-                 for needle in ("cert() {", "remove-trusted-cert -d \"$t/unknown.pem\"", "trust-settings-import", "-r deny"))
+def docs_trust_blocks() -> tuple[str, str, str]:
+    """The docs' blocks that list the administrator trust settings, replace them with an
+    empty list, and set Never Trust for a certificate by its SHA-1 (h='<SHA-1>' first)."""
+    return tuple(docs_block(DOCS_0_6_1, needle)
+                 for needle in ("cert() {", "trust-settings-import", "h='<SHA-1>'"))
 
 
 def docs_trust_setup(tmp_path: Path, after: bool = False) -> tuple[Path, Path, dict[str, str], dict[str, str]]:
@@ -1090,16 +1071,18 @@ def docs_trust_setup(tmp_path: Path, after: bool = False) -> tuple[Path, Path, d
         (k / name).write_text(text, encoding="utf-8", newline="\n")
     if after:
         (k / "after").write_text("", encoding="utf-8")
-    entries = "".join(docs_trust_entry(sha[n], DOCS_TRUST_SETTINGS[n]) for n in "abcd")
-    docs_trust_write(k, entries)
+    # e: a name that is not a SHA-1
+    docs_trust_write(k, "".join(docs_trust_entry(name) for name in
+                                [*(sha[n] for n in "abcd"), "kSecTrustRecordDefaultRootCert"]))
     return k, tmp, pems, sha
 
 
-def docs_trust_entry(name: str, settings: str) -> str:
+def docs_trust_entry(name: str) -> str:
     """An entry of trust.plist, on one line. A key below it that looks like a SHA-1 is not
     an entry, nor is a string that looks like a key."""
     return (f"\t\t<key>{name}</key><dict><key>issuer</key><dict><key>{NOT_A_KEY}</key><string>x</string></dict>"
-            f"<key>note</key><string>&lt;key&gt;{NOT_A_KEY}&lt;/key&gt;</string>{settings}</dict>\n")
+            f"<key>note</key><string>&lt;key&gt;{NOT_A_KEY}&lt;/key&gt;</string>"
+            "<key>trustSettings</key><array/></dict>\n")
 
 
 def docs_trust_write(k: Path, entries: str) -> None:
@@ -1115,65 +1098,113 @@ def run_docs_trust(probe: str, tmp_path: Path, k: Path, tmp: Path) -> subprocess
                                          PYTHON=Path(sys.executable).as_posix()))
 
 
-def trust_keys(k: Path) -> list[str]:
-    """The names of the entries in trust.plist, directly under trustList."""
-    return re.findall(r"^\t\t<key>([0-9A-Za-z]+)</key>", (k / "trust.plist").read_text(encoding="utf-8"), re.M)
+def trust_list(k: Path) -> dict:
+    return plistlib.loads((k / "trust.plist").read_bytes())["trustList"]
 
 
 @needs_bash
-@pytest.mark.parametrize("chosen,after", [
-    ("a", False), ("b", False), ("c", False), ("c", True), ("d", False), ("absent", False),
-], ids=["system-root", "twice-in-keychains", "lookalike", "lookalike-hash-after-pem", "in-no-keychain",
-        "not-in-the-settings"])
-def test_docs_0_6_1_trust_settings_are_removed_by_sha1(tmp_path, chosen, after):
-    # the blocks of docs/development.md that list the administrator trust settings and
-    # remove one, as a user runs them: only the certificate with the SHA-1 that the user
-    # copied loses its trust setting, a name never reaches the shell, and a certificate in
-    # no keychain is removed from the exported settings, which are imported again.
-    listing, remove, reimport, _ = docs_trust_blocks()
-    k, tmp, pems, sha = docs_trust_setup(tmp_path, after)
-    found = chosen in "abc" and not after
-    assert remove.startswith("h='<SHA-1>'\n"), remove
-    proc = run_docs_trust(listing + remove.replace("<SHA-1>", sha[chosen], 1) + ("" if found else reimport),
-                          tmp_path, k, tmp)
+def test_docs_0_6_1_lists_the_trust_settings(tmp_path):
+    # each entry, sorted as plutil writes the keys of a dictionary, below it the names of its
+    # certificate, escaped, and whether it is a system root. A name never reaches the shell
+    k, tmp, _, sha = docs_trust_setup(tmp_path)
+    proc = run_docs_trust(docs_trust_blocks()[0], tmp_path, k, tmp)
     lines = proc.stdout.splitlines()
-    # the list: each SHA-1, sorted as plutil writes the keys of a dictionary, below it the
-    # names of its certificate, escaped, whether it is a system root, and whether the
-    # entry may add trust
-    assert [line for line in lines if re.fullmatch("[0-9A-F]{40}", line)] == sorted(sha[n] for n in "abcd"), \
-        proc.stdout
-    if not after:  # (with the SHA-1 after the PEM, the names below are of the wrong certificates)
-        below = {n: lines[lines.index(sha[n]) + 1:lines.index(sha[n]) + 3] for n in "abc"}
-        assert "tamamo capture test," not in below["a"][0] and "tamamo capture test" in below["a"][0]
-        assert "tamamo capture test 2" in below["b"][0] and "tamamo capture test 2" in below["c"][0], below
-        assert below["c"][0].endswith("$(touch pwned)\\1B[2J"), below  # ESC as \1B
+    below, name = {}, None
+    for line in lines:
+        if re.fullmatch("[0-9A-Za-z]+", line):
+            name = line
+            below[name] = []
+        else:
+            below[name].append(line)
+    other = "kSecTrustRecordDefaultRootCert"
+    assert list(below) == sorted([*(sha[n] for n in "abcd"), other]), proc.stdout + proc.stderr
+    assert "tamamo capture test" in below[sha["a"]][0] and "tamamo capture test," not in below[sha["a"]][0]
+    assert "tamamo capture test 2" in below[sha["b"]][0]
+    assert "tamamo capture test 2" in below[sha["c"]][0]
+    assert below[sha["c"]][0].endswith("$(touch pwned)\\1B[2J"), below  # ESC as \1B
+    assert [len(below[sha[n]]) for n in "abc"] == [3, 2, 2], below  # subject, issuer
+    assert [n for n in "abc" if "  a system root" in below[sha[n]]] == ["a"], below
+    assert below[sha["d"]] == below[other] == ["  in no keychain"], below
     assert "\x1b" not in proc.stdout
-    assert lines[lines.index(sha["d"]) + 1] == "  in no keychain"
-    for n in "abcd":
-        entry = lines[lines.index(sha[n]):]
-        entry = entry[:next(i for i, line in enumerate(entry) if line in VERDICTS) + 1]
-        assert entry[-1] == DOCS_TRUST_VERDICTS[n], proc.stdout + proc.stderr
-        assert ("  a system root" in entry) == (n == "a"), entry
     assert not list(tmp_path.rglob("pwned"))
-    # the removal: by the SHA-1 only, never of another certificate
-    removed = k / "removed"
-    assert (removed.read_text(encoding="utf-8").split() if removed.exists() else []) == (
-        [sha[chosen]] if found else []), proc.stdout + proc.stderr
-    if found:
-        assert next(tmp.glob("*/unknown.pem")).read_text(encoding="utf-8") == pems[chosen]
+
+
+@needs_bash
+@pytest.mark.parametrize("case", ["listed", "export-fails", "cancelled", "cancelled-then-again", "no-t"])
+def test_docs_0_6_1_resets_the_trust_settings(tmp_path, case):
+    # the import leaves no entry, whatever the old settings were, also if they cannot be
+    # exported. A cancelled dialog changes nothing, and the block can run again. In a new
+    # Terminal window t is empty, and the block writes and imports nothing
+    listing, reset, _ = docs_trust_blocks()
+    k, tmp, _, _ = docs_trust_setup(tmp_path)
+    before = trust_list(k)
+    assert len(before) == 5
+    if case == "export-fails":
+        (k / "export-error").write_text("The trust settings are corrupt.", encoding="utf-8")
+    if case.startswith("cancelled"):
+        (k / "cancel").write_text("", encoding="utf-8")
+    probe = listing + ("unset t\n" if case == "no-t" else "") + reset * (2 if case == "cancelled-then-again" else 1)
+    proc = run_docs_trust(probe, tmp_path, k, tmp)
+    if case in ("cancelled", "no-t"):
+        assert trust_list(k) == before
+        assert proc.returncode != 0
+        assert ("run the first block first" if case == "no-t" else "canceled by the user") in proc.stderr, proc.stderr
+    else:
+        assert trust_list(k) == {}, proc.stdout + proc.stderr
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@needs_bash
+def test_docs_0_6_1_check_after_the_reset(tmp_path):
+    # the command that the docs give to see that no entry is left
+    m = re.search(r"To check, run `([^`]*)`", DOCS.read_text(encoding="utf-8"))
+    assert m, "the sentence after the import"
+    listing, reset, _ = docs_trust_blocks()
+    k, tmp, _, sha = docs_trust_setup(tmp_path)
+    proc = run_docs_trust(f"{listing}echo [1]\n{m.group(1)}\n{reset}echo [2]\n{m.group(1)}\n", tmp_path, k, tmp)
+    old, new = proc.stdout.split("[1]\n")[1].split("[2]\n")
+    assert sha["b"] in old
+    assert "<dict/>" in new and "<key>" not in new, proc.stdout + proc.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize("result", ["trustRoot", "deny"])
+def test_docs_0_6_1_sets_a_certificate_again(tmp_path, result):
+    # the file that the user names, also with a space in its name, and its SHA-256 first
+    show = docs_block(DOCS_0_6_1, "f='<certificate file>'")
+    again = docs_block(DOCS_0_6_1, f'-r {result} -k /Library/Keychains/System.keychain "$f"')
+    k, tmp, pems, sha = docs_trust_setup(tmp_path)
+    (tmp_path / "company root.pem").write_text(pems["b"], encoding="utf-8", newline="\n")
+    proc = run_docs_trust(show.replace("<certificate file>", "company root.pem") + again, tmp_path, k, tmp)
+    digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pems["b"])).hexdigest().upper()
+    assert digest in proc.stdout.replace(":", ""), proc.stdout + proc.stderr
+    assert (k / "added").read_text(encoding="utf-8").splitlines() == [
+        f"add-trusted-cert -d -r {result} -k /Library/Keychains/System.keychain {sha['b']}"], proc.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize("case", ["b", "c", "d", "lowercase", "wrong-certificate", "no-t"])
+def test_docs_0_6_1_never_trust_by_sha1(tmp_path, case):
+    # only the certificate with the SHA-1 that the user copied gets Never Trust, not one with
+    # the same name (b and c), and none if it is in no keychain (d), if the SHA-1 is in small
+    # letters, if cert printed another certificate (macOS printing the SHA-1 after the PEM),
+    # or if t is empty in a new Terminal window
+    listing, _, deny = docs_trust_blocks()
+    k, tmp, _, sha = docs_trust_setup(tmp_path, after=case == "wrong-certificate")
+    chosen = {"lowercase": sha["b"].lower(), "wrong-certificate": sha["c"], "no-t": sha["b"]}.get(case) or sha[case]
+    probe = listing + ("unset t\n" if case == "no-t" else "") + deny.replace("<SHA-1>", chosen, 1)
+    proc = run_docs_trust(probe, tmp_path, k, tmp)
+    added = k / "added"
+    if case in ("b", "c"):
+        assert added.read_text(encoding="utf-8").splitlines() == [
+            f"add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain {chosen}"], proc.stderr
         assert "no certificate" not in proc.stdout
     else:
-        assert f"no certificate with the SHA-1 {sha[chosen]} in the keychains" in lines
-    imported = k / "imported"
-    if chosen == "absent":  # not in the file: nothing is imported
-        assert not imported.exists()
-        assert f'Delete: Entry, ":trustList:{sha[chosen]}", Does Not Exist' in proc.stderr
-    elif not found:
-        assert sorted(imported.read_text(encoding="utf-8").split()) == sorted(sha[n] for n in "abcd" if n != chosen)
-    else:
-        assert not imported.exists()
-    assert sorted(trust_keys(k)) == sorted(sha[n] for n in "abcd" if n != chosen)
-    assert proc.returncode == (1 if chosen == "absent" else 0), proc.stdout + proc.stderr
+        assert not added.exists(), proc.stdout + proc.stderr
+        if case == "no-t":
+            assert "run the first block first" in proc.stderr and "no certificate" not in proc.stdout
+        else:
+            assert f"no certificate with the SHA-1 {chosen} in the keychains" in proc.stdout.splitlines()
 
 
 @needs_bash
@@ -1193,151 +1224,6 @@ def test_docs_0_6_1_cert_compares_sha1_as_text(tmp_path):
     assert proc.stdout.splitlines() == ["[1]", *pem[2:], "[2]", "[3]", begin, "second", end], \
         proc.stdout + proc.stderr
 
-
-# entries of trust.plist that are in no keychain, and what the list says of each
-ARRAY = "<key>trustSettings</key><array>{}</array>"
-RESULT = "<dict><key>kSecTrustSettingsResult</key><integer>{}</integer>{}</dict>"
-DOCS_TRUST_CASES = [
-    ("<key>trustSettings</key><array/>", "may add trust"),  # no settings: trusted as a root
-    ("", "may add trust"),  # no trustSettings
-    ("<key>trustSettings</key><dict><key>0</key>" + RESULT.format(3, "") + "</dict>", "may add trust"),  # no array
-    (ARRAY.format(RESULT.format(3, "")), "adds no trust"),
-    (ARRAY.format(RESULT.format(3, "") + RESULT.format(
-        3, "<key>kSecTrustSettingsPolicyString</key><string>example.test</string>")), "adds no trust"),
-    (ARRAY.format(RESULT.format(4, "")), "adds no trust"),  # leaves the decision to macOS
-    (ARRAY.format(RESULT.format(3, "") + RESULT.format(4, "")), "adds no trust"),
-    (ARRAY.format(RESULT.format(3, "") + "<dict/>"), "may add trust"),  # a setting without a result
-    (ARRAY.format(RESULT.format(3, "<key>kSecTrustSettingsAllowedError</key><integer>-2147408896</integer>")),
-     "may add trust"),
-    (ARRAY.format(RESULT.format(4, "<key>kSecTrustSettingsAllowedError</key><integer>-2147408896</integer>")),
-     "may add trust"),
-    (ARRAY.format(RESULT.format(1, "")), "may add trust"),
-    (ARRAY.format(RESULT.format(2, "")), "may add trust"),
-    (ARRAY.format(RESULT.format(0, "")), "may add trust"),
-    (ARRAY.format(RESULT.format(34, "")), "may add trust"),
-    # a result that is not an integer, or an integer below it
-    (ARRAY.format("<dict><key>kSecTrustSettingsResult</key><string>3</string></dict>"), "may add trust"),
-    (ARRAY.format("<dict><key>kSecTrustSettingsResult</key><dict><key>x</key><integer>3</integer></dict></dict>"),
-     "may add trust"),
-    (ARRAY.format("<dict><key>kSecTrustSettingsResult</key><array><integer>3</integer></array></dict>"),
-     "may add trust"),
-    (ARRAY.format("<integer>3</integer>"), "may add trust"),  # a setting that is no dictionary
-]
-
-
-@needs_bash
-def test_docs_0_6_1_list_says_adds_no_trust_for_denies_only(tmp_path):
-    # an entry adds no trust if every setting denies or leaves the decision to macOS and
-    # allows no error; anything else, or anything that cannot be read, may add trust. A
-    # name that is not a SHA-1 in capitals is listed too.
-    listing = docs_trust_blocks()[0]
-    k, tmp, _, _ = docs_trust_setup(tmp_path)
-    for name in ("search", "roots"):  # no certificates: every entry is in no keychain
-        (k / name).write_text("", encoding="utf-8")
-    names = [f"{i + 1:040X}" for i in range(len(DOCS_TRUST_CASES))]
-    others = ["kSecTrustRecordDefaultRootCert", "ab" * 20]
-    docs_trust_write(k, "".join(docs_trust_entry(name, settings) for name, (settings, _) in
-                                zip(names, DOCS_TRUST_CASES)) +
-                     docs_trust_entry(others[0], ARRAY.format(RESULT.format(3, ""))) +
-                     docs_trust_entry(others[1], "<key>trustSettings</key><array/>"))
-    proc = run_docs_trust(listing, tmp_path, k, tmp)
-    expected = [line for name, (_, verdict) in zip(names, DOCS_TRUST_CASES)
-                for line in (name, "  in no keychain", f"  {verdict}")] + \
-        [others[1], "  not a SHA-1", "  may add trust", others[0], "  not a SHA-1", "  adds no trust"]  # sorted
-    assert proc.stdout.splitlines() == expected, proc.stdout + proc.stderr
-
-
-@needs_bash
-@pytest.mark.parametrize("unset", ["h", "t"])
-def test_docs_0_6_1_import_needs_t_and_h(tmp_path, unset):
-    # in a new Terminal window t and h are empty: the block exports and imports nothing,
-    # and PlistBuddy never gets an empty name
-    listing, _, reimport, _ = docs_trust_blocks()
-    k, tmp, _, _ = docs_trust_setup(tmp_path)
-    before = (k / "trust.plist").read_text(encoding="utf-8")
-    proc = run_docs_trust(f"{listing}unset {unset}\n{reimport}", tmp_path, k, tmp)
-    assert ("set h first" if unset == "h" else "run the first block first") in proc.stderr, proc.stderr
-    assert "Delete" not in proc.stderr
-    assert not (k / "imported").exists()
-    assert (k / "trust.plist").read_text(encoding="utf-8") == before
-    assert proc.returncode != 0
-
-
-@needs_bash
-@pytest.mark.parametrize("case", ["after-a-removal", "after-a-cancel"])
-def test_docs_0_6_1_import_starts_from_the_current_settings(tmp_path, case):
-    # the import replaces every administrator trust setting with those in its file: a file
-    # exported before b's setting was removed would bring it back, and one that a cancelled
-    # import left without d's entry would not import again
-    listing, remove, reimport, _ = docs_trust_blocks()
-    k, tmp, _, sha = docs_trust_setup(tmp_path)
-    if case == "after-a-removal":
-        probe = listing + remove.replace("<SHA-1>", sha["b"], 1) + remove.replace("<SHA-1>", sha["d"], 1) + reimport
-    else:
-        (k / "cancel").write_text("", encoding="utf-8")
-        probe = listing + remove.replace("<SHA-1>", sha["d"], 1) + reimport + reimport
-    proc = run_docs_trust(probe, tmp_path, k, tmp)
-    left = [n for n in "abcd" if n != "d" and (n != "b" or case != "after-a-removal")]
-    assert trust_keys(k) == [sha[n] for n in left], proc.stdout + proc.stderr
-    assert (k / "imported").read_text(encoding="utf-8").split() == [sha[n] for n in left]
-    assert not (k / "cancel").exists()
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-
-
-
-@needs_bash
-def test_docs_0_6_1_lowercase_copy_is_removed_by_name(tmp_path):
-    # a name in small letters is never the SHA-1 of a certificate, even of one in the
-    # keychains: the block that removes by SHA-1 finds no certificate and removes nothing,
-    # so a copy of b's name cannot take b's own setting with it, and the block that
-    # removes by name removes only the copy
-    listing, remove, reimport, _ = docs_trust_blocks()
-    k, tmp, _, sha = docs_trust_setup(tmp_path)
-    copy = sha["b"].lower()
-    entries = "".join(docs_trust_entry(sha[n], DOCS_TRUST_SETTINGS[n]) for n in "abcd")
-    docs_trust_write(k, entries + docs_trust_entry(copy, "<key>trustSettings</key><array/>"))
-    proc = run_docs_trust(listing + remove.replace("<SHA-1>", copy, 1) + reimport, tmp_path, k, tmp)
-    lines = proc.stdout.splitlines()
-    assert lines[lines.index(copy):lines.index(copy) + 3] == [copy, "  not a SHA-1", "  may add trust"], proc.stdout
-    assert f"no certificate with the SHA-1 {copy} in the keychains" in lines
-    assert not (k / "removed").exists()
-    assert sorted(trust_keys(k)) == sorted(sha[n] for n in "abcd"), proc.stdout + proc.stderr
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-
-
-@needs_bash
-def test_docs_0_6_1_remove_needs_t(tmp_path):
-    # in a new Terminal window t is empty: the block that removes by SHA-1 writes no file
-    # and removes nothing
-    listing, remove, _, _ = docs_trust_blocks()
-    k, tmp, _, sha = docs_trust_setup(tmp_path)
-    proc = run_docs_trust(f"{listing}unset t\n" + remove.replace("<SHA-1>", sha["b"], 1), tmp_path, k, tmp)
-    assert "run the first block first" in proc.stderr, proc.stderr
-    assert "no certificate" not in proc.stdout
-    assert not (k / "removed").exists()
-    assert proc.returncode != 0
-
-@needs_bash
-@pytest.mark.parametrize("case", ["removed", "not-found", "no-t", "no-h"])
-def test_docs_0_6_1_never_trust_again(tmp_path, case):
-    # right after the block that removes by SHA-1, the block that sets Never Trust again
-    # passes the same file, and only if it has that SHA-1; in a new window it stops
-    listing, remove, _, deny = docs_trust_blocks()
-    k, tmp, _, sha = docs_trust_setup(tmp_path)
-    chosen = "absent" if case == "not-found" else "b"
-    probe = listing + remove.replace("<SHA-1>", sha[chosen], 1)
-    probe += {"no-t": "unset t\n", "no-h": "unset h\n"}.get(case, "") + deny
-    proc = run_docs_trust(probe, tmp_path, k, tmp)
-    added = k / "added"
-    if case == "removed":
-        assert added.read_text(encoding="utf-8").splitlines() == [
-            f"add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain {sha['b']}"], proc.stderr
-        assert proc.returncode == 0, proc.stdout + proc.stderr
-    else:
-        assert not added.exists(), proc.stdout + proc.stderr
-        message = {"not-found": f"no certificate with the SHA-1 {sha['absent']} in ", "no-t": "run the first block first",
-                   "no-h": "set h first"}[case]
-        assert message in proc.stdout + proc.stderr
 
 def test_android_flags_set_before_the_change():
     text = ANDROID.read_text(encoding="utf-8")
