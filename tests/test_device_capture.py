@@ -987,6 +987,7 @@ n6gIAiBbpxSE8hFbfroM5FNyoyZAWpgysCt3JESCh5DHE2w+8Q==
 # $K/trust.plist, or fails with the message in $K/export-error if that exists.
 # find-certificate -a -Z -p prints the certificates named in $K/search (the search list) or,
 # for the system roots, in $K/roots, each one $K/<name>.pem after its SHA-256 and SHA-1.
+# With -c NAME instead of -p it prints the hashes of the system roots with that name.
 # trust-settings-import checks its file as macOS does and replaces trust.plist with it, or,
 # if $K/cancel exists, fails as a cancelled dialog does and removes $K/cancel.
 # add-trusted-cert, which writes to the System keychain, needs sudo and a certificate, and
@@ -998,6 +999,7 @@ fingerprint() { openssl x509 -in "$2" -noout -fingerprint "-$1" | sed 's/.*=//; 
 items() {
   local n
   for n in $(cat "$1"); do
+    openssl x509 -in "$K/$n.pem" -noout -subject | grep -qF -- "${2:-}" || continue
     echo "SHA-256 hash: $(fingerprint sha256 "$K/$n.pem")
 SHA-1 hash: $(fingerprint sha1 "$K/$n.pem")"
     cat "$K/$n.pem"
@@ -1014,6 +1016,8 @@ security() {
       if [ "$*" = "find-certificate -a -Z -p" ]; then items "$K/search"
       elif [ "$*" = "find-certificate -a -Z -p /System/Library/Keychains/SystemRootCertificates.keychain" ]; then
         items "$K/roots"
+      elif [ "${*:1:4} $6" = "find-certificate -a -Z -c /System/Library/Keychains/SystemRootCertificates.keychain" ]; then
+        items "$K/roots" "$5" | grep '^SHA-'
       else return 1
       fi ;;
     "add-trusted-cert -d")
@@ -1054,6 +1058,7 @@ sys.stdout.buffer.write(plistlib.dumps(v, fmt=plistlib.FMT_XML))
 """
 NOT_A_KEY = "0123456789ABCDEF0123456789ABCDEF01234567"
 DOCS_0_6_1 = "If you ran apple_capture.sh from tamamo 0.6.1"
+DOCS_NO_T = "run the block that lists the entries first"  # the error of the blocks that need t
 
 
 def docs_trust_blocks() -> tuple[str, str]:
@@ -1152,7 +1157,7 @@ def test_docs_0_6_1_resets_the_trust_settings(tmp_path, case):
     if case in ("cancelled", "no-t"):
         assert trust_list(k) == before
         assert proc.returncode != 0
-        assert ("run the first block first" if case == "no-t" else "canceled by the user") in proc.stderr, proc.stderr
+        assert (DOCS_NO_T if case == "no-t" else "canceled by the user") in proc.stderr, proc.stderr
     else:
         assert trust_list(k) == {}, proc.stdout + proc.stderr
         assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -1169,6 +1174,10 @@ def test_docs_0_6_1_check_after_the_reset(tmp_path):
     old, new = proc.stdout.split("[1]\n")[1].split("[2]\n")
     assert sha["b"] in old
     assert "<dict/>" in new and "<key>" not in new, proc.stdout + proc.stderr
+
+
+def docs_trust_sha256(pem: str) -> str:
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest().upper()
 
 
 def docs_trust_company_root(tmp_path: Path, pem: str) -> str:
@@ -1192,8 +1201,7 @@ def test_docs_0_6_1_trusts_a_certificate_again(tmp_path, options):
     uses = "".join(f" -p {name}" for name in options.split())
     trust = trust.replace(f" {m.group(2)} ", f" {m.group(2)}{uses} ", 1)
     proc = run_docs_trust(docs_trust_company_root(tmp_path, pems["b"]) + trust, tmp_path, k, tmp)
-    digest = hashlib.sha256(ssl.PEM_cert_to_DER_cert(pems["b"])).hexdigest().upper()
-    assert digest in proc.stdout.replace(":", ""), proc.stdout + proc.stderr
+    assert docs_trust_sha256(pems["b"]) in proc.stdout.replace(":", ""), proc.stdout + proc.stderr
     assert re.findall("^(subject|issuer)=.*tamamo capture test 2", proc.stdout, re.M) == ["subject", "issuer"]
     assert (k / "added").read_text(encoding="utf-8").splitlines() == [
         f"add-trusted-cert -d{uses} -r trustRoot -k /Library/Keychains/System.keychain {sha['b']}"], proc.stderr
@@ -1207,7 +1215,7 @@ def test_docs_0_6_1_sets_never_trust_again(tmp_path, case):
     # empty in a new Terminal window or its directory is gone. Each block runs in its own
     # subshell, because ${t:?} ends a script but not the shell of a user
     listing, reset = docs_trust_blocks()
-    take, deny = docs_block(DOCS_0_6_1, "cert '<SHA-1>'"), docs_block(DOCS_0_6_1, "-r deny")
+    take, deny = docs_block(DOCS_0_6_1, "cert '<SHA-1>'"), docs_trust_deny("deny.pem")
     k, tmp, pems, sha = docs_trust_setup(tmp_path)
     chosen = {"lowercase": sha["a"].lower(), "no-t": sha["a"], "t-removed": sha["a"]}.get(case) or sha[case]
     lose = {"no-t": "unset t\n", "t-removed": 'rm -rf "$t"\n'}.get(case, "")
@@ -1218,28 +1226,96 @@ def test_docs_0_6_1_sets_never_trust_again(tmp_path, case):
     added = k / "added"
     if case in ("a", "b"):
         assert re.search(r"^subject=.*tamamo capture test" + (" 2$" if case == "b" else "$"), shown, re.M), shown
+        assert docs_trust_sha256(pems[case]) in shown.replace(":", ""), shown
         assert added.read_text(encoding="utf-8").splitlines() == [
             f"add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain {chosen}"], proc.stderr
     else:
         assert "subject" not in shown, proc.stdout
         assert not added.exists(), added.read_text(encoding="utf-8")
-        assert proc.stderr.count("run the first block first") == (2 if case == "no-t" else 0), proc.stderr
+        assert proc.stderr.count(DOCS_NO_T) == (2 if case == "no-t" else 0), proc.stderr
+
+
+def docs_trust_deny(name: str) -> str:
+    """The docs' block that sets Never Trust for the file NAME in $t."""
+    found = [block for block in docs_blocks(DOCS_0_6_1) if "-r deny" in block and f"/{name}\"" in block]
+    assert len(found) == 1, name
+    return found[0]
+
+
+@needs_bash
+@pytest.mark.parametrize("case", ["file", "no-file", "no-t"])
+def test_docs_0_6_1_sets_never_trust_again_from_a_file(tmp_path, case):
+    # the file that the user names, not the company's root that f still holds, and nothing
+    # if there is no such file or t is empty in a new Terminal window
+    listing, reset = docs_trust_blocks()
+    k, tmp, pems, sha = docs_trust_setup(tmp_path)
+    if case != "no-file":
+        (tmp_path / "bad ca.pem").write_text(pems["d"], encoding="utf-8", newline="\n")
+    take = docs_block(DOCS_0_6_1, "cp '<certificate file>'").replace("<certificate file>", "bad ca.pem")
+    probe = (listing + reset + docs_trust_company_root(tmp_path, pems["b"]) + ("unset t\n" if case == "no-t" else "") +
+             f"echo [1]\n(\n{take})\n(\n{docs_trust_deny('other.pem')})\n")
+    proc = run_docs_trust(probe, tmp_path, k, tmp)
+    shown, added = proc.stdout.split("[1]\n")[1], k / "added"
+    if case == "file":
+        assert re.search("^subject=.*tamamo capture test 3$", shown, re.M), shown
+        assert docs_trust_sha256(pems["d"]) in shown.replace(":", ""), shown
+        assert added.read_text(encoding="utf-8").splitlines() == [
+            f"add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain {sha['d']}"], proc.stderr
+    else:
+        assert "subject" not in shown, proc.stdout
+        assert not added.exists(), added.read_text(encoding="utf-8")
+        guards = proc.stderr.count(DOCS_NO_T)
+        assert guards == (2 if case == "no-t" else 0), proc.stderr
+
+
+@needs_bash
+def test_docs_0_6_1_finds_a_system_root_by_name(tmp_path):
+    # the command for a distrusted root whose entry a process removed
+    m = re.search(r"If the root is not in the list, `([^`]*)` prints its SHA-1", DOCS.read_text(encoding="utf-8"))
+    assert m, "the sentence before the block"
+    k, tmp, _, sha = docs_trust_setup(tmp_path)
+    (k / "roots").write_text("d a\n", encoding="utf-8", newline="\n")
+    proc = run_docs_trust(m.group(1).replace("<name>", "capture test 3") + "\n", tmp_path, k, tmp)
+    assert re.findall("^SHA-1 hash: (.*)$", proc.stdout, re.M) == [sha["d"]], proc.stdout + proc.stderr
+
+
+@needs_bash
+def test_docs_0_6_1_pasted_hosts_block_runs_to_the_end(tmp_path):
+    # sudo that asks for the password takes the pasted lines that bash has not read yet, so
+    # the check and the removal of the CA's key must not be among them
+    block = docs_block(DOCS_0_6_1, "/etc/hosts").replace("/etc/hosts", "hosts.test").replace("sed -i ''", "sed -i")
+    assert "sudo sed" in block
+    hosts = "127.0.0.1 localhost\n127.0.0.1 tamamo-capture.test\n::1 localhost127.0.0.1 tamamo-capture.test\n"
+    (tmp_path / "hosts.test").write_text(hosts, encoding="utf-8", newline="\n")
+    ca = tmp_path / "tmp" / "tamamo-capture-ca"
+    ca.mkdir(parents=True)
+    (ca / "ca.key").write_text("key", encoding="utf-8")
+    block = block.replace(" /tmp/tamamo-capture-ca", "")  # not the real one
+    assert "/tmp/tamamo" not in block.replace("${TMPDIR:-/tmp}/tamamo", "")
+    proc = subprocess.run([BASH], input=('sudo() { cat > /dev/null; "$@"; }\n' + block).encode(), cwd=tmp_path,
+                          capture_output=True, timeout=60,
+                          env=dict(os.environ, PATH=tool_path(), TMPDIR=(tmp_path / "tmp").as_posix()))
+    assert proc.stdout.decode().splitlines() == ["2:::1 localhost127.0.0.1 tamamo-capture.test"], proc.stderr
+    assert not ca.exists()
 
 
 @needs_bash
 def test_docs_0_6_1_sets_two_certificates_again(tmp_path):
     # every block of the step, one after the other as in the docs: the company's root is
-    # trusted and the system root denied, not both settings on the same certificate
+    # trusted, the system root and the other certificate denied, each setting on its own
     blocks = docs_blocks(DOCS_0_6_1)
     blocks = "".join(blocks[blocks.index(docs_trust_blocks()[0]):])
     k, tmp, pems, sha = docs_trust_setup(tmp_path)
     docs_trust_company_root(tmp_path, pems["b"])
+    (tmp_path / "bad ca.pem").write_text(pems["d"], encoding="utf-8", newline="\n")
+    blocks = blocks.replace("cp '<certificate file>'", "cp 'bad ca.pem'")
     proc = run_docs_trust(blocks.replace("<certificate file>", "company root.pem").replace("<SHA-1>", sha["a"]),
                           tmp_path, k, tmp)
     assert trust_list(k) == {}, proc.stdout + proc.stderr
     assert (k / "added").read_text(encoding="utf-8").splitlines() == [
         f"add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain {sha['b']}",
-        f"add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain {sha['a']}"], proc.stderr
+        f"add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain {sha['a']}",
+        f"add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain {sha['d']}"], proc.stderr
 
 
 def test_docs_0_6_1_resets_before_it_sets_again():
@@ -1247,9 +1323,11 @@ def test_docs_0_6_1_resets_before_it_sets_again():
     # still change until the rule is restored
     text = DOCS.read_text(encoding="utf-8")
     text = text[text.index(f"### {DOCS_0_6_1}"):]
-    steps = ["security authorizationdb write com.apple.trust-settings.admin", "cert() {",
-             "sudo security trust-settings-import", "f='<certificate file>'",
-             "add-trusted-cert -d -r trustRoot", "cert '<SHA-1>'", "add-trusted-cert -d -r deny", 'rm -rf "$t"']
+    steps = ["security authorizationdb write com.apple.trust-settings.admin\n",
+             "security authorizationdb write com.apple.trust-settings.admin < rule.plist\n", "cert() {",
+             "Copy the list to a file", "sudo security trust-settings-import", "f='<certificate file>'",
+             "add-trusted-cert -d -r trustRoot", "cert '<SHA-1>'", 'first}/deny.pem"\n', "cp '<certificate file>'",
+             'first}/other.pem"\n', 'rm -rf "$t"']
     assert [text.count(step) for step in steps] == [1] * len(steps)
     assert sorted(steps, key=text.index) == steps
 

@@ -385,9 +385,11 @@ The current script warns when it finds the rule at `allow`. To undo the rest, ru
 1. Remove the line from `/etc/hosts`, check that it is gone, and remove the CA's key:
 
    ```shell
-   sudo sed -i '' '/^127\.0\.0\.1 tamamo-capture\.test$/d' /etc/hosts
-   grep -n 'tamamo-capture\.test' /etc/hosts
-   rm -rf "${TMPDIR:-/tmp}/tamamo-capture-ca" /tmp/tamamo-capture-ca
+   {  # bash reads all of it first, so that sudo does not take a pasted line as the password
+     sudo sed -i '' '/^127\.0\.0\.1 tamamo-capture\.test$/d' /etc/hosts
+     grep -n 'tamamo-capture\.test' /etc/hosts
+     rm -rf "${TMPDIR:-/tmp}/tamamo-capture-ca" /tmp/tamamo-capture-ca
+   }
    ```
 
    `grep` prints nothing when the line is gone. 0.6.1 did not check that `/etc/hosts` ended with a newline before it added the line, so the line can be glued to the entry before it, such as `::1 localhost127.0.0.1 tamamo-capture.test`, and `sed` misses it. If `grep` prints a line, edit the file with `sudo nano /etc/hosts`: remove `127.0.0.1 tamamo-capture.test` from that line and keep the other entry.
@@ -420,7 +422,11 @@ The current script warns when it finds the rule at `allow`. To undo the rest, ru
      sudo security authorizationdb write com.apple.trust-settings.admin
    ```
 
-   If `/System/Library/Security/authorization.plist` is missing, or the first command prints an error, do not write the rule. `security authorizationdb read com.apple.trust-settings.admin` shows the current rule; compare it with the output of the same command on a Mac with the same macOS version where 0.6.1 did not run.
+   If `/System/Library/Security/authorization.plist` is missing, or the first command prints an error, do not write the rule. `security authorizationdb read com.apple.trust-settings.admin` shows the current rule; compare it with the output of the same command on a Mac with the same macOS version where 0.6.1 did not run. `created`, `modified`, and `version` can differ. If anything else does, save the output of the other Mac as `rule.plist`, copy that file to this Mac, and write it:
+
+   ```shell
+   sudo security authorizationdb write com.apple.trust-settings.admin < rule.plist
+   ```
 1. Last, reset the administrator trust settings. While the rule was `allow`, any process could add, change, or remove them without a password, and they do not show what an entry said before. So do not try to tell good entries from bad ones: remove them all, and set the ones that you need again. Do this after the rule is restored, because until then the settings can still change. If an organization manages the Mac, ask it first: its own roots and the certificates that it distrusts can be in these settings, and it may have to install them again. A development tool that made a local root can have an entry here too. List the entries, to know what to set again:
 
    ```shell
@@ -444,48 +450,61 @@ The current script warns when it finds the rule at `allow`. To undo the rest, ru
      done
    ```
 
-   Each entry is the SHA-1 of a certificate. Below it are the subject and issuer of the certificate, with control characters escaped, or `in no keychain`, and `a system root` if it is one of the roots that come with macOS. Use the list only as a reminder: whoever makes a certificate picks its name, so a name that you know proves nothing. macOS trusts its own roots, and the certificates that were issued under them, without an entry, so an entry for one of these can have been a Never Trust: if you or your organization distrusted it, set Never Trust for it again below. An entry that should be there can also be missing, because a process could remove it. If the block prints `No Trust Settings were found`, there is nothing to remove: go on to setting again what you need. If it prints another error, go on with the next block, which does not read the old settings.
+   Each entry is the SHA-1 of a certificate. Below it are the subject and issuer of the certificate, with control characters escaped, or `in no keychain`, and `a system root` if it is one of the roots that come with macOS. Copy the list to a file before you go on: after the next block it cannot be made again. Use it only as a reminder: whoever makes a certificate picks its name, so a name that you know proves nothing. macOS trusts its own roots, and the certificates that were issued under them, without an entry, so an entry for one of these can have been a Never Trust: if you or your organization distrusted it, set Never Trust for it again below. An entry that should be there can also be missing, because a process could remove it. If the block prints `No Trust Settings were found`, there is nothing to remove: go on to setting again what you need. If it prints another error, go on with the next block, which does not read the old settings.
 
    Replace all the administrator trust settings with an empty list. macOS asks for an administrator's password in a dialog, so run this in Terminal on the Mac, not over SSH. If you cancel the dialog, nothing changes, and you can run the block again:
 
    ```shell
    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
      '<plist version="1.0"><dict><key>trustList</key><dict/>' \
-     '<key>trustVersion</key><integer>1</integer></dict></plist>' > "${t:?run the first block first}/empty.plist" &&
+     '<key>trustVersion</key><integer>1</integer></dict></plist>' > "${t:?run the block that lists the entries first}/empty.plist" &&
      sudo security trust-settings-import -d "$t/empty.plist"
    ```
 
    To check, run `security trust-settings-export -d "$t/after.plist" && plutil -extract trustList xml1 -o - "$t/after.plist"`. The list that it prints at the end is an empty `<dict/>`, or it prints `No Trust Settings were found`.
 
+   If the Terminal window closes on the way, type `bash` in a new one, run the block that lists the entries again, and go on where you were, with your copy of the list.
+
    Then set again only what you need, one certificate at a time. For a local root that a development tool made, run the tool's own install command again, such as `mkcert -install`.
 
-   To trust a certificate of your organization again, take the file from the organization, and not from a keychain of this Mac. Compare the SHA-256 that this prints with the one that the organization gives you. If `openssl` cannot read the file, add `-inform der`:
+   To trust a certificate of your organization again, take the file from the organization, and not from a keychain of this Mac. Write its full path between the quotes, because `~` does not work there. Compare the SHA-256 that this prints with the one that the organization gives you. If `openssl` cannot read the file, add `-inform der`:
 
    ```shell
    f='<certificate file>'
    openssl x509 -in "$f" -noout -subject -issuer -fingerprint -sha256
    ```
 
-   If it is the same, trust the certificate. This trusts a root for every use; to trust it for websites only, add `-p ssl` after `-d`, and repeat `-p` for other uses, such as `-p eap` for Wi-Fi. A root is a certificate whose `issuer` is the same as its `subject`; to trust another certificate, replace `trustRoot` with `trustAsRoot`:
+   If it is the same, trust the certificate. This trusts a root for every use; to trust it for TLS only, such as websites and mail servers, add `-p ssl` after `-d`, and repeat `-p` for other uses, such as `-p eap` for Wi-Fi. A root is a certificate whose `issuer` is the same as its `subject`; to trust another certificate, replace `trustRoot` with `trustAsRoot`:
 
    ```shell
    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$f"
    ```
 
-   To set Never Trust again for a certificate that you or your organization distrusted, take it from this Mac by its SHA-1. Copy the SHA-1 from the list, between the single quotes; for a system root, use the entry that the list marks as `a system root`. Check that the block prints the name of that certificate:
+   To set Never Trust again for a system root that you or your organization distrusted, take it from this Mac by its SHA-1. Copy the SHA-1 of an entry that the list marks as `a system root`, between the single quotes. If the root is not in the list, `security find-certificate -a -Z -c '<name>' /System/Library/Keychains/SystemRootCertificates.keychain` prints its SHA-1. Check that the block prints the name of that root:
 
    ```shell
-   cert '<SHA-1>' > "${t:?run the first block first}/deny.pem" &&
-     openssl x509 -in "$t/deny.pem" -noout -subject
+   cert '<SHA-1>' > "${t:?run the block that lists the entries first}/deny.pem" &&
+     openssl x509 -in "$t/deny.pem" -noout -subject -fingerprint -sha256
    ```
 
    If it does, set Never Trust. This also distrusts every certificate that was issued under this one:
 
    ```shell
-   sudo security add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain "${t:?run the first block first}/deny.pem"
+   sudo security add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain "${t:?run the block that lists the entries first}/deny.pem"
    ```
 
-   If the certificate is in no keychain, or not in the list, take the file from your organization: compare its SHA-256 as above, and put `"$f"` at the end of the last command.
+   To set Never Trust again for a certificate that is not a system root, the name is not enough, because a process could add another certificate with the same name. Take the file from your organization, or from whoever issued the certificate, and compare the SHA-256 with the one that they give you. If you can get only the SHA-256, use the two blocks above with the SHA-1 from the list, and compare the SHA-256 before the second one. If `openssl` cannot read the file, add `-inform der` here too:
+
+   ```shell
+   cp '<certificate file>' "${t:?run the block that lists the entries first}/other.pem" &&
+     openssl x509 -in "$t/other.pem" -noout -subject -fingerprint -sha256
+   ```
+
+   If it is the same, set Never Trust, also for every certificate that was issued under this one:
+
+   ```shell
+   sudo security add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain "${t:?run the block that lists the entries first}/other.pem"
+   ```
 
    Do not set Never Trust for a certificate only because you do not know it: it can be one that macOS or your apps need. A certificate that you do not set again can stay in a keychain, but these settings no longer make macOS trust it.
 
