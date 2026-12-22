@@ -22,26 +22,28 @@
 # Needs Xcode with simulator runtimes, python3 with aioquic h2 hpack cryptography,
 # openssl, and sudo. It changes the Mac for the run and undoes the changes on exit, also
 # after an error or Ctrl+C (during the undo a closed output pipe is ignored, and so is
-# Ctrl+C until the System keychain, the rule and /etc/hosts are restored): it adds
+# Ctrl+C until the System keychain and /etc/hosts are restored): it adds
 # "127.0.0.1 tamamo-capture.test" to /etc/hosts and, for the macOS rounds, adds the CA
 # to the System keychain as a trusted root (unless the keychain has it already, from an
-# earlier run with --state: then it stays as it is). For that one command it reads the
-# authorization rule com.apple.trust-settings.admin, sets it to allow and writes what it
-# read back right after (meanwhile any process can change the admin trust settings without
-# a password); on exit it does the same around removing the CA's trust setting. On exit
-# it removes the CA's trust setting and then the CA from the System keychain (the CA
-# stays if its trust setting could not be removed), removes the line it added from
-# /etc/hosts (other changes to the file stay), and, last, deletes the simulator it was
-# recording in. If a step cannot be undone, it says so, keeps its work directory with the
-# saved rule, the CA and a copy of /etc/hosts from before, and exits with 3. If the saved
-# rule cannot be written back before the Safari rounds, it stops there (exit 1), and the
-# undo on exit tries again. At the start it reads the rule (no sudo needed): if it is allow
-# already (for example, left so by tamamo 0.6.1's apple_capture.sh), it says so, whatever
-# the options, and prints the command that restores the system default; the run does not
-# restore it, and a rule restored while the run goes on stays restored. Run it on a Mac
-# where that is acceptable, such as a CI runner. A Safari round on macOS that does not
-# finish gets a screenshot only in CI ($CI set): on a Mac of your own it would hold the
-# screen.
+# earlier run with --state: then it stays as it is). macOS asks for an administrator's
+# password in a dialog, also under sudo, before it adds the CA's trust setting and again
+# before it removes it: run the macOS rounds in Terminal on the Mac, not over SSH. If the
+# CA is not added, the script stops before the Safari rounds (exit 1). On exit it removes
+# the CA's trust setting and then the CA from the System keychain (the CA stays if its
+# trust setting could not be removed), removes the line it added from /etc/hosts (other
+# changes to the file stay), and, last, deletes the simulator it was recording in. If a
+# step cannot be undone, it says so, keeps its work directory with the CA and a copy of
+# /etc/hosts from before, and exits with 3.
+#
+# In CI ($CI set) nobody answers a dialog. GitHub's runners add the CA without one, but
+# removing its trust setting needs one there too, so in CI the script deletes only the CA.
+# A GitHub-hosted runner is discarded together with the trust setting; on any other runner
+# the script says how to remove it and exits with 3.
+#
+# It does not change the authorization rule com.apple.trust-settings.admin. If the rule is
+# allow, as tamamo 0.6.1's apple_capture.sh could leave it, the script says so at the
+# start, whatever the options. A Safari round on macOS that does not finish gets a
+# screenshot only in CI: on a Mac of your own it would hold the screen.
 #
 # Exits 1 on an error, 2 on a usage error, and 3 if something could not be undone (see
 # the warnings).
@@ -79,51 +81,45 @@ done
 case $STATE in ""|/*) ;; *) STATE=$OLDPWD/$STATE ;; esac  # relative to where it was started
 BASE="https://$HOST:8443"
 HOSTS_LINE="127.0.0.1 $HOST  # apple_capture.sh, removed on exit"
-TMP_STATE= WORK= SERVER= UDID= SIM_NAME= HOSTS=0 RULE=0 CA_SHA1= KEEP=0 LEFT=0 SIG=
+TMP_STATE= WORK= SERVER= UDID= SIM_NAME= HOSTS=0 CA_SHA1= KEEP=0 LEFT=0 SIG=
 
 # KEEP=1 keeps $WORK, with what is needed to undo by hand; LEFT=1 ends the script with 3
 undo_failed() { echo "::warning::could not undo: $1"; KEEP=1 LEFT=1; }
-# The rule com.apple.trust-settings.admin as it is now, saved in $WORK/rule.plist (reading
-# it needs no sudo) for rule_restore.
-rule_save() {
-  security authorizationdb read com.apple.trust-settings.admin > "$WORK/rule.plist" &&
-    [ -s "$WORK/rule.plist" ] || {
-      rm -f "$WORK/rule.plist"
-      echo "could not read the rule com.apple.trust-settings.admin"
-      return 1
-    }
-}
-# At the start, for this warning only: a rule that is allow already is reported whatever
-# the options. tamamo 0.6.1's apple_capture.sh set it to allow and never restored it, and a
-# run ended by SIGKILL leaves it so too.
+# tamamo 0.6.1's apple_capture.sh set this rule to allow and did not restore it. This script
+# does not change the rule (macOS 15 and later refuse that, also to root): it only says so.
 rule_check() {
-  local rule
-  rule=$(security authorizationdb read com.apple.trust-settings.admin) || rule=
-  case $rule in
-    "") echo "could not read the rule com.apple.trust-settings.admin" ;;
+  case $(security authorizationdb read com.apple.trust-settings.admin 2>/dev/null) in
     *"<string>allow</string>"*)
-      echo "::warning::the rule com.apple.trust-settings.admin is allow: any process can change the" \
-        "admin trust settings without a password (tamamo 0.6.1's apple_capture.sh, for example, left" \
-        "it so). This run does not restore it: after this run ends, it is still allow. To restore" \
-        "the system default, run:"
-      echo "/usr/libexec/PlistBuddy -x -c 'Print :rights:com.apple.trust-settings.admin'" \
-        "/System/Library/Security/authorization.plist | sudo security authorizationdb write com.apple.trust-settings.admin"
-      echo "For what else 0.6.1 left, see \"If you ran apple_capture.sh from tamamo 0.6.1\" in docs/development.md." ;;
+      echo "::warning::the rule com.apple.trust-settings.admin is allow (tamamo 0.6.1's apple_capture.sh," \
+        "for example, left it so): unless macOS ignores it, as 15.4 and later do, any process can change" \
+        "the admin trust settings without a password. This run does not change the rule. See \"If you ran" \
+        "apple_capture.sh from tamamo 0.6.1\" in docs/development.md." ;;
   esac
 }
-# The rule is allow only around add-trusted-cert and remove-trusted-cert. Each time, the rule
-# is read just before, not at the start: one restored meanwhile (as the warning above asks)
-# is written back restored. RULE=1 from just before it is set to allow until the saved rule
-# is written back, so cleanup knows whether it may still be open; while RULE is 1, the rule
-# is not read again, since it may be this run's allow.
-rule_allow() {
-  [ "$RULE" = 1 ] || rule_save || return 1
-  RULE=1
-  sudo security authorizationdb write com.apple.trust-settings.admin allow
-}
-rule_restore() {  # 1 if the saved rule could not be written back: RULE stays 1
-  [ "$RULE" = 1 ] || return 0
-  sudo security authorizationdb write com.apple.trust-settings.admin < "$WORK/rule.plist" && RULE=0
+# The CA's trust setting, then the CA. A dialog asks for an administrator's password before
+# macOS removes the trust setting, and in CI nobody answers it: there only the CA goes.
+ca_remove() {
+  local e
+  if [ -z "${CI:-}" ]; then
+    if ! e=$(sudo security remove-trusted-cert -d "$WORK/ca.pem" 2>&1); then
+      case $e in
+        # it had none: adding it failed, or Ctrl+C ended that
+        *"could not be found in the keychain"*|*"No Trust Settings were found"*) ;;
+        *)
+          # the CA stays too: no trust setting without its CA
+          undo_failed "the CA (SHA-1 $CA_SHA1) and its trust setting, which stay in the System keychain (${e:-no error message}); to remove them, run in Terminal on the Mac, where a dialog asks for an administrator's password:
+sudo security remove-trusted-cert -d \"$WORK/ca.pem\" && sudo security delete-certificate -Z $CA_SHA1 /Library/Keychains/System.keychain"
+          return ;;
+      esac
+    fi
+  elif [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+    echo "the trust setting of the CA stays: this runner is discarded after the job"
+  else
+    undo_failed "the trust setting of the CA (SHA-1 $CA_SHA1), because nobody answers its dialog in CI; to remove it, run in Terminal on the Mac, where a dialog asks for an administrator's password:
+sudo security remove-trusted-cert -d \"$WORK/ca.pem\""
+  fi
+  sudo security delete-certificate -Z "$CA_SHA1" /Library/Keychains/System.keychain ||
+    undo_failed "the CA in the System keychain (SHA-1 $CA_SHA1)"
 }
 # the simulator of this run, by its UDID, or by its name if simctl create was interrupted
 # before the UDID was known (the name ends in this run's random suffix: no other device)
@@ -167,26 +163,10 @@ cleanup() {  # undoes what the steps below did; each step sets its flag first
       undo_failed "the CA (SHA-1 $CA_SHA1): could not list the System keychain to look for it"
     else
       case $certs in
-        *"SHA-1 hash: $CA_SHA1"*)
-          if ! rule_allow; then
-            # not tried without allow: it would fail, or ask in a dialog
-            undo_failed "the CA (SHA-1 $CA_SHA1) and its trust setting, which stay in the System keychain: the rule com.apple.trust-settings.admin could not be set to allow; to remove them, run in Terminal on the Mac, where a dialog asks for an administrator's password:
-sudo security remove-trusted-cert -d \"$WORK/ca.pem\" && sudo security delete-certificate -Z $CA_SHA1 /Library/Keychains/System.keychain"
-          elif sudo security remove-trusted-cert -d "$WORK/ca.pem"; then
-            rule_restore
-            sudo security delete-certificate -Z "$CA_SHA1" /Library/Keychains/System.keychain ||
-              undo_failed "the CA in the System keychain (SHA-1 $CA_SHA1)"
-          else
-            rule_restore
-            # without its trust setting removed, the CA stays: no orphaned admin trust setting
-            undo_failed "the trust setting of $WORK/ca.pem; the CA (SHA-1 $CA_SHA1) stays in the System keychain"
-          fi ;;
+        *"SHA-1 hash: $CA_SHA1"*) ca_remove ;;
       esac  # not in the keychain: adding it failed
     fi
   fi
-  # still allow after an interrupted add or a failed write-back: tried again
-  rule_restore || undo_failed "the rule com.apple.trust-settings.admin, which may still be allow; to write the saved rule back, run:
-sudo security authorizationdb write com.apple.trust-settings.admin < \"$WORK/rule.plist\""
   if [ "$HOSTS" = 1 ]; then
     # /etc/hosts as it is now, without the line added: other changes to it stay
     grep -vxF "$HOSTS_LINE" /etc/hosts > "$WORK/hosts"
@@ -197,16 +177,16 @@ sudo security authorizationdb write com.apple.trust-settings.admin < \"$WORK/rul
   fi
   [ -n "$TMP_STATE" ] && rm -rf "$TMP_STATE"
   if [ "$KEEP" = 1 ]; then
-    # what it holds: the saved rule (not if the rule could not be read), the CA, /etc/hosts
+    # what it holds: the CA, /etc/hosts
     local f kept=
-    for f in "rule.plist:the saved rule" "ca.pem:the CA" "hosts.before:/etc/hosts from before the run"; do
+    for f in "ca.pem:the CA" "hosts.before:/etc/hosts from before the run"; do
       [ -s "$WORK/${f%%:*}" ] && kept="$kept, ${f#*:} (${f%%:*})"
     done
     echo "kept $WORK${kept:+: ${kept#, }}"
   elif [ -n "$WORK" ]; then
     rm -rf "$WORK"
   fi
-  # the keychain, the rule and /etc/hosts are done with: Ctrl+C may end the slow step below
+  # the keychain and /etc/hosts are done with: Ctrl+C may end the slow step below
   # (the simctl command that runs), and is noted, so that the status below still counts
   trap 'SIG=INT' INT; trap 'SIG=TERM' TERM; trap 'SIG=HUP' HUP
   sim_delete  # last: the slowest step, after everything that touches the Mac's security
@@ -352,18 +332,10 @@ if [ "$MAC" = 1 ]; then
          *"SHA-1 hash: $SHA1"*) true ;; *) false ;; esac; then
     echo "the CA is in the System keychain already: left as it is"
   else
-    CA_SHA1=$SHA1  # first: cleanup removes it, also after Ctrl+C during the next lines
-    # allow for the next command only: meanwhile any process may change the admin trust settings
-    rule_allow || {
-      CA_SHA1=  # not added: nothing for cleanup to look for
-      echo "::error::could not set the rule com.apple.trust-settings.admin to allow: the CA is not added, stopping"
-      echo "::endgroup::"
-      exit 1
-    }
-    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$WORK/ca.pem" ||
-      echo "could not add the CA as a trusted root"
-    rule_restore || {  # not with the rule open: cleanup tries again
-      echo "::error::could not write the rule com.apple.trust-settings.admin back: stopping before the Safari rounds"
+    CA_SHA1=$SHA1  # first: cleanup removes it, also after Ctrl+C during the next command
+    # a dialog asks for an administrator's password, also under sudo; not on GitHub's runners
+    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$WORK/ca.pem" || {
+      echo "::error::could not add the CA as a trusted root: stopping before the Safari rounds"
       echo "::endgroup::"
       exit 1
     }

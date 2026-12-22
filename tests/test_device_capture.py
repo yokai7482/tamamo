@@ -268,180 +268,54 @@ def test_apple_cleanup_deletes_the_simulator_last():
     assert [line for line in body if line.startswith("trap ")] == [body[0], "trap - EXIT", noted]
     reset = body.index(noted)
     assert reset == sim - 1
-    for step in ("remove-trusted-cert", "delete-certificate", "rule_restore", "/etc/hosts", 'rm -rf "$TMP_STATE"',
-                 'rm -rf "$WORK"'):
+    for step in ("ca_remove", "/etc/hosts", 'rm -rf "$TMP_STATE"', 'rm -rf "$WORK"'):
         assert first(step) < reset, step
 
 
-def test_apple_rule_is_open_only_around_trust_changes():
-    text = APPLE.read_text(encoding="utf-8")
-    # set to allow in one place only, which sets RULE=1 first
-    assert text.count("authorizationdb write com.apple.trust-settings.admin allow") == 1
-    body = function_body(APPLE, "rule_allow")
-    assert body.index("RULE=1") < next(i for i, line in enumerate(body) if line.endswith(" allow"))
-    # the macOS phase: allow, add-trusted-cert, write back, before the Safari rounds
-    mac = text[text.index('if [ "$MAC" = 1 ]'):text.index("for ROUND in")]
-    calls = [line.strip().split()[0] for line in mac.splitlines()
-             if re.match(r"\s*(rule_allow|rule_restore|sudo security add-trusted-cert)\b", line)]
-    assert calls == ["rule_allow", "sudo", "rule_restore"]
-    # cleanup: allow only around remove-trusted-cert, and the CA is deleted only after it
-    cleanup = "\n".join(function_body(APPLE, "cleanup"))
-    # (not tried without allow: it would fail, or ask in a dialog)
-    assert re.search(r"if ! rule_allow; then\nundo_failed \"the CA \(SHA-1 \$CA_SHA1\) and its trust setting, [^\n]*\n"
-                     r"[^\n]*\nelif sudo security remove-trusted-cert [^\n]*; then\nrule_restore\n"
-                     r"sudo security delete-certificate", cleanup), cleanup
-    assert re.search(r"undo_failed \"the CA \(SHA-1 \$CA_SHA1\): could not list", cleanup)
+def test_apple_does_not_change_the_rule():
+    # allow would let any process change the admin trust settings without a password, and
+    # macOS 15 and later refuse the write, also to root
+    assert "authorizationdb write" not in APPLE.read_text(encoding="utf-8")
 
 
-def test_apple_stops_when_the_rule_cannot_be_set():
-    # add-trusted-cert runs only once the rule is allow; otherwise the run ends, and cleanup
-    # writes back whatever rule_allow may have changed
-    text = APPLE.read_text(encoding="utf-8")
-    mac = text[text.index('if [ "$MAC" = 1 ]'):text.index("for ROUND in")]
-    m = re.search(r"\n\s*rule_allow \|\| \{\n([^}]*)\}\n\s*sudo security add-trusted-cert ", mac)
-    assert m and re.search(r"\n\s*exit 1\n", m.group(1)), mac
-
-
-# rule_check, rule_allow and rule_restore with security and sudo stubbed, in the order of
-# the script (the rule is checked at the start, then read, set to allow and written back):
-# the rule is in $WORK/current.plist, writing the saved rule back fails if $WORK/fail
-# exists, and $WORK/restored.plist is a rule restored in another terminal after the check
-RULE_PROBE = r"""
-WORK=$1 RULE=0 KEEP=0 LEFT=0
-security() {
-  case "$1 $2 ${4-}" in
-    "authorizationdb read "*) cat "$WORK/current.plist" ;;
-    "authorizationdb write allow") echo "write allow" >> "$WORK/calls"; echo '<string>allow</string>' > "$WORK/current.plist" ;;
-    "authorizationdb write "*)
-      echo "write back" >> "$WORK/calls"
-      if [ -e "$WORK/fail" ]; then cat > /dev/null; return 1; fi
-      cat > "$WORK/current.plist" ;;
-  esac
-}
-sudo() { "$@"; }
-%s
-rule_check
-[ ! -e "$WORK/restored.plist" ] || mv "$WORK/restored.plist" "$WORK/current.plist"
-rule_allow && rule_restore
-echo "rc=$? RULE=$RULE KEEP=$KEEP"
-"""
 RULE_DEFAULT = ("<dict>\n\t<key>class</key>\n\t<string>rule</string>\n\t<key>rule</key>\n\t<array>\n"
-                "\t\t<string>authenticate-admin</string>\n\t</array>\n</dict>\n")
-RULE_ALLOW = RULE_DEFAULT.replace("authenticate-admin", "allow")
-# a pipe, not a file in /tmp, which another user of the Mac could have made first
-RESTORE_DEFAULT = ("/usr/libexec/PlistBuddy -x -c 'Print :rights:com.apple.trust-settings.admin' "
-                   "/System/Library/Security/authorization.plist | "
-                   "sudo security authorizationdb write com.apple.trust-settings.admin")
-RULE_WARNING = "::warning::the rule com.apple.trust-settings.admin is allow:"
-
-
-def run_rule_probe(work: Path, rule: str, fail: bool = False, restored: str = "") -> tuple[str, list[str]]:
-    work.mkdir()
-    (work / "current.plist").write_text(rule, encoding="utf-8", newline="\n")
-    if fail:
-        (work / "fail").touch()
-    if restored:
-        (work / "restored.plist").write_text(restored, encoding="utf-8", newline="\n")
-    defs = "\n".join(definition(APPLE, name)
-                     for name in ("undo_failed", "rule_save", "rule_check", "rule_allow", "rule_restore"))
-    proc = run_probe(RULE_PROBE % defs, work.as_posix(), capture_output=True, text=True)
-    return proc.stdout, (work / "calls").read_text(encoding="utf-8").splitlines()
-
-
-@needs_bash
-def test_apple_rule_default_is_written_back_quietly(tmp_path):
-    work = tmp_path / "work"
-    out, calls = run_rule_probe(work, RULE_DEFAULT)
-    assert out == "rc=0 RULE=0 KEEP=0\n"
-    assert calls == ["write allow", "write back"]
-    assert (work / "current.plist").read_text(encoding="utf-8") == RULE_DEFAULT
-
-
-@needs_bash
-def test_apple_rule_already_allow_is_reported_once(tmp_path):
-    # tamamo 0.6.1 set the rule to allow and left it so: the run writes back what it found,
-    # but says so, once, and how to restore the system default
-    work = tmp_path / "work"
-    out, calls = run_rule_probe(work, RULE_ALLOW)
-    lines = out.splitlines()
-    assert lines[0].startswith(RULE_WARNING) and "0.6.1" in lines[0]
-    assert "after this run ends, it is still allow" in lines[0]
-    assert lines[1] == RESTORE_DEFAULT
-    assert "docs/development.md" in lines[2]
-    assert lines[3:] == ["rc=0 RULE=0 KEEP=0"]
-    assert calls == ["write allow", "write back"]
-    assert (work / "current.plist").read_text(encoding="utf-8") == RULE_ALLOW
-
-
-@needs_bash
-def test_apple_rule_restored_after_the_warning_stays_restored(tmp_path):
-    # the warning asks to restore the rule: restored in another terminal after it, the rule
-    # is read again before it is set to allow, and the restored rule is written back
-    work = tmp_path / "work"
-    out, calls = run_rule_probe(work, RULE_ALLOW, restored=RULE_DEFAULT)
-    assert out.splitlines()[0].startswith(RULE_WARNING)
-    assert out.splitlines()[3:] == ["rc=0 RULE=0 KEEP=0"]
-    assert calls == ["write allow", "write back"]
-    assert (work / "current.plist").read_text(encoding="utf-8") == RULE_DEFAULT
-
-
-@needs_bash
-def test_apple_rule_write_back_failure_leaves_the_rule_open(tmp_path):
-    # rule_restore says so with its status; the main path stops on it, cleanup reports it
-    work = tmp_path / "work"
-    out, calls = run_rule_probe(work, RULE_DEFAULT, fail=True)
-    assert calls == ["write allow", "write back"]
-    assert out == "rc=1 RULE=1 KEEP=0\n"
-    assert (work / "rule.plist").read_text(encoding="utf-8") == RULE_DEFAULT
+                "\t\t<string>entitled</string>\n\t\t<string>authenticate-admin</string>\n\t</array>\n</dict>\n")
+RULE_ALLOW = RULE_DEFAULT.replace("\t\t<string>entitled</string>\n", "").replace("authenticate-admin", "allow")
+RULE_WARNING = "::warning::the rule com.apple.trust-settings.admin is allow "
 
 
 # The whole of apple_capture.sh, with every command that would touch the Mac stubbed by an
 # exported function, and /etc/hosts replaced by hosts.test in the copy that runs. The
 # state is in files in $M: the rule, the SHA-1 of the certificates in the System keychain
-# and of those with a trust setting, and a log of the calls. A trust setting changes only
-# while the rule is allow. $M/fail-STEP makes a step fail (always, only the first time if
-# the file holds "once", or from the first Safari round on if it holds "after-open"): read
-# (reading the rule), allow (setting the rule to allow), writeback (writing the saved rule
-# back), list (find-certificate), delete (delete-certificate). With KILL_AT_OPEN set, the
-# run gets SIGTERM when it opens Safari. $M/restore-at-sw_vers is a rule restored in
-# another terminal after the warning at the start: it becomes the rule when the run reads
-# the macOS version, before the CA is added; $M/restore-at-open becomes the rule when the
-# run opens Safari, between the add and the undo.
+# and of those with a trust setting, and a log of the calls. $M/fail-STEP makes a step
+# fail: add and remove (the dialog of add-trusted-cert or remove-trusted-cert is
+# cancelled), list (find-certificate), delete (delete-certificate). As in macOS, the
+# certificate is in the keychain before the dialog of add-trusted-cert, and
+# remove-trusted-cert shows none if there is no trust setting to remove. With KILL_AT_OPEN
+# set, the run gets SIGTERM when it opens Safari.
 APPLE_STUBS = r"""
 log() { echo "$*" >> "$M/log"; }
-fails() {  # $M/fail-STEP: always, once, or after-open (from the first Safari round on)
-  [ -e "$M/fail-$1" ] || return 1
-  case $(cat "$M/fail-$1") in
-    once) rm "$M/fail-$1" ;;
-    after-open) [ -e "$M/opened" ] ;;
-  esac
-}
-restore() {  # the rule restored in another terminal when the run reaches $1
-  [ ! -e "$M/restore-at-$1" ] || mv "$M/restore-at-$1" "$M/rule"
-}
-allowed() { grep -q '<string>allow</string>' "$M/rule"; }  # else a dialog, or an error
+fails() { [ -e "$M/fail-$1" ]; }
+cancelled() { echo "$1: The authorization was canceled by the user." >&2; }
 sha1() { openssl x509 -in "$1" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr a-f A-F; }
 security() {
   log "security $*"
   local h
   case "$1 $2" in
-    "authorizationdb read") fails read && return 1; cat "$M/rule" ;;
-    "authorizationdb write")
-      if [ "${4-}" = allow ]; then
-        fails allow && return 1
-        echo '<string>allow</string>' > "$M/rule"
-      else
-        fails writeback && { cat > /dev/null; return 1; }
-        cat > "$M/rule"
-      fi ;;
+    "authorizationdb read") cat "$M/rule" ;;
     "find-certificate -a") fails list && return 1; sed 's/^/SHA-1 hash: /' "$M/keychain" ;;
     "add-trusted-cert -d")
-      allowed || return 1
-      h=$(sha1 "${!#}"); echo "$h" >> "$M/keychain"; echo "$h" >> "$M/trust" ;;
+      h=$(sha1 "${!#}"); echo "$h" >> "$M/keychain"
+      fails add && { cancelled SecTrustSettingsSetTrustSettings; return 1; }
+      echo "$h" >> "$M/trust" ;;
     "remove-trusted-cert -d")
-      allowed || return 1
+      [ -s "$M/trust" ] || { echo "SecTrustSettingsRemoveTrustSettings: No Trust Settings were found." >&2; return 1; }
       h=$(sha1 "$3")
-      grep -qx "$h" "$M/trust" || return 1
+      grep -qx "$h" "$M/trust" || {
+        echo "SecTrustSettingsRemoveTrustSettings: The specified item could not be found in the keychain." >&2
+        return 1
+      }
+      fails remove && { cancelled SecTrustSettingsRemoveTrustSettings; return 1; }
       grep -vx "$h" "$M/trust" > "$M/t"; mv "$M/t" "$M/trust" ;;
     "delete-certificate -Z")
       fails delete && return 1
@@ -468,22 +342,19 @@ python3() {  # the server: its CA in --state, and port 8443 open for nc
 nc() { [ -e "$M/serving" ]; }
 open() {  # Safari reaches /auto/done
   log "open $*"
-  : > "$M/opened"
-  restore open
   echo '{"path": "/auto/done"}' >> "$OUT/capture-1.jsonl"
   [ -z "${KILL_AT_OPEN-}" ] || kill -TERM $$
 }
 xcrun() { log "xcrun $*"; }
-sw_vers() { restore sw_vers; echo 15.0; }
+sw_vers() { echo 15.0; }
 xcodebuild() { echo Xcode; }
 swiftc() { return 1; }
 curl() { :; }
 osascript() { :; }
 screencapture() { log "screencapture $*"; }
 sleep() { command sleep 0.1; }
-export -f log fails restore allowed sha1 security sudo python3 nc open xcrun sw_vers xcodebuild swiftc curl
-export -f osascript
-export -f screencapture sleep
+export -f log fails cancelled sha1 security sudo python3 nc open xcrun sw_vers xcodebuild swiftc curl
+export -f osascript screencapture sleep
 exec bash "$@"
 """
 # a CA for the stubs, made with openssl req -x509 (P-256, CN tamamo capture test)
@@ -527,8 +398,8 @@ def tool_path() -> str:
     return path
 
 
-def run_apple(tmp_path: Path, *args: str, rule: str = RULE_DEFAULT, fail: dict[str, str] | None = None,
-              keychain: str = "", restore: str = "", restore_at: str = "sw_vers", **env: str) -> AppleRun:
+def run_apple(tmp_path: Path, *args: str, rule: str = RULE_DEFAULT, fail: str = "", keychain: str = "",
+              **env: str) -> AppleRun:
     tree, m, tmp = tmp_path / "tree", tmp_path / "m", tmp_path / "tmp"
     for d in (tree / "scripts", m, tmp):
         d.mkdir(parents=True)
@@ -538,12 +409,10 @@ def run_apple(tmp_path: Path, *args: str, rule: str = RULE_DEFAULT, fail: dict[s
     (tree / "hosts.test").write_text("127.0.0.1 localhost\n", encoding="utf-8", newline="\n")
     for name, text in [("rule", rule), ("ca.pem", TEST_CA), ("keychain", keychain), ("trust", keychain)]:
         (m / name).write_text(text, encoding="utf-8", newline="\n")
-    if restore:
-        (m / f"restore-at-{restore_at}").write_text(restore, encoding="utf-8", newline="\n")
-    for step, how in (fail or {}).items():
-        (m / f"fail-{step}").write_text(how, encoding="utf-8", newline="\n")
+    if fail:
+        (m / f"fail-{fail}").touch()
     path = tool_path()
-    base = {k: v for k, v in os.environ.items() if k not in ("CI", "OUT", "KILL_AT_OPEN")}
+    base = {k: v for k, v in os.environ.items() if k not in ("CI", "RUNNER_ENVIRONMENT", "OUT", "KILL_AT_OPEN")}
     proc = subprocess.run(
         [BASH, "-c", APPLE_STUBS, "bash", script.as_posix(), *args], cwd=tree, capture_output=True, text=True,
         timeout=300, env=dict(base, PATH=path, M=m.as_posix(), OUT=(tmp_path / "out").as_posix(),
@@ -565,8 +434,9 @@ def test_apple_rule_allow_is_reported_whatever_the_options(tmp_path, args):
     run = run_apple(tmp_path, "--no-sim", *args, rule=RULE_ALLOW, keychain=keychain)
     assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
     assert len([line for line in run.lines if line.startswith(RULE_WARNING)]) == 1, run.proc.stdout
-    assert run.after(RULE_WARNING) == RESTORE_DEFAULT
-    assert "/tmp/" not in run.proc.stdout
+    warning = next(line for line in run.lines if line.startswith(RULE_WARNING))
+    assert f'"{DOCS_0_6_1}" in docs/development.md' in warning
+    assert f"\n### {DOCS_0_6_1}\n" in DOCS.read_text(encoding="utf-8")
     # left as it was found, and the keychain too
     assert run.state("rule") == RULE_ALLOW
     assert run.state("keychain") == run.state("trust") == keychain
@@ -574,52 +444,38 @@ def test_apple_rule_allow_is_reported_whatever_the_options(tmp_path, args):
 
 
 @needs_bash
-@pytest.mark.parametrize("restore_at", ["sw_vers", "open"], ids=["before-the-ca", "during-safari"])
-def test_apple_rule_restored_during_the_run_stays_restored(tmp_path, restore_at):
-    # the warning at the start asks to restore the rule; restored in another terminal,
-    # before the CA is added or during the Safari round, between the add and the undo, it
-    # is what the run writes back: each change of the trust settings reads the rule again
-    run = run_apple(tmp_path, "--no-sim", rule=RULE_ALLOW, restore=RULE_DEFAULT, restore_at=restore_at)
+def test_apple_adds_the_ca_and_removes_it(tmp_path):
+    # the trust setting goes before the CA, and another certificate's stays
+    other = "0" * 40 + "\n"
+    run = run_apple(tmp_path, "--no-sim", keychain=other)
     assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
-    assert len([line for line in run.lines if line.startswith(RULE_WARNING)]) == 1, run.proc.stdout
-    assert "open -a Safari" in run.state("log")
-    # allow for add-trusted-cert, and again for remove-trusted-cert on exit
-    assert run.state("log").count("sudo security authorizationdb write com.apple.trust-settings.admin allow") == 2
+    assert "::warning::" not in run.proc.stdout
+    log = run.state("log")
+    steps = ["sudo security add-trusted-cert -d -r trustRoot ", "open -a Safari ",
+             "sudo security remove-trusted-cert -d ", f"sudo security delete-certificate -Z {TEST_CA_SHA1} "]
+    assert [log.count(step) for step in steps] == [1] * len(steps), log
+    assert sorted(steps, key=log.index) == steps, log
+    assert run.state("keychain") == run.state("trust") == other
     assert run.state("rule") == RULE_DEFAULT
-    assert run.state("keychain") == run.state("trust") == ""
-
-
-@needs_bash
-def test_apple_stops_when_the_rule_cannot_be_written_back(tmp_path):
-    # no Safari round with the rule at allow; the undo on exit writes it back
-    run = run_apple(tmp_path, "--no-sim", fail={"writeback": "once"})
-    assert run.proc.returncode == 1, run.proc.stdout + run.proc.stderr
-    assert run.after("::error::could not write the rule com.apple.trust-settings.admin back") == "::endgroup::"
-    assert "open -a Safari" not in run.state("log")
-    assert "could not undo" not in run.proc.stdout
-    assert run.state("rule") == RULE_DEFAULT
-    assert run.state("keychain") == run.state("trust") == ""
     assert not list((tmp_path / "tmp").iterdir())
 
 
 @needs_bash
-def test_apple_exits_3_when_the_rule_cannot_be_written_back(tmp_path):
-    run = run_apple(tmp_path, "--no-sim", fail={"writeback": "always"})
-    assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
+@pytest.mark.parametrize("keychain", ["", "0" * 40 + "\n"], ids=["no-settings", "other-settings"])
+def test_apple_stops_when_the_ca_is_not_trusted(tmp_path, keychain):
+    # the dialog of add-trusted-cert cancelled: no Safari round without the CA. The CA is in
+    # the keychain by then, without a trust setting, and is deleted all the same
+    run = run_apple(tmp_path, "--no-sim", fail="add", keychain=keychain)
+    assert run.proc.returncode == 1, run.proc.stdout + run.proc.stderr
+    assert run.after("::error::could not add the CA as a trusted root") == "::endgroup::"
     assert "open -a Safari" not in run.state("log")
-    # the command names the saved rule in the work directory, which is kept
-    work = next((tmp_path / "tmp").glob("tamamo-apple.*"))
-    m = re.fullmatch(r'sudo security authorizationdb write com\.apple\.trust-settings\.admin < "(.*)/rule\.plist"',
-                     run.after("::warning::could not undo: the rule com.apple.trust-settings.admin, "
-                               "which may still be allow"))
-    assert m and m.group(1).endswith("/" + work.name), run.proc.stdout  # Git Bash: /d/... for D:/...
-    assert (work / "rule.plist").read_text(encoding="utf-8") == RULE_DEFAULT
-    # the CA is gone all the same: its trust setting could be removed with the rule open
-    assert run.state("keychain") == run.state("trust") == ""
+    assert "::warning::" not in run.proc.stdout
+    assert run.state("keychain") == run.state("trust") == keychain
+    assert not list((tmp_path / "tmp").iterdir())
 
 
 @needs_bash
-@pytest.mark.parametrize("fail", [{"delete": "always"}, {}], ids=["undo-fails", "undone"])
+@pytest.mark.parametrize("fail", ["delete", ""], ids=["undo-fails", "undone"])
 def test_apple_exit_status_after_a_signal(tmp_path, fail):
     # SIGTERM during the Safari round: 3 if something could not be undone, else the run
     # ends by the signal
@@ -640,42 +496,60 @@ def test_apple_exit_status_after_a_signal(tmp_path, fail):
 
 
 @needs_bash
-def test_apple_rule_allow_failure_adds_nothing_to_undo(tmp_path):
-    # the CA was not added: cleanup does not look for it (here the listing would fail too)
-    run = run_apple(tmp_path, "--no-sim", fail={"allow": "always", "list": "always"})
-    assert run.proc.returncode == 1, run.proc.stdout + run.proc.stderr
-    assert run.after("::error::could not set the rule com.apple.trust-settings.admin to allow") == "::endgroup::"
-    assert "could not undo" not in run.proc.stdout
-    assert "add-trusted-cert" not in run.state("log")
-    assert run.state("rule") == RULE_DEFAULT
-
-
-@needs_bash
-@pytest.mark.parametrize("step", ["read", "allow"])
-def test_apple_ca_stays_when_the_rule_cannot_be_opened_on_exit(tmp_path, step):
-    # the undo reads the rule again and sets it to allow for remove-trusted-cert; if it
-    # cannot, it does not try without (that would fail, or ask in a dialog): the CA and its
-    # trust setting stay, and the warning gives the commands that remove them
-    run = run_apple(tmp_path, "--no-sim", fail={step: "after-open"})
+def test_apple_ca_stays_when_its_trust_setting_stays(tmp_path):
+    # the dialog of remove-trusted-cert cancelled: no trust setting without its CA, so both
+    # stay, and the warning gives the commands that remove them
+    run = run_apple(tmp_path, "--no-sim", fail="remove")
     assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
     assert "open -a Safari" in run.state("log")
-    assert "remove-trusted-cert" not in run.state("log")
+    assert "delete-certificate" not in run.state("log")
     assert run.state("keychain") == run.state("trust") == TEST_CA_SHA1 + "\n"
-    assert run.state("rule") == RULE_DEFAULT
     warning = (f"::warning::could not undo: the CA (SHA-1 {TEST_CA_SHA1}) and its trust setting, which stay in "
-               "the System keychain: the rule com.apple.trust-settings.admin could not be set to allow; to remove "
-               "them, run in Terminal on the Mac, where a dialog asks for an administrator's password:")
+               "the System keychain (SecTrustSettingsRemoveTrustSettings: The authorization was canceled by the "
+               "user.); to remove them, run in Terminal on the Mac, where a dialog asks for an administrator's "
+               "password:")
     assert [line for line in run.lines if line.startswith("::warning::")] == [warning], run.proc.stdout
     work = next((tmp_path / "tmp").glob("tamamo-apple.*"))
     m = re.fullmatch(r'sudo security remove-trusted-cert -d "(.*)/ca\.pem" && sudo security delete-certificate '
                      rf"-Z {TEST_CA_SHA1} /Library/Keychains/System\.keychain", run.after(warning))
     assert m and m.group(1).endswith("/" + work.name), run.proc.stdout  # Git Bash: /d/... for D:/...
     assert (work / "ca.pem").read_text(encoding="utf-8") == TEST_CA
-    # the message names only what the kept work directory holds: no saved rule if it
-    # could not be read
     kept = next(line for line in run.lines if line.startswith("kept "))
-    assert ("the saved rule (rule.plist)" in kept) == (step == "allow") == (work / "rule.plist").exists(), kept
-    assert "the CA (ca.pem)" in kept
+    assert kept.endswith(": the CA (ca.pem), /etc/hosts from before the run (hosts.before)".replace(
+        "/etc/hosts", "hosts.test")), kept
+
+
+@needs_bash
+@pytest.mark.parametrize("runner", ["github-hosted", "self-hosted", ""])
+def test_apple_in_ci_only_the_ca_is_deleted(tmp_path, runner):
+    # nobody answers the dialog of remove-trusted-cert in CI, and it would wait until the
+    # job's time limit. Only a GitHub-hosted runner is discarded with the trust setting
+    run = run_apple(tmp_path, "--no-sim", CI="true", RUNNER_ENVIRONMENT=runner)
+    assert "open -a Safari" in run.state("log")
+    assert "remove-trusted-cert" not in run.state("log")
+    assert run.state("keychain") == ""
+    assert run.state("trust") == TEST_CA_SHA1 + "\n"
+    warnings = [line for line in run.lines if line.startswith("::warning::")]
+    if runner == "github-hosted":
+        assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+        assert warnings == []
+        assert not list((tmp_path / "tmp").iterdir())
+    else:
+        assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
+        assert len(warnings) == 1 and f"the trust setting of the CA (SHA-1 {TEST_CA_SHA1})" in warnings[0], warnings
+        work = next((tmp_path / "tmp").glob("tamamo-apple.*"))
+        m = re.fullmatch(r'sudo security remove-trusted-cert -d "(.*)/ca\.pem"', run.after(warnings[0]))
+        assert m and m.group(1).endswith("/" + work.name), run.proc.stdout
+        assert (work / "ca.pem").read_text(encoding="utf-8") == TEST_CA
+
+
+@needs_bash
+def test_apple_keychain_that_cannot_be_listed_is_reported(tmp_path):
+    run = run_apple(tmp_path, "--no-sim", fail="list")
+    assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
+    assert [line for line in run.lines if line.startswith("::warning::")] == [
+        f"::warning::could not undo: the CA (SHA-1 {TEST_CA_SHA1}): could not list the System keychain to look for "
+        "it"], run.proc.stdout
 
 
 # cleanup of apple_capture.sh with only the simulator left to delete, and the script's traps:
@@ -712,7 +586,7 @@ python3() {  # without the \r of Python on Windows
   return $rc
 }
 %s
-TMP_STATE= WORK= SERVER= UDID=${UDID-SIM-1} SIM_NAME=cap-18.0-x HOSTS=0 RULE=0 CA_SHA1= KEEP=0
+TMP_STATE= WORK= SERVER= UDID=${UDID-SIM-1} SIM_NAME=cap-18.0-x HOSTS=0 CA_SHA1= KEEP=0
 LEFT=${LEFT_BEFORE:-0} SIG=
 %s
 [ -z "${SEND-}" ] || kill -s "$SEND" $$
@@ -724,7 +598,7 @@ SIM_WARNING = "::warning::could not delete the simulator SIM-1 (cap-18.0-x)"
 
 def run_sim_probe(tmp_path: Path, **env: str) -> tuple[subprocess.CompletedProcess, list[str]]:
     text = APPLE.read_text(encoding="utf-8")
-    defs = "\n".join(definition(APPLE, name) for name in ("undo_failed", "rule_restore", "sim_delete", "cleanup"))
+    defs = "\n".join(definition(APPLE, name) for name in ("undo_failed", "ca_remove", "sim_delete", "cleanup"))
     traps = "\n".join(line for line in text.splitlines() if line.startswith(("trap cleanup EXIT", "trap 'SIG=")))
     log = tmp_path / "log"
     base = {k: v for k, v in os.environ.items() if k not in ("SEND", "SEND_IN_SIM", "SEND_AT_EXIT", "DELETE_RC",
@@ -1323,11 +1197,15 @@ def test_docs_0_6_1_resets_before_it_sets_again():
     # still change until the rule is restored
     text = DOCS.read_text(encoding="utf-8")
     text = text[text.index(f"### {DOCS_0_6_1}"):]
-    steps = ["security authorizationdb write com.apple.trust-settings.admin\n",
+    steps = ["security authorizationdb read com.apple.trust-settings.admin\n",
+             "security authorizationdb write com.apple.trust-settings.admin\n",
+             "If the other Mac's rule contains `allow`, do not use it",
              "security authorizationdb write com.apple.trust-settings.admin < rule.plist\n", "cert() {",
-             "Copy the list to a file", "sudo security trust-settings-import", "f='<certificate file>'",
-             "add-trusted-cert -d -r trustRoot", "cert '<SHA-1>'", 'first}/deny.pem"\n', "cp '<certificate file>'",
-             'first}/other.pem"\n', 'rm -rf "$t"']
+             "Copy the list to a file", "sudo security trust-settings-import",
+             "If the Terminal window closes on the way, type `bash` in a new one", "f='<certificate file>'",
+             "add-trusted-cert -d -r trustRoot", "cert '<SHA-1>'", 'first}/deny.pem"\n',
+             "compare the SHA-256 before the second one", "cp '<certificate file>'", 'first}/other.pem"\n',
+             'rm -rf "$t"']
     assert [text.count(step) for step in steps] == [1] * len(steps)
     assert sorted(steps, key=text.index) == steps
 
