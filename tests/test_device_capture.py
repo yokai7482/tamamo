@@ -266,7 +266,7 @@ def test_apple_cleanup_deletes_the_simulator_last():
     # Ctrl+C reaches the undo again only for the simulator, after everything else, and is
     # noted for the exit status
     noted = "trap 'SIG=INT' INT; trap 'SIG=TERM' TERM; trap 'SIG=HUP' HUP"
-    # Ctrl+\\: a trap, not '', which the command that the undo waits for would inherit
+    # Ctrl+\: a trap, not '', which the command that the undo waits for would inherit
     assert [line for line in body if line.startswith("trap ")] == [body[0], "trap : QUIT", "trap - EXIT", noted]
     reset = body.index(noted)
     assert reset == sim - 1
@@ -292,9 +292,9 @@ RULE_WARNING = "::warning::the rule com.apple.trust-settings.admin is allow "
 # and of those with a trust setting, and a log of the calls. $M/fail-STEP makes a step
 # fail: add and remove (the dialog of add-trusted-cert or remove-trusted-cert is
 # cancelled), wait (nobody answers the dialog of add-trusted-cert: only the alarm of perl
-# ends it), term (SIGTERM during that dialog), dies (Ctrl+C there that ends only sudo and
-# security: the script gets no signal), sudo (sudo refuses remove-trusted-cert), quit
-# (Ctrl+\\ at the dialog of remove-trusted-cert), read (authorizationdb), list
+# ends it), term (SIGTERM during that dialog), dies and quits (Ctrl+C and Ctrl+\ there that
+# end only sudo and security: the script gets no signal), sudo (sudo refuses remove-trusted-cert), quit
+# (Ctrl+\ at the dialog of remove-trusted-cert), read (authorizationdb), list
 # (find-certificate), empty (it lists nothing), delete (delete-certificate). As in macOS,
 # the certificate is in the keychain before the dialog of add-trusted-cert, and
 # remove-trusted-cert shows none if there is no trust setting to remove. KILL_AT_OPEN is a
@@ -315,6 +315,7 @@ security() {
       fails add && { cancelled SecTrustSettingsSetTrustSettings; return 1; }
       fails wait && { [ -n "${ALARM-}" ] && return 142; log "waits for ever"; return 1; }
       fails dies && return 130
+      fails quits && return 131
       fails term && kill -TERM $$
       echo "$h" >> "$M/trust" ;;
     "remove-trusted-cert -d")
@@ -369,7 +370,7 @@ screencapture() { log "screencapture $*"; }
 sleep() { command sleep 0.1; }
 export -f log fails cancelled sha1 security sudo python3 nc open xcrun sw_vers xcodebuild swiftc curl
 export -f osascript screencapture sleep
-exec bash "$@"
+exec "$BASH" "$@"  # this bash, not another version, which may not see the functions
 """
 # a CA for the stubs, made with openssl req -x509 (P-256, CN tamamo capture test)
 TEST_CA = """-----BEGIN CERTIFICATE-----
@@ -496,7 +497,7 @@ def test_apple_stops_when_the_ca_is_not_trusted(tmp_path, keychain):
 @pytest.mark.parametrize("fail", ["delete", ""], ids=["undo-fails", "undone"])
 def test_apple_exit_status_after_a_signal(tmp_path, fail, sig):
     # a signal during the Safari round: 3 if something could not be undone, else the run
-    # ends by the signal (Ctrl+\\ too: Apple's bash does not ignore it)
+    # ends by the signal (Ctrl+\ too: Apple's bash does not ignore it)
     run = run_apple(tmp_path, "--no-sim", fail=fail, KILL_AT_OPEN=sig)
     assert "open -a Safari" in run.state("log")
     if fail:
@@ -569,6 +570,16 @@ def test_apple_ctrl_backslash_during_the_undo(tmp_path):
 
 
 @needs_bash
+def test_apple_undo_goes_on_when_its_file_cannot_be_written(tmp_path):
+    (tmp_path / "out" / "not-undone.txt").mkdir(parents=True)
+    run = run_apple(tmp_path, "--no-sim", fail="remove")
+    assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
+    assert len([line for line in run.lines if line.startswith("::warning::could not undo: the CA ")]) == 1
+    assert (tmp_path / "tree" / "hosts.test").read_text(encoding="utf-8") == "127.0.0.1 localhost\n"
+    assert run.lines[-1].startswith("kept ")
+
+
+@needs_bash
 def test_apple_failed_add_removes_an_older_trust_setting(tmp_path):
     # the CA of --state can have a trust setting without being in the keychain, from an
     # answer to the dialog after an earlier run had ended: the undo removes it too
@@ -582,7 +593,8 @@ def test_apple_failed_add_removes_an_older_trust_setting(tmp_path):
 
 
 @needs_bash
-@pytest.mark.parametrize("fail", ["term", "dies"], ids=["signal", "signal-only-to-sudo"])
+@pytest.mark.parametrize("fail", ["term", "dies", "quits"],
+                         ids=["signal", "ctrl-c-only-to-sudo", "ctrl-backslash-only-to-sudo"])
 @pytest.mark.parametrize("keychain", ["", "0" * 40 + "\n"], ids=["no-settings", "other-settings"])
 def test_apple_signal_during_the_dialog_that_adds_the_ca(tmp_path, keychain, fail):
     # the CA is deleted, and macOS says that it has no trust setting. But the dialog can
@@ -700,6 +712,8 @@ def test_apple_keychain_that_cannot_be_listed_is_reported(tmp_path, fail):
     assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
     warnings = [line for line in run.lines if line.startswith("::warning::")]
     assert len(warnings) == 1 + ("dies" in fail), run.proc.stdout
+    noted = (tmp_path / "out" / "not-undone.txt").read_text(encoding="utf-8").splitlines()
+    assert all(line.removeprefix("::warning::") in noted for line in warnings), noted
     if "dies" in fail:  # Ctrl+C at the dialog that adds the CA: it can still be open
         assert "if the dialog that adds it is still open: cancel it" in warnings.pop(0)
         run.lines = run.lines[run.lines.index(warnings[0]):]
@@ -775,6 +789,8 @@ def test_apple_sim_delete_failure_is_reported(tmp_path):
     assert log == SIM_CALLS
     assert proc.stdout.splitlines() == [SIM_WARNING]
     assert proc.returncode == 3
+    noted = (tmp_path / "not-undone.txt").read_text(encoding="utf-8").splitlines()
+    assert noted[1:] == [SIM_WARNING.removeprefix("::warning::")]
 
 
 @needs_bash
@@ -807,6 +823,8 @@ def test_apple_simulator_not_listed_is_reported(tmp_path, list_, no_pipefail):
         "::warning::could not undo: the simulator cap-18.0-x, if simctl create made it: the simulators could not "
         "be listed to look for it; to delete it, run:", "xcrun simctl delete cap-18.0-x"], proc.stderr
     assert proc.returncode == 3
+    noted = (tmp_path / "not-undone.txt").read_text(encoding="utf-8").splitlines()
+    assert ["::warning::" + noted[1], *noted[2:]] == proc.stdout.splitlines()
 
 
 @needs_bash
@@ -833,12 +851,23 @@ def test_apple_simulator_listed_by_name(tmp_path, listed):
     assert proc.returncode == 0
 
 
+def test_apple_traps_are_set_before_the_first_change():
+    # up to there Ctrl+C and Ctrl+\ have nothing to undo
+    lines = APPLE.read_text(encoding="utf-8").splitlines()
+    traps = [i for i, line in enumerate(lines) if line.startswith(("trap cleanup EXIT", "trap 'SIG="))]
+    names = " ".join(lines[i] for i in traps)
+    assert all(f"exit {128 + n}' {name}" in names for name, n in
+               [("HUP", 1), ("INT", 2), ("QUIT", 3), ("PIPE", 13), ("TERM", 15)]), names
+    assert max(traps) < next(i for i, line in enumerate(lines) if "$(mktemp " in line)
+
+
 @needs_bash
+@pytest.mark.parametrize("sig", ["TERM", "QUIT"])
 @pytest.mark.parametrize("left", ["1", "0"], ids=["undo-failed", "undone"])
-def test_apple_signal_pending_at_exit_still_undoes(tmp_path, left):
+def test_apple_signal_pending_at_exit_still_undoes(tmp_path, left, sig):
     # a signal that is still pending when the run exits gets its trap run before the first
     # command of the EXIT trap: that trap must not end the shell before the undo
-    proc, log = run_sim_probe(tmp_path, SEND_AT_EXIT="TERM", LEFT_BEFORE=left)
+    proc, log = run_sim_probe(tmp_path, SEND_AT_EXIT=sig, LEFT_BEFORE=left)
     assert log == SIM_CALLS, proc.stdout + proc.stderr
     if left == "1":
         assert proc.returncode == 3
