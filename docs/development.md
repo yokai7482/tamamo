@@ -357,7 +357,7 @@ The `scripts/apple_capture.sh` of tamamo 0.6.1 did not undo its changes to the M
 - A run without `--no-mac` set the authorization rule `com.apple.trust-settings.admin` to `allow` and did not restore it, so any process can still change the administrator trust settings without a password. It also left the capture CA as a trusted root in the System keychain. The script made a new CA after about 13 days, so there can be several, and the name of each contains `tamamo capture`. If a macOS Safari round did not finish, the run took a screenshot of the whole screen, `macos-<n>.png` in `$OUT` if it was set, or else in `captures/` of the tamamo checkout, the directory above `scripts/`. The script changed to that directory first, so a relative `OUT` was taken from there too. The `.gitignore` of 0.6.1 did not leave out `captures/`.
 - A run without `--no-sim` that was interrupted during a Simulator round left a simulator named `cap-<version>`, such as `cap-18.0`, that trusts the capture CA.
 
-The current script warns when it finds the rule at `allow`. To undo the rest, run these commands in bash, in this order: in Terminal, type `bash` first, because zsh, the default shell of macOS, does not take a typed `#` as the start of a comment and stops at a `*` that matches no file. Type `exit` at the end to go back to zsh. The commands were not tried on every macOS version, so read what each one prints.
+The current script warns when it finds the rule at `allow`. To undo the rest, run these commands in bash, in this order: in Terminal, type `bash` first, because zsh, the default shell of macOS, does not take a typed `#` as the start of a comment and stops at a `*` that matches no file. Type `exit` at the end to go back to zsh. The commands were written without a Mac to try them on, so read what each one prints before you go on.
 
 1. Remove every capture CA from the System keychain while the rule still allows it without a dialog. The loop deletes a CA only if its trust setting was removed or it had none, so that no trust setting is left without its CA. Otherwise it prints `kept`, the SHA-1 of the CA, and the error, and goes on:
 
@@ -444,7 +444,7 @@ The current script warns when it finds the rule at `allow`. To undo the rest, ru
      done
    ```
 
-   Each entry is the SHA-1 of a certificate. Below it are the subject and issuer of the certificate, with control characters escaped, or `in no keychain`, and `a system root` if it is one of the roots that come with macOS. Use the list only as a reminder: whoever makes a certificate picks its name, so a name that you know proves nothing. macOS trusts its own roots without an entry, so an entry for `a system root` can have been a Never Trust: if you or your organization distrusted that root, set Never Trust for it again below. An entry that should be there can also be missing, because a process could remove it. If the block prints `No Trust Settings were found`, there is nothing to remove: go on to setting again what you need. If it prints another error, go on with the next block, which does not read the old settings.
+   Each entry is the SHA-1 of a certificate. Below it are the subject and issuer of the certificate, with control characters escaped, or `in no keychain`, and `a system root` if it is one of the roots that come with macOS. Use the list only as a reminder: whoever makes a certificate picks its name, so a name that you know proves nothing. macOS trusts its own roots, and the certificates that were issued under them, without an entry, so an entry for one of these can have been a Never Trust: if you or your organization distrusted it, set Never Trust for it again below. An entry that should be there can also be missing, because a process could remove it. If the block prints `No Trust Settings were found`, there is nothing to remove: go on to setting again what you need. If it prints another error, go on with the next block, which does not read the old settings.
 
    Replace all the administrator trust settings with an empty list. macOS asks for an administrator's password in a dialog, so run this in Terminal on the Mac, not over SSH. If you cancel the dialog, nothing changes, and you can run the block again:
 
@@ -457,33 +457,37 @@ The current script warns when it finds the rule at `allow`. To undo the rest, ru
 
    To check, run `security trust-settings-export -d "$t/after.plist" && plutil -extract trustList xml1 -o - "$t/after.plist"`. The list that it prints at the end is an empty `<dict/>`, or it prints `No Trust Settings were found`.
 
-   Then set again only what you need. For a local root that a development tool made, run the tool's own install command again, such as `mkcert -install`. For a certificate of your organization, take the file from the organization, and not from a keychain of this Mac, and compare the SHA-256 that this prints with the one that the organization gives you. If `openssl` cannot read the file, add `-inform der`:
+   Then set again only what you need, one certificate at a time. For a local root that a development tool made, run the tool's own install command again, such as `mkcert -install`.
+
+   To trust a certificate of your organization again, take the file from the organization, and not from a keychain of this Mac. Compare the SHA-256 that this prints with the one that the organization gives you. If `openssl` cannot read the file, add `-inform der`:
 
    ```shell
    f='<certificate file>'
    openssl x509 -in "$f" -noout -subject -issuer -fingerprint -sha256
    ```
 
-   For a system root that you or your organization distrusted, you can take the certificate from this Mac by its SHA-1. Copy the SHA-1 from the list, between the single quotes, and check that the block prints the name of that root:
-
-   ```shell
-   f=  # not the file from the block above
-   cert '<SHA-1>' > "${t:?run the first block first}/root.pem" &&
-     f="$t/root.pem" &&
-     openssl x509 -in "$f" -noout -subject
-   ```
-
-   If the certificate is the right one, run one of these. The first one trusts a root for every use; to trust it for TLS only, as for websites, add `-p ssl` after `-d`. A root is a certificate whose `issuer` is the same as its `subject`; to trust another certificate, replace `trustRoot` with `trustAsRoot`. The second one sets Never Trust, also for every certificate that was issued under this one:
+   If it is the same, trust the certificate. This trusts a root for every use; to trust it for websites only, add `-p ssl` after `-d`, and repeat `-p` for other uses, such as `-p eap` for Wi-Fi. A root is a certificate whose `issuer` is the same as its `subject`; to trust another certificate, replace `trustRoot` with `trustAsRoot`:
 
    ```shell
    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$f"
    ```
 
+   To set Never Trust again for a certificate that you or your organization distrusted, take it from this Mac by its SHA-1. Copy the SHA-1 from the list, between the single quotes; for a system root, use the entry that the list marks as `a system root`. Check that the block prints the name of that certificate:
+
    ```shell
-   sudo security add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain "$f"
+   cert '<SHA-1>' > "${t:?run the first block first}/deny.pem" &&
+     openssl x509 -in "$t/deny.pem" -noout -subject
    ```
 
-   Do not set Never Trust for a certificate only because you do not know it: it can be one that macOS or your apps need. A certificate that you do not set again can stay in a keychain, but the administrator trust settings no longer make macOS trust it. macOS 14 and later also write these settings to a second store, which the import does not clear. In Apple's published source code, macOS does not use the entries of that store to decide what to trust. This was read in the source code and not tried on a Mac.
+   If it does, set Never Trust. This also distrusts every certificate that was issued under this one:
+
+   ```shell
+   sudo security add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain "${t:?run the first block first}/deny.pem"
+   ```
+
+   If the certificate is in no keychain, or not in the list, take the file from your organization: compare its SHA-256 as above, and put `"$f"` at the end of the last command.
+
+   Do not set Never Trust for a certificate only because you do not know it: it can be one that macOS or your apps need. A certificate that you do not set again can stay in a keychain, but these settings no longer make macOS trust it.
 
    At the end, run `rm -rf "$t"`. These steps reset the settings, but they cannot show whether a process used the open rule, or what else it did. If you have a reason to think that one did, erase the Mac and install macOS again.
 
