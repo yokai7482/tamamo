@@ -444,7 +444,7 @@ The current script warns when it finds the rule at `allow`. To undo the rest, ru
      done
    ```
 
-   Each entry is the SHA-1 of a certificate. Below it are the subject and issuer of the certificate, with control characters escaped, or `in no keychain`, and `a system root` if it is one of the roots that come with macOS. Use the list only as a reminder: whoever makes a certificate picks its name, so a name that you know proves nothing. An entry that should be there can also be missing, because a process could remove it. If the block prints `No Trust Settings were found`, there is nothing to remove: go on to setting again what you need. If it prints another error, go on with the next block, which does not read the old settings.
+   Each entry is the SHA-1 of a certificate. Below it are the subject and issuer of the certificate, with control characters escaped, or `in no keychain`, and `a system root` if it is one of the roots that come with macOS. Use the list only as a reminder: whoever makes a certificate picks its name, so a name that you know proves nothing. macOS trusts its own roots without an entry, so an entry for `a system root` can have been a Never Trust: if you or your organization distrusted that root, set Never Trust for it again below. An entry that should be there can also be missing, because a process could remove it. If the block prints `No Trust Settings were found`, there is nothing to remove: go on to setting again what you need. If it prints another error, go on with the next block, which does not read the old settings.
 
    Replace all the administrator trust settings with an empty list. macOS asks for an administrator's password in a dialog, so run this in Terminal on the Mac, not over SSH. If you cancel the dialog, nothing changes, and you can run the block again:
 
@@ -455,16 +455,25 @@ The current script warns when it finds the rule at `allow`. To undo the rest, ru
      sudo security trust-settings-import -d "$t/empty.plist"
    ```
 
-   To check, run `security trust-settings-export -d "$t/after.plist" && plutil -extract trustList xml1 -o - "$t/after.plist"`. It prints an empty `<dict/>`, or `No Trust Settings were found`.
+   To check, run `security trust-settings-export -d "$t/after.plist" && plutil -extract trustList xml1 -o - "$t/after.plist"`. The list that it prints at the end is an empty `<dict/>`, or it prints `No Trust Settings were found`.
 
-   Then set again what you need. Take the certificate file from your organization, or from the tool that made it, and not from a keychain of this Mac. Compare the SHA-256 that this prints with the one that your organization gives you. If `openssl` cannot read the file, add `-inform der`:
+   Then set again only what you need. For a local root that a development tool made, run the tool's own install command again, such as `mkcert -install`. For a certificate of your organization, take the file from the organization, and not from a keychain of this Mac, and compare the SHA-256 that this prints with the one that the organization gives you. If `openssl` cannot read the file, add `-inform der`:
 
    ```shell
    f='<certificate file>'
-   openssl x509 -in "$f" -noout -subject -fingerprint -sha256
+   openssl x509 -in "$f" -noout -subject -issuer -fingerprint -sha256
    ```
 
-   If it is the same, run one of these. The first one trusts a root, and the second one sets Never Trust:
+   For a system root that you or your organization distrusted, you can take the certificate from this Mac by its SHA-1. Copy the SHA-1 from the list, between the single quotes, and check that the block prints the name of that root:
+
+   ```shell
+   f=  # not the file from the block above
+   cert '<SHA-1>' > "${t:?run the first block first}/root.pem" &&
+     f="$t/root.pem" &&
+     openssl x509 -in "$f" -noout -subject
+   ```
+
+   If the certificate is the right one, run one of these. The first one trusts a root for every use; to trust it for TLS only, as for websites, add `-p ssl` after `-d`. A root is a certificate whose `issuer` is the same as its `subject`; to trust another certificate, replace `trustRoot` with `trustAsRoot`. The second one sets Never Trust, also for every certificate that was issued under this one:
 
    ```shell
    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$f"
@@ -474,18 +483,7 @@ The current script warns when it finds the rule at `allow`. To undo the rest, ru
    sudo security add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain "$f"
    ```
 
-   Last, set Never Trust for each certificate in the list that neither you nor your organization knows, unless it is `a system root`. macOS 14 and later also keep these settings in a second store, for system services. In Apple's published source code, the import does not clear that store, but Never Trust replaces the entry in it. This was read in the source code and not tried on a Mac. Copy the SHA-1 from the list into `h`, between the single quotes. The block does nothing for a certificate in no keychain:
-
-   ```shell
-   h='<SHA-1>'
-   cert "$h" > "${t:?run the first block first}/unknown.pem" &&
-     s=$(openssl x509 -in "$t/unknown.pem" -noout -fingerprint -sha1 2>/dev/null | sed 's/.*=//; s/://g') &&
-     if [ -n "$s" ] && [ "$s" = "$h" ]; then
-       sudo security add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain "$t/unknown.pem"
-     else
-       echo "no certificate with the SHA-1 $h in the keychains"
-     fi
-   ```
+   Do not set Never Trust for a certificate only because you do not know it: it can be one that macOS or your apps need. A certificate that you do not set again can stay in a keychain, but the administrator trust settings no longer make macOS trust it. macOS 14 and later also write these settings to a second store, which the import does not clear. In Apple's published source code, macOS does not use the entries of that store to decide what to trust. This was read in the source code and not tried on a Mac.
 
    At the end, run `rm -rf "$t"`. These steps reset the settings, but they cannot show whether a process used the open rule, or what else it did. If you have a reason to think that one did, erase the Mac and install macOS again.
 

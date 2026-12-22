@@ -981,22 +981,21 @@ n6gIAiBbpxSE8hFbfroM5FNyoyZAWpgysCt3JESCh5DHE2w+8Q==
 # docs' blocks that reset the administrator trust settings. trust-settings-export copies
 # $K/trust.plist, or fails with the message in $K/export-error if that exists.
 # find-certificate -a -Z -p prints the certificates named in $K/search (the search list) or,
-# for the system roots, in $K/roots, each one $K/<name>.pem after its SHA-256 and SHA-1, or
-# before them if $K/after exists. trust-settings-import checks its file as macOS does and
-# replaces trust.plist with it, or, if $K/cancel exists, fails as a cancelled dialog does
-# and removes $K/cancel. add-trusted-cert writes its options and the SHA-1 of its file to
-# $K/added. plutil -extract walks a key path with Python's plistlib.
+# for the system roots, in $K/roots, each one $K/<name>.pem after its SHA-256 and SHA-1.
+# trust-settings-import checks its file as macOS does and replaces trust.plist with it, or,
+# if $K/cancel exists, fails as a cancelled dialog does and removes $K/cancel.
+# add-trusted-cert, which writes to the System keychain, needs sudo and a certificate, and
+# writes its options and the SHA-1 of its file to $K/added. plutil -extract walks a key path
+# with Python's plistlib.
 DOCS_TRUST_STUBS = r"""
 openssl() { command openssl "$@" | tr -d '\r'; return "${PIPESTATUS[0]}"; }
 fingerprint() { openssl x509 -in "$2" -noout -fingerprint "-$1" | sed 's/.*=//; s/://g'; }
 items() {
   local n
   for n in $(cat "$1"); do
-    [ -e "$K/after" ] || echo "SHA-256 hash: $(fingerprint sha256 "$K/$n.pem")
+    echo "SHA-256 hash: $(fingerprint sha256 "$K/$n.pem")
 SHA-1 hash: $(fingerprint sha1 "$K/$n.pem")"
     cat "$K/$n.pem"
-    [ ! -e "$K/after" ] || echo "SHA-256 hash: $(fingerprint sha256 "$K/$n.pem")
-SHA-1 hash: $(fingerprint sha1 "$K/$n.pem")"
   done
 }
 security() {
@@ -1012,7 +1011,11 @@ security() {
         items "$K/roots"
       else return 1
       fi ;;
-    "add-trusted-cert -d") echo "${*:1:$#-1} $(fingerprint sha1 "${@: -1}")" >> "$K/added" ;;
+    "add-trusted-cert -d")
+      [ -n "$ROOT" ] || { echo "SecCertificateAddToKeychain: Write permissions error." >&2; return 1; }
+      local h; h=$(fingerprint sha1 "${@: -1}" 2>/dev/null)
+      [ -n "$h" ] || { echo "Error reading file ${@: -1}" >&2; return 1; }
+      echo "${*:1:$#-1} $h" >> "$K/added" ;;
     "trust-settings-import -d")
       if [ -e "$K/cancel" ]; then
         rm "$K/cancel"
@@ -1027,7 +1030,7 @@ sys.exit(not (v["trustVersion"] == 1 and isinstance(v["trustList"], dict)))
     *) return 1 ;;
   esac
 }
-sudo() { "$@"; }
+sudo() { local ROOT=1; "$@"; }
 plutil() {
   case "$1" in
     -extract) [ "$3 $4 $5" = "xml1 -o -" ] && "$PYTHON" -c '
@@ -1048,14 +1051,18 @@ NOT_A_KEY = "0123456789ABCDEF0123456789ABCDEF01234567"
 DOCS_0_6_1 = "If you ran apple_capture.sh from tamamo 0.6.1"
 
 
-def docs_trust_blocks() -> tuple[str, str, str]:
-    """The docs' blocks that list the administrator trust settings, replace them with an
-    empty list, and set Never Trust for a certificate by its SHA-1 (h='<SHA-1>' first)."""
-    return tuple(docs_block(DOCS_0_6_1, needle)
-                 for needle in ("cert() {", "trust-settings-import", "h='<SHA-1>'"))
+def docs_trust_blocks() -> tuple[str, str]:
+    """The docs' blocks that list the administrator trust settings and replace them with an
+    empty list."""
+    return docs_block(DOCS_0_6_1, "cert() {"), docs_block(DOCS_0_6_1, "trust-settings-import")
 
 
-def docs_trust_setup(tmp_path: Path, after: bool = False) -> tuple[Path, Path, dict[str, str], dict[str, str]]:
+def docs_trust_again(result: str) -> str:
+    """The docs' block that sets the certificate in $f again, trusted or Never Trust."""
+    return docs_block(DOCS_0_6_1, f'-r {result} -k /Library/Keychains/System.keychain "$f"')
+
+
+def docs_trust_setup(tmp_path: Path) -> tuple[Path, Path, dict[str, str], dict[str, str]]:
     """$K for DOCS_TRUST_STUBS and $TMPDIR, the PEMs and their SHA-1s.
     a: a system root; b: TEST_CA_2, in two keychains; c: a lookalike of b, listed first;
     d: a trust setting whose certificate is in no keychain"""
@@ -1069,8 +1076,6 @@ def docs_trust_setup(tmp_path: Path, after: bool = False) -> tuple[Path, Path, d
         (k / f"{name}.pem").write_text(pem, encoding="utf-8", newline="\n")
     for name, text in (("search", "c b b\n"), ("roots", "a\n")):
         (k / name).write_text(text, encoding="utf-8", newline="\n")
-    if after:
-        (k / "after").write_text("", encoding="utf-8")
     # e: a name that is not a SHA-1
     docs_trust_write(k, "".join(docs_trust_entry(name) for name in
                                 [*(sha[n] for n in "abcd"), "kSecTrustRecordDefaultRootCert"]))
@@ -1135,7 +1140,7 @@ def test_docs_0_6_1_resets_the_trust_settings(tmp_path, case):
     # the import leaves no entry, whatever the old settings were, also if they cannot be
     # exported. A cancelled dialog changes nothing, and the block can run again. In a new
     # Terminal window t is empty, and the block writes and imports nothing
-    listing, reset, _ = docs_trust_blocks()
+    listing, reset = docs_trust_blocks()
     k, tmp, _, _ = docs_trust_setup(tmp_path)
     before = trust_list(k)
     assert len(before) == 5
@@ -1159,7 +1164,7 @@ def test_docs_0_6_1_check_after_the_reset(tmp_path):
     # the command that the docs give to see that no entry is left
     m = re.search(r"To check, run `([^`]*)`", DOCS.read_text(encoding="utf-8"))
     assert m, "the sentence after the import"
-    listing, reset, _ = docs_trust_blocks()
+    listing, reset = docs_trust_blocks()
     k, tmp, _, sha = docs_trust_setup(tmp_path)
     proc = run_docs_trust(f"{listing}echo [1]\n{m.group(1)}\n{reset}echo [2]\n{m.group(1)}\n", tmp_path, k, tmp)
     old, new = proc.stdout.split("[1]\n")[1].split("[2]\n")
@@ -1172,7 +1177,7 @@ def test_docs_0_6_1_check_after_the_reset(tmp_path):
 def test_docs_0_6_1_sets_a_certificate_again(tmp_path, result):
     # the file that the user names, also with a space in its name, and its SHA-256 first
     show = docs_block(DOCS_0_6_1, "f='<certificate file>'")
-    again = docs_block(DOCS_0_6_1, f'-r {result} -k /Library/Keychains/System.keychain "$f"')
+    again = docs_trust_again(result)
     k, tmp, pems, sha = docs_trust_setup(tmp_path)
     (tmp_path / "company root.pem").write_text(pems["b"], encoding="utf-8", newline="\n")
     proc = run_docs_trust(show.replace("<certificate file>", "company root.pem") + again, tmp_path, k, tmp)
@@ -1183,28 +1188,43 @@ def test_docs_0_6_1_sets_a_certificate_again(tmp_path, result):
 
 
 @needs_bash
-@pytest.mark.parametrize("case", ["b", "c", "d", "lowercase", "wrong-certificate", "no-t"])
-def test_docs_0_6_1_never_trust_by_sha1(tmp_path, case):
-    # only the certificate with the SHA-1 that the user copied gets Never Trust, not one with
-    # the same name (b and c), and none if it is in no keychain (d), if the SHA-1 is in small
-    # letters, if cert printed another certificate (macOS printing the SHA-1 after the PEM),
-    # or if t is empty in a new Terminal window
-    listing, _, deny = docs_trust_blocks()
-    k, tmp, _, sha = docs_trust_setup(tmp_path, after=case == "wrong-certificate")
-    chosen = {"lowercase": sha["b"].lower(), "wrong-certificate": sha["c"], "no-t": sha["b"]}.get(case) or sha[case]
-    probe = listing + ("unset t\n" if case == "no-t" else "") + deny.replace("<SHA-1>", chosen, 1)
+@pytest.mark.parametrize("case", ["a", "d", "lowercase", "no-t"])
+def test_docs_0_6_1_never_trust_a_system_root_again(tmp_path, case):
+    # a system root by the SHA-1 that the user copied, and no certificate if it is in no
+    # keychain (d), if the SHA-1 is in small letters, or if t is empty in a new Terminal
+    # window. The file of the block before, which f still names there, is not overwritten
+    listing, reset = docs_trust_blocks()
+    take = docs_block(DOCS_0_6_1, "root.pem")
+    k, tmp, pems, sha = docs_trust_setup(tmp_path)
+    own = tmp_path / "company root.pem"
+    own.write_text(pems["b"], encoding="utf-8", newline="\n")
+    chosen = {"lowercase": sha["a"].lower(), "no-t": sha["a"]}.get(case) or sha[case]
+    probe = (listing + reset + "f='company root.pem'\n" + ("unset t\n" if case == "no-t" else "") + "echo [1]\n" +
+             take.replace("<SHA-1>", chosen, 1) + docs_trust_again("deny"))
     proc = run_docs_trust(probe, tmp_path, k, tmp)
+    shown = proc.stdout.split("[1]\n")[1]
     added = k / "added"
-    if case in ("b", "c"):
+    if case == "a":
+        assert "tamamo capture test" in shown and "tamamo capture test " not in shown, proc.stdout + proc.stderr
         assert added.read_text(encoding="utf-8").splitlines() == [
-            f"add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain {chosen}"], proc.stderr
-        assert "no certificate" not in proc.stdout
+            f"add-trusted-cert -d -r deny -k /Library/Keychains/System.keychain {sha['a']}"], proc.stderr
     else:
-        assert not added.exists(), proc.stdout + proc.stderr
-        if case == "no-t":
-            assert "run the first block first" in proc.stderr and "no certificate" not in proc.stdout
-        else:
-            assert f"no certificate with the SHA-1 {chosen} in the keychains" in proc.stdout.splitlines()
+        assert "subject" not in shown, proc.stdout
+        assert not added.exists(), added.read_text(encoding="utf-8")
+        assert case != "no-t" or "run the first block first" in proc.stderr
+    assert own.read_text(encoding="utf-8") == pems["b"]
+
+
+def test_docs_0_6_1_resets_before_it_sets_again():
+    # the import clears what was set before it, also a new Never Trust, and the settings can
+    # still change until the rule is restored
+    text = DOCS.read_text(encoding="utf-8").replace("\r\n", "\n")
+    text = text[text.index(f"### {DOCS_0_6_1}"):]
+    steps = ["security authorizationdb write com.apple.trust-settings.admin", "cert() {",
+             "sudo security trust-settings-import", "f='<certificate file>'", "cert '<SHA-1>'",
+             "add-trusted-cert -d -r trustRoot", "add-trusted-cert -d -r deny", 'rm -rf "$t"']
+    assert [text.count(step) for step in steps] == [1] * len(steps)
+    assert sorted(steps, key=text.index) == steps
 
 
 @needs_bash
