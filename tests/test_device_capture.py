@@ -417,8 +417,8 @@ def run_apple(tmp_path: Path, *args: str, rule: str = RULE_DEFAULT, fail: str = 
     (tree / "hosts.test").write_text("127.0.0.1 localhost\n", encoding="utf-8", newline="\n")
     for name, text in [("rule", rule), ("ca.pem", TEST_CA), ("keychain", keychain), ("trust", keychain)]:
         (m / name).write_text(text, encoding="utf-8", newline="\n")
-    if fail:
-        (m / f"fail-{fail}").touch()
+    for step in fail.split():
+        (m / f"fail-{step}").touch()
     path = tool_path()
     base = {k: v for k, v in os.environ.items() if k not in ("CI", "RUNNER_ENVIRONMENT", "OUT", "KILL_AT_OPEN")}
     proc = subprocess.run(
@@ -542,37 +542,84 @@ def test_apple_ca_stays_when_sudo_is_refused(tmp_path):
 @needs_bash
 @pytest.mark.parametrize("keychain", ["", "0" * 40 + "\n"], ids=["no-settings", "other-settings"])
 def test_apple_signal_during_the_dialog_that_adds_the_ca(tmp_path, keychain):
-    # the CA is in the keychain, and nothing says whether it has a trust setting: the undo
-    # tries to remove one, and macOS says that there is none
+    # the CA is deleted, and macOS says that it has no trust setting. But the dialog can
+    # still be open, and an answer makes one: the script says so, with the command
     run = run_apple(tmp_path, "--no-sim", fail="term", keychain=keychain)
-    assert run.proc.returncode not in (0, 1, 3), run.proc.stdout + run.proc.stderr
-    assert "remove-trusted-cert" in run.state("log") and "open -a Safari" not in run.state("log")
-    assert "::warning::" not in run.proc.stdout
+    assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
+    assert "open -a Safari" not in run.state("log")
     assert run.state("keychain") == run.state("trust") == keychain
+    warnings = [line for line in run.lines if line.startswith("::warning::")]
+    assert len(warnings) == 1 and "if the dialog that adds it is still open: cancel it" in warnings[0], warnings
+    work = next((tmp_path / "tmp").glob("tamamo-apple.*"))
+    m = re.fullmatch(r'sudo security remove-trusted-cert -d "(.*)/ca\.pem"', run.after(warnings[0]))
+    assert m and m.group(1).endswith("/" + work.name), run.proc.stdout
+    assert (work / "ca.pem").read_text(encoding="utf-8") == TEST_CA
+
+
+@needs_bash
+@pytest.mark.parametrize("fail", ["delete", "add delete"], ids=["after-the-rounds", "after-a-failed-add"])
+def test_apple_ca_that_cannot_be_deleted_is_reported(tmp_path, fail):
+    run = run_apple(tmp_path, "--no-sim", fail=fail)
+    assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
+    assert [line for line in run.lines if line.startswith("::warning::")] == [
+        f"::warning::could not undo: the CA in the System keychain (SHA-1 {TEST_CA_SHA1})"], run.proc.stdout
+    assert run.state("trust") == ""
+
+
+@needs_bash
+def test_apple_on_a_github_runner_the_ca_stays(tmp_path):
+    # added without a dialog, but removing its trust setting would ask in one, which nobody
+    # answers. The runner is discarded after the job
+    run = run_apple(tmp_path, "--no-sim", CI="true", RUNNER_ENVIRONMENT="github-hosted")
+    assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+    assert "::warning::" not in run.proc.stdout
+    log = run.state("log")
+    assert "open -a Safari" in log
+    assert "remove-trusted-cert" not in log and "delete-certificate" not in log
+    assert run.state("keychain") == run.state("trust") == TEST_CA_SHA1 + "\n"
     assert not list((tmp_path / "tmp").iterdir())
 
 
 @needs_bash
 @pytest.mark.parametrize("fail", ["wait", "add"])
-@pytest.mark.parametrize("runner", ["github-hosted", "self-hosted"])
-def test_apple_in_ci_adding_the_ca_is_given_up(tmp_path, runner, fail):
-    # macOS shows the dialog unless System Integrity Protection is off, and nobody answers
-    # it in CI: without a limit, the job's time limit would end the script without the undo.
-    # No trust setting was made, so there is none to warn about
-    run = run_apple(tmp_path, "--no-sim", fail=fail, CI="true", RUNNER_ENVIRONMENT=runner)
+def test_apple_on_a_github_runner_a_dialog_is_given_up(tmp_path, fail):
+    # should macOS ask after all, only the alarm ends the wait before the job's time limit
+    run = run_apple(tmp_path, "--no-sim", fail=fail, CI="true", RUNNER_ENVIRONMENT="github-hosted")
     assert run.proc.returncode == 1, run.proc.stdout + run.proc.stderr
     assert "waits for ever" not in run.state("log")
-    assert "::warning::" not in run.proc.stdout
     assert run.after("::error::could not add the CA as a trusted root") == "::endgroup::"
     assert "open -a Safari" not in run.state("log")
+
+
+@needs_bash
+@pytest.mark.parametrize("ci,runner", [("true", "self-hosted"), ("true", ""), ("1", "")])
+def test_apple_on_another_runner_the_ca_is_not_added(tmp_path, ci, runner):
+    # nobody answers the dialog, and it can stay open after the job: an answer would trust
+    # the CA when nothing is left to remove it
+    run = run_apple(tmp_path, "--no-sim", CI=ci, RUNNER_ENVIRONMENT=runner)
+    assert run.proc.returncode == 1, run.proc.stdout + run.proc.stderr
+    assert run.after("::error::macOS asks in a dialog before it trusts the CA") == "::endgroup::"
+    assert "trusted-cert" not in run.state("log") and "open -a Safari" not in run.state("log")
     assert run.state("keychain") == run.state("trust") == ""
     assert not list((tmp_path / "tmp").iterdir())
+
+
+@needs_bash
+def test_apple_on_another_runner_with_the_ca_already(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "ca.pem").write_text(TEST_CA, encoding="utf-8", newline="\n")
+    run = run_apple(tmp_path, "--no-sim", "--state", state.as_posix(), keychain=TEST_CA_SHA1 + "\n", CI="true",
+                    RUNNER_ENVIRONMENT="self-hosted")
+    assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+    assert "open -a Safari" in run.state("log") and "trusted-cert" not in run.state("log")
+    assert run.state("keychain") == run.state("trust") == TEST_CA_SHA1 + "\n"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exec in Git Bash's perl starts a new process, without the alarm")
 def test_apple_alarm_ends_the_command():
     # the perl of the script, with sleep instead of security
-    m = re.search(r"set -- (perl -e '[^']+') 120 \"\$@\"\n", APPLE.read_text(encoding="utf-8"))
+    m = re.search(r"sudo (perl -e '[^']+') 120 \\\n\s*security add-trusted-cert ", APPLE.read_text(encoding="utf-8"))
     assert m
     if BASH is None or shutil.which("perl") is None:
         pytest.skip("no bash or no perl")
@@ -584,14 +631,6 @@ def test_apple_alarm_ends_the_command():
 
 
 @needs_bash
-def test_apple_in_ci_a_ca_that_stays_is_reported(tmp_path):
-    run = run_apple(tmp_path, "--no-sim", fail="delete", CI="true", RUNNER_ENVIRONMENT="github-hosted")
-    assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
-    assert [line for line in run.lines if line.startswith("::warning::")] == [
-        f"::warning::could not undo: the CA in the System keychain (SHA-1 {TEST_CA_SHA1})"], run.proc.stdout
-
-
-@needs_bash
 def test_apple_rule_that_cannot_be_read_is_said(tmp_path):
     run = run_apple(tmp_path, "--no-sim", "--no-mac", fail="read")
     assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
@@ -599,43 +638,15 @@ def test_apple_rule_that_cannot_be_read_is_said(tmp_path):
 
 
 @needs_bash
-@pytest.mark.parametrize("ci,runner,state", [("true", "github-hosted", False), ("true", "self-hosted", False),
-                                             ("1", "", False), ("true", "self-hosted", True)],
-                         ids=["github-hosted", "self-hosted", "other-ci", "state"])
-def test_apple_in_ci_only_the_ca_is_deleted(tmp_path, ci, runner, state):
-    # nobody answers the dialog of remove-trusted-cert in CI, and it would wait until the
-    # job's time limit. Only a GitHub-hosted runner is discarded with the trust setting
-    args = ["--state", (tmp_path / "state").as_posix()] if state else []
-    run = run_apple(tmp_path, "--no-sim", *args, CI=ci, RUNNER_ENVIRONMENT=runner)
-    assert "open -a Safari" in run.state("log")
-    assert "remove-trusted-cert" not in run.state("log")
-    assert run.state("keychain") == ""
-    assert run.state("trust") == TEST_CA_SHA1 + "\n"
-    warnings = [line for line in run.lines if line.startswith("::warning::")]
-    if runner == "github-hosted":
-        assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
-        assert warnings == []
-        assert not list((tmp_path / "tmp").iterdir())
-    else:
-        assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
-        assert len(warnings) == 1 and f"the trust setting of the CA (SHA-1 {TEST_CA_SHA1})" in warnings[0], warnings
-        work = next((tmp_path / "tmp").glob("tamamo-apple.*"))
-        # the key is kept only with --state, and the warning says where
-        m = re.search(r"this Mac trusts servers that use the CA's key(, which is in \S*/state)?\. ", warnings[0])
-        assert m and (m.group(1) is not None) == state, warnings
-        assert TEST_CA in run.proc.stdout  # the work directory may be gone when the log is read
-        m = re.fullmatch(r'sudo security remove-trusted-cert -d "(.*)/ca\.pem"', run.after(warnings[0]))
-        assert m and m.group(1).endswith("/" + work.name), run.proc.stdout
-        assert (work / "ca.pem").read_text(encoding="utf-8") == TEST_CA
-
-
-@needs_bash
 def test_apple_keychain_that_cannot_be_listed_is_reported(tmp_path):
     run = run_apple(tmp_path, "--no-sim", fail="list")
     assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
-    assert [line for line in run.lines if line.startswith("::warning::")] == [
-        f"::warning::could not undo: the CA (SHA-1 {TEST_CA_SHA1}): could not list the System keychain to look for "
-        "it"], run.proc.stdout
+    warnings = [line for line in run.lines if line.startswith("::warning::")]
+    assert len(warnings) == 1 and "(it could not be listed to look for them)" in warnings[0], run.proc.stdout
+    # both are left: a command for each
+    assert run.after(warnings[0]).startswith("sudo security remove-trusted-cert -d ")
+    assert run.after("sudo security remove-trusted-cert").startswith(
+        f"sudo security delete-certificate -Z {TEST_CA_SHA1} ")
 
 
 # cleanup of apple_capture.sh with only the simulator left to delete, and the script's traps:

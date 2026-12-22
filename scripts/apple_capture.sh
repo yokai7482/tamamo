@@ -35,12 +35,13 @@
 # step cannot be undone, it says so, keeps its work directory with the CA and a copy of
 # /etc/hosts from before, and exits with 3.
 #
-# In CI ($CI set) nobody answers a dialog. macOS adds the CA without one only if System
-# Integrity Protection is off, as on GitHub's runners: in CI the script gives up after 120
-# seconds (exit 1). Removing the trust setting needs the dialog there too, so in CI the
-# script deletes only the CA. A GitHub-hosted runner is discarded together with the trust
-# setting; any other Mac keeps it and still trusts servers that use the CA's key, so there
-# the script says how to remove it and exits with 3.
+# If Ctrl+C ends the script while the dialog that adds the CA is open, the dialog can stay
+# open: cancel it too. The script says so and exits with 3.
+#
+# In CI ($CI set) nobody answers a dialog. GitHub-hosted runners add the CA without one and
+# are discarded after the job, so there the CA and its trust setting are left as they are.
+# On any other runner the script does not add the CA: it stops before the macOS rounds
+# (exit 1), unless the System keychain has the CA of --state already.
 #
 # It does not change the authorization rule com.apple.trust-settings.admin. If the rule is
 # allow, as tamamo 0.6.1's apple_capture.sh could leave it, the script says so at the
@@ -83,7 +84,7 @@ done
 case $STATE in ""|/*) ;; *) STATE=$OLDPWD/$STATE ;; esac  # relative to where it was started
 BASE="https://$HOST:8443"
 HOSTS_LINE="127.0.0.1 $HOST  # apple_capture.sh, removed on exit"
-TMP_STATE= WORK= SERVER= UDID= SIM_NAME= HOSTS=0 CA_SHA1= CA_TRUST=0 KEEP=0 LEFT=0 SIG=
+TMP_STATE= WORK= SERVER= UDID= SIM_NAME= HOSTS=0 CA_SHA1= ADDING=0 KEEP=0 LEFT=0 SIG=
 
 # KEEP=1 keeps $WORK, with what is needed to undo by hand; LEFT=1 ends the script with 3
 undo_failed() { echo "::warning::could not undo: $1"; KEEP=1 LEFT=1; }
@@ -99,34 +100,25 @@ rule_check() {
         "apple_capture.sh from tamamo 0.6.1\" in docs/development.md." ;;
   esac
 }
-# The CA's trust setting, then the CA. A dialog asks for an administrator's password before
-# macOS removes the trust setting, and in CI nobody answers it: there only the CA goes.
-ca_remove() {
-  local e key=
-  if [ "$CA_TRUST" = 0 ]; then
-    :  # adding it failed: the CA is in the keychain without a trust setting
-  elif [ -z "${CI:-}" ]; then
-    if ! e=$(sudo security remove-trusted-cert -d "$WORK/ca.pem" 2>&1); then
-      case $e in
-        # it had none: Ctrl+C ended the dialog that adds it
-        *"could not be found in the keychain"*|*"No Trust Settings were found"*) ;;
-        *)
-          # the CA stays too: no trust setting without its CA
-          undo_failed "the CA (SHA-1 $CA_SHA1) and its trust setting, which stay in the System keychain (${e:-no error message}); to remove them, run in Terminal on the Mac, where a dialog asks for an administrator's password (the second command also if the first says that there is no trust setting):
+ca_left() {  # ca_left WHY
+  undo_failed "the CA (SHA-1 $CA_SHA1) and its trust setting, which stay in the System keychain ($1); to remove them, run in Terminal on the Mac, where a dialog asks for an administrator's password (the second command also if the first says that there is no trust setting):
 sudo security remove-trusted-cert -d \"$WORK/ca.pem\"
 sudo security delete-certificate -Z $CA_SHA1 /Library/Keychains/System.keychain"
-          return ;;
-      esac
-    fi
-  elif [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
-    echo "the trust setting of the CA stays: this runner is discarded after the job"
-  else
-    [ -n "$TMP_STATE" ] || key=", which is in $STATE"  # --state: the key is kept
-    # the certificate too: the command needs it, and $WORK may be gone when this is read
-    undo_failed "the trust setting of the CA (SHA-1 $CA_SHA1), because nobody answers its dialog in CI. Until it is removed, this Mac trusts servers that use the CA's key$key. To remove it, run in Terminal on the Mac, where a dialog asks for an administrator's password:
-sudo security remove-trusted-cert -d \"$WORK/ca.pem\"
-If that file is gone, save this certificate as a file and use that:
-$(cat "$WORK/ca.pem")"
+}
+# The CA's trust setting, then the CA. A dialog asks for an administrator's password before
+# macOS removes the trust setting.
+ca_remove() {
+  local e
+  if [ "$ADDING" = 1 ]; then
+    # the dialog is not a part of security, which Ctrl+C ended: an answer still counts
+    undo_failed "the trust setting of the CA (SHA-1 $CA_SHA1), if the dialog that adds it is still open: cancel it. If you entered the password there after Ctrl+C, run in Terminal on the Mac:
+sudo security remove-trusted-cert -d \"$WORK/ca.pem\""
+  fi
+  if ! e=$(sudo security remove-trusted-cert -d "$WORK/ca.pem" 2>&1); then
+    case $e in
+      *"could not be found in the keychain"*|*"No Trust Settings were found"*) ;;  # it had none
+      *) ca_left "${e:-no error message}"; return ;;  # the CA too: no trust setting without its CA
+    esac
   fi
   sudo security delete-certificate -Z "$CA_SHA1" /Library/Keychains/System.keychain ||
     undo_failed "the CA in the System keychain (SHA-1 $CA_SHA1)"
@@ -170,7 +162,7 @@ cleanup() {  # undoes what the steps below did; each step sets its flag first
     local certs
     if ! certs=$(security find-certificate -a -Z /Library/Keychains/System.keychain 2>/dev/null) ||
        [ -z "$certs" ]; then
-      undo_failed "the CA (SHA-1 $CA_SHA1): could not list the System keychain to look for it"
+      ca_left "it could not be listed to look for them"
     else
       case $certs in
         *"SHA-1 hash: $CA_SHA1"*) ca_remove ;;
@@ -332,6 +324,11 @@ for v, r in sorted(best.values(), key=lambda x: x[0]):
   done < "$OUT/runtimes.txt"
 fi
 
+ca_not_added() {  # ca_not_added WHY
+  echo "::error::$1: stopping before the Safari rounds"
+  echo "::endgroup::"
+  exit 1
+}
 if [ "$MAC" = 1 ]; then
   echo "::group::macOS"
   cp "$STATE/ca.pem" "$WORK/ca.pem"
@@ -341,21 +338,23 @@ if [ "$MAC" = 1 ]; then
   elif case $(security find-certificate -a -Z /Library/Keychains/System.keychain 2>/dev/null) in
          *"SHA-1 hash: $SHA1"*) true ;; *) false ;; esac; then
     echo "the CA is in the System keychain already: left as it is"
+  elif [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+    # no dialog, and nothing for cleanup: the runner is discarded after the job. Given up
+    # after 120 seconds, should macOS ask after all (it has no timeout; the alarm stays set
+    # through exec and ends security)
+    sudo perl -e 'alarm shift; exec @ARGV or exit 127' 120 \
+      security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$WORK/ca.pem" ||
+      ca_not_added "could not add the CA as a trusted root"
+  elif [ -n "${CI:-}" ]; then
+    ca_not_added "macOS asks in a dialog before it trusts the CA, and nobody answers it in CI (use --no-mac, or a GitHub-hosted runner)"
   else
-    # first: cleanup removes it, also after Ctrl+C during the next commands
-    CA_SHA1=$SHA1 CA_TRUST=1
-    set -- security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$WORK/ca.pem"
-    # a dialog asks for an administrator's password, also under sudo. In CI nobody answers it,
-    # and the job's time limit would end the script without the undo: given up after 120 s
-    # (macOS has no timeout; the alarm stays set through exec and ends security)
-    [ -z "${CI:-}" ] || set -- perl -e 'alarm shift; exec @ARGV or exit 127' 120 "$@"
-    sudo "$@" || {
-      CA_TRUST=0  # no trust setting without the password; the CA can be in the keychain
-      [ -z "${CI:-}" ] || echo "adding the CA is given up after 120 seconds in CI: macOS may have asked in a dialog"
-      echo "::error::could not add the CA as a trusted root: stopping before the Safari rounds"
-      echo "::endgroup::"
-      exit 1
-    }
+    # cleanup removes it, also after Ctrl+C during the next command. ADDING=1 as long as the
+    # dialog may be open, which asks for an administrator's password, also under sudo
+    CA_SHA1=$SHA1 ADDING=1
+    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$WORK/ca.pem"
+    RC=$?
+    ADDING=0
+    [ $RC = 0 ] || ca_not_added "could not add the CA as a trusted root"
   fi
   for ROUND in $(seq "$MAC_ROUNDS"); do
     N=$(done_count)
