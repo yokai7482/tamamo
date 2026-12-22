@@ -35,9 +35,11 @@
 # step cannot be undone, it says so, keeps its work directory with the CA and a copy of
 # /etc/hosts from before, and exits with 3.
 #
-# In CI ($CI set) nobody answers a dialog. GitHub's runners add the CA without one, but
-# removing its trust setting needs one there too, so in CI the script deletes only the CA.
-# A GitHub-hosted runner is discarded together with the trust setting; on any other runner
+# In CI ($CI set) nobody answers a dialog. macOS adds the CA without one only if System
+# Integrity Protection is off, as on GitHub's runners: in CI the script gives up after 120
+# seconds (exit 1). Removing the trust setting needs the dialog there too, so in CI the
+# script deletes only the CA. A GitHub-hosted runner is discarded together with the trust
+# setting; any other Mac keeps it and still trusts servers that use the CA's key, so there
 # the script says how to remove it and exits with 3.
 #
 # It does not change the authorization rule com.apple.trust-settings.admin. If the rule is
@@ -81,7 +83,7 @@ done
 case $STATE in ""|/*) ;; *) STATE=$OLDPWD/$STATE ;; esac  # relative to where it was started
 BASE="https://$HOST:8443"
 HOSTS_LINE="127.0.0.1 $HOST  # apple_capture.sh, removed on exit"
-TMP_STATE= WORK= SERVER= UDID= SIM_NAME= HOSTS=0 CA_SHA1= KEEP=0 LEFT=0 SIG=
+TMP_STATE= WORK= SERVER= UDID= SIM_NAME= HOSTS=0 CA_SHA1= CA_TRUST=0 KEEP=0 LEFT=0 SIG=
 
 # KEEP=1 keeps $WORK, with what is needed to undo by hand; LEFT=1 ends the script with 3
 undo_failed() { echo "::warning::could not undo: $1"; KEEP=1 LEFT=1; }
@@ -89,34 +91,42 @@ undo_failed() { echo "::warning::could not undo: $1"; KEEP=1 LEFT=1; }
 # does not change the rule (macOS 15 and later refuse that, also to root): it only says so.
 rule_check() {
   case $(security authorizationdb read com.apple.trust-settings.admin 2>/dev/null) in
+    "") echo "could not read the rule com.apple.trust-settings.admin" ;;
     *"<string>allow</string>"*)
       echo "::warning::the rule com.apple.trust-settings.admin is allow (tamamo 0.6.1's apple_capture.sh," \
-        "for example, left it so): unless macOS ignores it, as 15.4 and later do, any process can change" \
-        "the admin trust settings without a password. This run does not change the rule. See \"If you ran" \
+        "for example, left it so): unless this macOS version ignores it, as 15.4 and later do, any process" \
+        "can change the admin trust settings without a password. This run does not change the rule. See \"If you ran" \
         "apple_capture.sh from tamamo 0.6.1\" in docs/development.md." ;;
   esac
 }
 # The CA's trust setting, then the CA. A dialog asks for an administrator's password before
 # macOS removes the trust setting, and in CI nobody answers it: there only the CA goes.
 ca_remove() {
-  local e
-  if [ -z "${CI:-}" ]; then
+  local e key=
+  if [ "$CA_TRUST" = 0 ]; then
+    :  # adding it failed: the CA is in the keychain without a trust setting
+  elif [ -z "${CI:-}" ]; then
     if ! e=$(sudo security remove-trusted-cert -d "$WORK/ca.pem" 2>&1); then
       case $e in
-        # it had none: adding it failed, or Ctrl+C ended that
+        # it had none: Ctrl+C ended the dialog that adds it
         *"could not be found in the keychain"*|*"No Trust Settings were found"*) ;;
         *)
           # the CA stays too: no trust setting without its CA
-          undo_failed "the CA (SHA-1 $CA_SHA1) and its trust setting, which stay in the System keychain (${e:-no error message}); to remove them, run in Terminal on the Mac, where a dialog asks for an administrator's password:
-sudo security remove-trusted-cert -d \"$WORK/ca.pem\" && sudo security delete-certificate -Z $CA_SHA1 /Library/Keychains/System.keychain"
+          undo_failed "the CA (SHA-1 $CA_SHA1) and its trust setting, which stay in the System keychain (${e:-no error message}); to remove them, run in Terminal on the Mac, where a dialog asks for an administrator's password (the second command also if the first says that there is no trust setting):
+sudo security remove-trusted-cert -d \"$WORK/ca.pem\"
+sudo security delete-certificate -Z $CA_SHA1 /Library/Keychains/System.keychain"
           return ;;
       esac
     fi
   elif [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
     echo "the trust setting of the CA stays: this runner is discarded after the job"
   else
-    undo_failed "the trust setting of the CA (SHA-1 $CA_SHA1), because nobody answers its dialog in CI; to remove it, run in Terminal on the Mac, where a dialog asks for an administrator's password:
-sudo security remove-trusted-cert -d \"$WORK/ca.pem\""
+    [ -n "$TMP_STATE" ] || key=", which is in $STATE"  # --state: the key is kept
+    # the certificate too: the command needs it, and $WORK may be gone when this is read
+    undo_failed "the trust setting of the CA (SHA-1 $CA_SHA1), because nobody answers its dialog in CI. Until it is removed, this Mac trusts servers that use the CA's key$key. To remove it, run in Terminal on the Mac, where a dialog asks for an administrator's password:
+sudo security remove-trusted-cert -d \"$WORK/ca.pem\"
+If that file is gone, save this certificate as a file and use that:
+$(cat "$WORK/ca.pem")"
   fi
   sudo security delete-certificate -Z "$CA_SHA1" /Library/Keychains/System.keychain ||
     undo_failed "the CA in the System keychain (SHA-1 $CA_SHA1)"
@@ -332,9 +342,16 @@ if [ "$MAC" = 1 ]; then
          *"SHA-1 hash: $SHA1"*) true ;; *) false ;; esac; then
     echo "the CA is in the System keychain already: left as it is"
   else
-    CA_SHA1=$SHA1  # first: cleanup removes it, also after Ctrl+C during the next command
-    # a dialog asks for an administrator's password, also under sudo; not on GitHub's runners
-    sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$WORK/ca.pem" || {
+    # first: cleanup removes it, also after Ctrl+C during the next commands
+    CA_SHA1=$SHA1 CA_TRUST=1
+    set -- security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$WORK/ca.pem"
+    # a dialog asks for an administrator's password, also under sudo. In CI nobody answers it,
+    # and the job's time limit would end the script without the undo: given up after 120 s
+    # (macOS has no timeout; the alarm stays set through exec and ends security)
+    [ -z "${CI:-}" ] || set -- perl -e 'alarm shift; exec @ARGV or exit 127' 120 "$@"
+    sudo "$@" || {
+      CA_TRUST=0  # no trust setting without the password; the CA can be in the keychain
+      [ -z "${CI:-}" ] || echo "adding the CA is given up after 120 seconds in CI: macOS may have asked in a dialog"
       echo "::error::could not add the CA as a trusted root: stopping before the Safari rounds"
       echo "::endgroup::"
       exit 1
