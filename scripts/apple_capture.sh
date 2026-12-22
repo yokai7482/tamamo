@@ -32,8 +32,8 @@
 # the CA's trust setting and then the CA from the System keychain (the CA stays if its
 # trust setting could not be removed), removes the line it added from /etc/hosts (other
 # changes to the file stay), and, last, deletes the simulator it was recording in. If a
-# step cannot be undone, it says so, keeps its work directory with the CA and a copy of
-# /etc/hosts from before, and exits with 3.
+# step cannot be undone, it says so, also in $OUT/not-undone.txt, keeps its work directory
+# with the CA and a copy of /etc/hosts from before, and exits with 3.
 #
 # If Ctrl+C ends the script while the dialog that adds the CA is open, the dialog can stay
 # open: cancel it too. The script says so and exits with 3.
@@ -87,7 +87,12 @@ HOSTS_LINE="127.0.0.1 $HOST  # apple_capture.sh, removed on exit"
 TMP_STATE= WORK= SERVER= UDID= SIM_NAME= HOSTS=0 CA_SHA1= ADDING=0 KEEP=0 LEFT=0 SIG=
 
 # KEEP=1 keeps $WORK, with what is needed to undo by hand; LEFT=1 ends the script with 3
-undo_failed() { echo "::warning::could not undo: $1"; KEEP=1 LEFT=1; }
+undo_failed() { left "could not undo: $1"; KEEP=1; }
+left() {  # left WHAT: also in a file, for a Terminal window that was closed
+  echo "::warning::$1"
+  { date -u +%Y-%m-%dT%H:%M:%SZ; echo "$1"; } >> "$OUT/not-undone.txt"
+  LEFT=1
+}
 # tamamo 0.6.1's apple_capture.sh set this rule to allow and did not restore it. This script
 # does not change the rule (macOS 15 and later refuse that, also to root): it only says so.
 rule_check() {
@@ -105,15 +110,16 @@ ca_left() {  # ca_left WHY
 sudo security remove-trusted-cert -d \"$WORK/ca.pem\"
 sudo security delete-certificate -Z $CA_SHA1 /Library/Keychains/System.keychain"
 }
+ca_dialog() {  # the dialog is not a part of security, which Ctrl+C ended: an answer still counts
+  [ "$ADDING" = 1 ] || return 0
+  undo_failed "the trust setting of the CA (SHA-1 $CA_SHA1), if the dialog that adds it is still open: cancel it. If you entered the password there after Ctrl+C, run in Terminal on the Mac:
+sudo security remove-trusted-cert -d \"$WORK/ca.pem\""
+}
 # The CA's trust setting, then the CA. A dialog asks for an administrator's password before
 # macOS removes the trust setting.
 ca_remove() {
   local e
-  if [ "$ADDING" = 1 ]; then
-    # the dialog is not a part of security, which Ctrl+C ended: an answer still counts
-    undo_failed "the trust setting of the CA (SHA-1 $CA_SHA1), if the dialog that adds it is still open: cancel it. If you entered the password there after Ctrl+C, run in Terminal on the Mac:
-sudo security remove-trusted-cert -d \"$WORK/ca.pem\""
-  fi
+  ca_dialog  # first: the next command can wait behind that dialog
   if ! e=$(sudo security remove-trusted-cert -d "$WORK/ca.pem" 2>&1); then
     case $e in
       *"could not be found in the keychain"*|*"No Trust Settings were found"*) ;;  # it had none
@@ -139,14 +145,13 @@ for devices in json.load(sys.stdin)["devices"].values():
             print(d["udid"])
 ' "$SIM_NAME"); then
       ids=
-      echo "::warning::could not undo: the simulator $SIM_NAME, if simctl create made it: the simulators could not be listed to look for it; to delete it, run:
+      left "could not undo: the simulator $SIM_NAME, if simctl create made it: the simulators could not be listed to look for it; to delete it, run:
 xcrun simctl delete $SIM_NAME"
-      LEFT=1
     fi
   fi
   for d in $ids; do
     xcrun simctl shutdown "$d" 2>/dev/null  # fails if it is not booted
-    xcrun simctl delete "$d" || { echo "::warning::could not delete the simulator $d ($SIM_NAME)"; LEFT=1; }
+    xcrun simctl delete "$d" || left "could not delete the simulator $d ($SIM_NAME)"
   done
   UDID= SIM_NAME=
 }
@@ -155,6 +160,9 @@ cleanup() {  # undoes what the steps below did; each step sets its flag first
   # closed pipe (bash script 2>&1 | tee log: Ctrl+C ends tee too); children inherit the
   # ignored SIGPIPE and get EPIPE instead
   trap '' INT TERM HUP PIPE
+  # Ctrl+\ still ends the command that the undo waits for (an ignored signal would be
+  # ignored there too), but not this shell, as it would in Apple's bash of macOS 15 and later
+  trap : QUIT
   # once: after a signal trap ran it, the EXIT trap must not run it again
   trap - EXIT
   [ -n "$SERVER" ] && kill "$SERVER" 2>/dev/null
@@ -162,6 +170,7 @@ cleanup() {  # undoes what the steps below did; each step sets its flag first
     local certs
     if ! certs=$(security find-certificate -a -Z /Library/Keychains/System.keychain 2>/dev/null) ||
        [ -z "$certs" ]; then
+      ca_dialog
       ca_left "it could not be listed to look for them"
     else
       case $certs in
@@ -204,6 +213,7 @@ trap cleanup EXIT
 # that its kill does not end the shell with.
 trap 'SIG=INT; cleanup; exit 130' INT; trap 'SIG=TERM; cleanup; exit 143' TERM
 trap 'SIG=HUP; cleanup; exit 129' HUP; trap 'SIG=PIPE; cleanup; exit 141' PIPE
+trap 'SIG=QUIT; cleanup; exit 131' QUIT
 if [ -z "$STATE" ]; then
   # private to this run and removed on exit; not in $OUT: it holds the CA key
   STATE=$(mktemp -d "${TMPDIR:-/tmp}/tamamo-capture-ca.XXXXXX") || exit 1
@@ -338,7 +348,8 @@ if [ "$MAC" = 1 ]; then
   elif case $(security find-certificate -a -Z /Library/Keychains/System.keychain 2>/dev/null) in
          *"SHA-1 hash: $SHA1"*) true ;; *) false ;; esac; then
     echo "the CA is in the System keychain already: left as it is"
-  elif [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+  elif [ "${GITHUB_ACTIONS:-}" = true ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+    echo "the CA stays in the System keychain, as a trusted root: GitHub discards this runner after the job"
     # no dialog, and nothing for cleanup: the runner is discarded after the job. Given up
     # after 120 seconds, should macOS ask after all (it has no timeout; the alarm stays set
     # through exec and ends security)
@@ -353,7 +364,8 @@ if [ "$MAC" = 1 ]; then
     CA_SHA1=$SHA1 ADDING=1
     sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$WORK/ca.pem"
     RC=$?
-    ADDING=0
+    # from sudo 1.9.14 on, Ctrl+C can end security and sudo without a signal to this shell
+    [ $RC -gt 128 ] || ADDING=0
     [ $RC = 0 ] || ca_not_added "could not add the CA as a trusted root"
   fi
   for ROUND in $(seq "$MAC_ROUNDS"); do

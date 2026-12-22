@@ -257,8 +257,8 @@ def test_apple_cleanup_deletes_the_simulator_last():
         return next(i for i, line in enumerate(body) if text in line)
 
     # once: a signal trap runs it, and then the EXIT trap would run it again
-    assert body[1] == "trap - EXIT"
-    assert first("kill \"$SERVER\"") == 2
+    assert body[1:3] == ["trap : QUIT", "trap - EXIT"]
+    assert first("kill \"$SERVER\"") == 3
     sim = first("sim_delete")
     # after it, only the exit status: 3 if something could not be undone
     assert body[sim + 1:] == ['[ "$LEFT" = 0 ] || exit 3', '[ -z "$SIG" ] || { trap - "$SIG"; kill -s "$SIG" $$; }']
@@ -266,7 +266,8 @@ def test_apple_cleanup_deletes_the_simulator_last():
     # Ctrl+C reaches the undo again only for the simulator, after everything else, and is
     # noted for the exit status
     noted = "trap 'SIG=INT' INT; trap 'SIG=TERM' TERM; trap 'SIG=HUP' HUP"
-    assert [line for line in body if line.startswith("trap ")] == [body[0], "trap - EXIT", noted]
+    # Ctrl+\\: a trap, not '', which the command that the undo waits for would inherit
+    assert [line for line in body if line.startswith("trap ")] == [body[0], "trap : QUIT", "trap - EXIT", noted]
     reset = body.index(noted)
     assert reset == sim - 1
     for step in ("ca_remove", "/etc/hosts", 'rm -rf "$TMP_STATE"', 'rm -rf "$WORK"'):
@@ -291,11 +292,13 @@ RULE_WARNING = "::warning::the rule com.apple.trust-settings.admin is allow "
 # and of those with a trust setting, and a log of the calls. $M/fail-STEP makes a step
 # fail: add and remove (the dialog of add-trusted-cert or remove-trusted-cert is
 # cancelled), wait (nobody answers the dialog of add-trusted-cert: only the alarm of perl
-# ends it), term (SIGTERM during that dialog), sudo (sudo refuses remove-trusted-cert),
-# read (authorizationdb), list (find-certificate), delete (delete-certificate). As in macOS, the
-# certificate is in the keychain before the dialog of add-trusted-cert, and
-# remove-trusted-cert shows none if there is no trust setting to remove. With KILL_AT_OPEN
-# set, the run gets SIGTERM when it opens Safari.
+# ends it), term (SIGTERM during that dialog), dies (Ctrl+C there that ends only sudo and
+# security: the script gets no signal), sudo (sudo refuses remove-trusted-cert), quit
+# (Ctrl+\\ at the dialog of remove-trusted-cert), read (authorizationdb), list
+# (find-certificate), empty (it lists nothing), delete (delete-certificate). As in macOS,
+# the certificate is in the keychain before the dialog of add-trusted-cert, and
+# remove-trusted-cert shows none if there is no trust setting to remove. KILL_AT_OPEN is a
+# signal that the run gets when it opens Safari.
 APPLE_STUBS = r"""
 log() { echo "$*" >> "$M/log"; }
 fails() { [ -e "$M/fail-$1" ]; }
@@ -306,14 +309,16 @@ security() {
   local h
   case "$1 $2" in
     "authorizationdb read") fails read && return 1; cat "$M/rule" ;;
-    "find-certificate -a") fails list && return 1; sed 's/^/SHA-1 hash: /' "$M/keychain" ;;
+    "find-certificate -a") fails list && return 1; fails empty && return 0; sed 's/^/SHA-1 hash: /' "$M/keychain" ;;
     "add-trusted-cert -d")
       h=$(sha1 "${!#}"); echo "$h" >> "$M/keychain"
       fails add && { cancelled SecTrustSettingsSetTrustSettings; return 1; }
       fails wait && { [ -n "${ALARM-}" ] && return 142; log "waits for ever"; return 1; }
+      fails dies && return 130
       fails term && kill -TERM $$
       echo "$h" >> "$M/trust" ;;
     "remove-trusted-cert -d")
+      [ -e "$OUT/not-undone.txt" ] && log "warned before remove-trusted-cert"
       [ -s "$M/trust" ] || { echo "SecTrustSettingsRemoveTrustSettings: No Trust Settings were found." >&2; return 1; }
       h=$(sha1 "$3")
       grep -qx "$h" "$M/trust" || {
@@ -321,6 +326,7 @@ security() {
         return 1
       }
       fails remove && { cancelled SecTrustSettingsRemoveTrustSettings; return 1; }
+      fails quit && { rm "$M/fail-quit"; kill -QUIT $$; return 131; }  # once
       grep -vx "$h" "$M/trust" > "$M/t"; mv "$M/t" "$M/trust" ;;
     "delete-certificate -Z")
       fails delete && return 1
@@ -351,7 +357,7 @@ nc() { [ -e "$M/serving" ]; }
 open() {  # Safari reaches /auto/done
   log "open $*"
   echo '{"path": "/auto/done"}' >> "$OUT/capture-1.jsonl"
-  [ -z "${KILL_AT_OPEN-}" ] || kill -TERM $$
+  [ -z "${KILL_AT_OPEN-}" ] || kill -s "$KILL_AT_OPEN" $$
 }
 xcrun() { log "xcrun $*"; }
 sw_vers() { echo 15.0; }
@@ -407,7 +413,7 @@ def tool_path() -> str:
 
 
 def run_apple(tmp_path: Path, *args: str, rule: str = RULE_DEFAULT, fail: str = "", keychain: str = "",
-              **env: str) -> AppleRun:
+              trust: str | None = None, **env: str) -> AppleRun:
     tree, m, tmp = tmp_path / "tree", tmp_path / "m", tmp_path / "tmp"
     for d in (tree / "scripts", m, tmp):
         d.mkdir(parents=True)
@@ -415,16 +421,19 @@ def run_apple(tmp_path: Path, *args: str, rule: str = RULE_DEFAULT, fail: str = 
     script.write_text(APPLE.read_text(encoding="utf-8").replace("/etc/hosts", "hosts.test"),
                       encoding="utf-8", newline="\n")
     (tree / "hosts.test").write_text("127.0.0.1 localhost\n", encoding="utf-8", newline="\n")
-    for name, text in [("rule", rule), ("ca.pem", TEST_CA), ("keychain", keychain), ("trust", keychain)]:
+    for name, text in [("rule", rule), ("ca.pem", TEST_CA), ("keychain", keychain),
+                       ("trust", keychain if trust is None else trust)]:
         (m / name).write_text(text, encoding="utf-8", newline="\n")
     for step in fail.split():
         (m / f"fail-{step}").touch()
     path = tool_path()
-    base = {k: v for k, v in os.environ.items() if k not in ("CI", "RUNNER_ENVIRONMENT", "OUT", "KILL_AT_OPEN")}
+    base = {k: v for k, v in os.environ.items()
+            if k not in ("CI", "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT", "OUT", "KILL_AT_OPEN")}
     proc = subprocess.run(
         [BASH, "-c", APPLE_STUBS, "bash", script.as_posix(), *args], cwd=tree, capture_output=True, text=True,
-        timeout=300, env=dict(base, PATH=path, M=m.as_posix(), OUT=(tmp_path / "out").as_posix(),
-                              TMPDIR=tmp.as_posix(), **env))
+        timeout=300, env=dict(base, PATH=path, M=m.as_posix(), TMPDIR=tmp.as_posix(),
+                              OUT="../out",  # from cwd: to the script, D:/... is not absolute
+                              **env))
     return AppleRun(tmp_path, proc)
 
 
@@ -483,11 +492,12 @@ def test_apple_stops_when_the_ca_is_not_trusted(tmp_path, keychain):
 
 
 @needs_bash
+@pytest.mark.parametrize("sig", ["TERM", "HUP", "QUIT"])
 @pytest.mark.parametrize("fail", ["delete", ""], ids=["undo-fails", "undone"])
-def test_apple_exit_status_after_a_signal(tmp_path, fail):
-    # SIGTERM during the Safari round: 3 if something could not be undone, else the run
-    # ends by the signal
-    run = run_apple(tmp_path, "--no-sim", fail=fail, KILL_AT_OPEN="1")
+def test_apple_exit_status_after_a_signal(tmp_path, fail, sig):
+    # a signal during the Safari round: 3 if something could not be undone, else the run
+    # ends by the signal (Ctrl+\\ too: Apple's bash does not ignore it)
+    run = run_apple(tmp_path, "--no-sim", fail=fail, KILL_AT_OPEN=sig)
     assert "open -a Safari" in run.state("log")
     if fail:
         assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
@@ -496,7 +506,9 @@ def test_apple_exit_status_after_a_signal(tmp_path, fail):
             f"::warning::could not undo: the CA in the System keychain (SHA-1 {TEST_CA_SHA1})"], run.proc.stdout
         assert run.state("keychain") == TEST_CA_SHA1 + "\n"
     else:
-        assert run.proc.returncode == (-signal.SIGTERM if os.name == "posix" else run.proc.returncode)
+        if os.name == "posix":  # 131: a bash that ignores SIGQUIT once its trap is gone
+            ends = [-getattr(signal, f"SIG{sig}")] + [131] * (sig == "QUIT")
+            assert run.proc.returncode in ends, run.proc.stdout + run.proc.stderr
         assert run.proc.returncode not in (0, 1, 3)
         assert "::warning::" not in run.proc.stdout
         assert run.state("keychain") == run.state("trust") == ""
@@ -540,12 +552,45 @@ def test_apple_ca_stays_when_sudo_is_refused(tmp_path):
 
 
 @needs_bash
+def test_apple_ctrl_backslash_during_the_undo(tmp_path):
+    # it ends the command that the undo waits for, not the script: the steps after it run,
+    # once, and the script says what stays
+    run = run_apple(tmp_path, "--no-sim", fail="quit")
+    assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
+    warnings = [line for line in run.lines if line.startswith("::warning::")]
+    assert len(warnings) == 1 and "and its trust setting, which stay in the System keychain" in warnings[0], warnings
+    assert run.state("log").count("sudo security remove-trusted-cert") == 1
+    assert (tmp_path / "tree" / "hosts.test").read_text(encoding="utf-8") == "127.0.0.1 localhost\n"
+    # the same in a file, for a Terminal window that was closed
+    noted = (tmp_path / "out" / "not-undone.txt").read_text(encoding="utf-8").splitlines()
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", noted[0]), noted
+    i = run.lines.index(warnings[0])
+    assert noted[1:] == [warnings[0].removeprefix("::warning::")] + run.lines[i + 1:i + 3]
+
+
+@needs_bash
+def test_apple_failed_add_removes_an_older_trust_setting(tmp_path):
+    # the CA of --state can have a trust setting without being in the keychain, from an
+    # answer to the dialog after an earlier run had ended: the undo removes it too
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "ca.pem").write_text(TEST_CA, encoding="utf-8", newline="\n")
+    run = run_apple(tmp_path, "--no-sim", "--state", state.as_posix(), fail="add", trust=TEST_CA_SHA1 + "\n")
+    assert run.proc.returncode == 1, run.proc.stdout + run.proc.stderr
+    assert "::warning::" not in run.proc.stdout
+    assert run.state("keychain") == run.state("trust") == ""
+
+
+@needs_bash
+@pytest.mark.parametrize("fail", ["term", "dies"], ids=["signal", "signal-only-to-sudo"])
 @pytest.mark.parametrize("keychain", ["", "0" * 40 + "\n"], ids=["no-settings", "other-settings"])
-def test_apple_signal_during_the_dialog_that_adds_the_ca(tmp_path, keychain):
+def test_apple_signal_during_the_dialog_that_adds_the_ca(tmp_path, keychain, fail):
     # the CA is deleted, and macOS says that it has no trust setting. But the dialog can
     # still be open, and an answer makes one: the script says so, with the command
-    run = run_apple(tmp_path, "--no-sim", fail="term", keychain=keychain)
+    run = run_apple(tmp_path, "--no-sim", fail=fail, keychain=keychain)
     assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
+    # before the command that can wait behind that dialog
+    assert "warned before remove-trusted-cert" in run.state("log")
     assert "open -a Safari" not in run.state("log")
     assert run.state("keychain") == run.state("trust") == keychain
     warnings = [line for line in run.lines if line.startswith("::warning::")]
@@ -570,9 +615,10 @@ def test_apple_ca_that_cannot_be_deleted_is_reported(tmp_path, fail):
 def test_apple_on_a_github_runner_the_ca_stays(tmp_path):
     # added without a dialog, but removing its trust setting would ask in one, which nobody
     # answers. The runner is discarded after the job
-    run = run_apple(tmp_path, "--no-sim", CI="true", RUNNER_ENVIRONMENT="github-hosted")
+    run = run_apple(tmp_path, "--no-sim", CI="true", GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted")
     assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
     assert "::warning::" not in run.proc.stdout
+    assert "the CA stays in the System keychain" in run.proc.stdout
     log = run.state("log")
     assert "open -a Safari" in log
     assert "remove-trusted-cert" not in log and "delete-certificate" not in log
@@ -584,7 +630,8 @@ def test_apple_on_a_github_runner_the_ca_stays(tmp_path):
 @pytest.mark.parametrize("fail", ["wait", "add"])
 def test_apple_on_a_github_runner_a_dialog_is_given_up(tmp_path, fail):
     # should macOS ask after all, only the alarm ends the wait before the job's time limit
-    run = run_apple(tmp_path, "--no-sim", fail=fail, CI="true", RUNNER_ENVIRONMENT="github-hosted")
+    run = run_apple(tmp_path, "--no-sim", fail=fail, CI="true", GITHUB_ACTIONS="true",
+                    RUNNER_ENVIRONMENT="github-hosted")
     assert run.proc.returncode == 1, run.proc.stdout + run.proc.stderr
     assert "waits for ever" not in run.state("log")
     assert run.after("::error::could not add the CA as a trusted root") == "::endgroup::"
@@ -592,7 +639,16 @@ def test_apple_on_a_github_runner_a_dialog_is_given_up(tmp_path, fail):
 
 
 @needs_bash
-@pytest.mark.parametrize("ci,runner", [("true", "self-hosted"), ("true", ""), ("1", "")])
+def test_apple_runner_variable_alone_is_not_a_github_runner(tmp_path):
+    # left in the shell of a Mac of one's own: the CA is removed as on any such Mac
+    run = run_apple(tmp_path, "--no-sim", RUNNER_ENVIRONMENT="github-hosted")
+    assert run.proc.returncode == 0, run.proc.stdout + run.proc.stderr
+    assert "open -a Safari" in run.state("log")
+    assert run.state("keychain") == run.state("trust") == ""
+
+
+@needs_bash
+@pytest.mark.parametrize("ci,runner", [("true", "self-hosted"), ("true", ""), ("1", ""), ("true", "github-hosted")])
 def test_apple_on_another_runner_the_ca_is_not_added(tmp_path, ci, runner):
     # nobody answers the dialog, and it can stay open after the job: an answer would trust
     # the CA when nothing is left to remove it
@@ -638,11 +694,16 @@ def test_apple_rule_that_cannot_be_read_is_said(tmp_path):
 
 
 @needs_bash
-def test_apple_keychain_that_cannot_be_listed_is_reported(tmp_path):
-    run = run_apple(tmp_path, "--no-sim", fail="list")
+@pytest.mark.parametrize("fail", ["list", "empty", "list dies"], ids=["fails", "empty", "after-ctrl-c"])
+def test_apple_keychain_that_cannot_be_listed_is_reported(tmp_path, fail):
+    run = run_apple(tmp_path, "--no-sim", fail=fail)
     assert run.proc.returncode == 3, run.proc.stdout + run.proc.stderr
     warnings = [line for line in run.lines if line.startswith("::warning::")]
-    assert len(warnings) == 1 and "(it could not be listed to look for them)" in warnings[0], run.proc.stdout
+    assert len(warnings) == 1 + ("dies" in fail), run.proc.stdout
+    if "dies" in fail:  # Ctrl+C at the dialog that adds the CA: it can still be open
+        assert "if the dialog that adds it is still open: cancel it" in warnings.pop(0)
+        run.lines = run.lines[run.lines.index(warnings[0]):]
+    assert "(it could not be listed to look for them)" in warnings[0], run.proc.stdout
     # both are left: a command for each
     assert run.after(warnings[0]).startswith("sudo security remove-trusted-cert -d ")
     assert run.after("sudo security remove-trusted-cert").startswith(
@@ -695,13 +756,15 @@ SIM_WARNING = "::warning::could not delete the simulator SIM-1 (cap-18.0-x)"
 
 def run_sim_probe(tmp_path: Path, **env: str) -> tuple[subprocess.CompletedProcess, list[str]]:
     text = APPLE.read_text(encoding="utf-8")
-    defs = "\n".join(definition(APPLE, name) for name in ("undo_failed", "ca_remove", "sim_delete", "cleanup"))
+    defs = "\n".join(definition(APPLE, name)
+                     for name in ("undo_failed", "left", "ca_remove", "sim_delete", "cleanup"))
     traps = "\n".join(line for line in text.splitlines() if line.startswith(("trap cleanup EXIT", "trap 'SIG=")))
     log = tmp_path / "log"
     base = {k: v for k, v in os.environ.items() if k not in ("SEND", "SEND_IN_SIM", "SEND_AT_EXIT", "DELETE_RC",
                                                              "LEFT_BEFORE", "UDID", "LIST", "LISTED", "NO_PIPEFAIL")}
     proc = run_probe(SIM_PROBE % (defs, traps),
-                     env=dict(base, LOG=log.as_posix(), PYTHON=Path(sys.executable).as_posix(), **env),
+                     env=dict(base, LOG=log.as_posix(), OUT=tmp_path.as_posix(),
+                              PYTHON=Path(sys.executable).as_posix(), **env),
                      stdin=subprocess.DEVNULL, capture_output=True, text=True)
     return proc, log.read_text(encoding="utf-8").splitlines() if log.exists() else []
 
@@ -750,12 +813,12 @@ def test_apple_simulator_not_listed_is_reported(tmp_path, list_, no_pipefail):
 def test_apple_simulator_not_listed_keeps_no_work_directory(tmp_path):
     # after a simctl create that failed, in the main loop: the simulator that may be left is
     # reported, but the work directory holds nothing that deletes it and is not kept for it
-    defs = "\n".join(definition(APPLE, name) for name in ("undo_failed", "sim_delete"))
+    defs = "\n".join(definition(APPLE, name) for name in ("undo_failed", "left", "sim_delete"))
     probe = (f'xcrun() {{ echo "xcrun $*" >> "$LOG"; return 1; }}\n{defs}\n'
              'UDID= SIM_NAME=cap-18.0-x KEEP=0 LEFT=0\nsim_delete\necho "KEEP=$KEEP LEFT=$LEFT"\n')
     log = tmp_path / "log"
-    proc = run_probe(probe, env=dict(os.environ, LOG=log.as_posix()), stdin=subprocess.DEVNULL,
-                     capture_output=True, text=True)
+    proc = run_probe(probe, env=dict(os.environ, LOG=log.as_posix(), OUT=tmp_path.as_posix()),
+                     stdin=subprocess.DEVNULL, capture_output=True, text=True)
     assert log.read_text(encoding="utf-8").splitlines() == ["xcrun simctl list devices -j"]
     assert proc.stdout.splitlines()[-1] == "KEEP=0 LEFT=1", proc.stdout + proc.stderr
 
